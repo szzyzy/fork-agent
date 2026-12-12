@@ -1,5 +1,20 @@
 import { parseSSEStream } from "./sse.ts";
-import type { StreamChatOptions, StreamEvent } from "./types.ts";
+import type {
+  LLMClient,
+  Message,
+  StreamChatOptions,
+  StreamEvent,
+} from "./types.ts";
+
+interface OpenAIToolCallDelta {
+  index?: number;
+  id?: string;
+  type?: string;
+  function?: {
+    name?: string;
+    arguments?: string;
+  };
+}
 
 interface OpenAIChatChunk {
   choices?: Array<{
@@ -7,6 +22,7 @@ interface OpenAIChatChunk {
       content?: string | null;
       /** DeepSeek-R1 / 部分推理模型返回的思考过程字段 */
       reasoning_content?: string | null;
+      tool_calls?: OpenAIToolCallDelta[];
     };
     finish_reason?: string | null;
   }>;
@@ -23,10 +39,47 @@ export interface OpenAIClientConfig {
 }
 
 /**
+ * 把内部统一 Message 转换成 OpenAI /v1/chat/completions 要求的线格式（wire format）
+ */
+function toOpenAIMessage(msg: Message): Record<string, unknown> {
+  switch (msg.role) {
+    case "system":
+    case "user":
+      return { role: msg.role, content: msg.content };
+
+    case "assistant": {
+      const out: Record<string, unknown> = {
+        role: "assistant",
+        // 当只调用工具而无正文时，部分兼容服务端更偏好 null 而非空串
+        content: msg.content || null,
+      };
+      if (msg.toolCalls && msg.toolCalls.length > 0) {
+        out.tool_calls = msg.toolCalls.map((tc) => ({
+          id: tc.id,
+          type: "function",
+          function: {
+            name: tc.name,
+            arguments: tc.arguments,
+          },
+        }));
+      }
+      return out;
+    }
+
+    case "tool":
+      return {
+        role: "tool",
+        tool_call_id: msg.toolCallId,
+        content: msg.content,
+      };
+  }
+}
+
+/**
  * OpenAI 兼容协议客户端（零第三方 SDK 依赖）
  * 任何实现 /v1/chat/completions 的服务（DeepSeek / OpenRouter / Kimi / Ollama / OpenAI）都能直接接入。
  */
-export class OpenAICompatClient {
+export class OpenAICompatClient implements LLMClient {
   private readonly apiKey: string;
   private readonly baseUrl: string;
 
@@ -43,16 +96,28 @@ export class OpenAICompatClient {
     }
 
     const url = `${this.baseUrl}/chat/completions`;
-    const body = {
+    const body: Record<string, unknown> = {
       model: options.model,
-      messages: options.messages,
+      messages: options.messages.map(toOpenAIMessage),
       stream: true,
       // 请求在最后一个 chunk 附带 token 用量（不支持该字段的服务通常会忽略）
       stream_options: { include_usage: true },
-      ...(options.temperature !== undefined
-        ? { temperature: options.temperature }
-        : {}),
     };
+
+    if (options.temperature !== undefined) {
+      body.temperature = options.temperature;
+    }
+
+    if (options.tools && options.tools.length > 0) {
+      body.tools = options.tools.map((t) => ({
+        type: "function",
+        function: {
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters,
+        },
+      }));
+    }
 
     const response = await fetch(url, {
       method: "POST",
@@ -112,6 +177,18 @@ export class OpenAICompatClient {
           type: "text_delta",
           text: choice.delta.content,
         };
+      }
+
+      if (choice.delta?.tool_calls) {
+        for (const tc of choice.delta.tool_calls) {
+          yield {
+            type: "tool_call_delta",
+            index: tc.index ?? 0,
+            id: tc.id,
+            name: tc.function?.name,
+            argumentsDelta: tc.function?.arguments,
+          };
+        }
       }
 
       if (choice.finish_reason) {

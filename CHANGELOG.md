@@ -2,6 +2,11 @@
 
 ## [2026-12-12]
 ### 新增
+- Stage 2：扩展 OpenAI 协议层支持 `tools` 入参与 `tool_call_delta` 流式解析（`src/llm/types.ts`、`src/llm/openai-client.ts`）
+- Stage 2：实现 `ToolRegistry` 与 Pi 经典 4 工具 `read` / `write` / `edit` / `bash`（`src/tools/types.ts`、`src/tools/builtin.ts`）
+- Stage 2：实现事件驱动 ReAct 引擎 `runAgentLoop`（`src/agent/loop.ts`），支持分片 `tool_calls` 拼装与最大步数保护
+- Stage 2：CLI REPL 与 `-p` 模式接入 `runAgentLoop`，新增 `/tools` 命令与工具执行折叠预览（`src/cli/repl.ts`、`src/index.ts`）
+- 新增内置工具与 AgentLoop 完整闭环单元测试（`tests/tools.test.ts`、`tests/agent-loop.test.ts`）
 - 初始化 ForkAgent（Bun + TypeScript）工程结构与 7 阶段学习路线图 `ROADMAP.md`
 - Stage 1：实现零 SDK 依赖的 OpenAI 兼容协议流式客户端（`src/llm/sse.ts`、`src/llm/openai-client.ts`、`src/llm/types.ts`）
 - Stage 1：实现终端交互式 REPL 与 `-p` 单次执行模式（`src/cli/repl.ts`、`src/index.ts`），支持 `/help`、`/clear`、`/model`、`/history`、`/exit`

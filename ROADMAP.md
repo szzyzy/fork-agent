@@ -6,7 +6,7 @@
   - 无 SDK 依赖，直接基于 `fetch` 接入 OpenAI 兼容协议 `/v1/chat/completions`
   - 手写 SSE (Server-Sent Events) 流式解析器，处理分包/拆行/多字节 UTF-8 边界
   - 支持交互式 REPL 与 `-p` 单次执行模式
-- [ ] **Stage 2：事件驱动 Agent Loop 与核心 4 工具（ReAct 闭环）**
+- [x] **Stage 2：事件驱动 Agent Loop 与核心 4 工具（ReAct 闭环）**
   - 抽象 `AgentLoop` 与生命周期事件流，核心与 UI 解耦
   - 手写 Tool Registry + JSON Schema + 流式 `tool_calls` 分片拼接
   - 实现 Pi 经典 4 工具：`read`、`write`、`edit`、`bash`（带截断与安全边界）
