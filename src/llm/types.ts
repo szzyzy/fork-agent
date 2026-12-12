@@ -53,7 +53,18 @@ export interface StreamChatOptions {
   signal?: AbortSignal;
 }
 
+export interface ModelInfo {
+  id: string;
+  displayName?: string;
+  label?: string;
+  ownedBy?: string;
+  contextWindow?: number;
+  supportsTools?: boolean;
+  supportsReasoning?: boolean;
+}
+
 /** LLM 客户端最小接口，方便 AgentLoop 解耦具体实现及编写 Mock 测试 */
 export interface LLMClient {
   streamChat(options: StreamChatOptions): AsyncGenerator<StreamEvent>;
+  listModels?(): Promise<ModelInfo[]>;
 }

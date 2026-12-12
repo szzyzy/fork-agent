@@ -2,7 +2,7 @@ import * as readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { runAgentLoop } from "../agent/loop.ts";
 import type { AppConfig } from "../config.ts";
-import type { LLMClient, Message, TokenUsage } from "../llm/types.ts";
+import type { LLMClient, Message, ModelInfo } from "../llm/types.ts";
 import type { ToolRegistry } from "../tools/types.ts";
 
 const ANSI = {
@@ -148,15 +148,16 @@ export async function startRepl(
     `${ANSI.cyan}ForkAgent v0.2 (Stage 2: Agent Loop + 4 Core Tools)${ANSI.reset}`,
   );
   console.log(
-    `${ANSI.dim}Model: ${currentModel} | CWD: ${config.cwd}${ANSI.reset}`,
+    `${ANSI.dim}Model: ${currentModel} | Endpoint: ${config.baseUrl} | CWD: ${config.cwd}${ANSI.reset}`,
   );
   console.log(
     `${ANSI.dim}Tools: ${tools.list().map((t) => t.definition.name).join(", ")}${ANSI.reset}`,
   );
   console.log(
-    `${ANSI.dim}输入任务开始对话；内置命令: /help /tools /clear /model <name> /history /exit${ANSI.reset}\n`,
+    `${ANSI.dim}输入任务开始对话；内置命令: /help /models /model <id|序号> /tools /clear /history /exit${ANSI.reset}\n`,
   );
 
+  let cachedModels: ModelInfo[] = [];
   const rl = readline.createInterface({ input, output });
 
   try {
@@ -172,12 +173,17 @@ export async function startRepl(
       if (!trimmed) continue;
 
       if (trimmed.startsWith("/")) {
-        const shouldExit = handleSlashCommand(trimmed, {
+        const shouldExit = await handleSlashCommand(trimmed, {
+          client,
           messages,
           tools,
           getModel: () => currentModel,
           setModel: (m) => {
             currentModel = m;
+          },
+          getCachedModels: () => cachedModels,
+          setCachedModels: (list) => {
+            cachedModels = list;
           },
           systemPrompt: config.systemPrompt,
         });
@@ -211,16 +217,19 @@ export async function startRepl(
   }
 }
 
-function handleSlashCommand(
+async function handleSlashCommand(
   inputText: string,
   ctx: {
+    client: LLMClient;
     messages: Message[];
     tools: ToolRegistry;
     getModel: () => string;
     setModel: (m: string) => void;
+    getCachedModels: () => ModelInfo[];
+    setCachedModels: (list: ModelInfo[]) => void;
     systemPrompt: string;
   },
-): boolean {
+): Promise<boolean> {
   const [cmd, ...rest] = inputText.split(/\s+/);
   const arg = rest.join(" ").trim();
 
@@ -236,12 +245,50 @@ function handleSlashCommand(
       console.log(`${ANSI.yellow}已清空当前对话上下文。${ANSI.reset}\n`);
       return false;
 
+    case "/models":
+      if (!ctx.client.listModels) {
+        console.log(`${ANSI.yellow}当前客户端不支持列出模型。${ANSI.reset}\n`);
+        return false;
+      }
+      try {
+        const models = await ctx.client.listModels();
+        ctx.setCachedModels(models);
+        if (models.length === 0) {
+          console.log(`${ANSI.yellow}网关未返回可用模型。${ANSI.reset}\n`);
+          return false;
+        }
+        console.log(`${ANSI.dim}可用模型 (${models.length})，可用 /model <序号|id> 切换:${ANSI.reset}`);
+        for (const [i, m] of models.entries()) {
+          const currentMark = m.id === ctx.getModel() ? `${ANSI.green}*${ANSI.reset}` : " ";
+          const flags = [
+            m.supportsTools ? "tools" : "",
+            m.supportsReasoning ? "reasoning" : "",
+          ]
+            .filter(Boolean)
+            .join(",");
+          const extra = m.label ? ` (${m.label})` : "";
+          const flagText = flags ? ` [${flags}]` : "";
+          console.log(
+            ` ${currentMark} [${i + 1}] ${ANSI.cyan}${m.id}${ANSI.reset}${ANSI.dim}${extra}${flagText}${ANSI.reset}`,
+          );
+        }
+        console.log();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`${ANSI.red}[错误] ${msg}${ANSI.reset}\n`);
+      }
+      return false;
+
     case "/model":
       if (!arg) {
         console.log(`${ANSI.dim}当前模型: ${ctx.getModel()}${ANSI.reset}\n`);
       } else {
-        ctx.setModel(arg);
-        console.log(`${ANSI.yellow}已切换模型为: ${arg}${ANSI.reset}\n`);
+        const idx = /^\d+$/.test(arg) ? Number(arg) - 1 : -1;
+        const cached = ctx.getCachedModels();
+        const resolved =
+          idx >= 0 && idx < cached.length ? cached[idx]!.id : arg;
+        ctx.setModel(resolved);
+        console.log(`${ANSI.yellow}已切换模型为: ${resolved}${ANSI.reset}\n`);
       }
       return false;
 
@@ -279,12 +326,13 @@ function handleSlashCommand(
       console.log(
         [
           "内置命令：",
-          "  /help           查看帮助",
-          "  /tools          查看已注册工具列表",
-          "  /clear          清空对话上下文",
-          "  /model [name]   查看或切换当前模型",
-          "  /history        查看当前发送给 LLM 的完整 messages（含 tool 调用）",
-          "  /exit           退出 ForkAgent",
+          "  /help             查看帮助",
+          "  /models           从 Magpie/网关动态拉取可用模型列表",
+          "  /model [id|序号]  查看或切换当前模型",
+          "  /tools            查看已注册工具列表",
+          "  /clear            清空对话上下文",
+          "  /history          查看当前发送给 LLM 的完整 messages（含 tool 调用）",
+          "  /exit             退出 ForkAgent",
           "",
         ].join("\n"),
       );

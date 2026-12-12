@@ -7,8 +7,8 @@ export interface AppConfig {
   systemPrompt: string;
 }
 
-const DEFAULT_BASE_URL = "https://api.openai.com/v1";
-const DEFAULT_MODEL = "gpt-4o-mini";
+const DEFAULT_BASE_URL = "http://127.0.0.1:3425/v1";
+const DEFAULT_MODEL = "auto/deepseek-v4.1-flash";
 const DEFAULT_MAX_STEPS = 15;
 
 export function buildDefaultSystemPrompt(cwd: string): string {
@@ -29,9 +29,20 @@ export function buildDefaultSystemPrompt(cwd: string): string {
  * 优先读取 LLM_*，兼容常见的 OPENAI_* 命名。
  */
 export function loadConfig(overrides?: { model?: string; cwd?: string }): AppConfig {
-  const apiKey = process.env.LLM_API_KEY || process.env.OPENAI_API_KEY || "";
   const rawBaseUrl =
-    process.env.LLM_BASE_URL || process.env.OPENAI_BASE_URL || DEFAULT_BASE_URL;
+    process.env.LLM_BASE_URL ||
+    process.env.OPENAI_BASE_URL ||
+    DEFAULT_BASE_URL;
+  // 去掉末尾斜杠，避免拼出 .../v1//chat/completions
+  const baseUrl = rawBaseUrl.replace(/\/+$/, "");
+
+  const isLocalGateway =
+    /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(baseUrl);
+  const apiKey =
+    process.env.LLM_API_KEY ||
+    process.env.OPENAI_API_KEY ||
+    (isLocalGateway ? "magpie" : "");
+
   const model =
     overrides?.model ||
     process.env.LLM_MODEL ||
@@ -39,9 +50,6 @@ export function loadConfig(overrides?: { model?: string; cwd?: string }): AppCon
     DEFAULT_MODEL;
   const cwd = overrides?.cwd || process.cwd();
   const maxSteps = Number(process.env.LLM_MAX_STEPS) || DEFAULT_MAX_STEPS;
-
-  // 去掉末尾斜杠，避免拼出 .../v1//chat/completions
-  const baseUrl = rawBaseUrl.replace(/\/+$/, "");
 
   return {
     apiKey,

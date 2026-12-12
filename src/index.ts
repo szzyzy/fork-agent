@@ -6,16 +6,19 @@ import { runAgentTurn, startRepl } from "./cli/repl.ts";
 interface CliArgs {
   printPrompt: string | null;
   model?: string;
+  listModels: boolean;
   help: boolean;
 }
 
 function parseArgs(argv: string[]): CliArgs {
-  const result: CliArgs = { printPrompt: null, help: false };
+  const result: CliArgs = { printPrompt: null, listModels: false, help: false };
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "-h" || arg === "--help") {
       result.help = true;
+    } else if (arg === "--models") {
+      result.listModels = true;
     } else if (arg === "-p" || arg === "--print") {
       result.printPrompt = argv[i + 1] ?? "";
       i++;
@@ -32,15 +35,16 @@ function printUsage(): void {
   console.log(`ForkAgent - 从零实现的 CLI Agent (Bun + TypeScript)
 
 用法:
-  bun run src/index.ts                   启动交互式 Agent REPL
+  bun run src/index.ts                   启动交互式 Agent REPL（默认直连本地 Magpie :3425）
   bun run src/index.ts -p "你的任务"      单次执行模式（Print Mode，完整支持工具调用）
-  bun run src/index.ts -m <model>        临时覆盖模型名称
+  bun run src/index.ts -m <model>        临时覆盖模型名称（如 auto/glm-5.4）
+  bun run src/index.ts --models          列出 Magpie / 网关当前可用模型
   bun run src/index.ts --help            显示帮助
 
-环境变量（支持在项目根目录 .env 配置）:
-  LLM_API_KEY   / OPENAI_API_KEY         API 密钥
-  LLM_BASE_URL  / OPENAI_BASE_URL        兼容接口地址（默认 https://api.openai.com/v1）
-  LLM_MODEL     / OPENAI_MODEL           模型名称（默认 gpt-4o-mini）
+环境变量（可选，默认直连本地 Magpie http://127.0.0.1:3425/v1）:
+  LLM_API_KEY   / OPENAI_API_KEY         API 密钥（本地网关默认 magpie）
+  LLM_BASE_URL  / OPENAI_BASE_URL        兼容接口地址（默认 http://127.0.0.1:3425/v1）
+  LLM_MODEL     / OPENAI_MODEL           模型名称（默认 auto/deepseek-v4.1-flash）
   LLM_MAX_STEPS                          单轮最大工具循环步数（默认 15）`);
 }
 
@@ -56,6 +60,18 @@ async function main(): Promise<void> {
     apiKey: config.apiKey,
     baseUrl: config.baseUrl,
   });
+
+  if (args.listModels) {
+    const models = await client.listModels();
+    console.log(`Endpoint: ${config.baseUrl} (${models.length} 个模型)\n`);
+    for (const m of models) {
+      const mark = m.id === config.model ? "*" : " ";
+      const label = m.label ? ` — ${m.label}` : "";
+      console.log(` ${mark} ${m.id}${label}`);
+    }
+    return;
+  }
+
   const tools = createBuiltinRegistry();
 
   if (args.printPrompt !== null) {

@@ -2,6 +2,7 @@ import { parseSSEStream } from "./sse.ts";
 import type {
   LLMClient,
   Message,
+  ModelInfo,
   StreamChatOptions,
   StreamEvent,
 } from "./types.ts";
@@ -31,6 +32,19 @@ interface OpenAIChatChunk {
     completion_tokens?: number;
     total_tokens?: number;
   } | null;
+}
+
+interface OpenAIModelsResponse {
+  data?: Array<{
+    id: string;
+    display_name?: string;
+    magpie_label?: string;
+    owned_by?: string;
+    context_window?: number;
+    context_length?: number;
+    tool_call?: boolean;
+    reasoning?: boolean;
+  }>;
 }
 
 export interface OpenAIClientConfig {
@@ -86,6 +100,36 @@ export class OpenAICompatClient implements LLMClient {
   constructor(config: OpenAIClientConfig) {
     this.apiKey = config.apiKey;
     this.baseUrl = config.baseUrl;
+  }
+
+  /**
+   * 调用 GET /v1/models 动态拉取可用模型列表（适配 Magpie 等 OpenAI 兼容网关）
+   */
+  async listModels(): Promise<ModelInfo[]> {
+    const url = `${this.baseUrl}/models`;
+    const headers: Record<string, string> = {};
+    if (this.apiKey) {
+      headers.Authorization = `Bearer ${this.apiKey}`;
+    }
+
+    const response = await fetch(url, { headers });
+    if (!response.ok) {
+      const errorText = await response.text().catch(() => "");
+      throw new Error(
+        `拉取模型列表失败 (${response.status} ${response.statusText}): ${errorText.slice(0, 300)}`,
+      );
+    }
+
+    const json = (await response.json()) as OpenAIModelsResponse;
+    return (json.data ?? []).map((m) => ({
+      id: m.id,
+      displayName: m.display_name,
+      label: m.magpie_label,
+      ownedBy: m.owned_by,
+      contextWindow: m.context_window ?? m.context_length,
+      supportsTools: m.tool_call,
+      supportsReasoning: m.reasoning,
+    }));
   }
 
   async *streamChat(options: StreamChatOptions): AsyncGenerator<StreamEvent> {

@@ -2,6 +2,7 @@
 
 ## [2026-12-12]
 ### 新增
+- 默认适配本地 Magpie 网关（`http://127.0.0.1:3425/v1`，默认模型 `auto/deepseek-v4.1-flash`），新增 `--models` CLI 参数与 REPL `/models` 动态模型发现及序号切换（`src/config.ts`、`src/llm/openai-client.ts`、`src/cli/repl.ts`、`src/index.ts`）
 - Stage 2：扩展 OpenAI 协议层支持 `tools` 入参与 `tool_call_delta` 流式解析（`src/llm/types.ts`、`src/llm/openai-client.ts`）
 - Stage 2：实现 `ToolRegistry` 与 Pi 经典 4 工具 `read` / `write` / `edit` / `bash`（`src/tools/types.ts`、`src/tools/builtin.ts`）
 - Stage 2：实现事件驱动 ReAct 引擎 `runAgentLoop`（`src/agent/loop.ts`），支持分片 `tool_calls` 拼装与最大步数保护
