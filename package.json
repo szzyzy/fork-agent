@@ -1,0 +1,13 @@
+{
+  "name": "fork-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "From-scratch CLI coding & multi-agent system built with Bun + TypeScript",
+  "scripts": {
+    "start": "bun run src/index.ts",
+    "dev": "bun --watch src/index.ts",
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit"
+  }
+}
