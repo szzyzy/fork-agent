@@ -484,7 +484,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       : "";
     const debugTag = debugMode ? `${pc.warning}[DEBUG] ${pc.reset}` : "";
     const statusBudget = analyzeContextBudget(
-      activeMessages,
+      session.getActiveMessages(config.systemPrompt),
       config.contextMaxTokens,
     );
     const gitBranch = readGitBranchFast(config.cwd);
