@@ -1,0 +1,30 @@
+name: minimal
+description: Minimal 极简克制主题（适配浅色/深色终端，无花哨背景色）
+
+colors:
+  primary: "cyan"
+  secondary: "blue"
+  user: "green"
+  assistant: "cyan"
+  tool: "magenta"
+  success: "green"
+  warning: "yellow"
+  error: "red"
+  muted: "dim"
+  code: "cyan"
+  heading: "blue"
+  subheading: "yellow"
+  link: "blue"
+  code_bg: ""
+  highlight_bg: "#3a3f4b"
+
+icons:
+  user: ">"
+  assistant: "*"
+  tool: "#"
+  code: "[code]"
+  table: "[table]"
+  bullet: "-"
+  h1: "#"
+  h2: "##"
+  selected: ">"

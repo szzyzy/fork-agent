@@ -1,0 +1,30 @@
+name: catppuccin
+description: Catppuccin Mocha 粉彩柔和暗色主题（薰衣草蓝 + 桃粉 + 抹茶绿）
+
+colors:
+  primary: "#89b4fa"
+  secondary: "#f5c2e7"
+  user: "#a6e3a1"
+  assistant: "#89dceb"
+  tool: "#cba6f7"
+  success: "#a6e3a1"
+  warning: "#f9e2af"
+  error: "#f38ba8"
+  muted: "#7f849c"
+  code: "#94e2d5"
+  heading: "#89b4fa"
+  subheading: "#fab387"
+  link: "#74c7ec"
+  code_bg: "#313244"
+  highlight_bg: "#45475a"
+
+icons:
+  user: "❯"
+  assistant: "✿"
+  tool: "⚙"
+  code: "📋"
+  table: "📊"
+  bullet: "•"
+  h1: "◆"
+  h2: "▸"
+  selected: "❯"

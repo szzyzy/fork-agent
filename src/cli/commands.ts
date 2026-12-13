@@ -4,6 +4,7 @@ import type { ModelInfo } from "../llm/types.ts";
 import type { SessionSummary } from "../session/tree.ts";
 import type { CopyableBlock } from "./markdown.ts";
 import { formatRelativeTime } from "./session-picker.ts";
+import type { ThemeInfo } from "./theme.ts";
 
 export interface SlashCommandSpec {
   name: string;
@@ -125,6 +126,19 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     desc: "查看当前生效配置（修改 YAML/MD 保存自动热更新）",
     group: "model",
   },
+  {
+    name: "/themes",
+    usage: "/themes",
+    desc: "列出 themes/*.yml 全部可用配色主题（带色板预览）",
+    group: "model",
+  },
+  {
+    name: "/theme",
+    usage: "/theme [名称|序号]",
+    desc: "热切换终端配色与图标主题（支持 Tab 上下选）",
+    group: "model",
+    takesArgs: true,
+  },
 
   // 通用
   {
@@ -181,6 +195,7 @@ export interface CompletionContext {
   getCachedModels: () => ModelInfo[];
   getSessions?: () => SessionSummary[];
   getCopyableBlocks?: () => CopyableBlock[];
+  getThemes?: () => ThemeInfo[];
 }
 
 export interface CompletionResult {
@@ -385,6 +400,18 @@ export function computeSlashCompletions(
           submitOnEnter: true,
         };
       }),
+    );
+  }
+
+  if (cmd === "/theme") {
+    const themes = ctx.getThemes ? ctx.getThemes() : [];
+    return matchArg(
+      themes.map((t) => ({
+        value: t.name,
+        label: t.name,
+        desc: t.description,
+        submitOnEnter: true,
+      })),
     );
   }
 

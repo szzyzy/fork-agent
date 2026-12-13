@@ -16,16 +16,19 @@ import {
   pickSessionInteractively,
   renderZshCompletionScript,
 } from "./cli/session-picker.ts";
+import { listThemes, loadTheme, setActiveTheme } from "./cli/theme.ts";
 
 interface CliArgs {
   printPrompt: string | null;
   model?: string;
   fastModel?: string;
   promptProfile?: string;
+  theme?: string;
   configPath?: string;
   listModels: boolean;
   listPrompts: boolean;
   listSkills: boolean;
+  listThemes: boolean;
   listSessions: boolean;
   completeSessions: boolean;
   completionsShell?: string;
@@ -39,6 +42,7 @@ function parseArgs(argv: string[]): CliArgs {
     listModels: false,
     listPrompts: false,
     listSkills: false,
+    listThemes: false,
     listSessions: false,
     completeSessions: false,
     help: false,
@@ -54,6 +58,8 @@ function parseArgs(argv: string[]): CliArgs {
       result.listPrompts = true;
     } else if (arg === "--skills") {
       result.listSkills = true;
+    } else if (arg === "--themes") {
+      result.listThemes = true;
     } else if (arg === "--sessions") {
       result.listSessions = true;
     } else if (arg === "--complete-sessions") {
@@ -86,6 +92,9 @@ function parseArgs(argv: string[]): CliArgs {
     } else if (arg === "--prompt") {
       result.promptProfile = argv[i + 1];
       i++;
+    } else if (arg === "--theme") {
+      result.theme = argv[i + 1];
+      i++;
     } else if (arg === "-c" || arg === "--config") {
       result.configPath = argv[i + 1];
       i++;
@@ -108,6 +117,8 @@ function printUsage(): void {
   bun run src/index.ts --prompt <name>   选择 Prompt 预设（如 coding / research / review 或 .md 路径）
   bun run src/index.ts --prompts         列出 prompts/*.md 全部可用角色预设
   bun run src/index.ts --skills          列出已自动发现的 Skills（渐进式披露索引）
+  bun run src/index.ts --theme <name>    选择配色主题（如 tokyo-night / catppuccin / dracula / minimal）
+  bun run src/index.ts --themes          列出 themes/*.yml 全部可用配色主题（带色板预览）
   bun run src/index.ts -c <path>         指定自定义 YAML 配置文件路径
   bun run src/index.ts -m <model>        临时覆盖大脑模型（如 auto/glm-5.4）
   bun run src/index.ts --fast-model <m>  临时覆盖小脑模型（如 auto/deepseek-v4.1-flash）
@@ -130,8 +141,28 @@ async function main(): Promise<void> {
     model: args.model,
     fastModel: args.fastModel,
     prompt: args.promptProfile,
+    theme: args.theme,
     configPath: args.configPath,
   });
+
+  // 应用终端主题（支持内置 / ~/.forkagent/themes/ / 项目 themes/）
+  try {
+    setActiveTheme(loadTheme(config.cwd, config.themeName));
+  } catch (err) {
+    console.warn(
+      `[主题警告] ${err instanceof Error ? err.message : String(err)}，已回退默认主题。`,
+    );
+  }
+
+  if (args.listThemes) {
+    const themes = listThemes(config.cwd);
+    console.log(`可用配色主题 (${themes.length}):\n`);
+    for (const t of themes) {
+      const mark = t.name === config.themeName ? "*" : " ";
+      console.log(` ${mark} ${t.swatches}  ${t.name} [${t.source}] — ${t.description}`);
+    }
+    return;
+  }
 
   if (args.listPrompts) {
     const profiles = listPromptProfiles(config.cwd);
@@ -304,6 +335,7 @@ async function main(): Promise<void> {
     reloadOverrides: {
       configPath: args.configPath,
       prompt: args.promptProfile,
+      theme: args.theme,
     },
   });
 }

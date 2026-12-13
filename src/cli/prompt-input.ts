@@ -5,15 +5,9 @@ import {
   type CompletionCandidate,
   type CompletionContext,
 } from "./commands.ts";
+import { getActiveTheme } from "./theme.ts";
 
-const ANSI = {
-  reset: "\x1b[0m",
-  bold: "\x1b[1m",
-  dim: "\x1b[2m",
-  cyan: "\x1b[36m",
-  bgHighlight: "\x1b[48;5;237m",
-  clearToEnd: "\x1b[J",
-};
+const CLEAR_TO_END = "\x1b[J";
 
 const MAX_VISIBLE_MENU_ITEMS = 8;
 
@@ -125,12 +119,14 @@ export async function readInteractiveLine(
     };
 
     const render = () => {
+      const theme = getActiveTheme();
+      const c = theme.colors;
       const line = getLine();
       const promptCols = terminalWidth(opts.prompt);
       const beforeCursorCols = terminalWidth(chars.slice(0, cursor).join(""));
 
       // 1. 回到行首重绘提示符 + 当前输入 + 清除下方旧菜单
-      let buf = `\r${opts.prompt}${line}${ANSI.clearToEnd}`;
+      let buf = `\r${opts.prompt}${line}${CLEAR_TO_END}`;
 
       // 2. 若补全菜单展开，在输入行下方渲染高亮列表 + desc
       renderedMenuLines = 0;
@@ -147,7 +143,7 @@ export async function readInteractiveLine(
         const slice = menuCandidates.slice(start, start + visibleCount);
 
         const maxCols = Math.max(40, (output.columns || 100) - 2);
-        buf += `\n${ANSI.dim}  ↑/↓ 选择 · Enter 确认 · Tab 补全 · Esc 关闭 (${menuIndex + 1}/${total})${ANSI.reset}`;
+        buf += `\n${c.muted}  ↑/↓ 选择 · Enter 确认 · Tab 补全 · Esc 关闭 (${menuIndex + 1}/${total})${c.reset}`;
         renderedMenuLines++;
 
         for (let i = 0; i < slice.length; i++) {
@@ -162,9 +158,9 @@ export async function readInteractiveLine(
               : item.desc;
 
           if (isSelected) {
-            buf += `\n${ANSI.bgHighlight}${ANSI.cyan}${ANSI.bold} ❯ ${label}${ANSI.reset}${ANSI.bgHighlight} ${desc}${ANSI.reset}`;
+            buf += `\n${c.highlightBg}${c.primary}${c.bold} ${theme.icons.selected} ${label}${c.reset}${c.highlightBg} ${desc}${c.reset}`;
           } else {
-            buf += `\n   ${ANSI.cyan}${label}${ANSI.reset} ${ANSI.dim}${desc}${ANSI.reset}`;
+            buf += `\n   ${c.primary}${label}${c.reset} ${c.muted}${desc}${c.reset}`;
           }
           renderedMenuLines++;
         }

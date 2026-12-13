@@ -18,6 +18,7 @@ import {
   formatSkillsIndex,
   type SkillMeta,
 } from "./agent/skills.ts";
+import { DEFAULT_THEME_NAME, loadTheme } from "./cli/theme.ts";
 import { parseYaml, type YamlValue } from "./config/yaml.ts";
 
 export interface AppConfig {
@@ -52,6 +53,10 @@ export interface AppConfig {
   disabledSkills: string[];
   /** 历史会话保留天数（默认 3 天） */
   sessionRetentionDays: number;
+  /** 终端 UI 主题名（如 tokyo-night / catppuccin / dracula / minimal） */
+  themeName: string;
+  /** 当前主题 YAML 文件路径（用于自动热更新） */
+  themeFile?: string;
   /** 附加自定义指令（热切换 Prompt 预设时继续保留） */
   extraInstructions?: string;
   /** 实际加载到的 YAML 配置文件路径（方便 /config 排查） */
@@ -62,6 +67,7 @@ export interface LoadConfigOverrides {
   model?: string;
   fastModel?: string;
   prompt?: string;
+  theme?: string;
   cwd?: string;
   configPath?: string;
 }
@@ -97,6 +103,9 @@ interface YamlConfigShape {
   };
   session?: {
     retention_days?: number;
+  };
+  ui?: {
+    theme?: string;
   };
 }
 
@@ -134,6 +143,7 @@ function readYamlFile(filePath: string): YamlConfigShape {
   const agentObj = asObject(parsed.agent);
   const skillsObj = asObject(parsed.skills);
   const sessionObj = asObject(parsed.session);
+  const uiObj = asObject(parsed.ui);
 
   return {
     llm: {
@@ -157,6 +167,9 @@ function readYamlFile(filePath: string): YamlConfigShape {
     },
     session: {
       retention_days: asNumber(sessionObj.retention_days),
+    },
+    ui: {
+      theme: asString(uiObj.theme),
     },
   };
 }
@@ -192,6 +205,9 @@ function mergeYamlConfigs(
       retention_days:
         override.session?.retention_days ?? base.session?.retention_days,
     },
+    ui: {
+      theme: override.ui?.theme ?? base.ui?.theme,
+    },
   };
 }
 
@@ -203,6 +219,7 @@ export function getConfigFingerprint(
   cwd: string,
   configPath?: string,
   promptTemplateFile?: string,
+  themeFile?: string,
 ): string {
   const candidates = configPath
     ? [resolve(cwd, configPath)]
@@ -212,6 +229,9 @@ export function getConfigFingerprint(
     ? resolve(cwd, promptTemplateFile)
     : resolvePromptTemplatePath(cwd, DEFAULT_PROMPT_PROFILE).filePath;
   candidates.push(resolvedPrompt);
+  if (themeFile) {
+    candidates.push(themeFile);
+  }
 
   // 把自动发现的 AGENTS.md 和 Skills 也纳入指纹，改完保存即自动热更新
   for (const f of discoverAgentsMdFiles(cwd)) {
@@ -308,6 +328,20 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
   const disabledSkills = yamlCfg.skills?.disabled ?? [];
   const sessionRetentionDays =
     yamlCfg.session?.retention_days ?? DEFAULT_SESSION_RETENTION_DAYS;
+  const themeSpec =
+    overrides?.theme ||
+    process.env.FORKAGENT_THEME ||
+    yamlCfg.ui?.theme ||
+    DEFAULT_THEME_NAME;
+  let themeName = themeSpec;
+  let themeFile: string | undefined;
+  try {
+    const resolvedTheme = loadTheme(cwd, themeSpec);
+    themeName = resolvedTheme.name;
+    themeFile = resolvedTheme.filePath;
+  } catch {
+    // 主题不存在时回退默认名，启动阶段再按需提示
+  }
   const skills = discoverSkills(cwd, { disabled: disabledSkills });
   const skillRouterMode = yamlCfg.skills?.router ?? DEFAULT_SKILL_ROUTER_MODE;
   const skillRouterThreshold =
@@ -353,6 +387,8 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     skillMaxSelected,
     disabledSkills,
     sessionRetentionDays,
+    themeName,
+    themeFile,
     extraInstructions,
     configFiles,
   };

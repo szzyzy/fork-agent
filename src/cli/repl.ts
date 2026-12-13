@@ -11,6 +11,13 @@ import {
 import { readInteractiveLine } from "./prompt-input.ts";
 import { formatRelativeTime } from "./session-picker.ts";
 import {
+  getActiveTheme,
+  listThemes,
+  loadTheme,
+  setActiveTheme,
+  type Theme,
+} from "./theme.ts";
+import {
   buildSystemPrompt,
   listPromptProfiles,
   resolvePromptTemplatePath,
@@ -35,14 +42,31 @@ import { generateShortTitle } from "../session/namer.ts";
 import { SessionTree } from "../session/tree.ts";
 import type { ToolRegistry } from "../tools/types.ts";
 
+const T = () => getActiveTheme();
+
+/** 动态代理到当前活跃主题色，/theme 切换后全量命令输出立即生效 */
 const ANSI = {
-  reset: "\x1b[0m",
-  dim: "\x1b[2m",
-  cyan: "\x1b[36m",
-  green: "\x1b[32m",
-  yellow: "\x1b[33m",
-  magenta: "\x1b[35m",
-  red: "\x1b[31m",
+  get reset() {
+    return getActiveTheme().colors.reset;
+  },
+  get dim() {
+    return getActiveTheme().colors.muted;
+  },
+  get cyan() {
+    return getActiveTheme().colors.primary;
+  },
+  get green() {
+    return getActiveTheme().colors.success;
+  },
+  get yellow() {
+    return getActiveTheme().colors.warning;
+  },
+  get magenta() {
+    return getActiveTheme().colors.tool;
+  },
+  get red() {
+    return getActiveTheme().colors.error;
+  },
 };
 
 /** 终端展示辅助：把工具参数压缩为可读的一行摘要 */
@@ -78,30 +102,31 @@ function printSessionReplay(
   const headerExtra =
     omitted > 0 ? `（共 ${history.length} 条，省略更早 ${omitted} 条）` : `（共 ${history.length} 条）`;
 
-  console.log(`${ANSI.dim}──── 历史对话回放 ${headerExtra} ────${ANSI.reset}`);
+  const { colors: c, icons } = T();
+  console.log(`${c.muted}──── 历史对话回放 ${headerExtra} ────${c.reset}`);
   for (const m of shown) {
     if (m.role === "user") {
-      console.log(`${ANSI.green}you>${ANSI.reset} ${m.content}`);
+      console.log(`${c.user}${icons.user} you${c.reset} ${m.content}`);
     } else if (m.role === "assistant") {
       if (m.content.trim()) {
         console.log(
-          `${ANSI.cyan}bot>${ANSI.reset}\n${renderMarkdownText(m.content, copyBuffer)}`,
+          `${c.assistant}${c.bold}${icons.assistant} ForkAgent${c.reset}\n${renderMarkdownText(m.content, copyBuffer)}`,
         );
       }
       if (m.toolCalls && m.toolCalls.length > 0) {
         for (const call of m.toolCalls) {
           console.log(
-            `${ANSI.magenta}⚙ [${call.name}]${ANSI.reset} ${ANSI.dim}${formatToolArgsPreview(call.arguments)}${ANSI.reset}`,
+            `${c.tool}${icons.tool} [${call.name}]${c.reset} ${c.muted}${formatToolArgsPreview(call.arguments)}${c.reset}`,
           );
         }
       }
     } else if (m.role === "tool") {
       console.log(
-        `  ${ANSI.dim}↳ [${m.name}] ${formatToolOutputPreview(m.content)}${ANSI.reset}`,
+        `  ${c.muted}↳ [${m.name}] ${formatToolOutputPreview(m.content)}${c.reset}`,
       );
     }
   }
-  console.log(`${ANSI.dim}──── 以上为历史内容，可继续对话 ────${ANSI.reset}\n`);
+  console.log(`${c.muted}──── 以上为历史内容，可继续对话 ────${c.reset}\n`);
 }
 
 /**
@@ -156,7 +181,8 @@ export async function runAgentTurn(options: {
         }
         if (!wroteTextInStep) {
           wroteTextInStep = true;
-          output.write(`${ANSI.cyan}bot>${ANSI.reset}\n`);
+          const { colors: c, icons } = T();
+          output.write(`${c.assistant}${c.bold}${icons.assistant} ForkAgent${c.reset}\n`);
           mdRenderer = new StreamingMarkdownRenderer(
             (chunk) => output.write(chunk),
             options.copyBuffer,
@@ -175,7 +201,7 @@ export async function runAgentTurn(options: {
           wroteTextInStep = false;
         }
         output.write(
-          `${ANSI.magenta}⚙ [${event.call.name}]${ANSI.reset} ${ANSI.dim}${formatToolArgsPreview(event.call.arguments)}${ANSI.reset}\n`,
+          `${ANSI.magenta}${T().icons.tool} [${event.call.name}]${ANSI.reset} ${ANSI.dim}${formatToolArgsPreview(event.call.arguments)}${ANSI.reset}\n`,
         );
         break;
 
@@ -247,19 +273,21 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     config.cwd,
     opts.reloadOverrides?.configPath,
     config.promptTemplateFile,
+    config.themeFile,
   );
 
+  const { colors: bc, icons: bi, name: activeThemeName } = T();
   console.log(
-    `${ANSI.cyan}ForkAgent v0.3 (Stage 3: Tree JSONL Session + /fork)${ANSI.reset}`,
+    `${bc.primary}╭─ ${bc.bold}${bi.assistant} ForkAgent v0.3${bc.reset} ${bc.muted}· Theme: ${activeThemeName} · Prompt: ${config.promptName}${bc.reset}`,
   );
   console.log(
-    `${ANSI.dim}Brain: ${currentModel} | Fast: ${currentFastModel} | Prompt: ${config.promptName} | Endpoint: ${config.baseUrl}${ANSI.reset}`,
+    `${bc.primary}│${bc.reset} ${bc.muted}Brain: ${currentModel} | Fast: ${currentFastModel}${bc.reset}`,
   );
   console.log(
-    `${ANSI.dim}Session: ${session.sessionId}${session.title ? ` (${session.title})` : ""} | Nodes: ${session.getNodeCount()} | HEAD: ${session.headId ?? "root"}${ANSI.reset}`,
+    `${bc.primary}│${bc.reset} ${bc.muted}Session: ${session.sessionId}${session.title ? ` (${session.title})` : ""} | Nodes: ${session.getNodeCount()} | HEAD: ${session.headId ?? "root"}${bc.reset}`,
   );
   console.log(
-    `${ANSI.dim}提示: 修改 forkagent.yml 或 prompts/*.md 保存即自动生效；命令: /help /prompts /prompt /tree /fork /checkout /sessions /config /exit${ANSI.reset}\n`,
+    `${bc.primary}╰─${bc.reset} ${bc.muted}输入 / 或 $ 按 Tab 上下选命令与技能 · /theme 换主题 · Ctrl+C 保存退出${bc.reset}\n`,
   );
 
   let cachedModels: ModelInfo[] = [];
@@ -278,6 +306,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       config.cwd,
       opts.reloadOverrides?.configPath,
       config.promptTemplateFile,
+      config.themeFile,
     );
     if (latest === configFingerprint) return;
 
@@ -287,6 +316,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       fastModel: currentFastModel,
       maxSteps: config.maxSteps,
       systemPrompt: config.systemPrompt,
+      themeName: config.themeName,
     };
 
     try {
@@ -294,11 +324,13 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         cwd: config.cwd,
         configPath: opts.reloadOverrides?.configPath,
         prompt: opts.reloadOverrides?.prompt,
+        theme: opts.reloadOverrides?.theme,
       });
       configFingerprint = getConfigFingerprint(
         next.cwd,
         opts.reloadOverrides?.configPath,
         next.promptTemplateFile,
+        next.themeFile,
       );
       config = next;
       currentModel = next.model;
@@ -308,12 +340,18 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         baseUrl: next.baseUrl,
       });
       cachedModels = [];
+      try {
+        setActiveTheme(loadTheme(next.cwd, next.themeName));
+      } catch {
+        // 保留原主题
+      }
 
       const changes: string[] = [];
       if (prev.baseUrl !== next.baseUrl) changes.push(`base_url=${next.baseUrl}`);
       if (prev.model !== next.model) changes.push(`model=${next.model}`);
       if (prev.fastModel !== next.fastModel) changes.push(`fast_model=${next.fastModel}`);
       if (prev.maxSteps !== next.maxSteps) changes.push(`max_steps=${next.maxSteps}`);
+      if (prev.themeName !== next.themeName) changes.push(`theme=${next.themeName}`);
       if (prev.systemPrompt !== next.systemPrompt) changes.push("system_prompt=已更新");
 
       if (changes.length > 0) {
@@ -348,11 +386,12 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   };
 
   while (true) {
+    const { colors: pc, icons: pi } = T();
     const headTag = session.headId
-      ? `${ANSI.dim}@${session.headId}${ANSI.reset}`
+      ? `${pc.muted}@${session.headId}${pc.reset}`
       : "";
     const line = await readInteractiveLine({
-      prompt: `${ANSI.green}you${headTag}>${ANSI.reset} `,
+      prompt: `${pc.user}${pi.user} you${headTag}${pc.user}>${pc.reset} `,
       history: inputHistory,
       completionCtx: {
         getPromptProfiles: () => listPromptProfiles(config.cwd),
@@ -360,6 +399,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         getCachedModels: () => cachedModels,
         getSessions: () => SessionTree.listSessions(opts.sessionsDir),
         getCopyableBlocks: () => copyBuffer.list(),
+        getThemes: () => listThemes(config.cwd),
       },
     });
     if (line === null) {
@@ -447,13 +487,31 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
               cwd: config.cwd,
               configPath: opts.reloadOverrides?.configPath,
               prompt: opts.reloadOverrides?.prompt,
+              theme: opts.reloadOverrides?.theme,
             });
             config = next;
             configFingerprint = getConfigFingerprint(
               next.cwd,
               opts.reloadOverrides?.configPath,
               next.promptTemplateFile,
+              next.themeFile,
             );
+          },
+          switchTheme: (spec: string) => {
+            const nextTheme = loadTheme(config.cwd, spec);
+            setActiveTheme(nextTheme);
+            config = {
+              ...config,
+              themeName: nextTheme.name,
+              themeFile: nextTheme.filePath,
+            };
+            configFingerprint = getConfigFingerprint(
+              config.cwd,
+              opts.reloadOverrides?.configPath,
+              config.promptTemplateFile,
+              config.themeFile,
+            );
+            return nextTheme;
           },
           switchPrompt: (spec: string) => {
             const resolved = resolvePromptTemplatePath(config.cwd, spec);
@@ -646,6 +704,7 @@ async function handleSlashCommand(
     activateSkill: (name: string) => SkillMeta;
     deactivateSkill: (name?: string) => number;
     refreshConfigNow: () => void;
+    switchTheme: (spec: string) => Theme;
     switchPrompt: (spec: string) => { name: string; filePath: string };
   },
 ): Promise<boolean> {
@@ -1008,6 +1067,48 @@ async function handleSlashCommand(
       return false;
     }
 
+    case "/themes": {
+      const cfg = ctx.getConfig();
+      const themes = listThemes(cfg.cwd);
+      console.log(
+        `${ANSI.dim}可用配色主题 (${themes.length})，用 /theme <名称|序号> 或 /theme <Tab> 热切换:${ANSI.reset}`,
+      );
+      for (const [i, t] of themes.entries()) {
+        const mark =
+          t.name === cfg.themeName ? `${ANSI.green}*${ANSI.reset}` : " ";
+        console.log(
+          ` ${mark} [${i + 1}] ${t.swatches} ${ANSI.cyan}${t.name}${ANSI.reset} ${ANSI.dim}[${t.source}] — ${t.description}${ANSI.reset}`,
+        );
+      }
+      console.log();
+      return false;
+    }
+
+    case "/theme": {
+      const cfg = ctx.getConfig();
+      if (!arg) {
+        const cur = T();
+        console.log(
+          `${ANSI.dim}当前主题: ${cur.name} — ${cur.description}${cur.filePath ? ` (${cur.filePath})` : ""}${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      try {
+        const themes = listThemes(cfg.cwd);
+        const idx = /^\d+$/.test(arg) ? Number(arg) - 1 : -1;
+        const target =
+          idx >= 0 && idx < themes.length ? themes[idx]!.name : arg;
+        const nextTheme = ctx.switchTheme(target);
+        console.log(
+          `${ANSI.green}已切换主题为 [${nextTheme.name}]${ANSI.reset} ${ANSI.dim}— ${nextTheme.description}${ANSI.reset}\n`,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`${ANSI.red}[错误] ${msg}${ANSI.reset}\n`);
+      }
+      return false;
+    }
+
     case "/config": {
       const cfg = ctx.getConfig();
       const files =
@@ -1032,6 +1133,7 @@ async function handleSlashCommand(
         [
           `${ANSI.dim}当前生效配置:${ANSI.reset}`,
           `  配置文件:   ${files}`,
+          `  配色主题:   ${cfg.themeName}${cfg.themeFile ? ` (${cfg.themeFile})` : ""}`,
           `  Prompt预设: ${cfg.promptName} (${cfg.promptTemplateFile})`,
           `  AGENTS.md:  ${agentsText}`,
           `  Skills:     ${skillsText}`,

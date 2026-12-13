@@ -1,0 +1,30 @@
+name: dracula
+description: Dracula 经典高对比暗色主题（霓虹紫 + 青光 + 荧光绿 + 粉红）
+
+colors:
+  primary: "#bd93f9"
+  secondary: "#ff79c6"
+  user: "#50fa7b"
+  assistant: "#8be9fd"
+  tool: "#ff79c6"
+  success: "#50fa7b"
+  warning: "#f1fa8c"
+  error: "#ff5555"
+  muted: "#6272a4"
+  code: "#8be9fd"
+  heading: "#bd93f9"
+  subheading: "#ffb86c"
+  link: "#8be9fd"
+  code_bg: "#282a36"
+  highlight_bg: "#44475a"
+
+icons:
+  user: "❯"
+  assistant: "🦇"
+  tool: "⚙"
+  code: "📋"
+  table: "📊"
+  bullet: "•"
+  h1: "◆"
+  h2: "▸"
+  selected: "❯"

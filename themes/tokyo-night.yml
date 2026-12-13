@@ -1,0 +1,30 @@
+name: tokyo-night
+description: Tokyo Night 深色暗夜主题（柔和靛蓝 + 薄荷绿 + 琥珀黄，护眼耐看）
+
+colors:
+  primary: "#7aa2f7"
+  secondary: "#bb9af7"
+  user: "#9ece6a"
+  assistant: "#7dcfff"
+  tool: "#bb9af7"
+  success: "#9ece6a"
+  warning: "#e0af68"
+  error: "#f7768e"
+  muted: "#6c7693"
+  code: "#73daca"
+  heading: "#7aa2f7"
+  subheading: "#e0af68"
+  link: "#7dcfff"
+  code_bg: "#24283b"
+  highlight_bg: "#292e42"
+
+icons:
+  user: "❯"
+  assistant: "✦"
+  tool: "⚙"
+  code: "📋"
+  table: "📊"
+  bullet: "•"
+  h1: "◆"
+  h2: "▸"
+  selected: "❯"

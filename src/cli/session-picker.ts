@@ -1,15 +1,9 @@
 import { stdin as input, stdout as output } from "node:process";
 import type { SessionSummary } from "../session/tree.ts";
 import { moveMenuSelection } from "./prompt-input.ts";
+import { getActiveTheme } from "./theme.ts";
 
-const ANSI = {
-  reset: "\x1b[0m",
-  bold: "\x1b[1m",
-  dim: "\x1b[2m",
-  cyan: "\x1b[36m",
-  bgHighlight: "\x1b[48;5;237m",
-  clearToEnd: "\x1b[J",
-};
+const CLEAR_TO_END = "\x1b[J";
 
 const MAX_VISIBLE = 10;
 
@@ -40,8 +34,10 @@ export async function pickSessionInteractively(
     let renderedLines = 0;
 
     const render = () => {
+      const theme = getActiveTheme();
+      const c = theme.colors;
       let buf = renderedLines > 0 ? `\x1b[${renderedLines}A\r` : "\r";
-      buf += `${ANSI.cyan}选择要恢复的历史会话${ANSI.reset} ${ANSI.dim}(↑/↓ 选择 · Enter 恢复 · Esc/Ctrl+C 取消)${ANSI.reset}${ANSI.clearToEnd}`;
+      buf += `${c.primary}选择要恢复的历史会话${c.reset} ${c.muted}(↑/↓ 选择 · Enter 恢复 · Esc/Ctrl+C 取消)${c.reset}${CLEAR_TO_END}`;
 
       const total = sessions.length;
       const visible = Math.min(total, MAX_VISIBLE);
@@ -60,9 +56,9 @@ export async function pickSessionInteractively(
         const meta = `${s.title} · ${relTime} · ${s.nodeCount}节点`;
 
         if (isCurrent) {
-          buf += `\n${ANSI.bgHighlight}${ANSI.cyan}${ANSI.bold} ❯ ${s.sessionId}${ANSI.reset}${ANSI.bgHighlight}  ${meta}${ANSI.reset}`;
+          buf += `\n${c.highlightBg}${c.primary}${c.bold} ${theme.icons.selected} ${s.sessionId}${c.reset}${c.highlightBg}  ${meta}${c.reset}`;
         } else {
-          buf += `\n   ${ANSI.cyan}${s.sessionId}${ANSI.reset}  ${ANSI.dim}${meta}${ANSI.reset}`;
+          buf += `\n   ${c.primary}${s.sessionId}${c.reset}  ${c.muted}${meta}${c.reset}`;
         }
         renderedLines++;
       }
@@ -74,8 +70,8 @@ export async function pickSessionInteractively(
       // 清除选择菜单，保持终端整洁
       const clearBuf =
         renderedLines > 0
-          ? `\x1b[${renderedLines}A\r${ANSI.clearToEnd}`
-          : `\r${ANSI.clearToEnd}`;
+          ? `\x1b[${renderedLines}A\r${CLEAR_TO_END}`
+          : `\r${CLEAR_TO_END}`;
       output.write(clearBuf);
       input.off("data", onData);
       if (input.isTTY) {

@@ -1,18 +1,5 @@
 import { terminalWidth } from "./prompt-input.ts";
-
-const ANSI = {
-  reset: "\x1b[0m",
-  bold: "\x1b[1m",
-  dim: "\x1b[2m",
-  italic: "\x1b[3m",
-  underline: "\x1b[4m",
-  cyan: "\x1b[36m",
-  green: "\x1b[32m",
-  yellow: "\x1b[33m",
-  blue: "\x1b[34m",
-  magenta: "\x1b[35m",
-  bgCode: "\x1b[48;5;236m",
-};
+import { getActiveTheme } from "./theme.ts";
 
 export interface CopyableBlock {
   id: number;
@@ -103,11 +90,12 @@ export async function copyToClipboard(text: string): Promise<void> {
  * 渲染行内 Markdown：`code`、**bold**、*italic*、[label](url)
  */
 export function renderInlineMarkdown(text: string): string {
+  const c = getActiveTheme().colors;
   // 先保护行内代码，避免内部 * 或 _ 被误渲染
   const codeSpans: string[] = [];
   let out = text.replace(/`([^`\n]+)`/g, (_m, code: string) => {
     const idx = codeSpans.length;
-    codeSpans.push(`${ANSI.bgCode}${ANSI.cyan} ${code} ${ANSI.reset}`);
+    codeSpans.push(`${c.codeBg}${c.code} ${code} ${c.reset}`);
     return `\x00CODE${idx}\x00`;
   });
 
@@ -115,20 +103,20 @@ export function renderInlineMarkdown(text: string): string {
   out = out.replace(
     /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
     (_m, label: string, url: string) =>
-      `${ANSI.underline}${ANSI.blue}${label}${ANSI.reset} ${ANSI.dim}(${url})${ANSI.reset}`,
+      `${c.underline}${c.link}${label}${c.reset} ${c.muted}(${url})${c.reset}`,
   );
 
   // 粗体 **text**
   out = out.replace(
     /\*\*([^*]+)\*\*/g,
-    (_m, inner: string) => `${ANSI.bold}${inner}${ANSI.reset}`,
+    (_m, inner: string) => `${c.bold}${inner}${c.reset}`,
   );
 
   // 斜体 *text*（避开单词内下划线）
   out = out.replace(
     /(^|[^*])\*([^*\n]+)\*(?!\*)/g,
     (_m, pre: string, inner: string) =>
-      `${pre}${ANSI.italic}${inner}${ANSI.reset}`,
+      `${pre}${c.italic}${inner}${c.reset}`,
   );
 
   // 还原行内代码
@@ -192,13 +180,17 @@ export function renderMarkdownTable(
     ),
   );
 
+  const theme = getActiveTheme();
+  const c = theme.colors;
+  const icons = theme.icons;
+
   const makeBorder = (left: string, mid: string, right: string) =>
-    `${ANSI.dim}${left}${colWidths.map((w) => "─".repeat(w + 2)).join(mid)}${right}${ANSI.reset}`;
+    `${c.muted}${left}${colWidths.map((w) => "─".repeat(w + 2)).join(mid)}${right}${c.reset}`;
 
   const out: string[] = [];
   if (blockId !== undefined) {
     out.push(
-      `${ANSI.cyan}📊 [Table #${blockId}]${ANSI.reset} ${ANSI.dim}(/copy ${blockId} 复制表格)${ANSI.reset}`,
+      `${c.primary}${icons.table} [Table #${blockId}]${c.reset} ${c.muted}(/copy ${blockId} 复制表格)${c.reset}`,
     );
   }
   out.push(makeBorder("┌", "┬", "┐"));
@@ -207,10 +199,10 @@ export function renderMarkdownTable(
     const isHeader = hasHeaderSeparator && rowIdx === 0;
     const cells = row.map((cell, colIdx) => {
       const padded = padRightDisplay(cell, colWidths[colIdx]!);
-      return isHeader ? `${ANSI.bold}${ANSI.cyan}${padded}${ANSI.reset}` : padded;
+      return isHeader ? `${c.bold}${c.heading}${padded}${c.reset}` : padded;
     });
     out.push(
-      `${ANSI.dim}│${ANSI.reset} ${cells.join(` ${ANSI.dim}│${ANSI.reset} `)} ${ANSI.dim}│${ANSI.reset}`,
+      `${c.muted}│${c.reset} ${cells.join(` ${c.muted}│${c.reset} `)} ${c.muted}│${c.reset}`,
     );
     if (isHeader) {
       out.push(makeBorder("├", "┼", "┤"));
@@ -225,9 +217,13 @@ function renderNormalLine(line: string): string {
   const trimmed = line.trim();
   if (!trimmed) return "";
 
+  const theme = getActiveTheme();
+  const c = theme.colors;
+  const icons = theme.icons;
+
   // 分隔线
   if (/^([-*_])\1{2,}$/.test(trimmed)) {
-    return `${ANSI.dim}${"─".repeat(44)}${ANSI.reset}`;
+    return `${c.muted}${"─".repeat(44)}${c.reset}`;
   }
 
   // 标题 # / ## / ###
@@ -236,30 +232,30 @@ function renderNormalLine(line: string): string {
     const level = headingMatch[1]!.length;
     const title = renderInlineMarkdown(headingMatch[2]!);
     if (level === 1) {
-      return `${ANSI.bold}${ANSI.cyan}◆ ${title}${ANSI.reset}`;
+      return `${c.bold}${c.heading}${icons.h1} ${title}${c.reset}`;
     }
     if (level === 2) {
-      return `${ANSI.bold}${ANSI.yellow}▸ ${title}${ANSI.reset}`;
+      return `${c.bold}${c.subheading}${icons.h2} ${title}${c.reset}`;
     }
-    return `${ANSI.bold}${title}${ANSI.reset}`;
+    return `${c.bold}${title}${c.reset}`;
   }
 
   // 引用 >
   const quoteMatch = line.match(/^\s*>\s?(.*)$/);
   if (quoteMatch) {
-    return `${ANSI.dim}│ ${ANSI.italic}${renderInlineMarkdown(quoteMatch[1]!)}${ANSI.reset}`;
+    return `${c.muted}│ ${c.italic}${renderInlineMarkdown(quoteMatch[1]!)}${c.reset}`;
   }
 
   // 无序列表 - / *
   const bulletMatch = line.match(/^(\s*)[-*]\s+(.+)$/);
   if (bulletMatch) {
-    return `${bulletMatch[1]}${ANSI.cyan}•${ANSI.reset} ${renderInlineMarkdown(bulletMatch[2]!)}`;
+    return `${bulletMatch[1]}${c.primary}${icons.bullet}${c.reset} ${renderInlineMarkdown(bulletMatch[2]!)}`;
   }
 
   // 有序列表 1.
   const orderedMatch = line.match(/^(\s*)(\d+\.)\s+(.+)$/);
   if (orderedMatch) {
-    return `${orderedMatch[1]}${ANSI.cyan}${orderedMatch[2]}${ANSI.reset} ${renderInlineMarkdown(orderedMatch[3]!)}`;
+    return `${orderedMatch[1]}${c.primary}${orderedMatch[2]}${c.reset} ${renderInlineMarkdown(orderedMatch[3]!)}`;
   }
 
   return renderInlineMarkdown(line);
@@ -307,6 +303,10 @@ export class StreamingMarkdownRenderer {
   }
 
   private processLine(line: string): void {
+    const theme = getActiveTheme();
+    const c = theme.colors;
+    const icons = theme.icons;
+
     // 1. 代码块状态
     if (this.mode === "code") {
       if (/^\s*```/.test(line)) {
@@ -316,7 +316,7 @@ export class StreamingMarkdownRenderer {
       this.codeLines.push(line);
       const lineNo = String(this.codeLines.length).padStart(3);
       this.writeOut(
-        `${ANSI.dim}│ ${lineNo} │${ANSI.reset} ${ANSI.green}${line}${ANSI.reset}\n`,
+        `${c.muted}│ ${lineNo} │${c.reset} ${c.code}${line}${c.reset}\n`,
       );
       return;
     }
@@ -342,10 +342,10 @@ export class StreamingMarkdownRenderer {
         : 0;
       const idHint =
         this.currentCodeBlockId > 0
-          ? ` #${this.currentCodeBlockId} · ${this.codeLang}]  ${ANSI.dim}(/copy ${this.currentCodeBlockId} 复制)`
+          ? ` #${this.currentCodeBlockId} · ${this.codeLang}]  ${c.muted}(/copy ${this.currentCodeBlockId} 复制)`
           : ` · ${this.codeLang}]`;
       this.writeOut(
-        `${ANSI.cyan}╭─ 📋 [Code${idHint}${ANSI.reset}\n`,
+        `${c.primary}╭─ ${icons.code} [Code${idHint}${c.reset}\n`,
       );
       return;
     }
@@ -367,12 +367,13 @@ export class StreamingMarkdownRenderer {
   }
 
   private flushCodeBlock(): void {
+    const c = getActiveTheme().colors;
     const rawCode = this.codeLines.join("\n");
     const saved = this.copyBuffer?.add("code", rawCode, this.codeLang);
     const footer = saved
-      ? `╰─ ${ANSI.dim}✓ 已缓存，输入 /copy ${saved.id} 复制到剪贴板${ANSI.reset}\n`
+      ? `╰─ ${c.muted}✓ 已缓存，输入 /copy ${saved.id} 复制到剪贴板${c.reset}\n`
       : `╰${"─".repeat(36)}\n`;
-    this.writeOut(`${ANSI.cyan}${footer}${ANSI.reset}`);
+    this.writeOut(`${c.primary}${footer}${c.reset}`);
     this.mode = "normal";
     this.codeLang = "";
     this.codeLines = [];
