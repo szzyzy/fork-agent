@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import process, { stdout as output } from "node:process";
 import { compactHistoryWithFastModel } from "../agent/compactor.ts";
 import {
@@ -369,6 +369,8 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   let currentFastModel = config.fastModel;
   let debugMode = Boolean(opts.debugMode);
   let permissionMode: PermissionMode = "auto";
+  /** 当前会话专属的最新 Plan 方案文件路径（多终端/多方案彼此隔离，不互相覆盖） */
+  let currentPlanFile: string | null = null;
 
   const askToolApproval = (call: {
     name: string;
@@ -656,7 +658,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       } else if (
         firstTok!.toLowerCase() === "/plan" &&
         restToks.length > 0 &&
-        !["on", "off"].includes(restToks[0]!.toLowerCase())
+        !["on", "off", "list"].includes(restToks[0]!.toLowerCase())
       ) {
         // 支持 `/plan <任务描述>` 一步直达：自动开启只读 Plan 模式并注入结构化规划指令立刻执行
         permissionMode = "plan";
@@ -685,15 +687,39 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         permissionHook.resetSessionApprovals();
         const modeLabel =
           nextMode === "ask" ? "ask（每步写操作询问审批）" : "auto（自动执行）";
+
+        // 绑定当前会话专属的 Plan 文件（若用户指定了具体 .md 文件名也支持直接加载）
+        let planFileToRun = currentPlanFile;
+        const firstNoteTok = rawNote.split(/\s+/)[0] ?? "";
+        if (firstNoteTok.endsWith(".md")) {
+          const candidate = join(config.cwd, ".forkagent", "plans", firstNoteTok);
+          if (existsSync(candidate)) {
+            planFileToRun = candidate;
+            rawNote = rawNote.slice(firstNoteTok.length).trim();
+          }
+        }
+
+        let planContext = "";
+        if (planFileToRun && existsSync(planFileToRun)) {
+          try {
+            const planText = readFileSync(planFileToRun, "utf-8").trim();
+            if (planText) {
+              planContext = `\n\n[已批准的方案原文 (${planFileToRun})]:\n${planText}`;
+            }
+          } catch {
+            // 忽略读取异常，回退使用会话上下文
+          }
+        }
+
         console.log(
-          `${ANSI.green}🚀 [已批准计划 · 切换至 ${modeLabel}]${ANSI.reset} ${ANSI.dim}开始按方案逐步实现并运行测试验证...${ANSI.reset}`,
+          `${ANSI.green}🚀 [已批准计划 · 切换至 ${modeLabel}]${ANSI.reset} ${ANSI.dim}${planFileToRun ? `(${planFileToRun}) ` : ""}开始按方案逐步实现并运行测试验证...${ANSI.reset}`,
         );
         const scopeClause = rawNote
           ? `\n用户补充执行范围/要求：${rawNote}`
           : "";
         userInputForTurn =
-          `[执行批准指令] 用户已批准上一轮的 Plan 方案，已自动解除只读限制（当前模式: ${nextMode}）。` +
-          `请严格按照刚才的实施计划逐步动手修改代码，每完成一个阶段务必运行测试确保全部通过，完成后简要汇报改动与验证结果。${scopeClause}`;
+          `[执行批准指令] 用户已批准本会话的 Plan 方案，已自动解除只读限制（当前模式: ${nextMode}）。` +
+          `请严格按照已批准的实施计划逐步动手修改代码，每完成一个阶段务必运行测试确保全部通过，完成后简要汇报改动与验证结果。${scopeClause}${planContext}`;
       } else {
         const shouldExit = await handleSlashCommand(trimmed, {
           getClient: () => client,
@@ -1037,7 +1063,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       });
 
       // 复杂多步排查或纠错后轻量提醒（只提醒不擅自落盘，防止 Skill 库被噪音污染）
-      // Plan 模式下产出方案后，自动落盘 .forkagent/plans/latest.md 并展示一键 Proceed 卡片
+      // Plan 模式下产出方案后，按「会话 ID + 节点 ID」唯一落盘（多窗口/多方案互不覆盖）并展示一键 Proceed 卡片
       if (permissionMode === "plan") {
         const lastAssistant = [...newMessages]
           .reverse()
@@ -1046,12 +1072,15 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           try {
             const plansDir = join(config.cwd, ".forkagent", "plans");
             mkdirSync(plansDir, { recursive: true });
-            const latestFile = join(plansDir, "latest.md");
-            writeFileSync(latestFile, `${lastAssistant.content.trim()}\n`, "utf-8");
+            const nodeTag = session.headId || Date.now().toString(36);
+            const planFileName = `plan-${session.sessionId}-${nodeTag}.md`;
+            const planFile = join(plansDir, planFileName);
+            writeFileSync(planFile, `${lastAssistant.content.trim()}\n`, "utf-8");
+            currentPlanFile = planFile;
             const { colors: tc } = T();
             console.log(
-              `${tc.primary}╭─ 📋 Plan 方案已就绪${tc.reset} ${tc.muted}(.forkagent/plans/latest.md)${tc.reset}\n` +
-                `${tc.primary}╰─${tc.reset} 输入 ${tc.success}${tc.bold}/proceed${tc.reset}${tc.muted}（或 ${tc.success}/plando${tc.muted}）[补充范围] 自动解除只读并立即执行 · ${tc.warning}/proceed --ask${tc.muted} 审批执行 · 直接打字可继续修改方案${tc.reset}\n`,
+              `${tc.primary}╭─ 📋 Plan 方案已就绪${tc.reset} ${tc.muted}(.forkagent/plans/${planFileName})${tc.reset}\n` +
+                `${tc.primary}╰─${tc.reset} 输入 ${tc.success}${tc.bold}/proceed${tc.reset}${tc.muted}（或 ${tc.success}/plando${tc.muted}）[补充范围] 立即按本方案执行 · ${tc.warning}/proceed --ask${tc.muted} 审批执行 · /plan list 查看全部方案${tc.reset}\n`,
             );
           } catch {
             // 写计划文件失败不影响主流程
@@ -1730,6 +1759,29 @@ async function handleSlashCommand(
 
     case "/plan": {
       const target = arg.trim().toLowerCase();
+      if (target === "list") {
+        const plansDir = join(ctx.getConfig().cwd, ".forkagent", "plans");
+        if (!existsSync(plansDir)) {
+          console.log(`${ANSI.dim}暂无已保存的 Plan 方案。${ANSI.reset}\n`);
+          return false;
+        }
+        const files = readdirSync(plansDir)
+          .filter((f) => f.endsWith(".md"))
+          .sort()
+          .reverse();
+        if (files.length === 0) {
+          console.log(`${ANSI.dim}暂无已保存的 Plan 方案。${ANSI.reset}\n`);
+          return false;
+        }
+        console.log(`\n已保存的 Plan 方案 (${files.length}) — 目录: ${plansDir}`);
+        for (const f of files.slice(0, 15)) {
+          console.log(`  - ${ANSI.cyan}${f}${ANSI.reset}`);
+        }
+        console.log(
+          `${ANSI.dim}提示: 输入 /proceed <文件名> 可指定执行任意历史方案。${ANSI.reset}\n`,
+        );
+        return false;
+      }
       const next: PermissionMode =
         target === "off"
           ? "auto"

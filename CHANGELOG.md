@@ -2,7 +2,7 @@
 
 ## [2026-12-13]
 ### 新增
-- 新增 **Plan → Proceed 一键闭环工作流**（`src/cli/repl.ts`、`src/cli/commands.ts`）：`/plan <任务>` 输出方案后自动保存至 `.forkagent/plans/latest.md` 并展示一键决策提示条；输入 `/proceed`（别名 `/plando` / `/go`）自动解除只读模式并立即按计划动手实现（支持 `/proceed 只做 P0` 裁剪范围与 `/proceed --ask` 审批模式执行），无需再手动敲 `/plan off`
+- 新增 **Plan → Proceed 一键闭环工作流**（`src/cli/repl.ts`、`src/cli/commands.ts`）：`/plan <任务>` 输出方案后按「会话 ID + 节点 ID」唯一落盘至 `.forkagent/plans/plan-<sessionId>-<nodeId>.md`（多终端/多方案完全隔离不互相覆盖）并展示一键决策卡片；支持 `/plan list` 查看历史方案，输入 `/proceed`（别名 `/plando` / `/go`，可指定 `<文件名>` 或附加裁剪范围与 `--ask`）自动解除只读并按本会话专属方案立即执行
 - P1-3 Web UI 与 CLI 能力全面对齐（`src/rpc/engine.ts`、`src/rpc/http-server.ts`、`src/rpc/web-ui.ts`）：
   - 新增 `agent.models` / `agent.setModel` / `agent.prompts` / `agent.setPrompt` / `session.tree` / `session.fork` RPC 方法，Web UI 顶部新增模型与 Prompt 角色下拉热切换，新增 `🌳 分支树` 弹窗支持可视化查看与一键 `Checkout` / `Fork` 分叉
   - Web 端上传/粘贴的图片自动落盘至 `.forkagent/attachments/` 并通过 `GET /api/attachments/:name` 安全提供，刷新页面或切换历史会话回来图片永不丢失
