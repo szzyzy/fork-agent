@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { loadConfig } from "../src/config.ts";
+import { getConfigFingerprint, loadConfig } from "../src/config.ts";
 import { parseYaml } from "../src/config/yaml.ts";
 
 describe("parseYaml (零依赖手写解析器)", () => {
@@ -68,5 +68,6 @@ prompt_folded: >
     expect(cfg.configFiles.some((p) => p.endsWith("forkagent.yml"))).toBe(true);
     expect(cfg.baseUrl).toBe("http://127.0.0.1:3425/v1");
     expect(cfg.maxSteps).toBe(15);
+    expect(getConfigFingerprint(process.cwd())).toContain("forkagent.yml:");
   });
 });

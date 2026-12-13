@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { buildSystemPrompt } from "./agent/prompt.ts";
 import { parseYaml, type YamlValue } from "./config/yaml.ts";
@@ -97,6 +97,30 @@ function mergeYamlConfigs(
         override.agent?.extra_instructions ?? base.agent?.extra_instructions,
     },
   };
+}
+
+/**
+ * 计算配置文件指纹（路径 + mtimeMs + size），用于 REPL 无感检测文件变更并自动热重载。
+ * 相比 fs.watch：耗时 <0.1ms、不会在用户输入时打乱终端提示符，且兼容编辑器原子保存（rename）。
+ */
+export function getConfigFingerprint(
+  cwd: string,
+  configPath?: string,
+): string {
+  const candidates = configPath
+    ? [resolve(cwd, configPath)]
+    : [resolve(cwd, "forkagent.yml"), resolve(cwd, "forkagent.local.yml")];
+
+  return candidates
+    .map((p) => {
+      try {
+        const st = statSync(p);
+        return `${p}:${st.mtimeMs}:${st.size}`;
+      } catch {
+        return `${p}:missing`;
+      }
+    })
+    .join("|");
 }
 
 /**

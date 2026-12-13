@@ -1,6 +1,9 @@
 # Changelog
 
 ## [2026-12-13]
+### 优化
+- 移除手动 `/refresh` 命令，改为基于文件指纹（`mtimeMs + size`）的无感自动热更新：改完 `forkagent.yml` 保存后下一次对话自动生效，不打断终端输入且兼容编辑器原子保存（`src/config.ts`、`src/cli/repl.ts`）
+
 ### 新增
 - REPL 新增 `/refresh`（兼容 `/reload`）配置热重载命令：无需重启即可重新解析 `forkagent.yml`，同步更新模型、网关客户端、最大步数与当前会话的 `system_prompt` 并展示变更项（`src/cli/repl.ts`、`src/index.ts`）
 - 从零手写零依赖 YAML 子集解析器（`src/config/yaml.ts`），支持缩进嵌套对象、块级/行内列表、`|`/`>` 多行文本块、注释与带行号语法报错，并附单元测试（`tests/yaml.test.ts`）
