@@ -6,6 +6,7 @@ import {
   parseTerminalKey,
   terminalWidth,
 } from "./prompt-input.ts";
+import { getBottomDockRepaintSequence } from "./bottom-dock.ts";
 import { getActiveTheme } from "./theme.ts";
 
 const CLEAR_TO_END = "\x1b[J";
@@ -212,6 +213,7 @@ export async function promptInteractiveChoice(
         renderedLines = lines.length - 2;
       }
 
+      buf += getBottomDockRepaintSequence();
       output.write(buf);
 
       // 首次渲染时查询光标行号，反推出第 0 个选项在屏幕上的精确绝对行号（1-based）
@@ -234,6 +236,7 @@ export async function promptInteractiveChoice(
         buf += `${c.success}  ✓ 已选择: ${c.bold}${result.answer}${c.reset}\n`;
       }
       buf += DISABLE_SGR_MOUSE;
+      buf += getBottomDockRepaintSequence();
       output.write(buf);
 
       input.off("data", onData);

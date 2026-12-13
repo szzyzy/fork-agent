@@ -2,7 +2,7 @@ import type { YamlValue } from "../config/yaml.ts";
 import { StdioMcpClient } from "../mcp/client.ts";
 import { StreamableHttpMcpClient } from "../mcp/http-client.ts";
 import type { McpClient, McpServerConfig } from "../mcp/types.ts";
-import { definePlugin, type ForkPlugin } from "./kernel.ts";
+import { definePlugin, type Disposer, type ForkPlugin } from "./kernel.ts";
 
 export interface ConnectedMcpServerInfo {
   name: string;
@@ -11,7 +11,29 @@ export interface ConnectedMcpServerInfo {
   tools: string[];
   resourceCount: number;
   connected: boolean;
+  /** 当前会话是否已将工具挂载进上下文（ToolRegistry） */
+  mounted: boolean;
+  /** 配置是否为按需懒加载（lazy: true 时启动不自动挂载） */
+  lazy: boolean;
   error?: string;
+}
+
+export interface McpService {
+  listServers(): ConnectedMcpServerInfo[];
+  mountServer(name: string): Promise<ConnectedMcpServerInfo>;
+  unmountServer(name?: string): Promise<string[]>;
+  resetToDefaults(): Promise<void>;
+}
+
+interface McpServerEntry {
+  name: string;
+  cfg: McpServerConfig;
+  transport: "stdio" | "http";
+  target: string;
+  lazy: boolean;
+  client?: McpClient;
+  toolDisposers: Disposer[];
+  info: ConnectedMcpServerInfo;
 }
 
 function asStringMap(val: YamlValue | undefined): Record<string, string> | undefined {
@@ -60,6 +82,7 @@ function parseServersFromConfig(
     const timeoutMs =
       typeof val.timeout_ms === "number" ? val.timeout_ms : undefined;
     const stateless = typeof val.stateless === "boolean" ? val.stateless : undefined;
+    const lazy = typeof val.lazy === "boolean" ? val.lazy : undefined;
 
     result[name] = {
       transport,
@@ -69,6 +92,7 @@ function parseServersFromConfig(
       url,
       headers: asStringMap(val.headers),
       stateless,
+      lazy,
       timeoutMs,
     };
   }
@@ -90,12 +114,18 @@ function createMcpClient(
   });
 }
 
+function describeTarget(cfg: McpServerConfig, transport: "stdio" | "http"): string {
+  return transport === "http"
+    ? cfg.url ?? ""
+    : `${cfg.command ?? ""} ${(cfg.args ?? []).join(" ")}`.trim();
+}
+
 /**
  * Stage 5 标准插件：零依赖 MCP 客户端（同时支持本地 stdio + 远程 Streamable HTTP 2025/2026）
  *
  * 1. 自动识别 stdio（command）与 Streamable HTTP（url，支持有状态 Mcp-Session-Id 与无状态模式）
- * 2. 自动以 `mcp_<server>_<tool>` 注册外部工具；若服务端提供 resources，自动注册 `mcp_<server>_read_resource`
- * 3. 注册 `/mcp` 查看所有连接状态、传输方式、工具与资源数
+ * 2. 支持 `lazy: true` 按需懒加载与会话级动态挂载/卸载（`/mcp use <server>` / `/mcp off [server]`）
+ * 3. 自动以 `mcp_<server>_<tool>` 注册外部工具；若服务端提供 resources，自动注册 `mcp_<server>_read_resource`
  * 4. 卸载或退出时通过 ctx.onDispose() 回收全部子进程与 HTTP 会话
  */
 export function createMcpPlugin(
@@ -103,30 +133,82 @@ export function createMcpPlugin(
 ): ForkPlugin {
   return definePlugin({
     name: "mcp-client",
-    version: "0.5.1",
-    description: "零依赖 MCP 客户端（支持本地 stdio 与远程 Streamable HTTP 2025/2026 + Resources）",
+    version: "0.6.0",
+    description:
+      "零依赖 MCP 客户端（支持本地 stdio / Streamable HTTP + Resources + 会话级按需挂载）",
     source: "builtin",
 
     async setup(ctx) {
       const serverMap = parseServersFromConfig(servers, ctx.config);
-      const clients: McpClient[] = [];
-      const statuses: ConnectedMcpServerInfo[] = [];
-
-      ctx.onDispose(async () => {
-        for (const client of clients) {
-          await client.close();
-        }
-        clients.length = 0;
-        statuses.length = 0;
-      });
+      const entries = new Map<string, McpServerEntry>();
 
       for (const [serverName, srvCfg] of Object.entries(serverMap)) {
-        const client = createMcpClient(serverName, srvCfg, ctx.cwd);
-        const target =
-          client.transport === "http"
-            ? srvCfg.url ?? ""
-            : `${srvCfg.command ?? ""} ${(srvCfg.args ?? []).join(" ")}`.trim();
-        clients.push(client);
+        const transport: "stdio" | "http" =
+          srvCfg.transport ?? (srvCfg.url ? "http" : "stdio");
+        const target = describeTarget(srvCfg, transport);
+        const lazy = Boolean(srvCfg.lazy);
+        entries.set(serverName, {
+          name: serverName,
+          cfg: srvCfg,
+          transport,
+          target,
+          lazy,
+          toolDisposers: [],
+          info: {
+            name: serverName,
+            transport,
+            target,
+            tools: [],
+            resourceCount: 0,
+            connected: false,
+            mounted: false,
+            lazy,
+          },
+        });
+      }
+
+      const disposeEntryTools = async (entry: McpServerEntry): Promise<void> => {
+        for (let i = entry.toolDisposers.length - 1; i >= 0; i--) {
+          try {
+            await entry.toolDisposers[i]!();
+          } catch {
+            // 忽略单工具注销异常，确保其余工具与进程继续回收
+          }
+        }
+        entry.toolDisposers = [];
+      };
+
+      const closeEntryClient = async (entry: McpServerEntry): Promise<void> => {
+        if (entry.client) {
+          try {
+            await entry.client.close();
+          } catch {
+            // 忽略底层关闭异常
+          }
+          entry.client = undefined;
+        }
+      };
+
+      const mountServer = async (
+        serverName: string,
+      ): Promise<ConnectedMcpServerInfo> => {
+        const entry = entries.get(serverName);
+        if (!entry) {
+          const available = [...entries.keys()].join(", ") || "(无)";
+          throw new Error(
+            `未找到 MCP Server "${serverName}"。可用列表: ${available}`,
+          );
+        }
+        if (entry.info.mounted && entry.info.connected && entry.client) {
+          return { ...entry.info, tools: [...entry.info.tools] };
+        }
+
+        // 先确保旧状态干净
+        await disposeEntryTools(entry);
+        await closeEntryClient(entry);
+
+        const client = createMcpClient(serverName, entry.cfg, ctx.cwd);
+        entry.client = client;
 
         try {
           await client.connect();
@@ -139,7 +221,7 @@ export function createMcpPlugin(
             const safeTool = rt.name.replace(/[^a-zA-Z0-9_-]/g, "_");
             const localName = `mcp_${safeServer}_${safeTool}`;
 
-            ctx.registerTool({
+            const disposer = ctx.registerTool({
               definition: {
                 name: localName,
                 description: `[MCP:${serverName}] ${rt.description || rt.name}`,
@@ -153,6 +235,7 @@ export function createMcpPlugin(
                 return { output: res.output, isError: res.isError };
               },
             });
+            entry.toolDisposers.push(disposer);
             registeredNames.push(localName);
           }
 
@@ -163,7 +246,7 @@ export function createMcpPlugin(
               .slice(0, 8)
               .map((r) => `${r.uri} (${r.name})`)
               .join(", ");
-            ctx.registerTool({
+            const disposer = ctx.registerTool({
               definition: {
                 name: resToolName,
                 description: `[MCP:${serverName}] 读取外部 MCP 资源内容。可用 URI 示例: ${uriHint}`,
@@ -182,60 +265,286 @@ export function createMcpPlugin(
                 return { output: content };
               },
             });
+            entry.toolDisposers.push(disposer);
             registeredNames.push(resToolName);
           }
 
-          statuses.push({
+          entry.info = {
             name: serverName,
             transport: client.transport,
-            target,
+            target: entry.target,
             tools: registeredNames,
             resourceCount: remoteResources.length,
             connected: true,
-          });
+            mounted: true,
+            lazy: entry.lazy,
+          };
+          return { ...entry.info, tools: [...entry.info.tools] };
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          statuses.push({
+          await disposeEntryTools(entry);
+          await closeEntryClient(entry);
+          entry.info = {
             name: serverName,
-            transport: client.transport,
-            target,
+            transport: entry.transport,
+            target: entry.target,
             tools: [],
             resourceCount: 0,
             connected: false,
+            mounted: false,
+            lazy: entry.lazy,
             error: msg,
-          });
-          await client.close();
+          };
+          throw new Error(`挂载 MCP [${serverName}] 失败: ${msg}`);
+        }
+      };
+
+      const unmountServer = async (serverName?: string): Promise<string[]> => {
+        const removed: string[] = [];
+        if (serverName) {
+          const entry = entries.get(serverName);
+          if (!entry) {
+            const available = [...entries.keys()].join(", ") || "(无)";
+            throw new Error(
+              `未找到 MCP Server "${serverName}"。可用列表: ${available}`,
+            );
+          }
+          if (!entry.info.mounted && !entry.client) {
+            return [];
+          }
+          await disposeEntryTools(entry);
+          await closeEntryClient(entry);
+          entry.info = {
+            ...entry.info,
+            tools: [],
+            resourceCount: 0,
+            connected: false,
+            mounted: false,
+            error: undefined,
+          };
+          removed.push(serverName);
+          return removed;
+        }
+
+        for (const entry of entries.values()) {
+          if (entry.info.mounted || entry.client) {
+            await disposeEntryTools(entry);
+            await closeEntryClient(entry);
+            entry.info = {
+              ...entry.info,
+              tools: [],
+              resourceCount: 0,
+              connected: false,
+              mounted: false,
+              error: undefined,
+            };
+            removed.push(entry.name);
+          }
+        }
+        return removed;
+      };
+
+      const resetToDefaults = async (): Promise<void> => {
+        for (const entry of entries.values()) {
+          if (entry.lazy && (entry.info.mounted || entry.client)) {
+            await unmountServer(entry.name);
+          } else if (!entry.lazy && !entry.info.mounted) {
+            try {
+              await mountServer(entry.name);
+            } catch {
+              // 错误已记录在 entry.info.error
+            }
+          }
+        }
+      };
+
+      const listServers = (): ConnectedMcpServerInfo[] =>
+        [...entries.values()].map((e) => ({
+          ...e.info,
+          tools: [...e.info.tools],
+        }));
+
+      ctx.onDispose(async () => {
+        for (const entry of entries.values()) {
+          await disposeEntryTools(entry);
+          await closeEntryClient(entry);
+        }
+        entries.clear();
+      });
+
+      // 启动时仅自动连接非 lazy 的 MCP Server；lazy: true 的保持待命，等待会话按需 /mcp use 挂载
+      for (const entry of entries.values()) {
+        if (entry.lazy) continue;
+        try {
+          await mountServer(entry.name);
+        } catch {
+          // 错误已记录到 entry.info.error，不阻塞主启动流程
         }
       }
 
-      ctx.provide("mcp", {
-        listServers: () => [...statuses],
-      });
+      const service: McpService = {
+        listServers,
+        mountServer,
+        unmountServer,
+        resetToDefaults,
+      };
+      ctx.provide("mcp", service);
+
+      const printMcpStatus = () => {
+        const list = listServers();
+        if (list.length === 0) {
+          console.log(
+            "未配置任何 MCP Server。可在 forkagent.yml 的 mcp.servers 下添加 stdio 或 HTTP MCP 服务（详见 docs/MCP_GUIDE.md）。\n",
+          );
+          return;
+        }
+        const mounted = list.filter((s) => s.mounted);
+        const unmounted = list.filter((s) => !s.mounted);
+
+        console.log(
+          `MCP Servers (已挂载 ${mounted.length} / 已配置 ${list.length}):`,
+        );
+        for (const s of mounted) {
+          const resPart =
+            s.resourceCount > 0 ? `, resources(${s.resourceCount})` : "";
+          const lazyTag = s.lazy ? " · lazy" : "";
+          console.log(
+            `  [ON ] ${s.name} [${s.transport}${lazyTag}] (${s.target}) — tools(${s.tools.length}): ${s.tools.join(", ") || "(无)"}${resPart}`,
+          );
+        }
+        for (const s of unmounted) {
+          const lazyTag = s.lazy ? " · lazy" : "";
+          const detail = s.error
+            ? `error: ${s.error}`
+            : "未挂载到当前上下文（输入 /mcp use " + s.name + " 按需挂载）";
+          console.log(
+            `  [OFF] ${s.name} [${s.transport}${lazyTag}] (${s.target}) — ${detail}`,
+          );
+        }
+        console.log(
+          "  提示: /mcp use <名称> 按需挂载到当前会话 | /mcp off [名称] 卸载释放工具上下文\n",
+        );
+      };
 
       ctx.registerCommand({
         name: "/mcp",
-        usage: "/mcp",
-        desc: "查看已连接的 MCP Server 状态（stdio / Streamable HTTP）与导入工具",
-        execute() {
-          if (statuses.length === 0) {
-            console.log(
-              "未配置任何 MCP Server。可在 forkagent.yml 的 mcp.servers 下添加 stdio 或 HTTP MCP 服务（详见 docs/MCP_GUIDE.md）。\n",
-            );
+        usage: "/mcp [use <server>|off [server]]",
+        desc: "查看或按会话动态挂载/卸载 MCP Server（支持 lazy 按需加载）",
+        takesArgs: true,
+        subcommands: [
+          {
+            name: "use",
+            aliases: ["on", "mount"],
+            usage: "use <server>",
+            desc: "按需连接并将指定 MCP Server 的工具挂载进当前会话上下文",
+            takesArgs: true,
+            args: [
+              {
+                name: "server",
+                desc: "要挂载的 MCP Server 名称",
+                required: true,
+                complete: () =>
+                  listServers().map((s) => ({
+                    value: s.name,
+                    label: s.name,
+                    desc: s.mounted
+                      ? `[已挂载 · ${s.tools.length}工具] ${s.target}`
+                      : `[未挂载${s.lazy ? "·lazy" : ""}] ${s.target}`,
+                    submitOnEnter: true,
+                  })),
+              },
+            ],
+          },
+          {
+            name: "off",
+            aliases: ["unmount", "clear"],
+            usage: "off [server]",
+            desc: "从当前会话卸载指定或全部 MCP Server，释放 Tool Schema 上下文",
+            takesArgs: true,
+            args: [
+              {
+                name: "server",
+                desc: "可选：要卸载的 MCP Server 名称（省略则卸载全部已挂载）",
+                complete: () =>
+                  listServers()
+                    .filter((s) => s.mounted)
+                    .map((s) => ({
+                      value: s.name,
+                      label: s.name,
+                      desc: `[已挂载 · ${s.tools.length}工具] 卸载并断开`,
+                      submitOnEnter: true,
+                    })),
+              },
+            ],
+          },
+        ],
+        async execute(rawArgs) {
+          const tokens = rawArgs.trim() ? rawArgs.trim().split(/\s+/) : [];
+          if (tokens.length === 0) {
+            printMcpStatus();
             return;
           }
-          console.log(`MCP Servers (${statuses.length}):`);
-          for (const s of statuses) {
-            const mark = s.connected ? "✓" : "✗";
-            const resPart =
-              s.resourceCount > 0 ? `, resources(${s.resourceCount})` : "";
-            const extra = s.connected
-              ? `tools(${s.tools.length}): ${s.tools.join(", ") || "(无)"}${resPart}`
-              : `error: ${s.error}`;
-            console.log(
-              `  [${mark}] ${s.name} [${s.transport}] (${s.target}) — ${extra}`,
-            );
+
+          const sub = tokens[0]!.toLowerCase();
+          const target = tokens[1]?.trim();
+
+          if (sub === "use" || sub === "on" || sub === "mount") {
+            if (!target) {
+              console.log("用法: /mcp use <server>（输入 /mcp 查看可用列表）\n");
+              return;
+            }
+            try {
+              const info = await mountServer(target);
+              const resPart =
+                info.resourceCount > 0 ? `，${info.resourceCount} 个资源` : "";
+              console.log(
+                `✓ 已挂载 MCP [${info.name}] 到当前会话（导入 ${info.tools.length} 个工具${resPart}；输入 /mcp off ${info.name} 可卸载）\n`,
+              );
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              console.error(`[MCP 错误] ${msg}\n`);
+            }
+            return;
           }
-          console.log();
+
+          if (sub === "off" || sub === "unmount" || sub === "clear") {
+            try {
+              const removed = await unmountServer(target);
+              if (removed.length === 0) {
+                console.log(
+                  target
+                    ? `MCP [${target}] 当前未挂载。\n`
+                    : "当前没有已挂载的 MCP Server。\n",
+                );
+              } else {
+                console.log(
+                  `✓ 已从当前会话卸载 MCP: ${removed.join(", ")}（工具已从上下文移除，随时可用 /mcp use <名称> 重新挂载）\n`,
+                );
+              }
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              console.error(`[MCP 错误] ${msg}\n`);
+            }
+            return;
+          }
+
+          // 兼容直接输入 `/mcp <server>` 作为 `/mcp use <server>` 快捷方式
+          if (entries.has(tokens[0]!)) {
+            try {
+              const info = await mountServer(tokens[0]!);
+              console.log(
+                `✓ 已挂载 MCP [${info.name}] 到当前会话（导入 ${info.tools.length} 个工具）\n`,
+              );
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              console.error(`[MCP 错误] ${msg}\n`);
+            }
+            return;
+          }
+
+          console.log(
+            `未知子命令 "${tokens[0]}"。用法: /mcp | /mcp use <server> | /mcp off [server]\n`,
+          );
         },
       });
     },

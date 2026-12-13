@@ -9,8 +9,10 @@
 # 提示：新用户首次安装后无需手改本文件，直接运行 `forkagent`（或 `bun start`）会自动弹出快速配置引导。
 
 agent:
-  # 单轮对话最大工具循环步数，防止死循环烧 token
-  max_steps: 15
+  # 单轮对话绝对步数硬顶（默认 50，兜底防无限推进；重复调用/连续报错/连续 6 步无新信息进展由内置 Loop Guard 自动提前熔断）
+  max_steps: 50
+  # 首轮意图清晰度门禁：auto=智能分档（明确直放/模糊 1 题澄清/高模糊建议 /grill-me）| off=关闭 | strict=非琐碎输入至少 1 题澄清
+  intent_gate: auto
 
   # 使用哪套 System Prompt 预设（自动扫描 prompts/<name>.md，内置 coding / research / review，也可填自定义 .md 路径）
   # 在 prompts/ 下新建任意 <名字>.md 即可扩展新角色，修改保存自动热更新

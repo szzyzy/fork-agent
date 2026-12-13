@@ -4,6 +4,8 @@ import process, { stdin as input, stdout as output } from "node:process";
 import { compactHistoryWithFastModel } from "../agent/compactor.ts";
 import {
   analyzeContextBudget,
+  estimateTokens,
+  estimateToolsSchemaTokens,
   renderBudgetBar,
 } from "../agent/context.ts";
 import {
@@ -40,6 +42,7 @@ import {
   savePlan,
   updatePlanStatus,
 } from "../agent/plan-store.ts";
+import type { McpService } from "../plugin/mcp-plugin.ts";
 import type { PluginKernel } from "../plugin/kernel.ts";
 import {
   extractInlineSubagentMentions,
@@ -63,8 +66,13 @@ import {
   upsertProviderInConfigFile,
   type ModelSaveScope,
 } from "./init-wizard.ts";
+import { BottomDock } from "./bottom-dock.ts";
 import { appendInputHistory, loadInputHistory } from "./input-history.ts";
-import { readGitBranchFast, renderStatusBar } from "./status-bar.ts";
+import {
+  readGitBranchFast,
+  renderStatusBar,
+  type AiActivityInfo,
+} from "./status-bar.ts";
 import {
   CopyBuffer,
   copyToClipboard,
@@ -98,6 +106,7 @@ import {
   resolvePromptTemplatePath,
 } from "../agent/prompt.ts";
 import { learnSkillFromSession } from "../agent/skill-learner.ts";
+import { classifyIntentClarity, isTrivialInput } from "../agent/intent-gate.ts";
 import {
   extractInlineSkillMentions,
   formatAssembledSkillsForTurn,
@@ -246,6 +255,8 @@ export async function runAgentTurn(options: {
   pattern?: AgentPattern;
   fastModel?: string;
   patternArgs?: string;
+  /** 可选：将 AI 实时过程状态同步到底部融合状态栏（传入时自动接管原行内 Spinner） */
+  onActivityChange?: (activity: AiActivityInfo | null) => void;
 }): Promise<{
   steps: number;
   toolCalls: number;
@@ -272,7 +283,15 @@ export async function runAgentTurn(options: {
     }
   };
 
-  // TTY 模式下显示轻盈的实时等待动画（首字节到达或工具开始时瞬间擦除，零残影）
+  const useExternalActivity = Boolean(options.onActivityChange);
+  let lastActivityLabel = "";
+  const emitActivity = (label: string) => {
+    if (!options.onActivityChange || label === lastActivityLabel) return;
+    lastActivityLabel = label;
+    options.onActivityChange({ label, startedAt: turnStart });
+  };
+
+  // 非固定底栏模式（如 -p 单次执行或极矮终端）下回退为轻盈的行内实时等待动画
   const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
   let spinnerTimer: ReturnType<typeof setInterval> | null = null;
   let spinnerActive = false;
@@ -280,7 +299,7 @@ export async function runAgentTurn(options: {
   let spinnerStart = 0;
 
   const startSpinner = (label = "思考中...") => {
-    if (!output.isTTY || spinnerTimer) return;
+    if (useExternalActivity || !output.isTTY || spinnerTimer) return;
     spinnerStart = performance.now();
     spinnerFrame = 0;
     spinnerActive = true;
@@ -313,6 +332,7 @@ export async function runAgentTurn(options: {
   };
 
   try {
+    emitActivity("思考中");
     const eventStream = options.pattern
       ? options.pattern.run(options)
       : runAgentLoop(options);
@@ -320,6 +340,7 @@ export async function runAgentTurn(options: {
       switch (event.type) {
         case "pattern_phase": {
           stopSpinner();
+          emitActivity(`[${event.pattern}] ${event.phase}`);
           if (inReasoning) {
             inReasoning = false;
             output.write(`${ANSI.reset}\n`);
@@ -339,11 +360,13 @@ export async function runAgentTurn(options: {
         case "step_start":
           flushMarkdownIfOpen();
           wroteTextInStep = false;
+          emitActivity(event.step === 1 ? "思考中" : `第 ${event.step} 步推理`);
           startSpinner(event.step === 1 ? "思考中..." : `第 ${event.step} 步推理中...`);
           break;
 
         case "reasoning_delta":
           stopSpinner();
+          emitActivity("深度思考中");
           markFirstByte();
           if (!inReasoning) {
             inReasoning = true;
@@ -354,6 +377,7 @@ export async function runAgentTurn(options: {
 
         case "text_delta":
           stopSpinner();
+          emitActivity("生成回复中");
           markFirstByte();
           if (inReasoning) {
             inReasoning = false;
@@ -373,6 +397,7 @@ export async function runAgentTurn(options: {
 
         case "tool_call_start":
           stopSpinner();
+          emitActivity(`工具 [${event.call.name}]`);
           markFirstByte();
           if (inReasoning) {
             inReasoning = false;
@@ -389,6 +414,7 @@ export async function runAgentTurn(options: {
 
         case "tool_call_end": {
           toolCalls++;
+          emitActivity("整理工具结果");
           if (event.result.isError) hadToolError = true;
           const badge = event.result.isError
             ? `${ANSI.red}✗${ANSI.reset}`
@@ -408,6 +434,7 @@ export async function runAgentTurn(options: {
 
         case "done":
           stopSpinner();
+          options.onActivityChange?.(null);
           steps = event.steps;
           if (inReasoning) {
             output.write(ANSI.reset);
@@ -416,8 +443,16 @@ export async function runAgentTurn(options: {
             flushMarkdownIfOpen();
           }
           if (event.hitMaxSteps) {
+            const reasonHint =
+              event.stopReason === "doom_loop"
+                ? `检测到重复调用死循环（${event.stopDetail ?? "相同工具重复触发"}），本轮提前收尾。`
+                : event.stopReason === "error_streak"
+                  ? `检测到连续工具报错（${event.stopDetail ?? "连续报错达到阈值"}），本轮提前收尾。`
+                  : event.stopReason === "no_progress"
+                    ? `检测到连续无进展空转（${event.stopDetail ?? "未产生新信息或写入"}），本轮提前收尾。`
+                    : `已达到单轮最大步数硬顶 (${options.maxSteps})，本轮提前结束。`;
             output.write(
-              `${ANSI.yellow}[提示] 已达到最大步数上限 (${options.maxSteps})，本轮提前结束。${ANSI.reset}\n`,
+              `${ANSI.yellow}[提示] ${reasonHint}${ANSI.reset}\n`,
             );
           }
           if (options.showMeta) {
@@ -436,6 +471,7 @@ export async function runAgentTurn(options: {
     }
   } finally {
     stopSpinner();
+    options.onActivityChange?.(null);
   }
 
   return {
@@ -512,11 +548,22 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     sessionUsage.durationMs += u.durationMs;
   };
 
+  let currentAiActivity: AiActivityInfo | null = null;
+  let aiSpinnerFrame = 0;
+  let bottomDock: BottomDock | null = null;
+
   const askToolApproval = (call: {
     name: string;
     arguments: string;
   }): Promise<ApprovalDecision> => {
     if (!input.isTTY) return Promise.resolve("allow_once");
+    const prevActivity = currentAiActivity;
+    currentAiActivity = {
+      label: `等待审批 [${call.name}]`,
+      startedAt: prevActivity?.startedAt ?? performance.now(),
+      showAbortHint: false,
+    };
+    bottomDock?.refresh();
     const preview = formatToolArgsPreview(call.arguments);
     output.write(
       `\n${ANSI.yellow}🛡 [审批] 允许执行 [${call.name}] ${preview} ?${ANSI.reset} ${ANSI.dim}(y 放行一次 / a 本会话放行 / n 拒绝)${ANSI.reset} `,
@@ -532,6 +579,8 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         input.off("data", onKey);
         if (!wasRaw) input.setRawMode(false);
         input.pause();
+        currentAiActivity = prevActivity;
+        bottomDock?.refresh();
         if (key === "a") {
           output.write(`${ANSI.green}→ 本会话自动放行 ${call.name}${ANSI.reset}\n`);
           resolve("allow_session");
@@ -709,6 +758,10 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   };
   /** 当前会话分支激活的粘性技能（多轮保持，避免第 2 轮追问“继续”丢失 SOP；可用 /skill off 卸载） */
   let activeSkills: SkillMeta[] = [];
+  const activeSkillSources = new Map<
+    string,
+    "manual" | "inline" | "router" | "slash"
+  >();
   const copyBuffer = new CopyBuffer();
   const recentImages: ImageAttachment[] = [];
   let recentCommands: string[] = loadUserPreferences().recentCommands ?? [];
@@ -800,7 +853,75 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   // 从当前项目/目录加载持久化输入历史（按整条输入存储，保留多行内容）
   const inputHistory: string[] = loadInputHistory(config.cwd);
 
+  // 固定贴底状态栏快照指标（在每轮开始/结束刷新，供 DECSTBM 底栏与 AI 实时过程共享）
+  let cachedContextUsedTokens = 0;
+  let cachedGitBranch: string | null = readGitBranchFast(config.cwd);
+  let cachedRunningSubagents = 0;
+
+  const refreshStatusMetrics = () => {
+    cachedContextUsedTokens = analyzeContextBudget(
+      session.getActiveMessages(config.systemPrompt),
+    ).totalTokens;
+    cachedGitBranch = readGitBranchFast(config.cwd);
+    cachedRunningSubagents =
+      opts.plugins
+        .getService<SubagentManager>("subagent")
+        ?.listJobs()
+        .filter((j) => j.status === "running").length ?? 0;
+  };
+
+  const renderCurrentStatusBar = (termCols: number): string => {
+    const activePat = patternRegistry.get(activePatternName);
+    const aiActivity = currentAiActivity
+      ? { ...currentAiActivity, frameIndex: aiSpinnerFrame++ }
+      : null;
+    return renderStatusBar(
+      {
+        model: currentModel,
+        fastModel: currentFastModel,
+        contextUsedTokens: cachedContextUsedTokens,
+        contextMaxTokens: getEffectiveContextMaxTokens(),
+        compactThreshold: config.contextCompactThreshold,
+        gitBranch: cachedGitBranch,
+        promptName: config.promptName,
+        themeName: config.themeName,
+        activeSkillCount: activeSkills.length,
+        runningSubagents: cachedRunningSubagents,
+        debugMode,
+        permissionMode,
+        patternBadge:
+          activePat && activePat.name !== "react"
+            ? `${activePat.icon} ${activePat.label}`
+            : undefined,
+        aiActivity,
+      },
+      termCols,
+    );
+  };
+
+  bottomDock = new BottomDock({
+    renderLine: renderCurrentStatusBar,
+  });
+
+  const bindTurnActivity = (prefix?: string) => {
+    if (!bottomDock?.isActive()) return undefined;
+    bottomDock.startAutoRefresh(100);
+    return (activity: AiActivityInfo | null) => {
+      if (activity) {
+        currentAiActivity = prefix
+          ? { ...activity, label: `${prefix}${activity.label}` }
+          : activity;
+        bottomDock?.refresh();
+      } else {
+        currentAiActivity = null;
+        refreshStatusMetrics();
+        bottomDock?.stopAutoRefresh(true);
+      }
+    };
+  };
+
   const printSessionExitSummary = async () => {
+    bottomDock?.detach();
     await opts.plugins.disposeAll();
     if (session.getNodeCount() === 0) {
       session.deleteIfEmpty();
@@ -816,21 +937,18 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     console.log("Bye!");
   };
 
+  refreshStatusMetrics();
+  bottomDock.attach();
+
+  try {
   while (true) {
     const { colors: pc, icons: pi } = T();
     const headTag = session.headId
       ? `${pc.muted}@${session.headId}${pc.reset}`
       : "";
     const debugTag = debugMode ? `${pc.warning}[DEBUG] ${pc.reset}` : "";
-    const statusBudget = analyzeContextBudget(
-      session.getActiveMessages(config.systemPrompt),
-    );
-    const gitBranch = readGitBranchFast(config.cwd);
-    const runningSubagents =
-      opts.plugins
-        .getService<SubagentManager>("subagent")
-        ?.listJobs()
-        .filter((j) => j.status === "running").length ?? 0;
+    refreshStatusMetrics();
+    bottomDock.refresh();
 
     const displayUser = config.userName || DEFAULT_USER_NAME;
     const inputResult = await readInteractiveInput({
@@ -848,30 +966,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       },
       resolveDroppedImage: (rawText) =>
         loadImageFileAsAttachment(rawText, config.cwd),
-      statusLine: (termCols) => {
-        const activePat = patternRegistry.get(activePatternName);
-        return renderStatusBar(
-          {
-            model: currentModel,
-            fastModel: currentFastModel,
-            contextUsedTokens: statusBudget.totalTokens,
-            contextMaxTokens: getEffectiveContextMaxTokens(),
-            compactThreshold: config.contextCompactThreshold,
-            gitBranch,
-            promptName: config.promptName,
-            themeName: config.themeName,
-            activeSkillCount: activeSkills.length,
-            runningSubagents,
-            debugMode,
-            permissionMode,
-            patternBadge:
-              activePat && activePat.name !== "react"
-                ? `${activePat.icon} ${activePat.label}`
-                : undefined,
-          },
-          termCols,
-        );
-      },
+      statusLine: renderCurrentStatusBar,
       completionCtx: {
         getPromptProfiles: () => listPromptProfiles(config.cwd),
         getSkills: () => config.skills,
@@ -899,7 +994,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
             llmConfigured: config.llmConfigured,
             inPlanMode: permissionMode === "plan",
             hasPendingPlan: Boolean(currentPlanFile),
-            contextRatio: maxTok > 0 ? statusBudget.totalTokens / maxTok : 0,
+            contextRatio: maxTok > 0 ? cachedContextUsedTokens / maxTok : 0,
             snapshotCount: snapshotManager.list().length,
             nodeCount: session.getNodeCount(),
             hasHistorySessions: SessionTree.listSessions(opts.sessionsDir).length > 1,
@@ -937,6 +1032,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       if (matchedSkill) {
         if (!activeSkills.some((x) => x.name === matchedSkill.name)) {
           activeSkills.push(matchedSkill);
+          activeSkillSources.set(matchedSkill.name, "slash");
         }
         const extraTask = restToks.join(" ").trim();
         console.log(
@@ -960,16 +1056,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         console.log(
           `${ANSI.yellow}🔥 [Grill-Me 逐题拷问 · 只读 Plan 模式]${ANSI.reset} ${ANSI.dim}每轮只问 1 个关键决策，根据你的回答动态推进，对齐后再出最终 Plan${ANSI.reset}`,
         );
-        const topicText =
-          rawTopic || "当前项目架构与下一步改造需求（请先了解现状后向我提问）";
-        userInputForTurn =
-          `[Grill-Me 逐题交互式设计拷问指令] 当前处于只读 Plan 模式，严禁修改任何文件或执行写命令。\n` +
-          `严格遵守「一次只问一题（One Question at a Time）」访谈纪律：\n` +
-          `1. 如需了解代码现状，最多用 1~3 步并行只读工具（glob / grep / read）快速摸底，不要过度调研；\n` +
-          `2. **每次提问请优先直接调用 ask_user 工具**（终端会自动弹出支持鼠标点击、↑/↓ 方向键和自定义填写的交互卡片！），每次只抛 1 个最核心的问题（2~4 个简洁选项，推荐项排第 1 并标「(推荐)」），严禁一次塞多道题；\n` +
-          `3. 拿到 ask_user 返回的用户决定后，根据该决定**动态调整下一个 ask_user 问题和选项**（剪掉无关分支，深入已选方向的关键取舍）；\n` +
-          `4. 通常 2~4 轮把核心决策对齐后，停止调用 ask_user，输出完整、可直接 /proceed 执行的结构化最终 Plan。\n\n` +
-          `待拷问主题：${topicText}`;
+        userInputForTurn = buildGrillMePrompt(rawTopic);
       } else if (
         firstTok!.toLowerCase() === "/plan" &&
         restToks.length > 0 &&
@@ -1237,6 +1324,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
               copyBuffer,
               signal: roundAbort.signal,
               showMeta: true,
+              onActivityChange: bindTurnActivity(`目标 #${round} · `),
             });
             totalGoalSteps += turnRes.steps;
             recordTurnUsage(turnRes);
@@ -1523,6 +1611,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           copyBuffer,
           recentImages,
           getActiveSkills: () => activeSkills,
+          getActiveSkillSources: () => new Map(activeSkillSources),
           activateSkill: (name: string) => {
             const hit = config.skills.find((s) => s.name === name);
             if (!hit) {
@@ -1532,6 +1621,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
             }
             if (!activeSkills.some((s) => s.name === hit.name)) {
               activeSkills.push(hit);
+              activeSkillSources.set(hit.name, "manual");
             }
             return hit;
           },
@@ -1539,10 +1629,12 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
             if (!name) {
               const count = activeSkills.length;
               activeSkills = [];
+              activeSkillSources.clear();
               return count;
             }
             const before = activeSkills.length;
             activeSkills = activeSkills.filter((s) => s.name !== name);
+            activeSkillSources.delete(name);
             return before - activeSkills.length;
           },
           refreshConfigNow: () => {
@@ -1612,7 +1704,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       }
     }
 
-    const effectivePrompt = userInputForTurn;
+    let effectivePrompt = userInputForTurn;
     const isDeterministicWorkflowTurn =
       (oneShotPattern?.name ?? activePatternName) === "workflow";
     if (!config.llmConfigured && !isDeterministicWorkflowTurn) {
@@ -1681,6 +1773,10 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     activeSkills = activeSkills
       .map((s) => config.skills.find((latest) => latest.name === s.name))
       .filter((s): s is SkillMeta => Boolean(s));
+    const activeNameSet = new Set(activeSkills.map((s) => s.name));
+    for (const k of activeSkillSources.keys()) {
+      if (!activeNameSet.has(k)) activeSkillSources.delete(k);
+    }
 
     // 2. 行内快捷点名（$skill-name）：0ms 精准激活，跳过小脑猜测
     const inlineMentions = extractInlineSkillMentions(
@@ -1690,6 +1786,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     for (const s of inlineMentions) {
       if (!activeSkills.some((x) => x.name === s.name)) {
         activeSkills.push(s);
+        activeSkillSources.set(s.name, "inline");
       }
     }
     if (inlineMentions.length > 0) {
@@ -1723,6 +1820,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       for (const s of routed.selected) {
         if (!activeSkills.some((x) => x.name === s.name)) {
           activeSkills.push(s);
+          activeSkillSources.set(s.name, "router");
           newlyAdded.push(s);
         }
       }
@@ -1737,6 +1835,90 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       activeSkills,
       effectivePrompt,
     );
+
+    // 3.5 意图清晰度门禁：会话首轮且非琐碎输入时，小脑三档判定需求是否宽泛
+    // clear=零动作放行 / ambiguous=意图回显+1 题澄清卡片，答案拼回 prompt / vague-risky=建议转 /grill-me
+    if (
+      config.intentGateMode !== "off" &&
+      input.isTTY &&
+      output.isTTY &&
+      historyOnly.length === 0 &&
+      !isTrivialInput(effectivePrompt) &&
+      !effectivePrompt.trim().startsWith("/")
+    ) {
+      const gate = await classifyIntentClarity({
+        client,
+        fastModel: currentFastModel,
+        userQuery: effectivePrompt,
+        mode: config.intentGateMode,
+      });
+
+      if (gate.tier === "ambiguous" && gate.clarifyQuestion) {
+        console.log(
+          `${ANSI.dim}🔍 [意图对齐] ${gate.restatedIntent}${ANSI.reset}`,
+        );
+        const pick = await promptInteractiveChoice({
+          question: gate.clarifyQuestion,
+          options: gate.options.map((label) => ({ label })),
+          allowCustom: true,
+        });
+        if (!pick.cancelled && pick.answer.trim()) {
+          effectivePrompt = `${effectivePrompt}\n\n【意图对齐补充】我的澄清：${pick.answer.trim()}`;
+          llmUserContent = formatAssembledSkillsForTurn(
+            activeSkills,
+            effectivePrompt,
+          );
+          console.log(
+            `${ANSI.dim}🔍 [意图对齐] 已将澄清拼入需求${ANSI.reset}`,
+          );
+        } else {
+          console.log(
+            `${ANSI.dim}🔍 [意图对齐] 已跳过，按原始需求执行${ANSI.reset}`,
+          );
+        }
+      } else if (gate.tier === "vague-risky") {
+        console.log(
+          `${ANSI.dim}🔍 [意图对齐] ${gate.restatedIntent}${ANSI.reset}`,
+        );
+        const pick = await promptInteractiveChoice({
+          question: "该需求较高模糊/高风险，建议先充分对齐再执行：",
+          options: [
+            { label: "转入 /grill-me 多轮对齐 (推荐)", description: "逐题拷问核心取舍，对齐后再执行" },
+            { label: "直接执行", description: "跳过对齐，按原始需求立即开跑" },
+          ],
+          allowCustom: true,
+        });
+        if (!pick.cancelled && pick.answer.includes("grill")) {
+          permissionMode = "plan";
+          permissionHook.resetSessionApprovals();
+          console.log(
+            `${ANSI.yellow}🔥 [Grill-Me 逐题拷问 · 只读 Plan 模式]${ANSI.reset} ${ANSI.dim}每轮只问 1 个关键决策，根据你的回答动态推进，对齐后再出最终 Plan${ANSI.reset}`,
+          );
+          effectivePrompt = buildGrillMePrompt(effectivePrompt);
+          llmUserContent = formatAssembledSkillsForTurn(
+            activeSkills,
+            effectivePrompt,
+          );
+        } else if (
+          !pick.cancelled &&
+          pick.answer.trim() &&
+          !pick.answer.includes("直接执行")
+        ) {
+          effectivePrompt = `${effectivePrompt}\n\n【意图对齐补充】我的澄清：${pick.answer.trim()}`;
+          llmUserContent = formatAssembledSkillsForTurn(
+            activeSkills,
+            effectivePrompt,
+          );
+          console.log(
+            `${ANSI.dim}🔍 [意图对齐] 已将澄清拼入需求${ANSI.reset}`,
+          );
+        }
+      } else if (gate.tier === "clear" && gate.usedFastModel) {
+        console.log(
+          `${ANSI.dim}🔍 [意图对齐] 需求明确，直接执行 (${gate.durationMs}ms)${ANSI.reset}`,
+        );
+      }
+    }
 
     // 4. 行内 `@subagent` 点名路由（如 "@researcher 分析架构" 或 "@reviewer @claude 双视角审代码"）
     const subagentMgr = opts.plugins.getService<SubagentManager>("subagent");
@@ -1845,6 +2027,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         showMeta: true,
         pattern: turnPattern,
         patternArgs: oneShotPatternArgs,
+        onActivityChange: bindTurnActivity(),
       });
       recordTurnUsage(turnSummary);
 
@@ -1941,9 +2124,28 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       }
     } finally {
       process.off("SIGINT", onTurnSigint);
+      currentAiActivity = null;
+      bottomDock.stopAutoRefresh(true);
     }
     output.write("\n");
   }
+  } finally {
+    bottomDock.detach();
+  }
+}
+
+function buildGrillMePrompt(rawTopic: string): string {
+  const topicText =
+    rawTopic.trim() || "当前项目架构与下一步改造需求（请先了解现状后向我提问）";
+  return (
+    `[Grill-Me 逐题交互式设计拷问指令] 当前处于只读 Plan 模式，严禁修改任何文件或执行写命令。\n` +
+    `严格遵守「一次只问一题（One Question at a Time）」访谈纪律：\n` +
+    `1. 如需了解代码现状，最多用 1~3 步并行只读工具（glob / grep / read）快速摸底，不要过度调研；\n` +
+    `2. **每次提问请优先直接调用 ask_user 工具**（终端会自动弹出支持鼠标点击、↑/↓ 方向键和自定义填写的交互卡片！），每次只抛 1 个最核心的问题（2~4 个简洁选项，推荐项排第 1 并标「(推荐)」），严禁一次塞多道题；\n` +
+    `3. 拿到 ask_user 返回的用户决定后，根据该决定**动态调整下一个 ask_user 问题和选项**（剪掉无关分支，深入已选方向的关键取舍）；\n` +
+    `4. 通常 2~4 轮把核心决策对齐后，停止调用 ask_user，输出完整、可直接 /proceed 执行的结构化最终 Plan。\n\n` +
+    `待拷问主题：${topicText}`
+  );
 }
 
 async function handleSlashCommand(
@@ -1985,6 +2187,7 @@ async function handleSlashCommand(
     copyBuffer: CopyBuffer;
     recentImages: ImageAttachment[];
     getActiveSkills: () => SkillMeta[];
+    getActiveSkillSources: () => Map<string, "manual" | "inline" | "router" | "slash">;
     activateSkill: (name: string) => SkillMeta;
     deactivateSkill: (name?: string) => number;
     refreshConfigNow: () => void;
@@ -2014,11 +2217,12 @@ async function handleSlashCommand(
     case "/clear":
       session.checkout("root");
       ctx.deactivateSkill();
+      await ctx.plugins.getService<McpService>("mcp")?.resetToDefaults();
       ctx.clearCurrentPlanFile();
       ctx.recentImages.length = 0;
       ctx.copyBuffer.clear();
       console.log(
-        `${ANSI.yellow}HEAD 已回到 root（新分支从空上下文开始，已清理粘性技能/待办方案/图片与复制缓存，原分支仍保留在 /tree 中）。${ANSI.reset}\n`,
+        `${ANSI.yellow}HEAD 已回到 root（新分支从空上下文开始，已清理粘性技能/按需MCP/待办方案/图片与复制缓存，原分支仍保留在 /tree 中）。${ANSI.reset}\n`,
       );
       return false;
 
@@ -2033,6 +2237,7 @@ async function handleSlashCommand(
       ctx.setSession(fresh);
       ctx.snapshots.setSessionId(fresh.sessionId);
       ctx.deactivateSkill();
+      await ctx.plugins.getService<McpService>("mcp")?.resetToDefaults();
       ctx.clearCurrentPlanFile();
       ctx.resetSessionUsage();
       ctx.recentImages.length = 0;
@@ -2224,6 +2429,7 @@ async function handleSlashCommand(
       ctx.setSession(loaded);
       ctx.snapshots.setSessionId(loaded.sessionId);
       ctx.deactivateSkill();
+      await ctx.plugins.getService<McpService>("mcp")?.resetToDefaults();
       ctx.clearCurrentPlanFile();
       ctx.resetSessionUsage();
       ctx.recentImages.length = 0;
@@ -3097,6 +3303,50 @@ async function handleSlashCommand(
       return false;
     }
 
+    case "/gate": {
+      const cfg = ctx.getConfig();
+      const sub = arg.trim().toLowerCase();
+      const modeDesc: Record<"auto" | "off" | "strict", string> = {
+        auto: "智能分档（明确直放 / 模糊 1 题澄清 / 高模糊或高风险建议 /grill-me）",
+        off: "已关闭（直接放行所有需求）",
+        strict: "严格对齐（所有非琐碎首轮输入至少 1 题澄清，高风险升 /grill-me）",
+      };
+      if (!sub || sub === "status") {
+        console.log(
+          `${ANSI.cyan}🔍 意图清晰度门禁（Intent Gate）${ANSI.reset} 当前模式：${ANSI.green}[${cfg.intentGateMode}]${ANSI.reset} ${ANSI.dim}— ${modeDesc[cfg.intentGateMode]}${ANSI.reset}`,
+        );
+        console.log(
+          `${ANSI.dim}用法：/gate [status|on|off|strict]（仅本会话生效；持久化请配置 forkagent.yml 的 agent.intent_gate）${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      if (sub === "on" || sub === "auto") {
+        cfg.intentGateMode = "auto";
+        console.log(
+          `${ANSI.green}已切换意图门禁为 [auto]${ANSI.reset} ${ANSI.dim}— ${modeDesc.auto}${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      if (sub === "off") {
+        cfg.intentGateMode = "off";
+        console.log(
+          `${ANSI.yellow}已关闭意图门禁 [off]${ANSI.reset} ${ANSI.dim}— ${modeDesc.off}${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      if (sub === "strict") {
+        cfg.intentGateMode = "strict";
+        console.log(
+          `${ANSI.yellow}已切换意图门禁为 [strict]${ANSI.reset} ${ANSI.dim}— ${modeDesc.strict}${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      console.log(
+        `${ANSI.yellow}未知参数 "${arg}"，可选：status | on | off | strict${ANSI.reset}\n`,
+      );
+      return false;
+    }
+
     case "/mode": {
       const cur = ctx.getPermissionMode();
       await runCommandSelector({
@@ -3306,22 +3556,165 @@ async function handleSlashCommand(
     }
 
     case "/context": {
+      const detail =
+        arg === "detail" ||
+        arg === "verbose" ||
+        arg === "-v" ||
+        arg === "--detail" ||
+        arg === "--verbose";
       const cfg = ctx.getConfig();
       const msgs = session.getActiveMessages(cfg.systemPrompt);
-      const b = analyzeContextBudget(msgs);
+      const toolDefs = ctx.tools.list().map((t) => t.definition);
+      const toolBreakdown = estimateToolsSchemaTokens(toolDefs);
+      const b = analyzeContextBudget(msgs, toolDefs);
       const effMax = ctx.getEffectiveContextMaxTokens();
-      const bar = renderBudgetBar(b.totalTokens, effMax);
-      const autoAt = Math.floor(effMax * cfg.contextCompactThreshold);
-      console.log(
-        [
-          `${ANSI.cyan}当前上下文预算${ANSI.reset}  ${bar}  ${ANSI.dim}(~${b.totalTokens} / ${effMax} tokens)${ANSI.reset}`,
-          `  System Prompt:  ~${b.systemTokens} tokens`,
-          `  对话消息:       ~${b.conversationTokens} tokens`,
-          `  工具输出:       ~${b.toolOutputTokens} tokens`,
-          `  活跃消息数:     ${b.messageCount} 条（自动压缩阈值: ~${autoAt} tokens，保留最近 ${cfg.contextKeepRecent} 条）`,
-          "",
-        ].join("\n"),
+
+      // 估算当前会话已挂载粘性技能的正文开销（下一轮发送时随用户消息注入）
+      const activeSkillsList = ctx.getActiveSkills();
+      const skillSources = ctx.getActiveSkillSources();
+      const sourceLabel: Record<"manual" | "inline" | "router" | "slash", string> = {
+        manual: "手动 /skill",
+        inline: "$点名",
+        router: "小脑路由",
+        slash: "/直达",
+      };
+      const mountedSkillStats = activeSkillsList.map((s) => {
+        let bodyTokens = estimateTokens(s.description);
+        try {
+          const raw = readFileSync(s.filePath, "utf-8");
+          const { body } = parseSkillFrontmatter(raw);
+          bodyTokens = estimateTokens((body || s.description).slice(0, 6000));
+        } catch {
+          // 忽略读取异常
+        }
+        const src = skillSources.get(s.name) ?? "manual";
+        return { skill: s, tokens: bodyTokens, source: sourceLabel[src] };
+      });
+      const mountedSkillsTokens = mountedSkillStats.reduce(
+        (sum, x) => sum + x.tokens,
+        0,
       );
+
+      const totalEstimated = b.totalTokens + mountedSkillsTokens;
+      const bar = renderBudgetBar(totalEstimated, effMax);
+      const autoAt = Math.floor(effMax * cfg.contextCompactThreshold);
+
+      const agentsLabel = cfg.agentsMdContent
+        ? `AGENTS.md 已注入 (~${estimateTokens(cfg.agentsMdContent)} tok)`
+        : "无 AGENTS.md";
+      const skillsIndexHint =
+        cfg.skills.length > 0
+          ? `Skills 索引 ${cfg.skills.length} 项`
+          : "无 Skills 索引";
+
+      const lines: string[] = [
+        `${ANSI.cyan}当前会话上下文总览${ANSI.reset}  ${bar}  ${ANSI.dim}(~${totalEstimated} / ${effMax} tokens)${ANSI.reset}`,
+        `  System Prompt:   ~${b.systemTokens} tokens ${ANSI.dim}(/prompt: ${cfg.promptName} · ${agentsLabel} · ${skillsIndexHint})${ANSI.reset}`,
+        `  工具定义 Schema: ~${toolBreakdown.totalTokens} tokens ${ANSI.dim}(共 ${toolBreakdown.totalCount} 个：内置/插件 ${toolBreakdown.builtinCount} · MCP ${toolBreakdown.mcpCount})${ANSI.reset}`,
+        `  对话消息:        ~${b.conversationTokens} tokens`,
+        `  工具输出:        ~${b.toolOutputTokens} tokens`,
+        `  活跃消息数:      ${b.messageCount} 条 ${ANSI.dim}(自动压缩阈值: ~${autoAt} tokens，保留最近 ${cfg.contextKeepRecent} 条)${ANSI.reset}`,
+      ];
+      if (mountedSkillsTokens > 0) {
+        lines.push(
+          `  已挂载 Skills:   ~${mountedSkillsTokens} tokens ${ANSI.dim}(下轮随请求注入，保 System Prompt Cache)${ANSI.reset}`,
+        );
+      }
+
+      // Skills 装配明细
+      lines.push("");
+      lines.push(
+        `${ANSI.cyan}已挂载 Skills${ANSI.reset} ${ANSI.dim}(当前会话 ${mountedSkillStats.length} / 已发现 ${cfg.skills.length})${ANSI.reset}`,
+      );
+      if (mountedSkillStats.length === 0) {
+        lines.push(
+          `  ${ANSI.dim}(未挂载粘性技能；${cfg.skills.length > 0 ? `其余 ${cfg.skills.length} 个按需加载，可用 /skill <名> 或 $技能名 挂载，/skills 查看` : "工作区与全局暂无技能"})${ANSI.reset}`,
+        );
+      } else {
+        for (const item of mountedSkillStats) {
+          const pathSuffix = detail
+            ? ` ${ANSI.dim}${item.skill.filePath}${ANSI.reset}`
+            : "";
+          lines.push(
+            `  ${ANSI.green}✓${ANSI.reset} ${ANSI.cyan}${item.skill.name}${ANSI.reset} ${ANSI.dim}[${item.source} · ~${item.tokens} tokens]${ANSI.reset}${pathSuffix}`,
+          );
+        }
+        const unmountedSkills = cfg.skills.length - mountedSkillStats.length;
+        if (unmountedSkills > 0) {
+          lines.push(
+            `  ${ANSI.dim}○ 未加载可用 Skills: ${unmountedSkills} 个（/skills 查看，/skill off 可卸载已挂载）${ANSI.reset}`,
+          );
+        }
+      }
+
+      // MCP 装配明细
+      const mcpSvc = ctx.plugins.getService<McpService>("mcp");
+      const mcpServers = mcpSvc ? mcpSvc.listServers() : [];
+      const mountedMcp = mcpServers.filter((s) => s.mounted);
+      const unmountedMcp = mcpServers.filter((s) => !s.mounted);
+
+      lines.push("");
+      lines.push(
+        `${ANSI.cyan}已挂载 MCP${ANSI.reset} ${ANSI.dim}(当前会话 ${mountedMcp.length} / 已配置 ${mcpServers.length})${ANSI.reset}`,
+      );
+      if (mcpServers.length === 0) {
+        lines.push(
+          `  ${ANSI.dim}(未配置 MCP Server，可在 forkagent.yml 的 mcp.servers 下添加，详见 docs/MCP_GUIDE.md)${ANSI.reset}`,
+        );
+      } else {
+        if (mountedMcp.length === 0) {
+          lines.push(
+            `  ${ANSI.dim}(当前会话未挂载任何 MCP Server)${ANSI.reset}`,
+          );
+        } else {
+          for (const srv of mountedMcp) {
+            const srvStats = toolBreakdown.byMcpServer[srv.name];
+            const srvTok = srvStats?.tokens ?? 0;
+            const lazyTag = srv.lazy ? " · lazy" : "";
+            const resTag =
+              srv.resourceCount > 0 ? ` · ${srv.resourceCount} 资源` : "";
+            lines.push(
+              `  ${ANSI.green}✓${ANSI.reset} ${ANSI.magenta}${srv.name}${ANSI.reset} ${ANSI.dim}[${srv.transport}${lazyTag}] — ${srv.tools.length} 工具${resTag} (~${srvTok} tokens)${ANSI.reset}`,
+            );
+            if (detail && srvStats && srvStats.tools.length > 0) {
+              for (const t of srvStats.tools) {
+                lines.push(
+                  `      ${ANSI.dim}- ${t.name} (~${t.tokens} tokens)${ANSI.reset}`,
+                );
+              }
+            }
+          }
+        }
+        if (unmountedMcp.length > 0) {
+          const names = unmountedMcp
+            .map((s) => `${s.name}${s.lazy ? "(lazy)" : s.error ? "(连接失败)" : ""}`)
+            .join(", ");
+          lines.push(
+            `  ${ANSI.dim}○ 未挂载 (${unmountedMcp.length}): ${names}（输入 /mcp use <名> 按需挂载）${ANSI.reset}`,
+          );
+        }
+      }
+
+      if (detail) {
+        lines.push("");
+        lines.push(
+          `${ANSI.cyan}内置与插件工具明细${ANSI.reset} ${ANSI.dim}(${toolBreakdown.builtinCount} 个 · ~${toolBreakdown.builtinTokens} tokens)${ANSI.reset}`,
+        );
+        lines.push(
+          `  ${ANSI.dim}${toolBreakdown.otherTools.map((t) => `${t.name}(~${t.tokens})`).join(", ") || "(无)"}${ANSI.reset}`,
+        );
+      }
+
+      const hookList = ctx.getHooks().list();
+      const enabledHooks = hookList.filter((h) => h.enabled).length;
+      const enabledPlugins = ctx.plugins.list().filter((p) => p.enabled).length;
+      lines.push("");
+      lines.push(
+        `${ANSI.dim}运行态: /mode=${ctx.getPermissionMode()} | /pattern=${ctx.getActivePattern()} | Hooks=${enabledHooks}/${hookList.length} | Plugins=${enabledPlugins}${detail ? "" : " | 输入 /context detail 查看明细"}${ANSI.reset}`,
+      );
+      lines.push("");
+
+      console.log(lines.join("\n"));
       return false;
     }
 

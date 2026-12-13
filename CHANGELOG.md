@@ -1,7 +1,24 @@
 # Changelog
 
 ## [2026-12-13]
+### 优化
+- 重构 **AgentLoop 防死循环双层护栏（Loop Guard）并调整默认步数硬顶**（`src/agent/loop.ts`、`src/config.ts`、`forkagent.yml`、`src/subagent/runner.ts`、`src/agent/patterns/plan-execute.ts`、`src/agent/patterns/reflexion.ts`、`src/cli/repl.ts`、`tests/agent-loop.test.ts`、`tests/yaml.test.ts`、`docs/USER_GUIDE.md`）：
+  - **两层正交护栏**：将「防死循环」与「单轮步数硬顶」解耦——内置 `doom_loop`（相同 `tool + args` 近窗重复 ≥3 次立即熔断）、`error_streak`（连续 5 步工具全报错熔断）与基于信息增益的 `no_progress`（连续 6 步既无成功写入、又无任何新的非空工具输出时自动收尾，正常多步只读调研/核对/编码绝不误杀，真卡死时 3~6 步快速止损）
+  - **精准收尾提示与默认硬顶**：`AgentEvent` 的 `done` 事件新增 `stopReason` / `stopDetail`，REPL 精准展示触发原因；主会话默认 `agent.max_steps` 调整为 `50`、`coder` 子代理调整为 `30`（`researcher`/`reviewer` 保持 `10`/`8` 精确硬顶不变）
+
+### 修复
+- 修复 **Markdown 表格单元格内反引号与转义管道符（`\|` / `` `a | b` ``）被错误拆列**（`src/cli/markdown.ts`、`src/cli/doc-server.ts`、`tests/markdown.test.ts`）：表格分列器正确跳过行内代码段并将 `\|` 还原为字面 `|`，避免含管道命令（如 `printf ... | bun run ...`）的表格错位
+
 ### 新增
+- 新增 **首轮意图清晰度门禁（Intent Gate · `/gate`）**（`src/agent/intent-gate.ts`、`src/config.ts`、`src/cli/repl.ts`、`src/cli/commands.ts`、`tests/intent-gate.test.ts`、`docs/USER_GUIDE.md`）：
+  - **小脑三档意图分类**：会话首轮非琐碎输入自动调用小脑（4s 超时、任何失败兜底 `clear` 宁漏勿扰）判定 `clear`（直放）/ `ambiguous`（意图复述 + 1 题交互式澄清卡片，答案以「【意图对齐补充】」拼回需求）/ `vague-risky`（建议一键转入 `/grill-me` 只读逐题拷问或直接执行），并识别删除/强推/重置等高风险信号
+  - **配置与运行时开关**：`forkagent.yml` 新增 `agent.intent_gate: auto | off | strict`（默认 `auto` 向后兼容）；REPL 新增 `/gate [status|on|off|strict]` 命令树与 Tab 补全，支持当前会话实时切换
+- 新增 **会话上下文统一观测面板（`/context [detail]`）与 MCP 会话级按需挂载（`lazy` + `/mcp use|off`）**（`src/agent/context.ts`、`src/mcp/types.ts`、`src/config.ts`、`src/plugin/mcp-plugin.ts`、`src/cli/repl.ts`、`src/cli/commands.ts`、`tests/mcp.test.ts`、`tests/compactor.test.ts`、`docs/MCP_GUIDE.md`、`docs/USER_GUIDE.md`）：
+  - **统一上下文面板 `/context [detail]`**：一屏展示当前会话的 Token 预算（含 System Prompt 构成、**Tool Schema 估算 Token**、已挂载粘性 Skills 正文估算、对话消息与工具输出）、当前已挂载 Skills（带激活来源标记：`手动 /skill` / `$点名` / `小脑路由` / `/直达` 及未加载数量）、当前已挂载/未挂载 MCP 列表与各 Server 工具 Schema 占用，以及 `/mode`、`/pattern`、Hooks/Plugins 运行态；`/context detail` 进一步展开各 MCP 工具与技能路径明细
+  - **MCP 按需懒加载与会话级开关**：`forkagent.yml` 的 `mcp.servers.<name>` 新增 `lazy: true` 选项（启动时不连接也不占 Tool Schema 上下文）；REPL 新增 `/mcp use <server>` 按需连接挂载与 `/mcp off [server]` 实时注销工具并关闭连接（完整接入命令树与 Tab 补全，`/new` / `/clear` / `/resume` 自动重置临时挂载的 `lazy` MCP）
+- 新增 **固定贴底 DECSTBM 状态栏 Dock 与 AI 执行过程单行融合显示**（`src/cli/bottom-dock.ts`、`src/cli/status-bar.ts`、`src/cli/repl.ts`、`src/cli/prompt-input.ts`、`src/cli/choice-picker.ts`、`src/cli/session-picker.ts`、`tests/bottom-dock.test.ts`）：
+  - **固定贴底 Dock**：基于零依赖 DECSTBM 滚动区（`\x1b[1;<rows-1>r`）将状态栏始终固定在终端最底行（对话流、补全菜单、交互选择卡片均在上方区域滚动，`\x1b[J` 清屏后原子同帧重绘底栏零闪烁），支持终端 Resize 自适应、极矮窗口（`<8` 行）自动退化、以及退出/中断时确定性恢复全屏滚动区
+  - **AI 过程单行融合**：AI 执行期间（思考中 / 深度思考中 / 生成回复中 / 工具执行 / Pattern 阶段 / `/goal` 轮次 / 审批等待）不再使用易被首字节擦除的行内 Spinner，而是以最高优先级将 `⠋ 阶段 耗时s` 与 `Ctrl+C 中断` 提示融合渲染在固定底栏最左侧（窄屏优先保留进度与模型名，严格单行不折行）
 - 新增 **模型切换默认全局持久化与 Subagent 运行期热同步（`/model` / `/fast-model`）**（`src/cli/init-wizard.ts`、`src/cli/repl.ts`、`src/cli/commands.ts`、`src/subagent/runner.ts`、`tests/multi-provider.test.ts`）：
   - `/model` 与 `/fast-model` 切换后默认持久化到 `~/.forkagent/provider.yml`（跨项目与后续新建会话自动生效，并记住对应提供商的默认模型）；若当前项目 `forkagent.local.yml` 显式锁定了旧模型则自动手术式同步更新（保留注释与其他配置块）
   - 新增 `-s`/`--session`（仅本会话临时试用）与 `-l`/`--local`（仅当前项目 `forkagent.local.yml`）作用域标志；启动参数 `-m`/`--fast-model` 与环境变量仍保持最高优先级

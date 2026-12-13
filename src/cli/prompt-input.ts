@@ -10,6 +10,10 @@ import {
   formatTokenPreviewLines,
   openImageExternally,
 } from "./preview.ts";
+import {
+  getBottomDockRepaintSequence,
+  isBottomDockActive,
+} from "./bottom-dock.ts";
 import { getActiveTheme } from "./theme.ts";
 
 const CLEAR_TO_END = "\x1b[J";
@@ -753,7 +757,7 @@ export async function readInteractiveInput(
             renderedMenuLines++;
           }
         }
-        if (opts.statusLine) {
+        if (opts.statusLine && !isBottomDockActive()) {
           const footer = opts.statusLine(termCols);
           if (footer) {
             buf += `\n${footer}`;
@@ -774,6 +778,7 @@ export async function readInteractiveInput(
 
       lastCursorVisualRow = cursorVisualRow;
       lastInputVisualRows = totalInputVisualRows;
+      buf += getBottomDockRepaintSequence();
       output.write(buf);
     };
 

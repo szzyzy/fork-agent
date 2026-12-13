@@ -48,6 +48,7 @@ mcp:
     stateless-search:
       url: https://search-mcp.example.com/v1
       stateless: true
+      lazy: true   # 按需懒加载：启动不连接也不占工具上下文，需用时 /mcp use stateless-search
       headers:
         X-API-Key: "${SEARCH_API_KEY}"
 ```
@@ -56,7 +57,10 @@ mcp:
 
 ## 三、运行时管理与调试
 
-- **`/mcp`**：查看所有已配置 MCP Server 的连接状态、传输协议（`stdio` / `http`）、导入的工具名与资源数。
+- **`/mcp`**：查看所有已配置 MCP Server 的挂载状态（`[ON ]` 已挂载进当前会话 / `[OFF]` 未挂载）、传输协议（`stdio` / `http`）、导入的工具名与资源数。
+- **`/mcp use <server>`**：按需连接并将指定 MCP Server（尤其是 `lazy: true` 的服务）的工具挂载进当前会话上下文。
+- **`/mcp off [server]`**：从当前会话卸载指定或全部 MCP Server 并关闭连接，立即释放 Tool Schema Token（`/new`、`/clear`、`/resume` 也会自动卸载临时挂载的 `lazy` MCP）。
+- **`/context [detail]`**：一屏查看当前会话上下文中实际生效的 System Prompt、已挂载 Skills、已挂载/未挂载 MCP 及各工具 Schema 的 Token 占用。
 - **`/tools`**：确认外部工具已以 `mcp_<server>_<tool>` 注册（若服务端提供 MCP Resources，还会自动注册 `mcp_<server>_read_resource` 只读工具）。
 - **`/plugin off mcp-client`**：运行时热卸载 MCP 插件——自动撤销全部外部工具，并**优雅关闭所有子进程 / 发送 HTTP DELETE 释放远端会话**，零僵尸进程。
 - **`/plugin on mcp-client`**：重新连接并发现工具。

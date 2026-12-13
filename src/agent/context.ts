@@ -1,13 +1,31 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Message } from "../llm/types.ts";
+import type { Message, ToolDefinition } from "../llm/types.ts";
 
 export interface ContextBudgetBreakdown {
   systemTokens: number;
   conversationTokens: number;
   toolOutputTokens: number;
+  /** 本轮随请求下发的 Tool Definitions (JSON Schema) 估算 token */
+  toolSchemaTokens: number;
   totalTokens: number;
   messageCount: number;
+}
+
+export interface ToolSchemaEstimate {
+  name: string;
+  tokens: number;
+}
+
+export interface ToolSchemaBreakdown {
+  totalTokens: number;
+  totalCount: number;
+  builtinCount: number;
+  builtinTokens: number;
+  mcpCount: number;
+  mcpTokens: number;
+  byMcpServer: Record<string, { count: number; tokens: number; tools: ToolSchemaEstimate[] }>;
+  otherTools: ToolSchemaEstimate[];
 }
 
 /**
@@ -38,9 +56,72 @@ export function estimateTokens(text: string): number {
 }
 
 /**
- * 估算整个 messages 数组的 Token 占用构成（System / 对话 / 工具输出）
+ * 估算单个工具 JSON Schema 定义占用的 Token 数
  */
-export function analyzeContextBudget(messages: Message[]): ContextBudgetBreakdown {
+export function estimateToolDefinitionTokens(def: ToolDefinition): number {
+  let paramsJson = "";
+  try {
+    paramsJson = JSON.stringify(def.parameters ?? {});
+  } catch {
+    paramsJson = "{}";
+  }
+  return 12 + estimateTokens(def.name) + estimateTokens(def.description) + estimateTokens(paramsJson);
+}
+
+/**
+ * 统计工具定义集合的 Token 占用，并按 MCP Server（基于描述 `[MCP:<name>]` 或 `mcp_` 前缀）与非 MCP 工具归类
+ */
+export function estimateToolsSchemaTokens(
+  toolDefinitions: ToolDefinition[],
+): ToolSchemaBreakdown {
+  let totalTokens = 0;
+  let builtinCount = 0;
+  let builtinTokens = 0;
+  let mcpCount = 0;
+  let mcpTokens = 0;
+  const byMcpServer: ToolSchemaBreakdown["byMcpServer"] = {};
+  const otherTools: ToolSchemaEstimate[] = [];
+
+  for (const def of toolDefinitions) {
+    const tokens = estimateToolDefinitionTokens(def);
+    totalTokens += tokens;
+    const mcpMatch = def.description.match(/^\[MCP:([^\]]+)\]/);
+    if (mcpMatch) {
+      const serverName = mcpMatch[1]!;
+      mcpCount++;
+      mcpTokens += tokens;
+      if (!byMcpServer[serverName]) {
+        byMcpServer[serverName] = { count: 0, tokens: 0, tools: [] };
+      }
+      byMcpServer[serverName]!.count++;
+      byMcpServer[serverName]!.tokens += tokens;
+      byMcpServer[serverName]!.tools.push({ name: def.name, tokens });
+    } else {
+      builtinCount++;
+      builtinTokens += tokens;
+      otherTools.push({ name: def.name, tokens });
+    }
+  }
+
+  return {
+    totalTokens,
+    totalCount: toolDefinitions.length,
+    builtinCount,
+    builtinTokens,
+    mcpCount,
+    mcpTokens,
+    byMcpServer,
+    otherTools,
+  };
+}
+
+/**
+ * 估算整个 messages 数组的 Token 占用构成（System / 对话 / 工具输出 / 可选 Tool Schema）
+ */
+export function analyzeContextBudget(
+  messages: Message[],
+  toolDefinitions?: ToolDefinition[],
+): ContextBudgetBreakdown {
   let systemTokens = 0;
   let conversationTokens = 0;
   let toolOutputTokens = 0;
@@ -63,11 +144,18 @@ export function analyzeContextBudget(messages: Message[]): ContextBudgetBreakdow
     }
   }
 
+  const toolSchemaTokens =
+    toolDefinitions && toolDefinitions.length > 0
+      ? estimateToolsSchemaTokens(toolDefinitions).totalTokens
+      : 0;
+
   return {
     systemTokens,
     conversationTokens,
     toolOutputTokens,
-    totalTokens: systemTokens + conversationTokens + toolOutputTokens,
+    toolSchemaTokens,
+    totalTokens:
+      systemTokens + conversationTokens + toolOutputTokens + toolSchemaTokens,
     messageCount: messages.length,
   };
 }

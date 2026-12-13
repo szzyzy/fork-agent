@@ -64,7 +64,7 @@ export const BUILTIN_SUBAGENT_PROFILES: SubagentProfile[] = [
     promptProfile: "coding",
     model: "main",
     tools: ["read", "write", "edit", "grep", "glob", "bash"],
-    maxSteps: 15,
+    maxSteps: 30,
     worktree: false,
     timeoutMs: DEFAULT_TIMEOUT_MS,
   },

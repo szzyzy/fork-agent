@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HookManager } from "../src/agent/hooks.ts";
 import { PluginKernel } from "../src/plugin/kernel.ts";
-import { createMcpPlugin } from "../src/plugin/mcp-plugin.ts";
+import { createMcpPlugin, type McpService } from "../src/plugin/mcp-plugin.ts";
 import { ToolRegistry } from "../src/tools/types.ts";
 
 /**
@@ -258,5 +258,66 @@ describe("Stage 5: 零依赖手写 stdio MCP Client 与 mcp-client 插件", () =
       server.stop(true);
       delete process.env.TEST_MCP_TOKEN;
     }
+  });
+
+  test("lazy 按需加载与会话级动态挂载/卸载（/mcp use / /mcp off / resetToDefaults）", async () => {
+    const serverFile = join(workDir, "mock-mcp-lazy.ts");
+    await writeFile(serverFile, MOCK_MCP_SERVER_CODE, "utf-8");
+
+    const tools = new ToolRegistry();
+    const hooks = new HookManager();
+    const kernel = new PluginKernel({ cwd: workDir, tools, hooks });
+
+    await kernel.register(
+      createMcpPlugin({
+        eager: {
+          command: process.execPath,
+          args: ["run", serverFile],
+          timeoutMs: 5000,
+        },
+        ondemand: {
+          command: process.execPath,
+          args: ["run", serverFile],
+          lazy: true,
+          timeoutMs: 5000,
+        },
+      }),
+    );
+
+    const mcp = kernel.getService<McpService>("mcp");
+    expect(mcp).toBeDefined();
+
+    // 启动后：eager 已挂载进 ToolRegistry，lazy 的 ondemand 未连接也未注册工具
+    expect(tools.get("mcp_eager_add")).toBeDefined();
+    expect(tools.get("mcp_ondemand_add")).toBeUndefined();
+    const initial = mcp!.listServers();
+    expect(initial.find((s) => s.name === "eager")?.mounted).toBe(true);
+    expect(initial.find((s) => s.name === "ondemand")?.mounted).toBe(false);
+    expect(initial.find((s) => s.name === "ondemand")?.lazy).toBe(true);
+
+    // 按需通过 `/mcp use ondemand` 动态挂载并执行
+    const mcpCmd = kernel.getCommand("/mcp")!;
+    await mcpCmd.execute("use ondemand");
+    expect(tools.get("mcp_ondemand_add")).toBeDefined();
+    const callRes = await tools.execute(
+      "mcp_ondemand_add",
+      JSON.stringify({ a: 7, b: 8 }),
+      { cwd: workDir },
+    );
+    expect(callRes.isError).toBe(false);
+    expect(callRes.output).toBe("15");
+
+    // 会话内卸载 `/mcp off eager`：立即从 ToolRegistry 移除
+    await mcpCmd.execute("off eager");
+    expect(tools.get("mcp_eager_add")).toBeUndefined();
+    expect(tools.get("mcp_ondemand_add")).toBeDefined();
+
+    // resetToDefaults：恢复配置默认态（卸载 lazy 的 ondemand，重新挂载非 lazy 的 eager）
+    await mcp!.resetToDefaults();
+    expect(tools.get("mcp_eager_add")).toBeDefined();
+    expect(tools.get("mcp_ondemand_add")).toBeUndefined();
+
+    await kernel.unmount("mcp-client");
+    expect(tools.get("mcp_eager_add")).toBeUndefined();
   });
 });

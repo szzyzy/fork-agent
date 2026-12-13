@@ -276,7 +276,22 @@ function renderMarkdown(md) {
 
     // Markdown Table
     if (line.includes("|") && i + 1 < lines.length && /^\\s*\\|?[\\s:-]+\\|[\\s|:-]+$/.test(lines[i + 1])) {
-      const parseRow = (r) => r.trim().replace(/^\\|/, "").replace(/\\|$/, "").split("|").map((c) => c.trim());
+      const parseRow = (r) => {
+        let s = r.trim();
+        if (s.startsWith("|")) s = s.slice(1);
+        if (s.endsWith("|") && !s.endsWith("\\\\|")) s = s.slice(0, -1);
+        const cells = [];
+        let cur = "";
+        let inCode = false;
+        for (let k = 0; k < s.length; k++) {
+          if (s[k] === "\\\\" && s[k + 1] === "|") { cur += "|"; k++; continue; }
+          if (s[k] === "\`") { inCode = !inCode; cur += "\`"; continue; }
+          if (s[k] === "|" && !inCode) { cells.push(cur.trim()); cur = ""; continue; }
+          cur += s[k];
+        }
+        cells.push(cur.trim());
+        return cells;
+      };
       const headers = parseRow(line);
       i += 2;
       const rows = [];

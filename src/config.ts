@@ -15,6 +15,7 @@ import {
   shouldUseSkillRouter,
   type SkillRouterMode,
 } from "./agent/skill-router.ts";
+import type { IntentGateMode } from "./agent/intent-gate.ts";
 import {
   discoverSkills,
   formatSkillsIndex,
@@ -68,6 +69,8 @@ export interface AppConfig {
   skillsIndex?: string;
   /** 小脑技能路由模式 */
   skillRouterMode: SkillRouterMode;
+  /** 意图清晰度门禁模式（auto=智能分档 / off=关闭 / strict=严格对齐，默认 auto） */
+  intentGateMode: IntentGateMode;
   /** auto 模式下触发小脑路由的技能数阈值 */
   skillRouterThreshold: number;
   /** 每轮最多装配的技能数 */
@@ -143,7 +146,7 @@ export function maskApiKey(key: string | undefined): string {
   if (trimmed.length <= 8) return `${trimmed.slice(0, 2)}****`;
   return `${trimmed.slice(0, 4)}****${trimmed.slice(-3)}`;
 }
-const DEFAULT_MAX_STEPS = 15;
+const DEFAULT_MAX_STEPS = 50;
 const DEFAULT_SKILL_ROUTER_MODE: SkillRouterMode = "auto";
 const DEFAULT_SKILL_ROUTER_THRESHOLD = 15;
 const DEFAULT_SKILL_MAX_SELECTED = 3;
@@ -179,6 +182,7 @@ interface YamlConfigShape {
     system_prompt_file?: string;
     system_prompt?: string;
     extra_instructions?: string;
+    intent_gate?: IntentGateMode;
   };
   skills?: {
     router?: SkillRouterMode;
@@ -343,6 +347,7 @@ function readYamlFile(filePath: string): YamlConfigShape {
       url,
       headers: asStringRecord(obj.headers),
       stateless: typeof obj.stateless === "boolean" ? obj.stateless : undefined,
+      lazy: typeof obj.lazy === "boolean" ? obj.lazy : undefined,
       timeoutMs: asNumber(obj.timeout_ms),
     };
   }
@@ -826,6 +831,11 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     yamlCfg.skills?.router_threshold ?? DEFAULT_SKILL_ROUTER_THRESHOLD;
   const skillMaxSelected =
     yamlCfg.skills?.max_selected ?? DEFAULT_SKILL_MAX_SELECTED;
+  const intentGateMode: IntentGateMode =
+    yamlCfg.agent?.intent_gate === "off" ||
+    yamlCfg.agent?.intent_gate === "strict"
+      ? yamlCfg.agent.intent_gate
+      : "auto";
 
   // 当小脑路由激活时，不再往 System Prompt 塞全量技能清单，改由每轮小脑动态装配到尾部（省 Token + 保 Prompt Cache）
   const useRouter = shouldUseSkillRouter(
@@ -869,6 +879,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     skillRouterMode,
     skillRouterThreshold,
     skillMaxSelected,
+    intentGateMode,
     disabledSkills,
     sessionRetentionDays,
     planRetentionDays,

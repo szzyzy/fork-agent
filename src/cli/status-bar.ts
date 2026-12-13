@@ -1,7 +1,33 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { terminalWidth } from "./prompt-input.ts";
+import { clipByTerminalWidth, terminalWidth } from "./prompt-input.ts";
 import { getActiveTheme } from "./theme.ts";
+
+export const AI_SPINNER_FRAMES = [
+  "⠋",
+  "⠙",
+  "⠹",
+  "⠸",
+  "⠼",
+  "⠴",
+  "⠦",
+  "⠧",
+  "⠇",
+  "⠏",
+] as const;
+
+export interface AiActivityInfo {
+  /** 当前阶段文案，如 "思考中" / "深度思考中" / "生成回复中" / "执行工具 [bash]" */
+  label: string;
+  /** 本轮开始时间（performance.now()） */
+  startedAt: number;
+  /** 可选显式耗时毫秒数（优先于 performance.now() - startedAt，便于测试确定性断言） */
+  elapsedMs?: number;
+  /** 当前动画帧索引 */
+  frameIndex?: number;
+  /** 是否展示 Ctrl+C 中断提示（默认 true） */
+  showAbortHint?: boolean;
+}
 
 export interface StatusBarInfo {
   model: string;
@@ -18,6 +44,8 @@ export interface StatusBarInfo {
   permissionMode?: "auto" | "plan" | "ask";
   /** 当前激活的 Agent 执行范式（非 react 时高亮展示，如 "🗺 Plan-Execute"） */
   patternBadge?: string;
+  /** AI 正在执行时的实时过程状态（非空时以最高优先级融合在状态栏最左侧） */
+  aiActivity?: AiActivityInfo | null;
 }
 
 /**
@@ -105,22 +133,44 @@ export function renderStatusBar(info: StatusBarInfo, maxCols = 100): string {
   // 按优先级排列各段落：靠前的在窄终端优先保留
   const segments: string[] = [];
 
-  // 1. 模型名（最高优先级）
+  // 0. AI 正在执行时的实时过程状态（最高优先级，始终融合在最左侧）
+  if (info.aiActivity) {
+    const act = info.aiActivity;
+    const frameIdx = Math.abs(act.frameIndex ?? 0) % AI_SPINNER_FRAMES.length;
+    const frame = AI_SPINNER_FRAMES[frameIdx]!;
+    const rawElapsed =
+      act.elapsedMs !== undefined
+        ? act.elapsedMs
+        : Math.max(0, performance.now() - act.startedAt);
+    const elapsedStr = `${(rawElapsed / 1000).toFixed(1)}s`;
+    const maxLabelCols = Math.max(8, Math.min(36, maxCols - 18));
+    const safeLabel = clipByTerminalWidth(act.label, maxLabelCols);
+    segments.push(
+      `${bg}${c.primary}${c.bold}${frame} ${safeLabel} ${elapsedStr}${c.reset}${bg}${fg}`,
+    );
+  }
+
+  // 1. 模型名（仅次于 AI 实时过程的高优先级）
   segments.push(`${bg}${c.statusAccent}${ic.model} ${info.model}${fg}`);
 
-  // 2. 上下文用量 / 最大上下文 + 进度条 + 百分比
+  // 2. AI 执行态时紧跟紧凑中断提示，确保中等宽度终端也能看到 Ctrl+C 中断
+  if (info.aiActivity && info.aiActivity.showAbortHint !== false) {
+    segments.push(`${bg}${c.warning}Ctrl+C 中断${fg}`);
+  }
+
+  // 3. 上下文用量 / 最大上下文 + 进度条 + 百分比
   const usedStr = formatTokenCompact(info.contextUsedTokens);
   const maxStr = formatTokenCompact(info.contextMaxTokens);
   segments.push(
     `${bg}${ctxColor}${ic.context} ${usedStr}/${maxStr} [${makeMiniBar(ratio)}] ${pct}%${fg}`,
   );
 
-  // 3. Git 分支
+  // 4. Git 分支
   if (info.gitBranch) {
     segments.push(`${bg}${c.secondary}⎇ ${info.gitBranch}${fg}`);
   }
 
-  // 4. Debug / 权限模式 / 后台 Subagent / 粘性技能状态（有则显示）
+  // 5. Debug / 权限模式 / 后台 Subagent / 粘性技能状态（有则显示）
   if (info.permissionMode === "plan") {
     segments.push(`${bg}${c.warning}📋 PLAN${fg}`);
   } else if (info.permissionMode === "ask") {
@@ -139,7 +189,7 @@ export function renderStatusBar(info: StatusBarInfo, maxCols = 100): string {
     segments.push(`${bg}${c.assistant}${info.activeSkillCount} skills${fg}`);
   }
 
-  // 5. Prompt 预设与当前主题名
+  // 6. Prompt 预设与当前主题名
   if (info.promptName) {
     segments.push(`${bg}${fg}${info.promptName}`);
   }
@@ -147,11 +197,13 @@ export function renderStatusBar(info: StatusBarInfo, maxCols = 100): string {
     segments.push(`${bg}${c.muted}🎨 ${info.themeName}${fg}`);
   }
 
-  // 6. 宽屏快捷键微提示
-  segments.push(`${bg}${c.muted}Shift+Enter 换行 · Ctrl+V 贴图${fg}`);
+  // 7. 宽屏快捷键微提示（仅空闲输入态展示，AI 运行态已由高优先级 Ctrl+C 中断替代）
+  if (!info.aiActivity) {
+    segments.push(`${bg}${c.muted}Shift+Enter 换行 · Ctrl+V 贴图${fg}`);
+  }
 
   // 按终端列宽逐段拼接，确保绝对不超过 1 行（防止折行破坏终端光标定位）
-  const budget = Math.max(24, maxCols - 2);
+  const budget = Math.max(20, maxCols - 1);
   let out = `${bg} `;
   let usedCols = 1;
 
@@ -170,10 +222,10 @@ export function renderStatusBar(info: StatusBarInfo, maxCols = 100): string {
     usedCols += segW;
   }
 
-  // 若当前主题设置了状态栏背景色，右侧补齐空格形成整条精致横幅
+  // 若当前主题设置了状态栏背景色，右侧补齐空格铺满底行形成精致通栏横幅
   if (bg && usedCols < budget) {
-    out += " ".repeat(Math.min(budget - usedCols, 4));
-  } else {
+    out += " ".repeat(budget - usedCols);
+  } else if (usedCols < budget) {
     out += " ";
   }
   out += c.reset;

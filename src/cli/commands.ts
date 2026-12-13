@@ -591,9 +591,17 @@ const GENERAL_COMMANDS: CommandNode[] = [
   },
   {
     name: "/context",
-    usage: "/context",
-    desc: "可视化查看当前上下文 Token 预算与各部分占比",
+    usage: "/context [detail]",
+    desc: "查看当前会话上下文 Token 预算与已挂载的 Skill / MCP / 工具清单",
     group: "general",
+    takesArgs: true,
+    subcommands: [
+      {
+        name: "detail",
+        aliases: ["verbose"],
+        desc: "展开每个 MCP 工具与已挂载 Skill 的 Token 及路径明细",
+      },
+    ],
   },
   {
     name: "/usage",
@@ -622,6 +630,19 @@ const GENERAL_COMMANDS: CommandNode[] = [
     subcommands: [
       { name: "on", desc: "开启单步调试（每步发送 LLM 与工具调用前暂停）" },
       { name: "off", desc: "关闭单步调试，恢复自动连续执行" },
+    ],
+  },
+  {
+    name: "/gate",
+    usage: "/gate [status|on|off|strict]",
+    desc: "查看或切换首轮意图清晰度门禁（auto 智能分档 / off 关闭 / strict 严格对齐）",
+    group: "general",
+    takesArgs: true,
+    subcommands: [
+      { name: "status", desc: "查看当前意图门禁模式与说明" },
+      { name: "on", desc: "开启智能分档模式（auto，模糊需求 1 题澄清、高模糊/高风险建议 /grill-me）" },
+      { name: "off", desc: "关闭意图门禁（直接放行所有需求）" },
+      { name: "strict", desc: "严格对齐模式（非琐碎首轮输入至少 1 题澄清，高风险升 /grill-me）" },
     ],
   },
   {

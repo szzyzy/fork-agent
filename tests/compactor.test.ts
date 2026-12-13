@@ -10,6 +10,7 @@ import {
 import {
   analyzeContextBudget,
   estimateTokens,
+  estimateToolsSchemaTokens,
   renderBudgetBar,
   spillLargeToolOutput,
 } from "../src/agent/context.ts";
@@ -60,10 +61,43 @@ describe("Stage 4: 上下文工程与无损 Compaction", () => {
     expect(budget.systemTokens).toBeGreaterThan(0);
     expect(budget.conversationTokens).toBeGreaterThan(0);
     expect(budget.toolOutputTokens).toBeGreaterThan(0);
+    expect(budget.toolSchemaTokens).toBe(0);
     expect(budget.totalTokens).toBe(
       budget.systemTokens + budget.conversationTokens + budget.toolOutputTokens,
     );
     expect(renderBudgetBar(50, 100, 10)).toBe("[█████░░░░░] 50%");
+
+    // 传入工具定义时，准确拆解内置/插件工具与各 MCP Server 的 Tool Schema 占用
+    const defs = [
+      {
+        name: "read",
+        description: "读取本地文件内容",
+        parameters: { type: "object", properties: { path: { type: "string" } } },
+      },
+      {
+        name: "mcp_math_add",
+        description: "[MCP:math] 计算两数之和",
+        parameters: {
+          type: "object",
+          properties: { a: { type: "number" }, b: { type: "number" } },
+        },
+      },
+    ];
+    const toolBreakdown = estimateToolsSchemaTokens(defs);
+    expect(toolBreakdown.totalCount).toBe(2);
+    expect(toolBreakdown.builtinCount).toBe(1);
+    expect(toolBreakdown.mcpCount).toBe(1);
+    expect(toolBreakdown.byMcpServer.math?.count).toBe(1);
+    expect(toolBreakdown.byMcpServer.math?.tokens).toBeGreaterThan(0);
+
+    const budgetWithTools = analyzeContextBudget(
+      [{ role: "system", content: "You are ForkAgent." }],
+      defs,
+    );
+    expect(budgetWithTools.toolSchemaTokens).toBe(toolBreakdown.totalTokens);
+    expect(budgetWithTools.totalTokens).toBe(
+      budgetWithTools.systemTokens + toolBreakdown.totalTokens,
+    );
   });
 
   test("spillLargeToolOutput 将超大输出落盘并在截断提示中附带文件路径", async () => {

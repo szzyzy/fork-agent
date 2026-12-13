@@ -143,9 +143,55 @@ function isTableSeparatorLine(line: string): boolean {
   return /^\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?$/.test(line.trim());
 }
 
-function splitTableCells(line: string): string[] {
-  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
-  return trimmed.split("|").map((cell) => cell.trim());
+/**
+ * 解析 Markdown 表格行单元格：
+ * - 正确跳过行内反引号代码段（`...` / ``...``）内部的 `|`
+ * - 将单元格内转义的 `\|` 还原为字面 `|` 而不拆列
+ */
+export function splitTableCells(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) {
+    trimmed = trimmed.slice(0, -1);
+  }
+
+  const cells: string[] = [];
+  let cur = "";
+  let codeTicks = 0;
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+
+    if (ch === "\\" && trimmed[i + 1] === "|") {
+      cur += "|";
+      i++;
+      continue;
+    }
+
+    if (ch === "`") {
+      let run = 1;
+      while (trimmed[i + run] === "`") run++;
+      cur += "`".repeat(run);
+      if (codeTicks === 0) {
+        codeTicks = run;
+      } else if (codeTicks === run) {
+        codeTicks = 0;
+      }
+      i += run - 1;
+      continue;
+    }
+
+    if (ch === "|" && codeTicks === 0) {
+      cells.push(cur.trim());
+      cur = "";
+      continue;
+    }
+
+    cur += ch;
+  }
+
+  cells.push(cur.trim());
+  return cells;
 }
 
 /**

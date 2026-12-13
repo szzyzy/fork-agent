@@ -3,6 +3,7 @@ import { highlightCodeLine } from "../src/cli/highlight.ts";
 import {
   CopyBuffer,
   renderMarkdownText,
+  splitTableCells,
   StreamingMarkdownRenderer,
 } from "../src/cli/markdown.ts";
 
@@ -64,6 +65,35 @@ describe("流式 Markdown 渲染与代码块/表格复制缓冲", () => {
     const saved = copyBuf.get()!;
     expect(saved.kind).toBe("table");
     expect(saved.content).toContain("| read | 读取文件 |");
+  });
+
+  test("Markdown 表格正确保留反引号与转义管道符（\\| / `cmd1 | cmd2`）不误拆列", () => {
+    const cells1 = splitTableCells(
+      "| CLI 冒烟 `printf '/gate\\n/exit\\n' \\| bun run src/index.ts` | exit 0 |",
+    );
+    expect(cells1).toEqual([
+      "CLI 冒烟 `printf '/gate\\n/exit\\n' | bun run src/index.ts`",
+      "exit 0",
+    ]);
+
+    const cells2 = splitTableCells(
+      "| `/mcp [use <名>\\|off [名]]` | `a | b` 与 普通 x \\| y |",
+    );
+    expect(cells2).toEqual([
+      "`/mcp [use <名>|off [名]]`",
+      "`a | b` 与 普通 x | y",
+    ]);
+
+    const md = [
+      "| 门禁 | 结果 |",
+      "| :--- | :--- |",
+      "| CLI 冒烟 `printf '/gate\\n/exit\\n' \\| bun run src/index.ts` | exit 0 |",
+    ].join("\n");
+    const rendered = renderMarkdownText(md).replace(/\x1b\[[0-9;]*m/g, "");
+    // 每行数据只有 3 条竖线（2 列），不会被内部 | 拆成 3 列
+    const dataLine = rendered.split("\n").find((l) => l.includes("CLI 冒烟"))!;
+    expect(dataLine).toContain("printf '/gate\\n/exit\\n' | bun run src/index.ts");
+    expect(dataLine.match(/│/g)?.length).toBe(3);
   });
 
   test("P1-2 普通正文零延迟逐 token 即时吐出（无需等待换行符），且行内粗体无缝衔接", () => {

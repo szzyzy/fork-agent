@@ -135,7 +135,7 @@ export const reflexionPattern: AgentPattern = {
       for await (const ev of runAgentLoop({
         ...ctx,
         messages: iterMessages,
-        maxSteps: Math.max(4, Math.ceil((ctx.maxSteps ?? 15) / maxIters) + 2),
+        maxSteps: Math.max(4, Math.ceil((ctx.maxSteps ?? 50) / maxIters) + 2),
       })) {
         if (ev.type === "done") {
           totalSteps += ev.steps;

@@ -17,6 +17,8 @@ export interface McpServerConfig {
   headers?: Record<string, string>;
   /** 是否按 2026-07-28 无状态模式运行（跳过强制 initialize 握手与会话头） */
   stateless?: boolean;
+  /** 是否按需懒加载（true 时启动不连接也不注入工具，需在会话内用 `/mcp use <name>` 按需挂载） */
+  lazy?: boolean;
   timeoutMs?: number;
 }
 

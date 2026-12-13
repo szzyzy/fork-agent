@@ -1,5 +1,6 @@
 import { stdin as input, stdout as output } from "node:process";
 import type { SessionSummary } from "../session/tree.ts";
+import { getBottomDockRepaintSequence } from "./bottom-dock.ts";
 import { moveMenuSelection } from "./prompt-input.ts";
 import { getActiveTheme } from "./theme.ts";
 
@@ -63,15 +64,16 @@ export async function pickSessionInteractively(
         renderedLines++;
       }
 
+      buf += getBottomDockRepaintSequence();
       output.write(buf);
     };
 
     const finish = (choice: SessionSummary | null) => {
       // 清除选择菜单，保持终端整洁
       const clearBuf =
-        renderedLines > 0
+        (renderedLines > 0
           ? `\x1b[${renderedLines}A\r${CLEAR_TO_END}`
-          : `\r${CLEAR_TO_END}`;
+          : `\r${CLEAR_TO_END}`) + getBottomDockRepaintSequence();
       output.write(clearBuf);
       input.off("data", onData);
       if (input.isTTY) {

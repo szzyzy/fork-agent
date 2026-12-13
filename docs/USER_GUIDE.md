@@ -83,6 +83,9 @@ steps:
   - `/grill-me <需求>` 或 `/plan /grill-me <需求>`：一次只问一个关键设计问题，弹出支持**鼠标点击 + `↑/↓` + 自定义输入**的选择题卡片，逐步收敛后再出最终方案；
   - `/proceed [--ask] [文件名] [补充范围]`（别名 `/plando` / `/go`）：批准方案、解除只读并立即按计划执行（支持 Plan 文件名 Tab 补全）；执行完毕标记 `done` 并保留 12 小时供复盘，未理睬/已拒绝方案默认 3 天后自动清理。
   - `/plan list` / `/plan reject` / `/plan clean`：查看、拒绝或清空方案。
+- **首轮意图清晰度门禁（Intent Gate · `/gate`）**：
+  - 在交互式终端的会话首轮遇到非琐碎需求时，小脑自动快速判定意图清晰度（超时或异常兜底直放）：`clear` 直接执行；`ambiguous` 回显复述并弹出 1 题澄清卡片，把你的选择拼回需求后再开跑；`vague-risky`（高模糊或含删除/强推/重置等高风险动作）建议一键转入 `/grill-me` 只读逐题拷问。
+  - 运行时可通过 `/gate [status|on|off|strict]` 实时切换（仅当前会话生效）；持久化请在 `forkagent.yml` 配置 `agent.intent_gate: auto | off | strict`（默认 `auto`）。
 
 ---
 
@@ -148,7 +151,8 @@ ForkAgent 内置 3 个只读并发语义工具（支持 TS/JS/Python/Go/Rust/Jav
 | `/resume [id]`（`/s`） | 切换到指定历史会话并自动回放对话 |
 | `/export [路径.md]` | 将当前活跃分支导出为干净的 Markdown 文档 |
 | `/clear` | 将 `HEAD` 退回 `root` 开启干净分支（原分支保留在 `/tree` 中） |
-| `/context` / `/compact [保留重点]` | 查看动态模型上下文预算 / 触发小脑无损压缩（原历史保留可回溯） |
+| `/context [detail]` / `/compact [保留重点]` | 查看当前会话上下文 Token 预算与已挂载的 Skill / MCP / 工具明细 / 触发小脑无损压缩 |
+| `/mcp [use <名>\|off [名]]` | 查看 MCP 状态，或按会话按需挂载/卸载指定 MCP Server（支持配置 `lazy: true`） |
 
 ---
 
@@ -168,6 +172,9 @@ ForkAgent 内置 3 个只读并发语义工具（支持 TS/JS/Python/Go/Rust/Jav
 
 - `/debug [on|off]`：单步上下文调试模式，每次调用 LLM 与执行工具前暂停，按 `Enter` 下一步、`m` 展开完整消息、`c` 放行本轮、`q` 中止。
 - `/config`：查看生效配置文件、权限模式、执行范式、模型、Skills、工作流与会话路径。
+- **双层防死循环护栏（Loop Guard）与步数硬顶**：
+  - 内置三项自动熔断保护（触发即追加一次无工具收尾总结并明确提示原因）：**重复调用熔断**（相同 `tool + args` 近窗重复 ≥ 3 次）、**连续报错熔断**（连续 5 步工具全部报错）、**无进展空转熔断**（基于信息增益判定：连续 6 步既无成功写入、又无任何新的非空工具输出时自动收尾，正常多步只读调研/验证绝不误杀）；
+  - `forkagent.yml` 的 `agent.max_steps`（默认 `50`）作为单轮绝对步数硬顶兜底，避免正常多步开发被误杀，同时保持 `researcher`（10）/ `reviewer`（8）/ `coder`（30）等子代理步数语义精确不变。
 - `/model` / `/fast-model` / `/prompt` / `/plugin` / `/hooks` / `/tools`：运行时查看与热切换。
 - 修改保存 `forkagent.yml`、`AGENTS.md`、`prompts/*.md`、`themes/*.yml` 后**无需重启，下一轮自动热更新**。
 

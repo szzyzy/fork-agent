@@ -101,6 +101,223 @@ describe("runAgentLoop", () => {
       steps: 2,
       finishReason: "stop",
       hitMaxSteps: false,
+      stopReason: "completed",
     });
+  });
+
+  test("Loop Guard — doom_loop：相同工具与参数重复 >=3 次立即熔断并触发无工具收尾", async () => {
+    let callCount = 0;
+    const loopingClient: LLMClient = {
+      async *streamChat(options: StreamChatOptions): AsyncGenerator<StreamEvent> {
+        callCount++;
+        if (options.tools && options.tools.length === 0) {
+          yield { type: "text_delta", text: "已停止重复调用" };
+          yield { type: "done", finishReason: "stop" };
+          return;
+        }
+        yield {
+          type: "tool_call_delta",
+          index: 0,
+          id: `call_dup_${callCount}`,
+          name: "glob",
+          argumentsDelta: '{"pattern":"*.ts"}',
+        };
+        yield { type: "done", finishReason: "tool_calls" };
+      },
+    };
+
+    const events: AgentEvent[] = [];
+    for await (const ev of runAgentLoop({
+      client: loopingClient,
+      model: "mock-model",
+      messages: [{ role: "user", content: "找文件" }],
+      tools: createBuiltinRegistry(),
+      cwd: workDir,
+      maxSteps: 20,
+    })) {
+      events.push(ev);
+    }
+
+    const doneEvent = events.at(-1);
+    expect(doneEvent?.type).toBe("done");
+    if (doneEvent?.type === "done") {
+      expect(doneEvent.steps).toBe(3);
+      expect(doneEvent.hitMaxSteps).toBe(true);
+      expect(doneEvent.stopReason).toBe("doom_loop");
+      expect(doneEvent.stopDetail).toContain("glob");
+    }
+  });
+
+  test("Loop Guard — error_streak：连续 5 步不同参数均报错触发连续报错熔断", async () => {
+    let callCount = 0;
+    const errorClient: LLMClient = {
+      async *streamChat(options: StreamChatOptions): AsyncGenerator<StreamEvent> {
+        callCount++;
+        if (options.tools && options.tools.length === 0) {
+          yield { type: "text_delta", text: "汇报连续报错" };
+          yield { type: "done", finishReason: "stop" };
+          return;
+        }
+        yield {
+          type: "tool_call_delta",
+          index: 0,
+          id: `call_err_${callCount}`,
+          name: "read",
+          argumentsDelta: JSON.stringify({ path: `missing-${callCount}.txt` }),
+        };
+        yield { type: "done", finishReason: "tool_calls" };
+      },
+    };
+
+    const events: AgentEvent[] = [];
+    for await (const ev of runAgentLoop({
+      client: errorClient,
+      model: "mock-model",
+      messages: [{ role: "user", content: "读不存在的文件" }],
+      tools: createBuiltinRegistry(),
+      cwd: workDir,
+      maxSteps: 20,
+    })) {
+      events.push(ev);
+    }
+
+    const doneEvent = events.at(-1);
+    expect(doneEvent?.type).toBe("done");
+    if (doneEvent?.type === "done") {
+      expect(doneEvent.steps).toBe(5);
+      expect(doneEvent.hitMaxSteps).toBe(true);
+      expect(doneEvent.stopReason).toBe("error_streak");
+    }
+  });
+
+  test("Loop Guard — no_progress：连续产出重复/空结果触发空转熔断，而每步获取新信息的纯只读调研绝不误杀", async () => {
+    // 1) 换不同参数一直搜空目录，输出始终是重复的"未找到匹配" -> 第 1 步记录指纹，后续连续 4 步无新信息触发 no_progress
+    let emptyStep = 0;
+    const emptySearchClient: LLMClient = {
+      async *streamChat(options: StreamChatOptions): AsyncGenerator<StreamEvent> {
+        emptyStep++;
+        if (options.tools && options.tools.length === 0) {
+          yield { type: "text_delta", text: "停止无效搜索" };
+          yield { type: "done", finishReason: "stop" };
+          return;
+        }
+        yield {
+          type: "tool_call_delta",
+          index: 0,
+          id: `call_glob_${emptyStep}`,
+          name: "glob",
+          argumentsDelta: JSON.stringify({ pattern: `*.ext${emptyStep}` }),
+        };
+        yield { type: "done", finishReason: "tool_calls" };
+      },
+    };
+
+    const emptyEvents: AgentEvent[] = [];
+    for await (const ev of runAgentLoop({
+      client: emptySearchClient,
+      model: "mock-model",
+      messages: [{ role: "user", content: "一直搜不存在的后缀" }],
+      tools: createBuiltinRegistry(),
+      cwd: workDir,
+      maxSteps: 20,
+      guard: { maxNoProgressSteps: 4 },
+    })) {
+      emptyEvents.push(ev);
+    }
+    const emptyDone = emptyEvents.at(-1);
+    expect(emptyDone?.type).toBe("done");
+    if (emptyDone?.type === "done") {
+      // 连续 4 步零匹配搜索均不计入新信息进展，在第 4 步精准触发 no_progress
+      expect(emptyDone.steps).toBe(4);
+      expect(emptyDone.hitMaxSteps).toBe(true);
+      expect(emptyDone.stopReason).toBe("no_progress");
+    }
+
+    // 2) 连续 8 步纯只读分别读 8 个不同文件（0 次 write），每步都有新内容 -> 远超 maxNoProgressSteps=3 仍顺利完成不被误杀
+    for (let i = 1; i <= 8; i++) {
+      await Bun.write(join(workDir, `doc-${i}.txt`), `unique content #${i}`);
+    }
+    let readIdx = 0;
+    const novelReadClient: LLMClient = {
+      async *streamChat(): AsyncGenerator<StreamEvent> {
+        readIdx++;
+        if (readIdx <= 8) {
+          yield {
+            type: "tool_call_delta",
+            index: 0,
+            id: `call_r_${readIdx}`,
+            name: "read",
+            argumentsDelta: JSON.stringify({ path: `doc-${readIdx}.txt` }),
+          };
+          yield { type: "done", finishReason: "tool_calls" };
+          return;
+        }
+        yield { type: "text_delta", text: "8 个文件全部核对完毕" };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const readEvents: AgentEvent[] = [];
+    for await (const ev of runAgentLoop({
+      client: novelReadClient,
+      model: "mock-model",
+      messages: [{ role: "user", content: "核对全部 8 个文件" }],
+      tools: createBuiltinRegistry(),
+      cwd: workDir,
+      maxSteps: 20,
+      guard: { maxNoProgressSteps: 3 },
+    })) {
+      readEvents.push(ev);
+    }
+    const readDone = readEvents.at(-1);
+    expect(readDone?.type).toBe("done");
+    if (readDone?.type === "done") {
+      expect(readDone.steps).toBe(9);
+      expect(readDone.hitMaxSteps).toBe(false);
+      expect(readDone.stopReason).toBe("completed");
+    }
+  });
+
+  test("Loop Guard — max_steps：持续有写进展但超过单轮硬顶时仍按 max_steps 兜底", async () => {
+    let writeStep = 0;
+    const endlessWriter: LLMClient = {
+      async *streamChat(options: StreamChatOptions): AsyncGenerator<StreamEvent> {
+        writeStep++;
+        if (options.tools && options.tools.length === 0) {
+          yield { type: "text_delta", text: "硬顶收尾" };
+          yield { type: "done", finishReason: "stop" };
+          return;
+        }
+        yield {
+          type: "tool_call_delta",
+          index: 0,
+          id: `call_w_${writeStep}`,
+          name: "write",
+          argumentsDelta: JSON.stringify({ path: `w${writeStep}.txt`, content: "x" }),
+        };
+        yield { type: "done", finishReason: "tool_calls" };
+      },
+    };
+
+    const events: AgentEvent[] = [];
+    for await (const ev of runAgentLoop({
+      client: endlessWriter,
+      model: "mock-model",
+      messages: [{ role: "user", content: "不停写" }],
+      tools: createBuiltinRegistry(),
+      cwd: workDir,
+      maxSteps: 4,
+      guard: { maxNoProgressSteps: 6 },
+    })) {
+      events.push(ev);
+    }
+
+    const doneEvent = events.at(-1);
+    expect(doneEvent?.type).toBe("done");
+    if (doneEvent?.type === "done") {
+      expect(doneEvent.steps).toBe(4);
+      expect(doneEvent.hitMaxSteps).toBe(true);
+      expect(doneEvent.stopReason).toBe("max_steps");
+    }
   });
 });

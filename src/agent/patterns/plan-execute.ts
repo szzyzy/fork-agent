@@ -100,7 +100,7 @@ export const planExecutePattern: AgentPattern = {
   async *run(ctx: PatternRunContext): AsyncGenerator<PatternEvent> {
     const userGoal = extractLastUserGoal(ctx.messages);
     const systemMsg = ctx.messages.find((m) => m.role === "system");
-    const totalBudget = ctx.maxSteps ?? 15;
+    const totalBudget = ctx.maxSteps ?? 50;
     let totalSteps = 0;
 
     // ── Phase 1: Planner 生成结构化步骤清单 ──
