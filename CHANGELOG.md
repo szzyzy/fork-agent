@@ -28,6 +28,7 @@
 - 新增树形会话分叉与持久化单元测试（`tests/session-tree.test.ts`）
 
 ### 优化
+- 为 `OpenAICompatClient` 的 HTTP 请求显式设置 `User-Agent: ForkAgent/0.3` 与 `X-Title: ForkAgent`，避免被 Bun 默认 `User-Agent: Bun/1.4.3` 覆盖导致 Magpie 等网关将其识别为 `bun`（`src/llm/openai-client.ts`）
 - 通过 `-s` 或 `/resume` 进入历史会话时，自动在终端回放当前分支的历史对话内容（含 `you>`、`bot>` 及折叠的工具调用记录），直观接上上次进度（`src/cli/repl.ts`）
 - 将 System Prompt 迁移至独立 Markdown 模板 `prompts/system.md`，手写零依赖模板渲染器（支持 `{{var}}` 与 `{{#if}}`），并纳入文件指纹实现保存即自动热更新（`src/agent/prompt.ts`、`src/config.ts`、`forkagent.yml`）
 - 移除手动 `/refresh` 命令，改为基于文件指纹（`mtimeMs + size`）的无感自动热更新：改完 `forkagent.yml` 保存后下一次对话自动生效，不打断终端输入且兼容编辑器原子保存（`src/config.ts`、`src/cli/repl.ts`）

@@ -50,6 +50,9 @@ interface OpenAIModelsResponse {
 export interface OpenAIClientConfig {
   apiKey: string;
   baseUrl: string;
+  /** 发送给网关（如 Magpie / OpenRouter）的客户端标识，默认 ForkAgent/0.3 */
+  userAgent?: string;
+  clientName?: string;
 }
 
 /**
@@ -96,10 +99,14 @@ function toOpenAIMessage(msg: Message): Record<string, unknown> {
 export class OpenAICompatClient implements LLMClient {
   private readonly apiKey: string;
   private readonly baseUrl: string;
+  private readonly userAgent: string;
+  private readonly clientName: string;
 
   constructor(config: OpenAIClientConfig) {
     this.apiKey = config.apiKey;
     this.baseUrl = config.baseUrl;
+    this.userAgent = config.userAgent ?? "ForkAgent/0.3";
+    this.clientName = config.clientName ?? "ForkAgent";
   }
 
   /**
@@ -107,7 +114,10 @@ export class OpenAICompatClient implements LLMClient {
    */
   async listModels(): Promise<ModelInfo[]> {
     const url = `${this.baseUrl}/models`;
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = {
+      "User-Agent": this.userAgent,
+      "X-Title": this.clientName,
+    };
     if (this.apiKey) {
       headers.Authorization = `Bearer ${this.apiKey}`;
     }
@@ -168,6 +178,8 @@ export class OpenAICompatClient implements LLMClient {
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${this.apiKey}`,
+        "User-Agent": this.userAgent,
+        "X-Title": this.clientName,
       },
       body: JSON.stringify(body),
       signal: options.signal,
