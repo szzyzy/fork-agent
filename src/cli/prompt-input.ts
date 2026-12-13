@@ -1,5 +1,6 @@
 import * as readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
+import type { ImageAttachment } from "../llm/types.ts";
 import {
   computeSlashCompletions,
   type CompletionCandidate,
@@ -16,6 +17,34 @@ const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
 
 const MAX_VISIBLE_MENU_ITEMS = 8;
+
+/** 粘贴文本超过该行数或字符数时，自动折叠为紧凑原子标记，支持一键 Backspace/Delete 删除 */
+export const LONG_PASTE_MAX_LINES = 6;
+export const LONG_PASTE_MAX_CHARS = 400;
+
+export interface PasteToken {
+  id: number;
+  kind: "image" | "text";
+  /** 在输入框中展示的原子标记文本，如 "[🖼 #1 paste-xxxx.png]" 或 "[📋 #1 18行/1.2k字]" */
+  token: string;
+  /** 当 kind === "text" 时保存完整原始长文本 */
+  text?: string;
+  /** 当 kind === "image" 时保存多模态图片附件 */
+  image?: ImageAttachment;
+}
+
+export interface ClipboardPastePayload {
+  kind: "image" | "text";
+  text?: string;
+  image?: ImageAttachment;
+}
+
+export interface ResolvedInteractiveInput {
+  /** 展开所有仍保留的折叠长文本令牌后的完整文本 */
+  text: string;
+  /** 仅包含输入框中仍保留（未被用户删除）的图片附件 */
+  images: ImageAttachment[];
+}
 
 /**
  * 估算字符串在终端里的显示列宽（处理中英文宽字符，剥离 ANSI 转义序列）
@@ -39,11 +68,107 @@ export function terminalWidth(text: string): number {
 }
 
 /**
+ * 纯函数：判断粘贴文本是否应折叠为紧凑令牌（>6 行或 >400 字）
+ */
+export function shouldCollapsePastedText(text: string): boolean {
+  const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  if (normalized.length > LONG_PASTE_MAX_CHARS) return true;
+  const lineCount = normalized.split("\n").length;
+  return lineCount > LONG_PASTE_MAX_LINES;
+}
+
+/**
+ * 纯函数：格式化折叠长文本的原子标记（如 "[📋 #1 18行/1.2k字]"）
+ */
+export function formatCollapsedTextToken(id: number, text: string): string {
+  const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const lines = normalized.split("\n").length;
+  const chars = [...normalized].length;
+  const charStr =
+    chars >= 1000 ? `${(chars / 1000).toFixed(1)}k字` : `${chars}字`;
+  return `[📋 #${id} ${lines}行/${charStr}]`;
+}
+
+/**
+ * 纯函数：格式化粘贴图片的原子标记（如 "[🖼 #1 paste-xxxx.png]"）
+ */
+export function formatImageToken(id: number, label?: string): string {
+  return `[🖼 #${id} ${label || "image.png"}]`;
+}
+
+/**
+ * 纯函数：检测 Backspace / Delete 时光标是否落在某个原子令牌边界或内部；
+ * 若命中则返回该令牌在 chars 数组中的 [start, end) 索引范围以便整块原子删除。
+ */
+export function findAtomicTokenSpan(
+  chars: string[],
+  cursor: number,
+  tokens: PasteToken[],
+  direction: "backspace" | "delete",
+): { start: number; end: number; token: PasteToken } | null {
+  if (tokens.length === 0) return null;
+
+  for (const tk of tokens) {
+    const tkChars = [...tk.token];
+    const len = tkChars.length;
+    if (len === 0) continue;
+
+    // 扫描 chars 中该令牌出现的位置
+    for (let i = 0; i <= chars.length - len; i++) {
+      let match = true;
+      for (let j = 0; j < len; j++) {
+        if (chars[i + j] !== tkChars[j]) {
+          match = false;
+          break;
+        }
+      }
+      if (!match) continue;
+
+      const start = i;
+      const end = i + len;
+      if (direction === "backspace") {
+        // 光标在令牌末尾 (cursor === end) 或令牌内部 (start < cursor <= end)
+        if (cursor > start && cursor <= end) {
+          return { start, end, token: tk };
+        }
+      } else {
+        // Delete: 光标在令牌开头 (cursor === start) 或令牌内部 (start <= cursor < end)
+        if (cursor >= start && cursor < end) {
+          return { start, end, token: tk };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * 纯函数：提交输入时展开仍保留的折叠长文本令牌，并仅保留未被删除的图片附件
+ */
+export function expandTokensForSubmit(
+  rawText: string,
+  tokens: PasteToken[],
+): ResolvedInteractiveInput {
+  let text = rawText;
+  const images: ImageAttachment[] = [];
+
+  for (const tk of tokens) {
+    if (!text.includes(tk.token)) {
+      // 该令牌已被用户手动删除，不参与提交
+      continue;
+    }
+    if (tk.kind === "text" && tk.text !== undefined) {
+      text = text.replace(tk.token, () => tk.text!);
+    } else if (tk.kind === "image" && tk.image) {
+      images.push(tk.image);
+    }
+  }
+
+  return { text, images };
+}
+
+/**
  * 纯函数：识别主流终端的「换行不发送」按键序列
- * - Kitty / CSI-u (iTerm2 / Ghostty / Kitty / WezTerm / VS Code / Warp / Cursor): \x1b[13;2u
- * - xterm modifyOtherKeys: \x1b[27;2;13~
- * - Alt/Option+Enter: \x1b\r 或 \x1b\n
- * - Ctrl+J (全终端通用兜底): \n (0x0a，注意 raw mode 下纯 Enter 为 \r 0x0d)
  */
 export function isNewlineKeySequence(seq: string): boolean {
   return (
@@ -51,7 +176,8 @@ export function isNewlineKeySequence(seq: string): boolean {
     seq === "\x1b[27;2;13~" ||
     seq === "\x1b\r" ||
     seq === "\x1b\n" ||
-    seq === "\n"
+    seq === "\n" ||
+    seq === "\x1b[106;5u"
   );
 }
 
@@ -60,6 +186,19 @@ export function isNewlineKeySequence(seq: string): boolean {
  */
 export function isSubmitKeySequence(seq: string): boolean {
   return seq === "\r" || seq === "\x1b[13u";
+}
+
+/**
+ * 纯函数：识别 Ctrl+V / Cmd+V 粘贴快捷键（兼容传统终端与 Kitty CSI-u 协议）
+ */
+export function isPasteShortcutSequence(seq: string): boolean {
+  return (
+    seq === "\x16" ||
+    seq === "\x1b[118;5u" ||
+    seq === "\x1b[86;5u" ||
+    seq === "\x1b[118;9u" ||
+    seq === "\x1b[86;9u"
+  );
 }
 
 export interface MultilineCursorInfo {
@@ -157,25 +296,23 @@ export interface InteractivePromptOptions {
   completionCtx: CompletionContext;
   /** 可选底部常驻状态栏渲染器（输入时贴底显示，补全菜单展开或提交消息时自动隐藏/擦除） */
   statusLine?: (termCols: number) => string;
-  /** 可选 Ctrl+V 剪贴板粘贴回调（支持粘贴系统剪贴板截图图片或文字） */
-  onClipboardPaste?: () => Promise<{ insertText?: string } | null>;
+  /** 读取系统剪贴板（支持图片与文字；在 Ctrl+V / Cmd+V 空粘贴时触发） */
+  readClipboard?: () => Promise<ClipboardPastePayload | null>;
+  /** 可选解析拖拽进终端的图片路径为 ImageAttachment，转为原子图片标记 */
+  resolveDroppedImage?: (rawText: string) => ImageAttachment | null;
 }
 
 /**
- * 零依赖交互式多行终端输入器（mini pi-tui）：
- * - 支持 Shift+Enter / Alt+Enter / Ctrl+J / 行尾 `\`+Enter 换行，纯 Enter 提交整段多行文本
- * - 开启 Bracketed Paste：粘贴多行代码/日志自动保留换行，不会提前触发发送
- * - 菜单关闭时 ↑/↓ 在多行内移动，到达首行/末行时按「整条输入」翻阅当前项目持久化历史，回车即发出
- * - Tab 弹出带 desc 的交互式补全菜单（支持 `/`、`$`、`@`）+ ↑/↓ 选择 + Enter 确认 + Esc 关闭
- * - 非 TTY（管道/脚本）自动降级为标准 readline/promises
+ * 零依赖交互式多行终端输入器（返回展开后的完整文本 + 保留的图片附件列表）
  */
-export async function readInteractiveLine(
+export async function readInteractiveInput(
   opts: InteractivePromptOptions,
-): Promise<string | null> {
+): Promise<ResolvedInteractiveInput | null> {
   if (!input.isTTY || !output.isTTY) {
     const rl = readline.createInterface({ input, output });
     try {
-      return await rl.question(opts.prompt);
+      const line = await rl.question(opts.prompt);
+      return { text: line, images: [] };
     } catch {
       return null;
     } finally {
@@ -183,11 +320,15 @@ export async function readInteractiveLine(
     }
   }
 
-  return new Promise<string | null>((resolve) => {
+  return new Promise<ResolvedInteractiveInput | null>((resolve) => {
     let chars: string[] = [];
     let cursor = 0;
     let historyIdx = opts.history.length;
     let draftBeforeHistory = "";
+
+    // 原子粘贴令牌管理（图片 & 折叠长文本，支持一键 Backspace/Delete 整块删除）
+    let tokens: PasteToken[] = [];
+    let nextTokenId = 1;
 
     let menuOpen = false;
     let menuCandidates: CompletionCandidate[] = [];
@@ -195,6 +336,7 @@ export async function readInteractiveLine(
     let menuIndex = 0;
     let lastCursorVisualRow = 0;
     let lastInputVisualRows = 1;
+    let renderedStatusVisible = true;
 
     // Bracketed Paste 状态缓冲
     let inPaste = false;
@@ -207,9 +349,59 @@ export async function readInteractiveLine(
       cursor = cursorAtStart ? 0 : chars.length;
     };
 
+    const insertRawText = (raw: string) => {
+      const normalized = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      const inserted = [...normalized];
+      chars.splice(cursor, 0, ...inserted);
+      cursor += inserted.length;
+      if (menuOpen) refreshMenu(false);
+      render();
+    };
+
+    const insertImageToken = (img: ImageAttachment) => {
+      const id = nextTokenId++;
+      const token = formatImageToken(id, img.label);
+      tokens.push({ id, kind: "image", token, image: img });
+      menuOpen = false;
+      insertRawText(`${token} `);
+    };
+
+    const insertPastedTextSmart = (raw: string) => {
+      const normalized = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      // 1. 若粘贴内容本身就是单个本地图片路径（如拖拽图片进终端），直接转为原子图片标记
+      if (opts.resolveDroppedImage) {
+        const droppedImg = opts.resolveDroppedImage(normalized.trim());
+        if (droppedImg) {
+          insertImageToken(droppedImg);
+          return;
+        }
+      }
+      // 2. 长文本（>6 行或 >400 字）自动折叠为紧凑原子标记，支持一键删除、提交时无损展开
+      if (shouldCollapsePastedText(normalized)) {
+        const id = nextTokenId++;
+        const token = formatCollapsedTextToken(id, normalized);
+        tokens.push({ id, kind: "text", token, text: normalized });
+        menuOpen = false;
+        insertRawText(`${token} `);
+        return;
+      }
+      insertRawText(normalized);
+    };
+
+    const triggerClipboardPaste = () => {
+      if (!opts.readClipboard) return;
+      void opts.readClipboard().then((payload) => {
+        if (!payload) return;
+        if (payload.kind === "image" && payload.image) {
+          insertImageToken(payload.image);
+        } else if (payload.kind === "text" && payload.text) {
+          insertPastedTextSmart(payload.text);
+        }
+      });
+    };
+
     const refreshMenu = (autoOpen = false) => {
       const text = getText();
-      // 补全基于光标之前的文本（或在单行末尾）
       const prefixText = chars.slice(0, cursor).join("");
       const lineForComp = prefixText.includes("\n")
         ? prefixText.slice(prefixText.lastIndexOf("\n") + 1)
@@ -226,8 +418,6 @@ export async function readInteractiveLine(
       }
     };
 
-    let renderedStatusVisible = true;
-
     const render = () => {
       const theme = getActiveTheme();
       const c = theme.colors;
@@ -238,14 +428,12 @@ export async function readInteractiveLine(
       const contPrompt = `${c.muted}  │ ${c.reset}`;
       const contCols = terminalWidth(contPrompt);
 
-      // 1. 先将光标精确拉回整个输入块的第 0 行行首，清除旧内容与旧菜单
       let buf = "";
       if (lastCursorVisualRow > 0) {
         buf += `\x1b[${lastCursorVisualRow}A`;
       }
       buf += `\r${CLEAR_TO_END}`;
 
-      // 2. 逐行渲染多行输入，并计算每一行在终端宽度下的物理行数与光标物理位置
       let totalInputVisualRows = 0;
       let cursorVisualRow = 0;
       let cursorVisualCol = 0;
@@ -276,7 +464,6 @@ export async function readInteractiveLine(
         totalInputVisualRows += wrappedRows;
       }
 
-      // 3. 若补全菜单展开，在输入块下方渲染高亮列表 + desc
       let renderedMenuLines = 0;
       if (menuOpen && menuCandidates.length > 0) {
         const total = menuCandidates.length;
@@ -320,7 +507,6 @@ export async function readInteractiveLine(
         }
       }
 
-      // 4. 将光标从底部精确移回目标逻辑光标位置
       const bottomVisualRow = totalInputVisualRows - 1 + renderedMenuLines;
       const moveUp = bottomVisualRow - cursorVisualRow;
       if (moveUp > 0) {
@@ -336,11 +522,10 @@ export async function readInteractiveLine(
       output.write(buf);
     };
 
-    const cleanupAndResolve = (result: string | null) => {
+    const cleanupAndResolve = (result: ResolvedInteractiveInput | null) => {
       menuOpen = false;
       renderedStatusVisible = false;
       render();
-      // 光标移到多行输入的最后一行末尾后再换行，完整保留本次输入在终端屏幕上
       const moveDown = lastInputVisualRows - 1 - lastCursorVisualRow;
       let tail = "";
       if (moveDown > 0) {
@@ -374,7 +559,8 @@ export async function readInteractiveLine(
       menuIndex = 0;
 
       if (trigger === "enter" && selected.submitOnEnter && !afterCursor.trim()) {
-        cleanupAndResolve(getText().trim());
+        const resolved = expandTokensForSubmit(getText().trim(), tokens);
+        cleanupAndResolve(resolved);
         return;
       }
 
@@ -382,19 +568,10 @@ export async function readInteractiveLine(
       render();
     };
 
-    const insertText = (raw: string) => {
-      const normalized = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-      const inserted = [...normalized];
-      chars.splice(cursor, 0, ...inserted);
-      cursor += inserted.length;
-      if (menuOpen) refreshMenu(false);
-      render();
-    };
-
     const onData = (chunk: Buffer | string) => {
       const s = typeof chunk === "string" ? chunk : chunk.toString("utf-8");
 
-      // 优先处理 Bracketed Paste（支持多行粘贴不误提交）
+      // 1. 优先处理 Bracketed Paste（支持多行折叠、拖拽图片转原子标记、以及空粘贴触发 Cmd+V 贴图！）
       if (inPaste || s.includes(PASTE_START)) {
         let work = s;
         if (!inPaste) {
@@ -409,17 +586,23 @@ export async function readInteractiveLine(
           inPaste = false;
           const pasted = pasteBuffer;
           pasteBuffer = "";
-          insertText(pasted);
+          if (pasted.length === 0) {
+            // macOS 终端按 Cmd+V 时若剪贴板是图片会发送空的 Bracketed Paste -> 自动读剪贴板图片！
+            triggerClipboardPaste();
+          } else {
+            insertPastedTextSmart(pasted);
+          }
         } else {
           pasteBuffer += work;
         }
         return;
       }
 
-      // Ctrl+C -> 清空当前输入或退出
-      if (s === "\x03") {
-        if (chars.length > 0 || menuOpen) {
+      // Ctrl+C（兼容传统 \x03 与 Kitty CSI-u \x1b[99;5u）
+      if (s === "\x03" || s === "\x1b[99;5u") {
+        if (chars.length > 0 || menuOpen || tokens.length > 0) {
           setText("");
+          tokens = [];
           menuOpen = false;
           render();
         } else {
@@ -428,15 +611,15 @@ export async function readInteractiveLine(
         return;
       }
 
-      // Ctrl+D -> 空输入时退出 REPL
-      if (s === "\x04") {
+      // Ctrl+D（兼容 \x04 与 Kitty \x1b[100;5u）
+      if (s === "\x04" || s === "\x1b[100;5u") {
         if (chars.length === 0) {
           cleanupAndResolve(null);
         }
         return;
       }
 
-      // Esc（单独按键）-> 关闭菜单
+      // Esc -> 关闭菜单
       if (s === "\x1b" || s === "\x1b[27u") {
         if (menuOpen) {
           menuOpen = false;
@@ -445,7 +628,7 @@ export async function readInteractiveLine(
         return;
       }
 
-      // Tab -> 展开菜单 / 唯一项直接补全 / 菜单已开时确认当前项
+      // Tab -> 展开菜单 / 补全
       if (s === "\t" || s === "\x1b[9u") {
         if (!menuOpen) {
           refreshMenu(true);
@@ -460,14 +643,20 @@ export async function readInteractiveLine(
         return;
       }
 
-      // Shift+Enter / Alt+Enter / Ctrl+J -> 插入换行符进入下一行（不发送！）
-      if (isNewlineKeySequence(s)) {
-        menuOpen = false;
-        insertText("\n");
+      // Ctrl+V / Cmd+V（兼容传统与 Kitty CSI-u）-> 智能粘贴图片或折叠长文本
+      if (isPasteShortcutSequence(s)) {
+        triggerClipboardPaste();
         return;
       }
 
-      // 纯 Enter -> 菜单确认 或 提交整段输入（若行尾为 `\` 则视为续行兜底）
+      // Shift+Enter / Alt+Enter / Ctrl+J -> 换行不发送
+      if (isNewlineKeySequence(s)) {
+        menuOpen = false;
+        insertRawText("\n");
+        return;
+      }
+
+      // 纯 Enter -> 菜单确认 或 展开令牌提交整段输入
       if (isSubmitKeySequence(s)) {
         if (menuOpen && menuCandidates.length > 0) {
           acceptSelection("enter");
@@ -478,7 +667,8 @@ export async function readInteractiveLine(
           render();
           return;
         }
-        cleanupAndResolve(getText());
+        const resolved = expandTokensForSubmit(getText(), tokens);
+        cleanupAndResolve(resolved);
         return;
       }
 
@@ -489,7 +679,6 @@ export async function readInteractiveLine(
           render();
           return;
         }
-        // 多行内部先上移一行；若已在第 1 行则呼出上一条整条历史
         const moved = moveCursorVertical(chars, cursor, -1);
         if (moved !== null) {
           cursor = moved;
@@ -501,6 +690,7 @@ export async function readInteractiveLine(
             draftBeforeHistory = getText();
           }
           historyIdx--;
+          tokens = [];
           setText(opts.history[historyIdx]!);
           render();
         }
@@ -514,7 +704,6 @@ export async function readInteractiveLine(
           render();
           return;
         }
-        // 多行内部先下移一行；若已在最后一行则呼出下一条历史或恢复草稿
         const moved = moveCursorVertical(chars, cursor, 1);
         if (moved !== null) {
           cursor = moved;
@@ -523,6 +712,7 @@ export async function readInteractiveLine(
         }
         if (historyIdx < opts.history.length) {
           historyIdx++;
+          tokens = [];
           setText(
             historyIdx === opts.history.length
               ? draftBeforeHistory
@@ -552,7 +742,7 @@ export async function readInteractiveLine(
       }
 
       // Home / Ctrl+A -> 当前逻辑行首
-      if (s === "\x1b[H" || s === "\x01") {
+      if (s === "\x1b[H" || s === "\x01" || s === "\x1b[97;5u") {
         const info = getMultilineCursorInfo(chars, cursor);
         cursor = info.lineStarts[info.row]!;
         render();
@@ -560,7 +750,7 @@ export async function readInteractiveLine(
       }
 
       // End / Ctrl+E -> 当前逻辑行尾
-      if (s === "\x1b[F" || s === "\x05") {
+      if (s === "\x1b[F" || s === "\x05" || s === "\x1b[101;5u") {
         const info = getMultilineCursorInfo(chars, cursor);
         cursor =
           info.lineStarts[info.row]! + [...info.lines[info.row]!].length;
@@ -568,40 +758,53 @@ export async function readInteractiveLine(
         return;
       }
 
-      // Ctrl+U -> 清空当前整段输入
-      if (s === "\x15") {
+      // Ctrl+U -> 清空当前整段输入及全部令牌
+      if (s === "\x15" || s === "\x1b[117;5u") {
         setText("");
+        tokens = [];
         menuOpen = false;
         render();
         return;
       }
 
-      // Ctrl+V -> 智能粘贴系统剪贴板（有截图图片则保存为多模态附件并插入占位标签，否则粘贴文字）
-      if (s === "\x16" && opts.onClipboardPaste) {
-        void opts.onClipboardPaste().then((res) => {
-          if (res?.insertText) {
-            menuOpen = false;
-            insertText(res.insertText);
-          }
-        });
-        return;
-      }
-
-      // Backspace (\x7f 或 \x08)
-      if (s === "\x7f" || s === "\x08") {
+      // Backspace（兼容 \x7f / \x08 / Kitty \x1b[127u）-> 支持原子整块删除令牌！
+      if (s === "\x7f" || s === "\x08" || s === "\x1b[127u") {
         if (cursor > 0) {
-          chars.splice(cursor - 1, 1);
-          cursor--;
+          // 若紧挨着令牌后有一个自动补的空格，先看光标前是不是 "[...] "
+          const span =
+            findAtomicTokenSpan(chars, cursor, tokens, "backspace") ??
+            (chars[cursor - 1] === " "
+              ? findAtomicTokenSpan(chars, cursor - 1, tokens, "backspace")
+              : null);
+          if (span) {
+            const deleteEnd =
+              cursor > span.end && chars[span.end] === " " ? span.end + 1 : span.end;
+            chars.splice(span.start, deleteEnd - span.start);
+            cursor = span.start;
+            tokens = tokens.filter((t) => t.id !== span.token.id);
+          } else {
+            chars.splice(cursor - 1, 1);
+            cursor--;
+          }
           if (menuOpen) refreshMenu(false);
           render();
         }
         return;
       }
 
-      // Delete (\x1b[3~)
+      // Delete (\x1b[3~) -> 支持原子整块删除令牌！
       if (s === "\x1b[3~") {
         if (cursor < chars.length) {
-          chars.splice(cursor, 1);
+          const span = findAtomicTokenSpan(chars, cursor, tokens, "delete");
+          if (span) {
+            const deleteEnd =
+              chars[span.end] === " " ? span.end + 1 : span.end;
+            chars.splice(span.start, deleteEnd - span.start);
+            cursor = span.start;
+            tokens = tokens.filter((t) => t.id !== span.token.id);
+          } else {
+            chars.splice(cursor, 1);
+          }
           if (menuOpen) refreshMenu(false);
           render();
         }
@@ -613,8 +816,12 @@ export async function readInteractiveLine(
         return;
       }
 
-      // 普通文本输入（支持中文 IME 与直接粘贴的多行文本）
-      insertText(s);
+      // 普通文本输入（兼容不支持 Bracketed Paste 的终端直接粘贴多行/长文本）
+      if (s.length > 1 && (s.includes("\n") || s.includes("\r") || shouldCollapsePastedText(s))) {
+        insertPastedTextSmart(s);
+      } else {
+        insertRawText(s);
+      }
     };
 
     input.setRawMode(true);
@@ -623,4 +830,12 @@ export async function readInteractiveLine(
     input.on("data", onData);
     render();
   });
+}
+
+/** 向后兼容旧签名 */
+export async function readInteractiveLine(
+  opts: InteractivePromptOptions,
+): Promise<string | null> {
+  const res = await readInteractiveInput(opts);
+  return res ? res.text : null;
 }

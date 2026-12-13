@@ -16,12 +16,19 @@ import {
 import { loadTheme, setActiveTheme } from "../src/cli/theme.ts";
 import {
   applyCompletionToLine,
+  expandTokensForSubmit,
+  findAtomicTokenSpan,
+  formatCollapsedTextToken,
+  formatImageToken,
   getMultilineCursorInfo,
   isNewlineKeySequence,
+  isPasteShortcutSequence,
   isSubmitKeySequence,
   moveCursorVertical,
   moveMenuSelection,
+  shouldCollapsePastedText,
   terminalWidth,
+  type PasteToken,
 } from "../src/cli/prompt-input.ts";
 
 describe("交互式补全菜单辅助函数 (↑/↓ + Enter)", () => {
@@ -209,5 +216,48 @@ describe("交互式补全菜单辅助函数 (↑/↓ + Enter)", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  test("粘贴快捷键（含 Kitty Ctrl+V/Cmd+V）、长文本折叠令牌与一键原子删除/展开", () => {
+    // 兼容传统 Ctrl+V 与 Kitty CSI-u Ctrl+V / Cmd+V
+    expect(isPasteShortcutSequence("\x16")).toBe(true);
+    expect(isPasteShortcutSequence("\x1b[118;5u")).toBe(true);
+    expect(isPasteShortcutSequence("\x1b[118;9u")).toBe(true);
+    expect(isPasteShortcutSequence("v")).toBe(false);
+
+    // 短文本不折叠；超过 6 行或超过 400 字自动折叠
+    expect(shouldCollapsePastedText("短文本\n第二行")).toBe(false);
+    const longByLines = Array.from({ length: 10 }, (_, i) => `line-${i + 1}`).join("\n");
+    expect(shouldCollapsePastedText(longByLines)).toBe(true);
+    expect(shouldCollapsePastedText("a".repeat(450))).toBe(true);
+
+    const textTokenStr = formatCollapsedTextToken(1, longByLines);
+    const imgTokenStr = formatImageToken(2, "shot.png");
+    expect(textTokenStr).toContain("10行");
+    expect(imgTokenStr).toBe("[🖼 #2 shot.png]");
+
+    const tokens: PasteToken[] = [
+      { id: 1, kind: "text", token: textTokenStr, text: longByLines },
+      {
+        id: 2,
+        kind: "image",
+        token: imgTokenStr,
+        image: { mimeType: "image/png", dataBase64: "AAA", label: "shot.png" },
+      },
+    ];
+
+    // Backspace 光标在图片令牌末尾 -> 精准命中整块范围
+    const chars = [...`看看 ${textTokenStr} 和 ${imgTokenStr}`];
+    const span = findAtomicTokenSpan(chars, chars.length, tokens, "backspace");
+    expect(span).not.toBeNull();
+    expect(span!.token.id).toBe(2);
+    expect(chars.slice(span!.start, span!.end).join("")).toBe(imgTokenStr);
+
+    // 模拟删除图片令牌后提交：只展开保留的长文本令牌，已删图片不再附带
+    chars.splice(span!.start, span!.end - span!.start);
+    const expanded = expandTokensForSubmit(chars.join(""), tokens);
+    expect(expanded.text).toContain("line-10");
+    expect(expanded.text).not.toContain(textTokenStr);
+    expect(expanded.images.length).toBe(0);
   });
 });

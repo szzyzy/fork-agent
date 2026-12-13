@@ -157,27 +157,63 @@ export async function readSystemClipboard(
         if (att) return { kind: "image", attachment: att };
       }
     } else {
-      // 使用 macOS 内置 osascript 原生导出 PNGf 剪贴板数据（零第三方依赖）
+      // 使用 macOS 内置 osascript 原生导出 PNGf；若剪贴板只有 TIFF 则自动通过 sips 转 PNG（零第三方依赖）
+      const outTiff = join(attachDir, `paste-${stamp}.tiff`);
       const script = [
-        `set outFile to POSIX file ${JSON.stringify(outPng)}`,
+        `set outPng to POSIX file ${JSON.stringify(outPng)}`,
+        `set outTiff to POSIX file ${JSON.stringify(outTiff)}`,
         `try`,
         `  set pngData to the clipboard as «class PNGf»`,
-        `  set fRef to open for access outFile with write permission`,
+        `  set fRef to open for access outPng with write permission`,
         `  set eof of fRef to 0`,
         `  write pngData to fRef`,
         `  close access fRef`,
-        `  return "OK"`,
+        `  return "PNG"`,
         `on error`,
         `  try`,
-        `    close access outFile`,
+        `    close access outPng`,
         `  end try`,
-        `  return "NO_IMAGE"`,
+        `  try`,
+        `    set tiffData to the clipboard as TIFF picture`,
+        `    set fRef2 to open for access outTiff with write permission`,
+        `    set eof of fRef2 to 0`,
+        `    write tiffData to fRef2`,
+        `    close access fRef2`,
+        `    return "TIFF"`,
+        `  on error`,
+        `    try`,
+        `      close access outTiff`,
+        `    end try`,
+        `    return "NO_IMAGE"`,
+        `  end try`,
         `end try`,
       ].join("\n");
       const res = await runSimpleCmd(["osascript", "-e", script], 3000);
-      if (res.exitCode === 0 && res.stdout.trim() === "OK" && existsSync(outPng)) {
+      const tag = res.stdout.trim();
+      if (tag === "PNG" && existsSync(outPng)) {
         const att = loadImageFileAsAttachment(outPng, cwd);
         if (att) return { kind: "image", attachment: att };
+      } else if (tag === "TIFF" && existsSync(outTiff)) {
+        const conv = await runSimpleCmd(
+          ["sips", "-s", "format", "png", outTiff, "--out", outPng],
+          3000,
+        );
+        try {
+          unlinkSync(outTiff);
+        } catch {
+          // 忽略
+        }
+        if (conv.exitCode === 0 && existsSync(outPng)) {
+          const att = loadImageFileAsAttachment(outPng, cwd);
+          if (att) return { kind: "image", attachment: att };
+        }
+      }
+      if (existsSync(outTiff)) {
+        try {
+          unlinkSync(outTiff);
+        } catch {
+          // 忽略
+        }
       }
     }
 

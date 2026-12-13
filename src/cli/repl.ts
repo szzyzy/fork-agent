@@ -16,6 +16,7 @@ import {
 import {
   extractImageAttachmentsFromText,
   formatBytesCompact,
+  loadImageFileAsAttachment,
   readSystemClipboard,
 } from "./clipboard.ts";
 import { formatHelpText } from "./commands.ts";
@@ -28,7 +29,7 @@ import {
   renderMarkdownText,
   StreamingMarkdownRenderer,
 } from "./markdown.ts";
-import { readInteractiveLine } from "./prompt-input.ts";
+import { readInteractiveInput } from "./prompt-input.ts";
 import { formatRelativeTime } from "./session-picker.ts";
 import {
   getActiveTheme,
@@ -498,25 +499,21 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         ?.listJobs()
         .filter((j) => j.status === "running").length ?? 0;
 
-    const pendingImages: ImageAttachment[] = [];
-
-    const line = await readInteractiveLine({
+    const inputResult = await readInteractiveInput({
       prompt: `${debugTag}${pc.user}${pi.user} you${headTag}${pc.user}>${pc.reset} `,
       history: inputHistory,
-      onClipboardPaste: async () => {
+      readClipboard: async () => {
         const clip = await readSystemClipboard(config.cwd);
         if (clip.kind === "image") {
-          pendingImages.push(clip.attachment);
-          const idx = pendingImages.length;
-          return {
-            insertText: `[🖼 #${idx} ${clip.attachment.label ?? "image.png"}] `,
-          };
+          return { kind: "image", image: clip.attachment };
         }
         if (clip.kind === "text") {
-          return { insertText: clip.text };
+          return { kind: "text", text: clip.text };
         }
         return null;
       },
+      resolveDroppedImage: (rawText) =>
+        loadImageFileAsAttachment(rawText, config.cwd),
       statusLine: (termCols) =>
         renderStatusBar(
           {
@@ -549,10 +546,12 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         getCwd: () => config.cwd,
       },
     });
-    if (line === null) {
+    if (inputResult === null) {
       await printSessionExitSummary();
       break;
     }
+    const line = inputResult.text;
+    const pendingImages = inputResult.images;
 
     const trimmed = line.trim();
     if (!trimmed) continue;

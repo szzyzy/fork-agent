@@ -17,7 +17,7 @@
   - 扩展主题 YAML 规范（`status_bg` / `status_fg` / `status_accent` 与 `icons.model` / `icons.context`），4 套内置主题全适配并兼容旧自定义主题
 - 新增 **CLI 路径 Tab 自动补全** 与 **剪贴板文字/图片多模态粘贴**（`src/cli/commands.ts`、`src/cli/clipboard.ts`、`src/cli/prompt-input.ts`、`src/llm/openai-client.ts`、`src/cli/repl.ts`）：
   - 句子任意位置输入 `./`、`../`、`~/`、`src/...` 或绝对路径按 `Tab` 即可上下键补全（目录带 `📁` 优先、文件带 `📄`、图片带 `🖼` 与大小，自动跳过 `.git`/`node_modules`）
-  - 支持 `Ctrl+V` 从系统剪贴板直接粘贴截图图片（macOS 原生零依赖导出至 `.forkagent/attachments/`）或纯文本，也支持直接拖拽/粘贴本地图片路径，自动以 OpenAI 多模态 `image_url` Data URI 随消息发给视觉模型
+  - 支持 `Ctrl+V` / `Cmd+V`（兼容 Kitty CSI-u 协议 `\x1b[118;5u`、空 Bracketed Paste 及 macOS `PNGf`/`TIFF+sips`）粘贴截图图片与拖入本地图片，自动生成 `[🖼 #N ...]` 原子标记；粘贴超过 6 行或 400 字的长文本自动折叠为 `[📋 #N X行/Y字]` 原子标记；所有图片与折叠长文本标记均支持一次 `Backspace`/`Delete` 整块删除（删掉即同步移除附件），提交时自动无损展开保留的标记
 - 完善远期 MCP 支持（`src/mcp/types.ts`、`src/mcp/http-client.ts`、`src/plugin/mcp-plugin.ts`、`docs/MCP_GUIDE.md`）：
   - 新增零依赖 **Streamable HTTP 远程 MCP 客户端**，同时兼容 `2025-03-26` 有状态（自动维护 `Mcp-Session-Id`）与 `2026-07-28` 无状态（`stateless: true`），复用手写 `parseSSEStream` 支持 `application/json` 与 `text/event-stream` 双响应
   - 统一支持 `structuredContent` 解析、MCP `resources/list` + `resources/read`（自动注册 `mcp_<server>_read_resource` 工具）及 `headers`/`env` 的 `${ENV_VAR}` 安全环境变量展开
