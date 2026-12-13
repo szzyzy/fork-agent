@@ -107,6 +107,20 @@ describe("Stage 7: Headless RPC（stdio JSON-RPC 2.0 + HTTP/SSE + Web UI）", ()
       method: "no.such.method",
     });
     expect("error" in unknown && unknown.error.code).toBe(-32601);
+
+    // 验证新建会话后再通过 session.switch 切回旧会话并还原消息
+    const firstSessionId = engine.getCurrentSession().sessionId;
+    await engine.dispatch({ jsonrpc: "2.0", id: 6, method: "session.create" });
+    expect(engine.getCurrentSession().sessionId).not.toBe(firstSessionId);
+
+    const switched = await engine.dispatch({
+      jsonrpc: "2.0",
+      id: 7,
+      method: "session.switch",
+      params: { sessionId: firstSessionId },
+    });
+    expect("result" in switched).toBe(true);
+    expect(engine.getCurrentSession().sessionId).toBe(firstSessionId);
   });
 
   test("stdio JSON-RPC 2.0 服务端：推送 rpc.ready、实时流式 agent.event 与标准响应", async () => {

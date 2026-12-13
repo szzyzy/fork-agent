@@ -216,9 +216,14 @@ export class RpcEngine {
       }
 
       // 将本轮产生的 user + assistant + tool 消息原子落盘到 SessionTree
+      const isFirstMessage = this.session.getNodeCount() === 0;
       this.session.appendMessage({ role: "user", content: prompt });
       for (const msg of activeMessages.slice(prevLen)) {
         this.session.appendMessage(msg);
+      }
+      if (isFirstMessage && prompt) {
+        const autoTitle = prompt.replace(/\s+/g, " ").slice(0, 28);
+        this.session.setTitle(autoTitle);
       }
 
       return {
@@ -316,6 +321,30 @@ export class RpcEngine {
             result: {
               sessionId: this.session.sessionId,
               headId: this.session.headId,
+            },
+          };
+        }
+
+        case "session.switch": {
+          const sid =
+            typeof params.sessionId === "string" ? params.sessionId.trim() : "";
+          if (!sid) throw new Error("session.switch 必须提供 sessionId 参数");
+          const found = SessionTree.findSession(this.opts.sessionsDir, sid);
+          if (!found) {
+            throw new Error(`未找到会话: ${sid}`);
+          }
+          this.session = SessionTree.load(found.filePath);
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              sessionId: this.session.sessionId,
+              title: this.session.title,
+              headId: this.session.headId,
+              nodeCount: this.session.getNodeCount(),
+              messages: this.session
+                .getActiveMessages(this.opts.config.systemPrompt)
+                .filter((m) => m.role !== "system"),
             },
           };
         }
