@@ -205,4 +205,27 @@ describe("renderStatusBar 单行融合 AI 实时过程状态", () => {
     expect(plain).not.toContain("Ctrl+C 中断");
     expect(terminalWidth(out)).toBeLessThanOrEqual(140);
   });
+
+  test("执行期间上下文占用随 usage 回调实时增长（不再冻结在轮开始值）", () => {
+    const renderAt = (used: number) =>
+      stripAnsi(
+        renderStatusBar(
+          {
+            model: "gemini-2.5-pro",
+            contextUsedTokens: used,
+            contextMaxTokens: 64000,
+            aiActivity: { label: "第 3 步推理", startedAt: 0, elapsedMs: 1500 },
+          },
+          120,
+        ),
+      );
+
+    // 轮开始时的底厂快照
+    expect(renderAt(8000)).toContain("8k/64k");
+    // usage 回调推进后的实时值：数值与进度条百分比均应随之增长
+    const later = renderAt(30000);
+    expect(later).toContain("30k/64k");
+    expect(later).toContain("47%");
+    expect(later).not.toContain("8k/64k");
+  });
 });

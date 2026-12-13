@@ -257,6 +257,8 @@ export async function runAgentTurn(options: {
   patternArgs?: string;
   /** 可选：将 AI 实时过程状态同步到底部融合状态栏（传入时自动接管原行内 Spinner） */
   onActivityChange?: (activity: AiActivityInfo | null) => void;
+  /** 可选：每步 usage 事件后回传最新累计 Token（供底栏执行期间实时刷新上下文进度条，不再冻结在轮开始值） */
+  onUsageUpdate?: (promptTokens: number, completionTokens: number) => void;
 }): Promise<{
   steps: number;
   toolCalls: number;
@@ -430,6 +432,7 @@ export async function runAgentTurn(options: {
           hasUsage = true;
           totalPrompt += event.usage.promptTokens;
           totalCompletion += event.usage.completionTokens;
+          options.onUsageUpdate?.(totalPrompt, totalCompletion);
           break;
 
         case "done":
@@ -920,6 +923,16 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     };
   };
 
+  // 执行期间实时回传累计 Token 给底栏：usage.promptTokens 是本步请求的真实窗口占用（含 system+history+tools），
+  // 比本地 analyzeContextBudget 估算更准；100ms 自动刷新定时器会自然将新值带出，轮末仍由 refreshStatusMetrics 校正
+  const bindTurnUsageUpdates = () => {
+    if (!bottomDock?.isActive()) return undefined;
+    return (_promptTokens: number, _completionTokens: number) => {
+      // 底栏上下文占用以最近一次 usage 的 promptTokens 为准（completion 已合入下一步请求窗口）
+      cachedContextUsedTokens = _promptTokens + _completionTokens;
+    };
+  };
+
   const printSessionExitSummary = async () => {
     bottomDock?.detach();
     await opts.plugins.disposeAll();
@@ -1325,6 +1338,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
               signal: roundAbort.signal,
               showMeta: true,
               onActivityChange: bindTurnActivity(`目标 #${round} · `),
+              onUsageUpdate: bindTurnUsageUpdates(),
             });
             totalGoalSteps += turnRes.steps;
             recordTurnUsage(turnRes);
@@ -2028,6 +2042,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         pattern: turnPattern,
         patternArgs: oneShotPatternArgs,
         onActivityChange: bindTurnActivity(),
+        onUsageUpdate: bindTurnUsageUpdates(),
       });
       recordTurnUsage(turnSummary);
 

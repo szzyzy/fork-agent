@@ -7,6 +7,7 @@
   - **精准收尾提示与默认硬顶**：`AgentEvent` 的 `done` 事件新增 `stopReason` / `stopDetail`，REPL 精准展示触发原因；主会话默认 `agent.max_steps` 调整为 `50`、`coder` 子代理调整为 `30`（`researcher`/`reviewer` 保持 `10`/`8` 精确硬顶不变）
 
 ### 修复
+- 修复 **AI 执行期间底栏上下文用量与进度条冻结在轮开始值**（`src/cli/repl.ts`、`tests/bottom-dock.test.ts`）：`runAgentTurn` 新增 `onUsageUpdate` 回调，每步 `usage` 事件后将真实窗口占用（`promptTokens + completionTokens`）实时回传底栏缓存，配合 100ms 自动刷新带动数值与进度条执行期间连续增长；轮末仍由本地估算校正，usage 缺失时行为不变
 - 修复 **Markdown 表格单元格内反引号与转义管道符（`\|` / `` `a | b` ``）被错误拆列**（`src/cli/markdown.ts`、`src/cli/doc-server.ts`、`tests/markdown.test.ts`）：表格分列器正确跳过行内代码段并将 `\|` 还原为字面 `|`，避免含管道命令（如 `printf ... | bun run ...`）的表格错位
 
 ### 新增
