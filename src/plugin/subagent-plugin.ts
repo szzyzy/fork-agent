@@ -531,11 +531,11 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
       // 4. 完整 CLI 管理命令 /subagent
       ctx.registerCommand({
         name: "/subagent",
-        description:
-          "Subagent 全生命周期管理（list / scan / show / add / enable / disable / remove / run [--bg] / jobs / logs / stop / worktrees / clean）",
+        desc: "Subagent 全生命周期管理（<角色> <任务> / list / scan / show / add / enable / disable / remove / jobs / logs / stop / worktrees / clean）",
         usage:
-          "/subagent [list|scan|show|add|enable|disable|remove|run|jobs|logs|stop|worktrees|clean]",
-        async handler(arg) {
+          "/subagent [<角色名> <任务>|list|scan|show|add|enable|disable|remove|run|jobs|logs|stop|worktrees|clean]",
+        takesArgs: true,
+        async execute(arg) {
           const trimmed = arg.trim();
           const [sub = "list", ...restTokens] = trimmed ? splitShellWords(trimmed) : [];
 

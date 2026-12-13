@@ -89,7 +89,11 @@ describe("Stage 6: Subagent 多代理协作（原生引擎 + 外部 CLI + git wo
 
     expect(tools.get("delegate_subagent")).toBeDefined();
     expect(tools.get("parallel_subagents")).toBeDefined();
-    expect(kernel.getCommand("/subagent")).toBeDefined();
+    const subagentCmd = kernel.getCommand("/subagent");
+    expect(subagentCmd).toBeDefined();
+    expect(typeof subagentCmd?.execute).toBe("function");
+    expect(subagentCmd?.desc.length).toBeGreaterThan(0);
+    await subagentCmd!.execute("list");
 
     const res = await tools.execute(
       "delegate_subagent",

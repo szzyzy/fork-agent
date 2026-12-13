@@ -53,6 +53,9 @@
 ### 修复
 - 优化 `/debug` 单步调试按键与回显：放行本轮由易与 step 混淆的 `s` 改为标准调试键 `c`（Continue），所有按键即时回显动作（`→ 下一步` / `→ 放行本轮剩余断点`），并在 `beforeTool` 前重置 ANSI 避免 `[思考]` 暗色残留；移除 `package.json` 中会触发联网下载的 `bunx tsc` 脚本（`src/cli/debugger.ts`、`src/cli/repl.ts`、`package.json`）
 
+### 修复
+- 修复 `/subagent` 插件命令字段名误写为 `handler`/`description` 导致执行报错 `pluginCmd.execute is not a function`，统一对齐 `PluginCommandSpec`（`desc` / `takesArgs: true` / `execute`）并补齐执行回归测试（`src/plugin/subagent-plugin.ts`、`tests/subagent.test.ts`）
+
 ### 优化
 - 升级 Mini-Cordis 插件内核 4 项生产级能力（`src/plugin/kernel.ts`、`src/config.ts`、`src/cli/repl.ts`、`docs/PLUGIN_DEV.md`、`tests/plugin-kernel.test.ts`）：
   - 插件间服务共享（`ctx.provide` / `ctx.getService`）+ `requires` 拓扑排序挂载与级联卸载
