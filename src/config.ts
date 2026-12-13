@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { basename, join, resolve } from "node:path";
 import { getForkAgentHome } from "./embedded-assets.ts";
 import {
   discoverAgentsMdFiles,
@@ -25,6 +26,9 @@ import {
   loadUserPreferences,
 } from "./config/preferences.ts";
 import { parseYaml, type YamlValue } from "./config/yaml.ts";
+import { MultiProviderLLMClient } from "./llm/multi-client.ts";
+import type { ProviderConfig } from "./llm/protocols/types.ts";
+import type { LLMClient } from "./llm/types.ts";
 import type { McpServerConfig } from "./mcp/types.ts";
 import type { SubagentConfigEntry } from "./subagent/types.ts";
 
@@ -43,6 +47,10 @@ export interface AppConfig {
   llmMissingReason?: string;
   /** 当前生效的大模型配置来源（如 "~/.forkagent/config.yml" / "forkagent.local.yml" / "环境变量"） */
   llmSource: string;
+  /** 已配置的多提供商映射（按名称索引，支持大脑/小脑跨厂商与跨协议混搭） */
+  providers: Record<string, ProviderConfig>;
+  /** 默认提供商名称（模型不带 `<provider>/` 前缀时路由至此） */
+  defaultProvider: string;
   cwd: string;
   maxSteps: number;
   systemPrompt: string;
@@ -145,6 +153,16 @@ const DEFAULT_CONTEXT_MAX_TOKENS = 64_000;
 const DEFAULT_CONTEXT_COMPACT_THRESHOLD = 0.75;
 const DEFAULT_CONTEXT_KEEP_RECENT = 6;
 
+interface YamlProviderEntry {
+  api?: string;
+  base_url?: string;
+  api_key?: string;
+  client_name?: string;
+  headers?: Record<string, string>;
+  model?: string;
+  fast_model?: string;
+}
+
 interface YamlConfigShape {
   llm?: {
     base_url?: string;
@@ -152,6 +170,8 @@ interface YamlConfigShape {
     client_name?: string;
     model?: string;
     fast_model?: string;
+    default_provider?: string;
+    providers?: Record<string, YamlProviderEntry>;
   };
   agent?: {
     max_steps?: number;
@@ -235,10 +255,54 @@ function asRouterMode(val: YamlValue | undefined): SkillRouterMode | undefined {
   return undefined;
 }
 
+function expandEnvRefs(val: string | undefined): string {
+  if (!val) return "";
+  return val.replace(/\$\{([A-Z0-9_]+)\}/g, (_m, name: string) => process.env[name] ?? "");
+}
+
+export function getGlobalProviderFilePath(): string {
+  return join(getForkAgentHome(), "provider.yml");
+}
+
+function getLegacyHyphenProviderFilePath(): string | undefined {
+  if (process.env.FORKAGENT_HOME?.trim()) return undefined;
+  return join(homedir(), ".fork-agent", "provider.yml");
+}
+
+function parseProviderEntries(
+  rawProviders: Record<string, YamlValue>,
+): Record<string, YamlProviderEntry> {
+  const parsedProviders: Record<string, YamlProviderEntry> = {};
+  for (const [provName, provVal] of Object.entries(rawProviders)) {
+    const obj = asObject(provVal);
+    const key = provName.trim().toLowerCase();
+    if (!key) continue;
+    const base_url = asString(obj.base_url);
+    const api = asString(obj.api);
+    const api_key = asString(obj.api_key);
+    const headers = asStringRecord(obj.headers);
+    if (!base_url && !api && !api_key) continue;
+    parsedProviders[key] = {
+      api: api?.trim().toLowerCase(),
+      base_url: base_url?.trim(),
+      api_key: api_key?.trim(),
+      client_name: asString(obj.client_name)?.trim(),
+      headers,
+      model: asString(obj.model)?.trim(),
+      fast_model: asString(obj.fast_model)?.trim(),
+    };
+  }
+  return parsedProviders;
+}
+
 function readYamlFile(filePath: string): YamlConfigShape {
   const text = readFileSync(filePath, "utf-8");
   const parsed = parseYaml(text);
-  const llmObj = asObject(parsed.llm);
+  const isProviderFile = basename(filePath).toLowerCase() === "provider.yml";
+  const llmObj =
+    isProviderFile && !parsed.llm
+      ? parsed
+      : asObject(parsed.llm);
   const agentObj = asObject(parsed.agent);
   const skillsObj = asObject(parsed.skills);
   const sessionObj = asObject(parsed.session);
@@ -327,6 +391,8 @@ function readYamlFile(filePath: string): YamlConfigShape {
     }
   }
 
+  const parsedProviders = parseProviderEntries(asObject(llmObj.providers));
+
   return {
     llm: {
       base_url: asString(llmObj.base_url),
@@ -334,6 +400,9 @@ function readYamlFile(filePath: string): YamlConfigShape {
       client_name: asString(llmObj.client_name),
       model: asString(llmObj.model),
       fast_model: asString(llmObj.fast_model),
+      default_provider: asString(llmObj.default_provider)?.trim().toLowerCase(),
+      providers:
+        Object.keys(parsedProviders).length > 0 ? parsedProviders : undefined,
     },
     agent: {
       max_steps: asNumber(agentObj.max_steps),
@@ -389,6 +458,13 @@ function mergeYamlConfigs(
     mergedPluginConfigs[k] = { ...(mergedPluginConfigs[k] ?? {}), ...v };
   }
 
+  const mergedProviders: Record<string, YamlProviderEntry> = {
+    ...(base.llm?.providers ?? {}),
+  };
+  for (const [k, v] of Object.entries(override.llm?.providers ?? {})) {
+    mergedProviders[k] = { ...(mergedProviders[k] ?? {}), ...v };
+  }
+
   return {
     llm: {
       base_url: override.llm?.base_url ?? base.llm?.base_url,
@@ -396,6 +472,10 @@ function mergeYamlConfigs(
       client_name: override.llm?.client_name ?? base.llm?.client_name,
       model: override.llm?.model ?? base.llm?.model,
       fast_model: override.llm?.fast_model ?? base.llm?.fast_model,
+      default_provider:
+        override.llm?.default_provider ?? base.llm?.default_provider,
+      providers:
+        Object.keys(mergedProviders).length > 0 ? mergedProviders : undefined,
     },
     agent: {
       max_steps: override.agent?.max_steps ?? base.agent?.max_steps,
@@ -471,10 +551,14 @@ export function getConfigFingerprint(
   themeFile?: string,
 ): string {
   const globalCfgPath = join(getForkAgentHome(), "config.yml");
+  const globalProviderPath = getGlobalProviderFilePath();
+  const legacyProviderPath = getLegacyHyphenProviderFilePath();
   const candidates = configPath
     ? [resolve(cwd, configPath)]
     : [
         globalCfgPath,
+        ...(legacyProviderPath ? [legacyProviderPath] : []),
+        globalProviderPath,
         resolve(cwd, "forkagent.yml"),
         resolve(cwd, "forkagent.local.yml"),
       ];
@@ -530,8 +614,16 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     configFiles.push(absPath);
   } else {
     const globalCfgPath = join(getForkAgentHome(), "config.yml");
+    const globalProviderPath = getGlobalProviderFilePath();
+    const legacyProviderPath = getLegacyHyphenProviderFilePath();
     const layeredCandidates: Array<{ path: string; isLocalOverride?: boolean }> = [
-      ...(overrides?.includeGlobal === false ? [] : [{ path: globalCfgPath }]),
+      ...(overrides?.includeGlobal === false
+        ? []
+        : [
+            { path: globalCfgPath },
+            ...(legacyProviderPath ? [{ path: legacyProviderPath }] : []),
+            { path: globalProviderPath },
+          ]),
       { path: resolve(cwd, "forkagent.yml") },
       { path: resolve(cwd, "forkagent.local.yml"), isLocalOverride: true },
     ];
@@ -544,7 +636,12 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
         if (item.isLocalOverride && parsedFile.ui?.user_name) {
           localUserNameOverride = parsedFile.ui.user_name;
         }
-        if (parsedFile.llm?.model || parsedFile.llm?.base_url || parsedFile.llm?.api_key) {
+        if (
+          parsedFile.llm?.model ||
+          parsedFile.llm?.base_url ||
+          parsedFile.llm?.api_key ||
+          (parsedFile.llm?.providers && Object.keys(parsedFile.llm.providers).length > 0)
+        ) {
           yamlModelSource = item.path;
         }
         yamlCfg = mergeYamlConfigs(yamlCfg, parsedFile);
@@ -553,27 +650,80 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     }
   }
 
-  const envBaseUrl = process.env.LLM_BASE_URL || process.env.OPENAI_BASE_URL;
-  const rawBaseUrl = envBaseUrl || yamlCfg.llm?.base_url || DEFAULT_BASE_URL;
-  // 去掉末尾斜杠，避免拼出 .../v1//chat/completions
-  const baseUrl = rawBaseUrl.replace(/\/+$/, "");
-
-  const isLocalGateway =
-    /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(baseUrl);
-  const envApiKey = process.env.LLM_API_KEY || process.env.OPENAI_API_KEY;
-  const rawApiKey = envApiKey || yamlCfg.llm?.api_key || "";
-  const apiKey = rawApiKey || (isLocalGateway ? "local" : "");
-
   const clientName =
     process.env.LLM_CLIENT_NAME ||
     yamlCfg.llm?.client_name ||
     DEFAULT_CLIENT_NAME;
+
+  // 组装多提供商映射（兼容旧单提供商 llm.base_url/api_key 与新 llm.providers.<name>）
+  const providers: Record<string, ProviderConfig> = {};
+  for (const [pName, pEntry] of Object.entries(yamlCfg.llm?.providers ?? {})) {
+    const pApi = pEntry.api || "openai";
+    const defaultApiBase =
+      pApi === "anthropic"
+        ? "https://api.anthropic.com/v1"
+        : pApi === "gemini"
+          ? "https://generativelanguage.googleapis.com/v1beta"
+          : DEFAULT_BASE_URL;
+    const pBaseUrl = (pEntry.base_url || defaultApiBase).replace(/\/+$/, "");
+    const pIsLocal = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(pBaseUrl);
+    const expandedKey = expandEnvRefs(pEntry.api_key).trim();
+    const expandedHeaders: Record<string, string> | undefined = pEntry.headers
+      ? Object.fromEntries(
+          Object.entries(pEntry.headers).map(([hk, hv]) => [hk, expandEnvRefs(hv)]),
+        )
+      : undefined;
+    providers[pName] = {
+      name: pName,
+      api: pApi,
+      baseUrl: pBaseUrl,
+      apiKey: expandedKey || (pIsLocal ? "local" : ""),
+      clientName: pEntry.client_name || clientName,
+      headers: expandedHeaders,
+      defaultModel: pEntry.model,
+      fastModel: pEntry.fast_model,
+    };
+  }
+
+  const envBaseUrl = process.env.LLM_BASE_URL || process.env.OPENAI_BASE_URL;
+  const envApiKey = process.env.LLM_API_KEY || process.env.OPENAI_API_KEY;
+  const hasTopLevelLlm = Boolean(
+    envBaseUrl || envApiKey || yamlCfg.llm?.base_url || yamlCfg.llm?.api_key,
+  );
+  const hasNamedProviders = Object.keys(providers).length > 0;
+
+  let defaultProvider =
+    yamlCfg.llm?.default_provider && providers[yamlCfg.llm.default_provider]
+      ? yamlCfg.llm.default_provider
+      : Object.keys(providers)[0] ?? "default";
+
+  if (!hasNamedProviders || (hasTopLevelLlm && !yamlCfg.llm?.default_provider)) {
+    const rawTopUrl = envBaseUrl || yamlCfg.llm?.base_url || DEFAULT_BASE_URL;
+    const topUrl = rawTopUrl.replace(/\/+$/, "");
+    const topIsLocal = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(topUrl);
+    const topKey = expandEnvRefs(envApiKey || yamlCfg.llm?.api_key || "").trim();
+    providers.default = {
+      name: "default",
+      api: "openai",
+      baseUrl: topUrl,
+      apiKey: topKey || (topIsLocal ? "local" : ""),
+      clientName,
+    };
+    if (!hasNamedProviders || hasTopLevelLlm) {
+      defaultProvider = "default";
+    }
+  }
+
+  const activeDefaultProv = providers[defaultProvider]!;
+  const baseUrl = activeDefaultProv.baseUrl;
+  const apiKey = activeDefaultProv.apiKey;
 
   const envModel = process.env.LLM_MODEL || process.env.OPENAI_MODEL;
   const explicitModel =
     overrides?.model?.trim() ||
     envModel?.trim() ||
     yamlCfg.llm?.model?.trim() ||
+    activeDefaultProv.defaultModel?.trim() ||
     "";
   const model = explicitModel || DEFAULT_MODEL;
 
@@ -581,8 +731,19 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     overrides?.fastModel?.trim() ||
     process.env.LLM_FAST_MODEL?.trim() ||
     yamlCfg.llm?.fast_model?.trim() ||
+    activeDefaultProv.fastModel?.trim() ||
     explicitModel ||
     DEFAULT_FAST_MODEL;
+
+  const modelSlash = model.indexOf("/");
+  const routedProvName =
+    modelSlash > 0 && providers[model.slice(0, modelSlash).toLowerCase()]
+      ? model.slice(0, modelSlash).toLowerCase()
+      : defaultProvider;
+  const targetProv = providers[routedProvName] ?? activeDefaultProv;
+  const targetIsLocal = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(
+    targetProv.baseUrl,
+  );
 
   const llmSource = overrides?.model
     ? "CLI 参数 (-m)"
@@ -590,12 +751,13 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
       ? "环境变量 (LLM_*/OPENAI_*)"
       : yamlModelSource ?? "未配置";
 
-  const hasValidCredentials = isLocalGateway || !isPlaceholderApiKey(rawApiKey);
+  const hasValidCredentials =
+    targetIsLocal || !isPlaceholderApiKey(targetProv.apiKey);
   const llmConfigured = Boolean(explicitModel) && hasValidCredentials;
   const llmMissingReason = !explicitModel
     ? "尚未配置大模型服务商与模型"
     : !hasValidCredentials
-      ? `尚未为网关 ${baseUrl} 配置有效的 API Key`
+      ? `尚未为提供商 [${targetProv.name}] (${targetProv.baseUrl}) 配置有效的 API Key`
       : undefined;
 
   const maxSteps =
@@ -693,6 +855,8 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     llmConfigured,
     llmMissingReason,
     llmSource,
+    providers,
+    defaultProvider,
     cwd,
     maxSteps,
     systemPrompt,
@@ -726,4 +890,15 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
       undefined,
     configFiles,
   };
+}
+
+/**
+ * 基于 AppConfig 构造支持多提供商与异构协议按需懒加载的统一 LLMClient
+ */
+export function createLLMClientFromConfig(config: AppConfig): LLMClient {
+  return new MultiProviderLLMClient({
+    providers: config.providers,
+    defaultProvider: config.defaultProvider,
+    cwd: config.cwd,
+  });
 }

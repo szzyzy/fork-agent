@@ -7,6 +7,7 @@ import type { PlanRecord } from "../agent/plan-store.ts";
 import type { PromptProfileInfo } from "../agent/prompt.ts";
 import type { SkillMeta } from "../agent/skills.ts";
 import type { ModelInfo } from "../llm/types.ts";
+import type { ProviderConfig } from "../llm/protocols/types.ts";
 import type { PluginCommandSpec, PluginSummary } from "../plugin/kernel.ts";
 import type { SessionSummary } from "../session/tree.ts";
 import type { SnapshotEntry } from "../snapshot/types.ts";
@@ -136,6 +137,14 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     desc: "查看或切换小脑模型（命名/技能路由/提炼/压缩，仅本会话生效）",
     group: "model",
     takesArgs: true,
+  },
+  {
+    name: "/provider",
+    usage: "/provider [list|add|use <名>|rm <名>|protocols]",
+    desc: "管理多模型提供商与按需加载协议（独立存于 ~/.forkagent/provider.yml，别名 /providers）",
+    group: "model",
+    takesArgs: true,
+    aliases: ["/providers"],
   },
   {
     name: "/config",
@@ -359,6 +368,7 @@ export interface CompletionContext {
   getPlans?: () => PlanRecord[];
   getCheckoutTargets?: () => Array<{ value: string; label: string; desc: string }>;
   getSnapshots?: () => SnapshotEntry[];
+  getProviders?: () => ProviderConfig[];
   getCwd?: () => string;
 }
 
@@ -580,6 +590,27 @@ export function computeSlashCompletions(
         submitOnEnter: true,
       })),
     );
+  }
+
+  if (cmd === "/provider" || cmd === "/providers") {
+    const providers = ctx.getProviders ? ctx.getProviders() : [];
+    if (prevToken === "use" || prevToken === "rm" || prevToken === "remove" || prevToken === "del") {
+      return matchArg(
+        providers.map((p) => ({
+          value: p.name,
+          label: p.name,
+          desc: `[${p.api}] ${p.baseUrl}`,
+          submitOnEnter: true,
+        })),
+      );
+    }
+    return matchArg([
+      { value: "list", label: "list", desc: "列出所有已配置提供商与当前默认", submitOnEnter: true },
+      { value: "add", label: "add [名称 URL Key]", desc: "交互式或快捷新增/更新提供商到 provider.yml", submitOnEnter: true },
+      { value: "use ", label: "use <名称>", desc: "切换默认提供商", submitOnEnter: false },
+      { value: "rm ", label: "rm <名称>", desc: "从 provider.yml 移除指定提供商", submitOnEnter: false },
+      { value: "protocols", label: "protocols", desc: "查看各协议适配器的按需懒加载状态与扩展目录", submitOnEnter: true },
+    ]);
   }
 
   if (cmd === "/checkout" || cmd === "/co" || cmd === "/fork") {

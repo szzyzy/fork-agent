@@ -2,6 +2,11 @@
 
 ## [2026-12-13]
 ### 新增
+- 新增 **多模型提供商与按需加载异构协议架构（`~/.forkagent/provider.yml` + `/provider`）**（`src/llm/protocols/`、`src/llm/multi-client.ts`、`src/config.ts`、`src/cli/init-wizard.ts`、`src/cli/repl.ts`、`src/cli/commands.ts`、`src/index.ts`、`tests/multi-provider.test.ts`）：
+  - **配置独立分离**：模型提供商与 API Key 独立存放于 `~/.forkagent/provider.yml`（权限 `0600` 扁平 YAML，亦兼容读取 `~/.fork-agent/provider.yml` 回退），与通用配置 `config.yml`、UI 偏好 `preferences.yml` 和项目共享 `forkagent.yml` 彻底解耦，支持 `${ENV_VAR}` 环境变量引用
+  - **多厂商跨协议混搭**：支持在 `providers:` 下同时配置多个厂商与协议，大脑/小脑可通过 `<provider>/<model>` 跨厂商混搭（如大脑 `anthropic/claude-sonnet-4-20250514` + 小脑本地 `ollama/qwen2.5-coder:7b`），且仅当首段命中已注册提供商名时才拆分，不误伤网关自带斜杠模型 ID（如 `auto/deepseek-v4.1-flash`）
+  - **异构协议按需懒加载**：核心常驻零依赖 `openai` 协议，原生 `anthropic`（`/v1/messages` SSE + thinking + tool_use）与原生 `gemini`（`streamGenerateContent?alt=sse` + thought + functionCall）仅在实际配置并调用时动态 `import()` 懒加载；同时支持在 `~/.forkagent/protocols/<name>.ts` 放置自定义协议适配器按需热加载
+  - **REPL 管理命令**：新增 `/provider`（别名 `/providers`），支持 `list`、`add`（交互向导或快捷命令）、`use <名>`、`rm <名>`、`protocols` 及完整 Tab 自动补全；`/config` 同步展示已配置提供商摘要
 - 新增 **用户自定义显示称呼与跨会话全局记忆（`--init` + `/name`）**（`src/config/preferences.ts`、`src/config.ts`、`src/cli/init-wizard.ts`、`src/cli/repl.ts`、`src/cli/commands.ts`、`src/session/tree.ts`、`src/rpc/engine.ts`、`src/rpc/web-ui.ts`）：
   - 支持在 `--init` / `/init` 初始化向导阶段设置提示符称呼，也支持随时通过 `/name <新称呼>`（别名 `/user` / `/whoami`，`/name reset` 恢复默认 `you`）或点击 Web UI 气泡头即时修改
   - 自动写入 `~/.forkagent/preferences.yml` 全局持久化，跨所有项目、新建/恢复的历史会话回放、`/export` Markdown 导出与 Web UI 统一生效

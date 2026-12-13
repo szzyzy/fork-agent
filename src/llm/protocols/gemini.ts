@@ -1,0 +1,224 @@
+import { parseSSEStream } from "../sse.ts";
+import type { ChatRequest, LLMClient, ModelInfo, StreamEvent } from "../types.ts";
+import type { LLMProtocolAdapter, ProviderConfig } from "./types.ts";
+
+function toGeminiPayload(req: ChatRequest) {
+  const systemTexts: string[] = [];
+  const contents: Array<{ role: "user" | "model"; parts: unknown[] }> = [];
+
+  for (const m of req.messages) {
+    if (m.role === "system") {
+      if (m.content.trim()) systemTexts.push(m.content);
+      continue;
+    }
+    if (m.role === "user") {
+      const parts: unknown[] = [];
+      if (m.images && m.images.length > 0) {
+        for (const img of m.images) {
+          if (img.dataBase64) {
+            parts.push({
+              inlineData: {
+                mimeType: img.mimeType || "image/png",
+                data: img.dataBase64,
+              },
+            });
+          }
+        }
+      }
+      if (m.content) parts.push({ text: m.content });
+      contents.push({ role: "user", parts });
+      continue;
+    }
+    if (m.role === "assistant") {
+      const parts: unknown[] = [];
+      if (m.content) parts.push({ text: m.content });
+      if (m.toolCalls && m.toolCalls.length > 0) {
+        for (const tc of m.toolCalls) {
+          let argsObj: Record<string, unknown> = {};
+          try {
+            argsObj = JSON.parse(tc.arguments || "{}") as Record<string, unknown>;
+          } catch {
+            argsObj = {};
+          }
+          parts.push({ functionCall: { name: tc.name, args: argsObj } });
+        }
+      }
+      contents.push({ role: "model", parts });
+      continue;
+    }
+    if (m.role === "tool") {
+      contents.push({
+        role: "user",
+        parts: [
+          {
+            functionResponse: {
+              name: m.name,
+              response: { output: m.content },
+            },
+          },
+        ],
+      });
+    }
+  }
+
+  const tools =
+    req.tools && req.tools.length > 0
+      ? [
+          {
+            functionDeclarations: req.tools.map((t) => ({
+              name: t.name,
+              description: t.description,
+              parameters: t.parameters,
+            })),
+          },
+        ]
+      : undefined;
+
+  return {
+    ...(systemTexts.length > 0
+      ? { systemInstruction: { parts: [{ text: systemTexts.join("\n\n") }] } }
+      : {}),
+    contents,
+    ...(tools ? { tools } : {}),
+    generationConfig: {
+      ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
+      ...(req.maxTokens !== undefined ? { maxOutputTokens: req.maxTokens } : {}),
+    },
+  };
+}
+
+class GeminiNativeClient implements LLMClient {
+  constructor(private readonly provider: ProviderConfig) {}
+
+  async listModels(): Promise<ModelInfo[]> {
+    const base = this.provider.baseUrl.replace(/\/+$/, "");
+    const url = `${base}/models?key=${encodeURIComponent(this.provider.apiKey)}`;
+    try {
+      const res = await fetch(url, { headers: this.provider.headers });
+      if (!res.ok) return [];
+      const json = (await res.json()) as {
+        models?: Array<{
+          name?: string;
+          displayName?: string;
+          inputTokenLimit?: number;
+        }>;
+      };
+      return (json.models ?? [])
+        .filter((m) => Boolean(m.name))
+        .map((m) => ({
+          id: m.name!.replace(/^models\//, ""),
+          displayName: m.displayName,
+          contextWindow: m.inputTokenLimit,
+        }));
+    } catch {
+      return [];
+    }
+  }
+
+  async *streamChat(request: ChatRequest): AsyncGenerator<StreamEvent> {
+    const base = this.provider.baseUrl.replace(/\/+$/, "");
+    const modelName = request.model.replace(/^models\//, "");
+    const url = `${base}/models/${encodeURIComponent(modelName)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(this.provider.apiKey)}`;
+
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(this.provider.headers ?? {}),
+      },
+      body: JSON.stringify(toGeminiPayload(request)),
+      signal: request.signal,
+    });
+
+    if (!res.ok || !res.body) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(
+        `Gemini API 请求失败 (HTTP ${res.status}): ${errText.slice(0, 300)}`,
+      );
+    }
+
+    let toolIndex = 0;
+    let finishReason: string | null = null;
+    let promptTokens = 0;
+    let completionTokens = 0;
+
+    for await (const rawData of parseSSEStream(res.body)) {
+      if (!rawData || rawData === "[DONE]") continue;
+      let chunk: Record<string, unknown>;
+      try {
+        chunk = JSON.parse(rawData) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+
+      const candidates = Array.isArray(chunk.candidates)
+        ? (chunk.candidates as Array<{
+            content?: {
+              parts?: Array<{
+                text?: string;
+                thought?: boolean;
+                functionCall?: { name?: string; args?: Record<string, unknown> };
+              }>;
+            };
+            finishReason?: string;
+          }>)
+        : [];
+
+      for (const cand of candidates) {
+        if (cand.finishReason) finishReason = cand.finishReason;
+        for (const part of cand.content?.parts ?? []) {
+          if (part.thought && part.text) {
+            yield { type: "reasoning_delta", text: part.text };
+          } else if (part.text) {
+            yield { type: "text_delta", text: part.text };
+          } else if (part.functionCall?.name) {
+            const idx = toolIndex++;
+            yield {
+              type: "tool_call_delta",
+              index: idx,
+              id: `gemini_call_${idx}_${Date.now().toString(36)}`,
+              name: part.functionCall.name,
+              argumentsDelta: JSON.stringify(part.functionCall.args ?? {}),
+            };
+          }
+        }
+      }
+
+      const usage = chunk.usageMetadata as
+        | { promptTokenCount?: number; candidatesTokenCount?: number }
+        | undefined;
+      if (usage) {
+        if (typeof usage.promptTokenCount === "number") {
+          promptTokens = usage.promptTokenCount;
+        }
+        if (typeof usage.candidatesTokenCount === "number") {
+          completionTokens = usage.candidatesTokenCount;
+        }
+      }
+    }
+
+    if (promptTokens > 0 || completionTokens > 0) {
+      yield {
+        type: "usage",
+        usage: {
+          promptTokens,
+          completionTokens,
+          totalTokens: promptTokens + completionTokens,
+        },
+      };
+    }
+    yield { type: "done", finishReason: finishReason ?? "stop" };
+  }
+}
+
+export const geminiProtocolAdapter: LLMProtocolAdapter = {
+  name: "gemini",
+  label: "Google Gemini",
+  description: "零依赖 Google Gemini 原生 streamGenerateContent SSE 协议（按需懒加载）",
+  source: "lazy-builtin",
+  createClient(provider: ProviderConfig): LLMClient {
+    return new GeminiNativeClient(provider);
+  },
+};
+
+export default geminiProtocolAdapter;

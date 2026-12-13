@@ -30,7 +30,7 @@ ForkAgent 是从零手写的终端 Coding & Multi-Agent 系统：**零第三方�
 - [Bun](https://bun.sh/) >= 1.2（推荐最新稳定版）
 
 ### 2. 配置模型网关
-推荐首次运行交互式向导（一键选择 DeepSeek / OpenAI / OpenRouter / Ollama / 自定义网关，写入全局 `~/.forkagent/config.yml`，跨所有项目目录生效）：
+推荐首次运行交互式向导（一键选择 DeepSeek / Anthropic / Gemini / OpenRouter / OpenAI / Ollama / 自定义网关，独立写入全局 `~/.forkagent/provider.yml`，跨所有项目目录生效）：
 
 ```bash
 bun start -- --init   # 或进入 REPL 后输入 /init
@@ -46,7 +46,7 @@ llm:
   fast_model: auto/deepseek-v4.1-flash  # 小脑模型
 ```
 
-配置优先级：`CLI 参数 > 环境变量 (LLM_*) > 项目 forkagent.local.yml > 项目 forkagent.yml > 全局 ~/.forkagent/config.yml > 默认值`（修改保存自动热更新）。
+配置优先级：`CLI 参数 > 环境变量 (LLM_*) > 项目 forkagent.local.yml > 项目 forkagent.yml > 全局 ~/.forkagent/provider.yml > 全局 ~/.forkagent/config.yml > 默认值`（修改保存自动热更新；支持 `/provider` 管理多厂商与按需加载的原生 Anthropic / Gemini / 自定义协议）。
 
 ### 3. 启动与验证
 
@@ -108,7 +108,7 @@ cli/ & rpc/  表现层（主题化 REPL、语法高亮、多模态输入预览�
 | `--doc [port]`（`--docs`） | 在浏览器打开本地零依赖文档中心（默认 `127.0.0.1:4322`，可加 `--no-open`） |
 | `--upgrade [check\|apply\|rollback]` | 检查更新、一键安全升级（可加 `--stash`）或回退到升级前版本 |
 | `-v` / `--version` | 查看当前版本号、Git 提交与 Bun 运行时信息 |
-| `--init` | 交互式首次配置向导（生成全局 `~/.forkagent/config.yml` 或项目 `forkagent.local.yml`） |
+| `--init` | 交互式首次配置向导（独立生成全局 `~/.forkagent/provider.yml` 或项目 `forkagent.local.yml`） |
 
 ---
 

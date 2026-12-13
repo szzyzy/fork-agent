@@ -21,8 +21,7 @@ import {
   routeSkillsWithFastModel,
   shouldUseSkillRouter,
 } from "./agent/skill-router.ts";
-import { loadConfig } from "./config.ts";
-import { OpenAICompatClient } from "./llm/openai-client.ts";
+import { createLLMClientFromConfig, loadConfig } from "./config.ts";
 import { RpcEngine } from "./rpc/engine.ts";
 import { startHttpRpcServer } from "./rpc/http-server.ts";
 import { startStdioRpcServer } from "./rpc/stdio-server.ts";
@@ -443,11 +442,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const client = new OpenAICompatClient({
-    apiKey: config.apiKey,
-    baseUrl: config.baseUrl,
-    clientName: config.clientName,
-  });
+  const client = createLLMClientFromConfig(config);
 
   if (args.listModels) {
     const models = await client.listModels();

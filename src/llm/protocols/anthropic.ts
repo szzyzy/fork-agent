@@ -1,0 +1,258 @@
+import { parseSSEStream } from "../sse.ts";
+import type {
+  ChatRequest,
+  LLMClient,
+  Message,
+  ModelInfo,
+  StreamEvent,
+} from "../types.ts";
+import type { LLMProtocolAdapter, ProviderConfig } from "./types.ts";
+
+const ANTHROPIC_API_VERSION = "2023-06-01";
+
+function toAnthropicPayload(req: ChatRequest) {
+  const systemParts: string[] = [];
+  const messages: Array<{ role: "user" | "assistant"; content: unknown }> = [];
+
+  for (const m of req.messages) {
+    if (m.role === "system") {
+      if (m.content.trim()) systemParts.push(m.content);
+      continue;
+    }
+
+    if (m.role === "user") {
+      if (m.images && m.images.length > 0) {
+        const blocks: unknown[] = [];
+        for (const img of m.images) {
+          if (img.dataBase64) {
+            blocks.push({
+              type: "image",
+              source: {
+                type: "base64",
+                media_type: img.mimeType || "image/png",
+                data: img.dataBase64,
+              },
+            });
+          }
+        }
+        if (m.content) blocks.push({ type: "text", text: m.content });
+        messages.push({ role: "user", content: blocks });
+      } else {
+        messages.push({ role: "user", content: m.content });
+      }
+      continue;
+    }
+
+    if (m.role === "assistant") {
+      const blocks: unknown[] = [];
+      if (m.content) blocks.push({ type: "text", text: m.content });
+      if (m.toolCalls && m.toolCalls.length > 0) {
+        for (const tc of m.toolCalls) {
+          let inputObj: Record<string, unknown> = {};
+          try {
+            inputObj = JSON.parse(tc.arguments || "{}") as Record<string, unknown>;
+          } catch {
+            inputObj = {};
+          }
+          blocks.push({
+            type: "tool_use",
+            id: tc.id,
+            name: tc.name,
+            input: inputObj,
+          });
+        }
+      }
+      messages.push({
+        role: "assistant",
+        content: blocks.length > 0 ? blocks : "",
+      });
+      continue;
+    }
+
+    if (m.role === "tool") {
+      const toolResultBlock = {
+        type: "tool_result",
+        tool_use_id: m.toolCallId,
+        content: m.content,
+      };
+      // Anthropic 要求连续 tool_result 合并在同一个 user 消息中
+      const prev = messages[messages.length - 1];
+      if (prev && prev.role === "user" && Array.isArray(prev.content)) {
+        (prev.content as unknown[]).push(toolResultBlock);
+      } else {
+        messages.push({ role: "user", content: [toolResultBlock] });
+      }
+    }
+  }
+
+  const tools =
+    req.tools && req.tools.length > 0
+      ? req.tools.map((t) => ({
+          name: t.name,
+          description: t.description,
+          input_schema: t.parameters,
+        }))
+      : undefined;
+
+  return {
+    model: req.model,
+    max_tokens: req.maxTokens ?? 8192,
+    ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
+    ...(systemParts.length > 0 ? { system: systemParts.join("\n\n") } : {}),
+    messages,
+    ...(tools ? { tools } : {}),
+    stream: true,
+  };
+}
+
+class AnthropicNativeClient implements LLMClient {
+  constructor(private readonly provider: ProviderConfig) {}
+
+  async listModels(): Promise<ModelInfo[]> {
+    const base = this.provider.baseUrl.replace(/\/+$/, "");
+    const url = base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
+    try {
+      const res = await fetch(url, {
+        headers: {
+          "x-api-key": this.provider.apiKey,
+          "anthropic-version": ANTHROPIC_API_VERSION,
+          ...(this.provider.headers ?? {}),
+        },
+      });
+      if (!res.ok) return [];
+      const json = (await res.json()) as {
+        data?: Array<{ id?: string; display_name?: string }>;
+      };
+      return (json.data ?? [])
+        .filter((m): m is { id: string; display_name?: string } => Boolean(m.id))
+        .map((m) => ({
+          id: m.id,
+          displayName: m.display_name,
+          contextWindow: 200_000,
+        }));
+    } catch {
+      return [];
+    }
+  }
+
+  async *streamChat(request: ChatRequest): AsyncGenerator<StreamEvent> {
+    const base = this.provider.baseUrl.replace(/\/+$/, "");
+    const url = base.endsWith("/v1") ? `${base}/messages` : `${base}/v1/messages`;
+    const body = toAnthropicPayload(request);
+
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": this.provider.apiKey,
+        "anthropic-version": ANTHROPIC_API_VERSION,
+        ...(this.provider.headers ?? {}),
+      },
+      body: JSON.stringify(body),
+      signal: request.signal,
+    });
+
+    if (!res.ok || !res.body) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(
+        `Anthropic API 请求失败 (HTTP ${res.status}): ${errText.slice(0, 300)}`,
+      );
+    }
+
+    let promptTokens = 0;
+    let completionTokens = 0;
+    let finishReason: string | null = null;
+    let toolIndex = 0;
+    const blockToToolIdx = new Map<number, number>();
+
+    for await (const rawData of parseSSEStream(res.body)) {
+      if (!rawData || rawData === "[DONE]") continue;
+      let ev: Record<string, unknown>;
+      try {
+        ev = JSON.parse(rawData) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+
+      const type = String(ev.type ?? "");
+      if (type === "message_start") {
+        const msg = ev.message as { usage?: { input_tokens?: number } } | undefined;
+        if (typeof msg?.usage?.input_tokens === "number") {
+          promptTokens = msg.usage.input_tokens;
+        }
+      } else if (type === "content_block_start") {
+        const idx = Number(ev.index ?? 0);
+        const block = ev.content_block as
+          | { type?: string; id?: string; name?: string }
+          | undefined;
+        if (block?.type === "tool_use" && block.id && block.name) {
+          const curIdx = toolIndex++;
+          blockToToolIdx.set(idx, curIdx);
+          yield {
+            type: "tool_call_delta",
+            index: curIdx,
+            id: block.id,
+            name: block.name,
+            argumentsDelta: "",
+          };
+        }
+      } else if (type === "content_block_delta") {
+        const idx = Number(ev.index ?? 0);
+        const delta = ev.delta as
+          | {
+              type?: string;
+              text?: string;
+              thinking?: string;
+              partial_json?: string;
+            }
+          | undefined;
+        if (delta?.type === "text_delta" && delta.text) {
+          yield { type: "text_delta", text: delta.text };
+        } else if (delta?.type === "thinking_delta" && delta.thinking) {
+          yield { type: "reasoning_delta", text: delta.thinking };
+        } else if (
+          delta?.type === "input_json_delta" &&
+          delta.partial_json !== undefined
+        ) {
+          const mappedIdx = blockToToolIdx.get(idx) ?? 0;
+          yield {
+            type: "tool_call_delta",
+            index: mappedIdx,
+            argumentsDelta: delta.partial_json,
+          };
+        }
+      } else if (type === "message_delta") {
+        const delta = ev.delta as { stop_reason?: string } | undefined;
+        if (delta?.stop_reason) finishReason = delta.stop_reason;
+        const usage = ev.usage as { output_tokens?: number } | undefined;
+        if (typeof usage?.output_tokens === "number") {
+          completionTokens = usage.output_tokens;
+        }
+      }
+    }
+
+    if (promptTokens > 0 || completionTokens > 0) {
+      yield {
+        type: "usage",
+        usage: {
+          promptTokens,
+          completionTokens,
+          totalTokens: promptTokens + completionTokens,
+        },
+      };
+    }
+    yield { type: "done", finishReason: finishReason ?? "stop" };
+  }
+}
+
+export const anthropicProtocolAdapter: LLMProtocolAdapter = {
+  name: "anthropic",
+  label: "Anthropic Messages",
+  description: "零依赖 Anthropic 原生 /v1/messages SSE 流式协议（按需懒加载）",
+  source: "lazy-builtin",
+  createClient(provider: ProviderConfig): LLMClient {
+    return new AnthropicNativeClient(provider);
+  },
+};
+
+export default anthropicProtocolAdapter;

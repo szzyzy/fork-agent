@@ -54,7 +54,13 @@ import {
 } from "./clipboard.ts";
 import { formatHelpText } from "./commands.ts";
 import { createStepDebuggerHook } from "./debugger.ts";
-import { runInitWizard } from "./init-wizard.ts";
+import {
+  getGlobalProviderConfigPath,
+  removeProviderFromConfigFile,
+  runInitWizard,
+  setDefaultProviderInConfigFile,
+  upsertProviderInConfigFile,
+} from "./init-wizard.ts";
 import { appendInputHistory, loadInputHistory } from "./input-history.ts";
 import { readGitBranchFast, renderStatusBar } from "./status-bar.ts";
 import {
@@ -98,7 +104,9 @@ import {
 } from "../agent/skill-router.ts";
 import { parseSkillFrontmatter, type SkillMeta } from "../agent/skills.ts";
 import {
+  createLLMClientFromConfig,
   getConfigFingerprint,
+  getGlobalProviderFilePath,
   loadConfig,
   maskApiKey,
   type AppConfig,
@@ -109,7 +117,7 @@ import {
   getDefaultPreferencesPath,
   saveUserPreferences,
 } from "../config/preferences.ts";
-import { OpenAICompatClient } from "../llm/openai-client.ts";
+import { defaultProtocolRegistry } from "../llm/protocols/registry.ts";
 import type { ImageAttachment, LLMClient, Message, ModelInfo } from "../llm/types.ts";
 import { generateShortTitle } from "../session/namer.ts";
 import { SessionTree } from "../session/tree.ts";
@@ -591,11 +599,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     config = next;
     currentModel = next.model;
     currentFastModel = next.fastModel;
-    client = new OpenAICompatClient({
-      apiKey: next.apiKey,
-      baseUrl: next.baseUrl,
-      clientName: next.clientName,
-    });
+    client = createLLMClientFromConfig(next);
     configFingerprint = getConfigFingerprint(
       next.cwd,
       opts.reloadOverrides?.configPath,
@@ -613,7 +617,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         options: [
           {
             label: "立即快速配置（推荐 · 30 秒搞定）",
-            description: "选择服务商、填入 API Key 并自动拉取可选模型（隔离保存在 ~/.forkagent/config.yml）",
+            description: "选择服务商、填入 API Key 并自动拉取可选模型（独立保存在 ~/.forkagent/provider.yml）",
           },
           {
             label: "稍后再配（先进入命令行浏览功能）",
@@ -639,7 +643,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       }
     } else {
       console.log(
-        `${ANSI.yellow}💡 [首次使用提示] ${config.llmMissingReason ?? "尚未配置大模型"} — 请运行 \`forkagent --init\` 或在对话中输入 \`/init\` 快速配置（个人配置隔离保存在 ~/.forkagent/config.yml）。${ANSI.reset}\n`,
+        `${ANSI.yellow}💡 [首次使用提示] ${config.llmMissingReason ?? "尚未配置大模型"} — 请运行 \`forkagent --init\` 或在对话中输入 \`/init\` 快速配置（独立保存在 ~/.forkagent/provider.yml）。${ANSI.reset}\n`,
       );
     }
   } else {
@@ -704,11 +708,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       config = next;
       currentModel = next.model;
       currentFastModel = next.fastModel;
-      client = new OpenAICompatClient({
-        apiKey: next.apiKey,
-        baseUrl: next.baseUrl,
-        clientName: next.clientName,
-      });
+      client = createLLMClientFromConfig(next);
       const disabledHookSet = new Set(
         next.disabledHooks.map((n) => n.toLowerCase()),
       );
@@ -838,6 +838,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           listPlans(join(config.cwd, ".forkagent", "plans"), config.planRetentionDays),
         getCheckoutTargets: () => session.listCheckoutCandidates(),
         getSnapshots: () => snapshotManager.list(),
+        getProviders: () => Object.values(config.providers),
         getCwd: () => config.cwd,
       },
     });
@@ -2469,6 +2470,154 @@ async function handleSlashCommand(
       return false;
     }
 
+    case "/provider":
+    case "/providers": {
+      const cfg = ctx.getConfig();
+      const providerFile = getGlobalProviderConfigPath();
+      const parts = arg.trim().split(/\s+/).filter(Boolean);
+      const sub = (parts[0] ?? "list").toLowerCase();
+
+      if (sub === "protocols" || sub === "proto") {
+        const statuses = defaultProtocolRegistry.listStatuses(cfg.cwd);
+        console.log(
+          `${ANSI.dim}协议适配器状态（核心零负担，其余协议仅在真正配置并调用时按需懒加载）:${ANSI.reset}`,
+        );
+        for (const s of statuses) {
+          const badge =
+            s.state === "loaded"
+              ? `${ANSI.green}● 已加载${ANSI.reset}`
+              : `${ANSI.dim}○ 按需待加载${ANSI.reset}`;
+          const srcLabel =
+            s.source === "builtin"
+              ? "内置核心"
+              : s.source === "lazy-builtin"
+                ? "内置按需模块"
+                : `外部扩展 (${s.filePath})`;
+          console.log(`  ${s.name.padEnd(12)} ${badge}  [${srcLabel}]  ${s.description}`);
+        }
+        console.log(
+          `${ANSI.dim}  自定义扩展: 将协议脚本放入 ~/.forkagent/protocols/<协议名>.ts 即可按需自动加载。${ANSI.reset}\n`,
+        );
+        return false;
+      }
+
+      if (sub === "add") {
+        if (parts.length === 1) {
+          const wiz = await runInitWizard({ cwd: cfg.cwd });
+          if (wiz.saved) {
+            ctx.reloadConfig();
+            console.log(
+              `${ANSI.green}✓ 已热加载新提供商（当前大脑: ${ctx.getModel()} · 默认提供商: ${ctx.getConfig().defaultProvider}）${ANSI.reset}\n`,
+            );
+          }
+          return false;
+        }
+        // 快捷命令行：/provider add <name> <baseUrl> [apiKey] [--api openai|anthropic|gemini] [--model m]
+        const name = parts[1]!;
+        const baseUrl = parts[2];
+        if (!baseUrl) {
+          console.log(
+            `${ANSI.yellow}用法: /provider add [<名称> <BaseURL> [ApiKey] [--api openai|anthropic|gemini] [--model <模型>]]${ANSI.reset}\n`,
+          );
+          return false;
+        }
+        let api = "openai";
+        let apiKey = "";
+        let model: string | undefined;
+        let fastModel: string | undefined;
+        for (let i = 3; i < parts.length; i++) {
+          const tok = parts[i]!;
+          if (tok === "--api" && parts[i + 1]) {
+            api = parts[++i]!;
+          } else if (tok === "--model" && parts[i + 1]) {
+            model = parts[++i]!;
+          } else if (tok === "--fast-model" && parts[i + 1]) {
+            fastModel = parts[++i]!;
+          } else if (!apiKey && !tok.startsWith("--")) {
+            apiKey = tok;
+          }
+        }
+        const saved = upsertProviderInConfigFile(providerFile, {
+          name,
+          api,
+          baseUrl,
+          apiKey: apiKey || "local",
+          model,
+          fastModel,
+          setAsDefault: false,
+        });
+        ctx.reloadConfig();
+        console.log(
+          `${ANSI.green}✓ 已保存提供商 [${name}] (${api}) 到 ${saved}，使用 \`/provider use ${name}\` 设为默认或 \`/model ${name}/<模型>\` 直接调用。${ANSI.reset}\n`,
+        );
+        return false;
+      }
+
+      if (sub === "use") {
+        const target = (parts[1] ?? "").toLowerCase();
+        if (!target) {
+          console.log(`${ANSI.yellow}用法: /provider use <提供商名称>${ANSI.reset}\n`);
+          return false;
+        }
+        if (setDefaultProviderInConfigFile(providerFile, target)) {
+          ctx.reloadConfig();
+          console.log(
+            `${ANSI.green}✓ 已切换默认提供商为 [${target}]（当前大脑: ${ctx.getModel()} · 小脑: ${ctx.getFastModel()}）${ANSI.reset}\n`,
+          );
+          return false;
+        }
+        if (cfg.providers[target]) {
+          const p = cfg.providers[target]!;
+          if (p.defaultModel) ctx.setModel(`${target}/${p.defaultModel}`);
+          if (p.fastModel) ctx.setFastModel(`${target}/${p.fastModel}`);
+          console.log(
+            `${ANSI.green}✓ 已在当前会话切换至 [${target}]（来源非 provider.yml，仅本会话生效）${ANSI.reset}\n`,
+          );
+          return false;
+        }
+        console.log(
+          `${ANSI.yellow}未找到提供商 "${target}"，可用 /provider list 查看或 /provider add 新增。${ANSI.reset}\n`,
+        );
+        return false;
+      }
+
+      if (sub === "rm" || sub === "remove" || sub === "del") {
+        const target = (parts[1] ?? "").toLowerCase();
+        if (!target) {
+          console.log(`${ANSI.yellow}用法: /provider rm <提供商名称>${ANSI.reset}\n`);
+          return false;
+        }
+        if (removeProviderFromConfigFile(providerFile, target)) {
+          ctx.reloadConfig();
+          console.log(`${ANSI.green}✓ 已从 ${providerFile} 移除提供商 [${target}]${ANSI.reset}\n`);
+        } else {
+          console.log(`${ANSI.yellow}在 ${providerFile} 中未找到提供商 "${target}"。${ANSI.reset}\n`);
+        }
+        return false;
+      }
+
+      // list (默认)
+      const list = Object.values(cfg.providers);
+      console.log(
+        `${ANSI.dim}已配置模型提供商 (${list.length} · 独立文件: ${providerFile}):${ANSI.reset}`,
+      );
+      for (const p of list) {
+        const isDef = p.name === cfg.defaultProvider;
+        const mark = isDef ? `${ANSI.green}*${ANSI.reset}` : " ";
+        const modelInfo = p.defaultModel ? ` · 默认模型=${p.defaultModel}` : "";
+        console.log(
+          ` ${mark} ${ANSI.cyan}${p.name}${ANSI.reset}  [${p.api}]  ${p.baseUrl}  (Key: ${maskApiKey(p.apiKey)})${modelInfo}`,
+        );
+      }
+      console.log(
+        `${ANSI.dim}  跨厂商混搭示例: /model anthropic/claude-sonnet-4-20250514 · /fast-model ollama/qwen2.5-coder:7b${ANSI.reset}`,
+      );
+      console.log(
+        `${ANSI.dim}  管理命令: /provider add | /provider use <名> | /provider rm <名> | /provider protocols${ANSI.reset}\n`,
+      );
+      return false;
+    }
+
     case "/config": {
       const cfg = ctx.getConfig();
       const files =
@@ -2494,11 +2643,15 @@ async function handleSlashCommand(
       const llmStatus = cfg.llmConfigured
         ? `${ANSI.green}✓ 已就绪${ANSI.reset} (来源: ${cfg.llmSource}, Key: ${maskApiKey(cfg.apiKey)})`
         : `${ANSI.yellow}⚠ 未配置 (${cfg.llmMissingReason ?? "输入 /init 快速配置"})${ANSI.reset}`;
+      const providersSummary = Object.values(cfg.providers)
+        .map((p) => `${p.name}(${p.api})${p.name === cfg.defaultProvider ? "*" : ""}`)
+        .join(", ");
       console.log(
         [
           `${ANSI.dim}当前生效配置与运行态:${ANSI.reset}`,
           `  配置文件:   ${files}`,
           `  模型状态:   ${llmStatus}`,
+          `  提供商列表: ${providersSummary || "(无)"} (独立配置: ${getGlobalProviderFilePath()})`,
           `  用户称呼:   ${cfg.userName} (全局记忆，用 /name <新称呼> 修改)`,
           `  配色主题:   ${cfg.themeName}${cfg.themeFile ? ` (${cfg.themeFile})` : ""}`,
           `  Prompt预设: ${cfg.promptName} (${cfg.promptTemplateFile})`,
