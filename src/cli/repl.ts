@@ -1,11 +1,8 @@
 import { existsSync } from "node:fs";
-import * as readline from "node:readline/promises";
-import { stdin as input, stdout as output } from "node:process";
+import { stdout as output } from "node:process";
 import { runAgentLoop } from "../agent/loop.ts";
-import {
-  computeSlashCompletions,
-  formatHelpText,
-} from "./commands.ts";
+import { formatHelpText } from "./commands.ts";
+import { readInteractiveLine } from "./prompt-input.ts";
 import {
   buildSystemPrompt,
   listPromptProfiles,
@@ -263,254 +260,230 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     }
   }
 
-  let rl!: readline.Interface;
-  const completer = (line: string): [string[], string] => {
-    const res = computeSlashCompletions(line, {
-      getPromptProfiles: () => listPromptProfiles(config.cwd),
-      getSkills: () => config.skills,
-      getCachedModels: () => cachedModels,
-    });
+  const inputHistory: string[] = [];
 
-    // 多个候选时，在终端直接打印带 desc 的对齐清单，再让 readline 重绘当前输入行
-    if (res.candidates.length > 1) {
-      output.write("\n");
-      for (const item of res.candidates) {
-        const label = item.label.padEnd(26);
-        output.write(
-          `  ${ANSI.cyan}${label}${ANSI.reset} ${ANSI.dim}${item.desc}${ANSI.reset}\n`,
-        );
-      }
-      if (rl) {
-        rl.prompt(true);
-      }
-      // 返回空列表给 readline，避免它再重复打印一遍无 desc 的原始网格
-      return [[], res.substring];
+  while (true) {
+    const headTag = session.headId
+      ? `${ANSI.dim}@${session.headId}${ANSI.reset}`
+      : "";
+    const line = await readInteractiveLine({
+      prompt: `${ANSI.green}you${headTag}>${ANSI.reset} `,
+      history: inputHistory,
+      completionCtx: {
+        getPromptProfiles: () => listPromptProfiles(config.cwd),
+        getSkills: () => config.skills,
+        getCachedModels: () => cachedModels,
+      },
+    });
+    if (line === null) break;
+
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    if (inputHistory[inputHistory.length - 1] !== trimmed) {
+      inputHistory.push(trimmed);
     }
 
-    return [res.completions, res.substring];
-  };
+    autoReloadIfChanged();
 
-  rl = readline.createInterface({ input, output, completer });
-
-  try {
-    while (true) {
-      const headTag = session.headId ? `${ANSI.dim}@${session.headId}${ANSI.reset}` : "";
-      let line: string;
-      try {
-        line = await rl.question(`${ANSI.green}you${headTag}>${ANSI.reset} `);
-      } catch {
-        break;
-      }
-
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-
-      autoReloadIfChanged();
-
-      if (trimmed.startsWith("/")) {
-        const shouldExit = await handleSlashCommand(trimmed, {
-          getClient: () => client,
-          getConfig: () => config,
-          getSession: () => session,
-          setSession: (next) => {
-            session = next;
-          },
-          sessionsDir: opts.sessionsDir,
-          tools: opts.tools,
-          getModel: () => currentModel,
-          setModel: (m) => {
-            currentModel = m;
-          },
-          getFastModel: () => currentFastModel,
-          setFastModel: (m) => {
-            currentFastModel = m;
-          },
-          getCachedModels: () => cachedModels,
-          setCachedModels: (list) => {
-            cachedModels = list;
-          },
-          getActiveSkills: () => activeSkills,
-          activateSkill: (name: string) => {
-            const hit = config.skills.find((s) => s.name === name);
-            if (!hit) {
-              throw new Error(
-                `未找到技能 "${name}"，输入 /skills 查看可用列表。`,
-              );
-            }
-            if (!activeSkills.some((s) => s.name === hit.name)) {
-              activeSkills.push(hit);
-            }
-            return hit;
-          },
-          deactivateSkill: (name?: string) => {
-            if (!name) {
-              const count = activeSkills.length;
-              activeSkills = [];
-              return count;
-            }
-            const before = activeSkills.length;
-            activeSkills = activeSkills.filter((s) => s.name !== name);
-            return before - activeSkills.length;
-          },
-          refreshConfigNow: () => {
-            const next = loadConfig({
-              cwd: config.cwd,
-              configPath: opts.reloadOverrides?.configPath,
-              prompt: opts.reloadOverrides?.prompt,
-            });
-            config = next;
-            configFingerprint = getConfigFingerprint(
-              next.cwd,
-              opts.reloadOverrides?.configPath,
-              next.promptTemplateFile,
+    if (trimmed.startsWith("/")) {
+      const shouldExit = await handleSlashCommand(trimmed, {
+        getClient: () => client,
+        getConfig: () => config,
+        getSession: () => session,
+        setSession: (next) => {
+          session = next;
+        },
+        sessionsDir: opts.sessionsDir,
+        tools: opts.tools,
+        getModel: () => currentModel,
+        setModel: (m) => {
+          currentModel = m;
+        },
+        getFastModel: () => currentFastModel,
+        setFastModel: (m) => {
+          currentFastModel = m;
+        },
+        getCachedModels: () => cachedModels,
+        setCachedModels: (list) => {
+          cachedModels = list;
+        },
+        getActiveSkills: () => activeSkills,
+        activateSkill: (name: string) => {
+          const hit = config.skills.find((s) => s.name === name);
+          if (!hit) {
+            throw new Error(
+              `未找到技能 "${name}"，输入 /skills 查看可用列表。`,
             );
-          },
-          switchPrompt: (spec: string) => {
-            const resolved = resolvePromptTemplatePath(config.cwd, spec);
-            if (!existsSync(resolved.filePath)) {
-              throw new Error(
-                `未找到 Prompt 模板 "${spec}"（期望路径: ${resolved.filePath}）。输入 /prompts 查看全部可用预设。`,
-              );
-            }
-            const nextSystemPrompt = buildSystemPrompt({
-              cwd: config.cwd,
-              prompt: spec,
-              agentsMd: config.agentsMdContent,
-              skillsIndex: config.skillsIndex,
-              extraInstructions: config.extraInstructions,
-            });
-            config = {
-              ...config,
-              promptName: resolved.name,
-              promptTemplateFile: resolved.filePath,
-              systemPrompt: nextSystemPrompt,
-            };
-            configFingerprint = getConfigFingerprint(
-              config.cwd,
-              opts.reloadOverrides?.configPath,
-              config.promptTemplateFile,
+          }
+          if (!activeSkills.some((s) => s.name === hit.name)) {
+            activeSkills.push(hit);
+          }
+          return hit;
+        },
+        deactivateSkill: (name?: string) => {
+          if (!name) {
+            const count = activeSkills.length;
+            activeSkills = [];
+            return count;
+          }
+          const before = activeSkills.length;
+          activeSkills = activeSkills.filter((s) => s.name !== name);
+          return before - activeSkills.length;
+        },
+        refreshConfigNow: () => {
+          const next = loadConfig({
+            cwd: config.cwd,
+            configPath: opts.reloadOverrides?.configPath,
+            prompt: opts.reloadOverrides?.prompt,
+          });
+          config = next;
+          configFingerprint = getConfigFingerprint(
+            next.cwd,
+            opts.reloadOverrides?.configPath,
+            next.promptTemplateFile,
+          );
+        },
+        switchPrompt: (spec: string) => {
+          const resolved = resolvePromptTemplatePath(config.cwd, spec);
+          if (!existsSync(resolved.filePath)) {
+            throw new Error(
+              `未找到 Prompt 模板 "${spec}"（期望路径: ${resolved.filePath}）。输入 /prompts 查看全部可用预设。`,
             );
-            return resolved;
-          },
-        });
-        if (shouldExit) break;
-        continue;
+          }
+          const nextSystemPrompt = buildSystemPrompt({
+            cwd: config.cwd,
+            prompt: spec,
+            agentsMd: config.agentsMdContent,
+            skillsIndex: config.skillsIndex,
+            extraInstructions: config.extraInstructions,
+          });
+          config = {
+            ...config,
+            promptName: resolved.name,
+            promptTemplateFile: resolved.filePath,
+            systemPrompt: nextSystemPrompt,
+          };
+          configFingerprint = getConfigFingerprint(
+            config.cwd,
+            opts.reloadOverrides?.configPath,
+            config.promptTemplateFile,
+          );
+          return resolved;
+        },
+      });
+      if (shouldExit) break;
+      continue;
+    }
+
+    // 从当前 HEAD 回溯组装活跃分支上下文
+    const activeMessages = session.getActiveMessages(config.systemPrompt);
+    const checkpointLen = activeMessages.length;
+
+    // 1. 过滤掉配置热更新后可能被禁用/删除的旧粘性技能
+    activeSkills = activeSkills
+      .map((s) => config.skills.find((latest) => latest.name === s.name))
+      .filter((s): s is SkillMeta => Boolean(s));
+
+    // 2. 行内快捷点名（$skill-name）：0ms 精准激活，跳过小脑猜测
+    const inlineMentions = extractInlineSkillMentions(trimmed, config.skills);
+    for (const s of inlineMentions) {
+      if (!activeSkills.some((x) => x.name === s.name)) {
+        activeSkills.push(s);
       }
+    }
+    if (inlineMentions.length > 0) {
+      console.log(
+        `${ANSI.dim}⚡ [行内挂载技能] ${inlineMentions.map((s) => s.name).join(", ")}${ANSI.reset}`,
+      );
+    }
 
-      // 从当前 HEAD 回溯组装活跃分支上下文
-      const activeMessages = session.getActiveMessages(config.systemPrompt);
-      const checkpointLen = activeMessages.length;
+    // 3. 小脑技能路由装配（附带最近 1~2 轮摘要，防止追问丢意图；命中后加入多轮粘性）
+    const useRouter = shouldUseSkillRouter(
+      config.skills.length,
+      config.skillRouterMode,
+      config.skillRouterThreshold,
+    );
+    if (useRouter && inlineMentions.length === 0) {
+      const recentContext = activeMessages
+        .filter((m) => m.role === "user" || m.role === "assistant")
+        .slice(-4)
+        .map((m) => `${m.role}: ${m.content.replace(/\s+/g, " ").slice(0, 80)}`)
+        .join("\n");
 
-      // 1. 过滤掉配置热更新后可能被禁用/删除的旧粘性技能
-      activeSkills = activeSkills
-        .map((s) => config.skills.find((latest) => latest.name === s.name))
-        .filter((s): s is SkillMeta => Boolean(s));
-
-      // 2. 行内快捷点名（$skill-name）：0ms 精准激活，跳过小脑猜测
-      const inlineMentions = extractInlineSkillMentions(trimmed, config.skills);
-      for (const s of inlineMentions) {
+      const routed = await routeSkillsWithFastModel({
+        client,
+        fastModel: currentFastModel,
+        skills: config.skills,
+        userQuery: trimmed,
+        recentContext: recentContext || undefined,
+        maxSelected: config.skillMaxSelected,
+      });
+      const newlyAdded: SkillMeta[] = [];
+      for (const s of routed.selected) {
         if (!activeSkills.some((x) => x.name === s.name)) {
           activeSkills.push(s);
+          newlyAdded.push(s);
         }
       }
-      if (inlineMentions.length > 0) {
+      if (newlyAdded.length > 0) {
         console.log(
-          `${ANSI.dim}⚡ [行内挂载技能] ${inlineMentions.map((s) => s.name).join(", ")}${ANSI.reset}`,
+          `${ANSI.dim}🧠 [小脑装配技能] ${newlyAdded.map((s) => s.name).join(", ")} (候选=${routed.candidateCount}, ${routed.durationMs}ms)${ANSI.reset}`,
+        );
+      }
+    }
+
+    const llmUserContent = formatAssembledSkillsForTurn(activeSkills, trimmed);
+    activeMessages.push({ role: "user", content: llmUserContent });
+
+    try {
+      const turnSummary = await runAgentTurn({
+        client,
+        model: currentModel,
+        messages: activeMessages,
+        tools: opts.tools,
+        cwd: config.cwd,
+        maxSteps: config.maxSteps,
+        showMeta: true,
+      });
+
+      // 持久化到树形 JSONL 时保留干净的原始用户输入（不把临时装配块写进历史树）
+      const newMessages = activeMessages.slice(checkpointLen);
+      if (newMessages[0]?.role === "user") {
+        newMessages[0] = { role: "user", content: trimmed };
+      }
+      for (const msg of newMessages) {
+        session.appendMessage(msg);
+      }
+
+      // 复杂多步排查或纠错后轻量提醒（只提醒不擅自落盘，防止 Skill 库被噪音污染）
+      if (
+        turnSummary.steps >= 4 ||
+        (turnSummary.hadToolError && turnSummary.steps >= 3)
+      ) {
+        console.log(
+          `${ANSI.dim}💡 本轮包含多步排查/纠错，如需沉淀为可复用技能，可输入 /learn [主题]${ANSI.reset}`,
         );
       }
 
-      // 3. 小脑技能路由装配（附带最近 1~2 轮摘要，防止追问丢意图；命中后加入多轮粘性）
-      const useRouter = shouldUseSkillRouter(
-        config.skills.length,
-        config.skillRouterMode,
-        config.skillRouterThreshold,
-      );
-      if (useRouter && inlineMentions.length === 0) {
-        const recentContext = activeMessages
-          .filter((m) => m.role === "user" || m.role === "assistant")
-          .slice(-4)
-          .map((m) => `${m.role}: ${m.content.replace(/\s+/g, " ").slice(0, 80)}`)
-          .join("\n");
-
-        const routed = await routeSkillsWithFastModel({
+      // 首轮对话后，后台异步调用小脑模型为会话生成短标题（绝不阻塞主输入）
+      if (!session.title) {
+        const targetSession = session;
+        void generateShortTitle({
           client,
           fastModel: currentFastModel,
-          skills: config.skills,
-          userQuery: trimmed,
-          recentContext: recentContext || undefined,
-          maxSelected: config.skillMaxSelected,
-        });
-        const newlyAdded: SkillMeta[] = [];
-        for (const s of routed.selected) {
-          if (!activeSkills.some((x) => x.name === s.name)) {
-            activeSkills.push(s);
-            newlyAdded.push(s);
+          text: trimmed,
+        }).then((title) => {
+          if (!targetSession.title) {
+            targetSession.setTitle(title);
           }
-        }
-        if (newlyAdded.length > 0) {
-          console.log(
-            `${ANSI.dim}🧠 [小脑装配技能] ${newlyAdded.map((s) => s.name).join(", ")} (候选=${routed.candidateCount}, ${routed.durationMs}ms)${ANSI.reset}`,
-          );
-        }
-      }
-
-      const llmUserContent = formatAssembledSkillsForTurn(
-        activeSkills,
-        trimmed,
-      );
-      activeMessages.push({ role: "user", content: llmUserContent });
-
-      try {
-        const turnSummary = await runAgentTurn({
-          client,
-          model: currentModel,
-          messages: activeMessages,
-          tools: opts.tools,
-          cwd: config.cwd,
-          maxSteps: config.maxSteps,
-          showMeta: true,
         });
-
-        // 持久化到树形 JSONL 时保留干净的原始用户输入（不把临时装配块写进历史树）
-        const newMessages = activeMessages.slice(checkpointLen);
-        if (newMessages[0]?.role === "user") {
-          newMessages[0] = { role: "user", content: trimmed };
-        }
-        for (const msg of newMessages) {
-          session.appendMessage(msg);
-        }
-
-        // 复杂多步排查或纠错后轻量提醒（只提醒不擅自落盘，防止 Skill 库被噪音污染）
-        if (
-          turnSummary.steps >= 4 ||
-          (turnSummary.hadToolError && turnSummary.steps >= 3)
-        ) {
-          console.log(
-            `${ANSI.dim}💡 本轮包含多步排查/纠错，如需沉淀为可复用技能，可输入 /learn [主题]${ANSI.reset}`,
-          );
-        }
-
-        // 首轮对话后，后台异步调用小脑模型为会话生成短标题（绝不阻塞主输入）
-        if (!session.title) {
-          const targetSession = session;
-          void generateShortTitle({
-            client,
-            fastModel: currentFastModel,
-            text: trimmed,
-          }).then((title) => {
-            if (!targetSession.title) {
-              targetSession.setTitle(title);
-            }
-          });
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.error(`\n${ANSI.red}[错误] ${msg}${ANSI.reset}`);
       }
-      output.write("\n");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`\n${ANSI.red}[错误] ${msg}${ANSI.reset}`);
     }
-  } finally {
-    rl.close();
+    output.write("\n");
   }
 }
 

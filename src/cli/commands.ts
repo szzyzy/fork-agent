@@ -7,6 +7,8 @@ export interface SlashCommandSpec {
   usage: string;
   desc: string;
   group: "session" | "skill" | "model" | "general";
+  /** 是否需要/常带参数（true 时 Enter 选中后留在输入框继续输参数，false 时 Enter 直接执行） */
+  takesArgs?: boolean;
   aliases?: string[];
 }
 
@@ -27,12 +29,14 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     usage: "/fork [id] [label]",
     desc: "定位到指定节点分叉（下一条消息长出新分支）",
     group: "session",
+    takesArgs: true,
   },
   {
     name: "/checkout",
     usage: "/checkout <id|label|root>",
     desc: "切换到历史节点、分支标签或 root（简写 /co）",
     group: "session",
+    takesArgs: true,
     aliases: ["/co"],
   },
   {
@@ -40,6 +44,7 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     usage: "/label <name>",
     desc: "给当前 HEAD 节点贴书签标签",
     group: "session",
+    takesArgs: true,
   },
   {
     name: "/sessions",
@@ -52,6 +57,7 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     usage: "/resume [id前缀]",
     desc: "切换到指定或最近一条历史会话",
     group: "session",
+    takesArgs: true,
   },
 
   // Prompt 与 Skills
@@ -66,6 +72,7 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     usage: "/prompt [名称|序号]",
     desc: "热切换当前会话的 System Prompt 预设",
     group: "skill",
+    takesArgs: true,
   },
   {
     name: "/skills",
@@ -78,12 +85,14 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     usage: "/skill [name|off]",
     desc: "查看/激活/卸载多轮粘性技能（支持对话内 $技能名）",
     group: "skill",
+    takesArgs: true,
   },
   {
     name: "/learn",
     usage: "/learn [-g] [-u <名>] [主题]",
     desc: "由小脑从当前对话提炼新 Skill，或 -u 定向增量更新旧 Skill",
     group: "skill",
+    takesArgs: true,
   },
 
   // 模型与配置
@@ -98,12 +107,14 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     usage: "/model [id|序号]",
     desc: "查看或切换大脑模型（主循环推理与工具编排）",
     group: "model",
+    takesArgs: true,
   },
   {
     name: "/fast-model",
     usage: "/fast-model [id|序号]",
     desc: "查看或切换小脑模型（命名/技能路由/提炼/压缩）",
     group: "model",
+    takesArgs: true,
   },
   {
     name: "/config",
@@ -150,6 +161,8 @@ export interface CompletionCandidate {
   value: string;
   label: string;
   desc: string;
+  /** 选中并按 Enter 后是否自动提交（无参命令或二级参数选完可直接执行） */
+  submitOnEnter?: boolean;
 }
 
 export interface CompletionContext {
@@ -188,6 +201,7 @@ export function computeSlashCompletions(
       value: `${c.name} `,
       label: c.usage,
       desc: c.desc,
+      submitOnEnter: !c.takesArgs,
     }));
     return {
       completions: candidates.map((c) => c.value),
@@ -222,6 +236,7 @@ export function computeSlashCompletions(
       value: p.name,
       label: p.name,
       desc: p.summary,
+      submitOnEnter: true,
     }));
     return matchArg(profiles);
   }
@@ -231,9 +246,15 @@ export function computeSlashCompletions(
       value: s.name,
       label: s.name,
       desc: s.description,
+      submitOnEnter: true,
     }));
     return matchArg([
-      { value: "off", label: "off [技能名]", desc: "卸载全部或指定粘性技能" },
+      {
+        value: "off",
+        label: "off [技能名]",
+        desc: "卸载全部或指定粘性技能",
+        submitOnEnter: true,
+      },
       ...skills,
     ]);
   }
@@ -245,12 +266,23 @@ export function computeSlashCompletions(
           value: s.name,
           label: s.name,
           desc: s.description,
+          submitOnEnter: false,
         })),
       );
     }
     return matchArg([
-      { value: "-u", label: "-u <技能名>", desc: "定向增量更新指定旧 Skill" },
-      { value: "-g", label: "-g", desc: "写入全局 ~/.forkagent/skills/" },
+      {
+        value: "-u ",
+        label: "-u <技能名>",
+        desc: "定向增量更新指定旧 Skill",
+        submitOnEnter: false,
+      },
+      {
+        value: "-g ",
+        label: "-g",
+        desc: "写入全局 ~/.forkagent/skills/",
+        submitOnEnter: false,
+      },
     ]);
   }
 
@@ -260,13 +292,19 @@ export function computeSlashCompletions(
         value: m.id,
         label: m.id,
         desc: m.label || m.displayName || "可用模型",
+        submitOnEnter: true,
       })),
     );
   }
 
   if (cmd === "/checkout" || cmd === "/co") {
     return matchArg([
-      { value: "root", label: "root", desc: "回到空根开启干净分支" },
+      {
+        value: "root",
+        label: "root",
+        desc: "回到空根开启干净分支",
+        submitOnEnter: true,
+      },
     ]);
   }
 
