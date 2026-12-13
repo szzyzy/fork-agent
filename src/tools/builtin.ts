@@ -2,6 +2,11 @@ import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { spillLargeToolOutput } from "../agent/context.ts";
 import {
+  createCodeOutlineTool,
+  createFindReferencesTool,
+  createFindSymbolTool,
+} from "./code-index.ts";
+import {
   resolveToolPath,
   ToolRegistry,
   type Tool,
@@ -502,7 +507,7 @@ export const grepTool: Tool = {
 };
 
 /**
- * 创建内置默认工具集（read / write / edit / bash / grep / glob）
+ * 创建内置默认工具集（read / write / edit / bash / grep / glob / code_outline / find_symbol / find_references）
  */
 export function createBuiltinRegistry(): ToolRegistry {
   return new ToolRegistry()
@@ -511,5 +516,8 @@ export function createBuiltinRegistry(): ToolRegistry {
     .register(editTool)
     .register(bashTool)
     .register(grepTool)
-    .register(globTool);
+    .register(globTool)
+    .register(createCodeOutlineTool())
+    .register(createFindSymbolTool())
+    .register(createFindReferencesTool());
 }

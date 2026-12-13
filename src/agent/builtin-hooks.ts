@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { getActiveSnapshotManager } from "../snapshot/manager.ts";
 import { spillLargeToolOutput } from "./context.ts";
 import { defineHook, HookManager, type ContextHook } from "./hooks.ts";
 
@@ -131,6 +132,54 @@ export const toolOutputSpillerHook: ContextHook = defineHook({
   },
 });
 
+const SNAPSHOT_TRIGGER_TOOLS = new Set(["write", "edit", "bash"]);
+
+function extractSnapshotLabel(toolName: string, rawArgs: string): string | undefined {
+  try {
+    const parsed = JSON.parse(rawArgs) as Record<string, unknown>;
+    if (typeof parsed.path === "string" && parsed.path.trim()) {
+      return `${toolName} ${parsed.path.trim()}`;
+    }
+    if (typeof parsed.command === "string" && parsed.command.trim()) {
+      return `bash: ${parsed.command.trim().slice(0, 48)}`;
+    }
+  } catch {
+    // 忽略
+  }
+  return toolName;
+}
+
+/**
+ * 内置 Hook #4：工作区自动快照安全网（beforeTool 基线 + afterTool 惰性捕获，支持 /undo /diff /restore）
+ */
+export const workspaceSnapshotHook: ContextHook = defineHook({
+  name: "workspace-snapshot",
+  description: "在 write/edit/bash 修改文件前后自动记录轻量快照（支持 /undo 一键回滚与 /diff 审阅）",
+  source: "builtin",
+  async beforeTool({ call }) {
+    if (!SNAPSHOT_TRIGGER_TOOLS.has(call.name)) return;
+    const mgr = getActiveSnapshotManager();
+    if (!mgr || mgr.disabled) return;
+    if (!mgr.head()) {
+      await mgr.captureIfChanged({
+        tool: "baseline",
+        step: 0,
+        label: "首次修改前基线",
+      });
+    }
+  },
+  async afterTool({ call, result, step }) {
+    if (result.isError || !SNAPSHOT_TRIGGER_TOOLS.has(call.name)) return;
+    const mgr = getActiveSnapshotManager();
+    if (!mgr || mgr.disabled) return;
+    await mgr.captureIfChanged({
+      tool: call.name,
+      step,
+      label: extractSnapshotLabel(call.name, call.arguments),
+    });
+  },
+});
+
 /**
  * 创建默认内置上下文 Hook 管道（支持按名称禁用）
  */
@@ -147,6 +196,7 @@ export function createDefaultHookManager(options?: {
     bashGuardHook,
     secretRedactorHook,
     toolOutputSpillerHook,
+    workspaceSnapshotHook,
     ...(options?.customHooks ?? []),
   ];
 

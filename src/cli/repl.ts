@@ -104,6 +104,10 @@ import { OpenAICompatClient } from "../llm/openai-client.ts";
 import type { ImageAttachment, LLMClient, Message, ModelInfo } from "../llm/types.ts";
 import { generateShortTitle } from "../session/namer.ts";
 import { SessionTree } from "../session/tree.ts";
+import {
+  setActiveSnapshotManager,
+  SnapshotManager,
+} from "../snapshot/manager.ts";
 import { createAskUserTool } from "../tools/ask-user.ts";
 import type { ToolRegistry } from "../tools/types.ts";
 import { promptInteractiveChoice } from "./choice-picker.ts";
@@ -405,6 +409,7 @@ export interface StartReplOptions {
   tools: ToolRegistry;
   hooks: HookManager;
   patterns?: PatternRegistry;
+  snapshots?: SnapshotManager;
   plugins: PluginKernel;
   customHooks?: ContextHook[];
   session: SessionTree;
@@ -428,6 +433,10 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   let debugMode = Boolean(opts.debugMode);
   let permissionMode: PermissionMode = opts.initialMode ?? "auto";
   const patternRegistry = opts.patterns ?? createDefaultPatternRegistry();
+  const snapshotManager =
+    opts.snapshots ?? new SnapshotManager({ cwd: config.cwd });
+  snapshotManager.setSessionId(session.sessionId);
+  setActiveSnapshotManager(snapshotManager);
   let activePatternName =
     opts.initialPattern && patternRegistry.has(opts.initialPattern)
       ? opts.initialPattern
@@ -702,6 +711,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         getPlans: () =>
           listPlans(join(config.cwd, ".forkagent", "plans"), config.planRetentionDays),
         getCheckoutTargets: () => session.listCheckoutCandidates(),
+        getSnapshots: () => snapshotManager.list(),
         getCwd: () => config.cwd,
       },
     });
@@ -1283,6 +1293,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           },
           getActivePattern: () => activePatternName,
           getEffectiveContextMaxTokens,
+          snapshots: snapshotManager,
           getHooks: () => hookManager,
           plugins: opts.plugins,
           copyBuffer,
@@ -1710,6 +1721,7 @@ async function handleSlashCommand(
     clearCurrentPlanFile: () => void;
     getActivePattern: () => string;
     getEffectiveContextMaxTokens: () => number;
+    snapshots: SnapshotManager;
     getHooks: () => HookManager;
     plugins: PluginKernel;
     copyBuffer: CopyBuffer;
@@ -1751,6 +1763,7 @@ async function handleSlashCommand(
       const cfg = ctx.getConfig();
       const fresh = SessionTree.create(ctx.sessionsDir, cfg.cwd, arg || "");
       ctx.setSession(fresh);
+      ctx.snapshots.setSessionId(fresh.sessionId);
       ctx.deactivateSkill();
       ctx.clearCurrentPlanFile();
       ctx.recentImages.length = 0;
@@ -1940,6 +1953,7 @@ async function handleSlashCommand(
         session.deleteIfEmpty();
       }
       ctx.setSession(loaded);
+      ctx.snapshots.setSessionId(loaded.sessionId);
       ctx.deactivateSkill();
       ctx.clearCurrentPlanFile();
       ctx.recentImages.length = 0;
@@ -2403,6 +2417,156 @@ async function handleSlashCommand(
       }
       console.log();
       return false;
+
+    case "/undo": {
+      const steps = arg && /^\d+$/.test(arg) ? Math.max(1, Number(arg)) : 1;
+      try {
+        const outcome = await ctx.snapshots.undo(steps);
+        if (!outcome.target || outcome.applied === 0) {
+          console.log(
+            `${ANSI.dim}没有更早的工作区快照可回滚（可用 /snapshots 查看全部快照）。${ANSI.reset}\n`,
+          );
+          return false;
+        }
+        const r = outcome.result;
+        console.log(
+          `${ANSI.green}⏪ 已回滚 ${outcome.applied} 步到快照 [${outcome.target.id}]${ANSI.reset} ${ANSI.dim}(恢复 ${r?.restored ?? 0} 个文件，删除 ${r?.deleted ?? 0} 个新增文件；随时可用 /restore <id> 救回)${ANSI.reset}`,
+        );
+        if (r && r.paths.length > 0) {
+          for (const p of r.paths.slice(0, 12)) {
+            console.log(`  - ${p}`);
+          }
+          if (r.paths.length > 12) {
+            console.log(`  ${ANSI.dim}... 另有 ${r.paths.length - 12} 个文件${ANSI.reset}`);
+          }
+        }
+        console.log();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`${ANSI.red}[回滚失败] ${msg}${ANSI.reset}\n`);
+      }
+      return false;
+    }
+
+    case "/restore": {
+      if (!arg) {
+        console.log(
+          `${ANSI.yellow}用法: /restore <快照ID前缀>（支持 Tab 补全，用 /snapshots 查看列表）${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      try {
+        const r = await ctx.snapshots.restore(arg);
+        console.log(
+          `${ANSI.green}⏮ 已还原工作区到快照 [${arg}]${ANSI.reset} ${ANSI.dim}(恢复 ${r.restored} 个文件，删除 ${r.deleted} 个文件)${ANSI.reset}\n`,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`${ANSI.red}[还原失败] ${msg}${ANSI.reset}\n`);
+      }
+      return false;
+    }
+
+    case "/snapshots": {
+      if (arg.toLowerCase() === "clean") {
+        const n = ctx.snapshots.clearAll();
+        console.log(`${ANSI.green}已清空 ${n} 个工作区快照。${ANSI.reset}\n`);
+        return false;
+      }
+      const list = ctx.snapshots.list();
+      const head = ctx.snapshots.head();
+      if (list.length === 0) {
+        console.log(
+          `${ANSI.dim}暂无工作区快照（后端: ${ctx.snapshots.backend}；AI 使用 write/edit/bash 改文件后将自动捕获）。${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      console.log(
+        `\n工作区快照 (${list.length} · 后端: ${ctx.snapshots.backend} · 根目录: ${ctx.snapshots.workRoot}):`,
+      );
+      for (const s of [...list].reverse().slice(0, 20)) {
+        const mark = head?.id === s.id ? `${ANSI.green}*${ANSI.reset}` : " ";
+        const rel = formatRelativeTime(s.createdAt);
+        const statStr = `+${s.stats.added} ~${s.stats.modified} -${s.stats.deleted}`;
+        console.log(
+          ` ${mark} ${ANSI.cyan}${s.id}${ANSI.reset} ${ANSI.dim}[${s.trigger.tool}] (${statStr} · ${rel})${ANSI.reset} ${s.trigger.label ?? ""}`,
+        );
+      }
+      console.log(
+        `${ANSI.dim}提示: /undo [N] 逐步撤销 | /diff [id] 查看变更 | /restore <id> 跳转还原 | /snapshots clean 清空${ANSI.reset}\n`,
+      );
+      return false;
+    }
+
+    case "/diff": {
+      try {
+        const tokens = arg ? arg.split(/\s+/) : [];
+        let fromId: string | null = tokens[0] ?? null;
+        let toId: string | null = tokens[1] ?? null;
+        const head = ctx.snapshots.head();
+
+        if (!fromId) {
+          if (!head) {
+            console.log(`${ANSI.dim}暂无快照基线，无法生成 diff。${ANSI.reset}\n`);
+            return false;
+          }
+          // 若当前工作区相对 head 有未捕获改动，展示 head -> 当前工作区；否则展示 parent -> head（最近一次 AI 改动）
+          const liveDiff = await ctx.snapshots.diff(head.id, null);
+          if (liveDiff.totalFiles > 0) {
+            fromId = head.id;
+            toId = null;
+          } else if (head.parentId) {
+            fromId = head.parentId;
+            toId = head.id;
+          } else {
+            console.log(`${ANSI.dim}当前工作区相对最新快照 [${head.id}] 无变更。${ANSI.reset}\n`);
+            return false;
+          }
+        }
+
+        const diffRes = await ctx.snapshots.diff(fromId, toId);
+        if (diffRes.totalFiles === 0) {
+          console.log(`${ANSI.dim}无文件差异。${ANSI.reset}\n`);
+          return false;
+        }
+        console.log(
+          `\n${ANSI.cyan}变更文件 (${diffRes.totalFiles})${ANSI.reset} ${ANSI.dim}(${fromId ?? "live"} → ${toId ?? "live"})${ANSI.reset}:`,
+        );
+        for (const f of diffRes.files.slice(0, 30)) {
+          const color =
+            f.status === "A"
+              ? ANSI.green
+              : f.status === "D"
+                ? ANSI.red
+                : ANSI.yellow;
+          console.log(`  ${color}${f.status}${ANSI.reset} ${f.path}`);
+        }
+        if (diffRes.patch.trim()) {
+          console.log();
+          for (const line of diffRes.patch.split("\n")) {
+            if (line.startsWith("+++") || line.startsWith("---")) {
+              console.log(`${ANSI.bold}${line}${ANSI.reset}`);
+            } else if (line.startsWith("+")) {
+              console.log(`${ANSI.green}${line}${ANSI.reset}`);
+            } else if (line.startsWith("-")) {
+              console.log(`${ANSI.red}${line}${ANSI.reset}`);
+            } else if (line.startsWith("@@")) {
+              console.log(`${ANSI.cyan}${line}${ANSI.reset}`);
+            } else {
+              console.log(line);
+            }
+          }
+        }
+        if (diffRes.truncated) {
+          console.log(`${ANSI.dim}... (diff 过长已截断)${ANSI.reset}`);
+        }
+        console.log();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`${ANSI.red}[diff 失败] ${msg}${ANSI.reset}\n`);
+      }
+      return false;
+    }
 
     case "/copy": {
       const targetId = arg ? Number(arg.replace(/^#/, "")) : undefined;

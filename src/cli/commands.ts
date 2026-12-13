@@ -9,6 +9,7 @@ import type { SkillMeta } from "../agent/skills.ts";
 import type { ModelInfo } from "../llm/types.ts";
 import type { PluginCommandSpec, PluginSummary } from "../plugin/kernel.ts";
 import type { SessionSummary } from "../session/tree.ts";
+import type { SnapshotEntry } from "../snapshot/types.ts";
 import type { SubagentStatus } from "../subagent/types.ts";
 import type { CopyableBlock } from "./markdown.ts";
 import { formatRelativeTime } from "./session-picker.ts";
@@ -244,6 +245,34 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     aliases: ["/arch"],
   },
   {
+    name: "/undo",
+    usage: "/undo [步数]",
+    desc: "一键撤销最近 N 步 AI 文件改动（后悔药，可再用 /restore 救回）",
+    group: "general",
+    takesArgs: true,
+  },
+  {
+    name: "/diff",
+    usage: "/diff [fromId] [toId]",
+    desc: "查看最近一次改动或任意两个工作区快照之间的彩色 unified diff",
+    group: "general",
+    takesArgs: true,
+  },
+  {
+    name: "/snapshots",
+    usage: "/snapshots [clean]",
+    desc: "列出所有工作区文件快照（git 隐藏 ref / 文件副本），或 clean 清空",
+    group: "general",
+    takesArgs: true,
+  },
+  {
+    name: "/restore",
+    usage: "/restore <快照ID>",
+    desc: "将工作区精准还原到任意历史快照点（支持 /undo 后的前进重做）",
+    group: "general",
+    takesArgs: true,
+  },
+  {
     name: "/copy",
     usage: "/copy [编号]",
     desc: "复制最近或指定编号的代码块/表格到系统剪贴板",
@@ -300,6 +329,7 @@ export interface CompletionContext {
   getWorkflows?: () => WorkflowDef[];
   getPlans?: () => PlanRecord[];
   getCheckoutTargets?: () => Array<{ value: string; label: string; desc: string }>;
+  getSnapshots?: () => SnapshotEntry[];
   getCwd?: () => string;
 }
 
@@ -574,6 +604,29 @@ export function computeSlashCompletions(
         submitOnEnter: true,
       })),
     );
+  }
+
+  if (cmd === "/restore" || cmd === "/diff") {
+    const snaps = ctx.getSnapshots ? [...ctx.getSnapshots()].reverse() : [];
+    return matchArg(
+      snaps.map((s) => ({
+        value: s.id,
+        label: s.id,
+        desc: `[${s.trigger.tool}] ${s.trigger.label ?? ""} (+${s.stats.added} ~${s.stats.modified} -${s.stats.deleted})`,
+        submitOnEnter: cmd === "/restore",
+      })),
+    );
+  }
+
+  if (cmd === "/snapshots") {
+    return matchArg([
+      {
+        value: "clean",
+        label: "clean",
+        desc: "清空全部工作区快照与存储",
+        submitOnEnter: true,
+      },
+    ]);
   }
 
   if (cmd === "/copy") {

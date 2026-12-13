@@ -2,6 +2,11 @@
 
 ## [2026-12-13]
 ### 新增
+- 新增 **零依赖代码语义索引工具集**（`src/tools/code-index.ts`、`src/tools/builtin.ts`、`prompts/coding.md`）：
+  - 内置 3 个只读并发工具：`code_outline`（AST-lite 符号大纲与精确起止行号，支持 TS/JS/Python/Go/Rust/Java）、`find_symbol`（跨仓库定义精准定位与精确优先排序）、`find_references`（跨文件区分定义/导入/调用引用，自动跳过注释与字符串并标注所在外层函数/类），带 `mtime+size` 增量缓存
+- 新增 **工作区自动快照安全网与一键后悔药**（`src/agent/builtin-hooks.ts`、`src/plugin/builtin-plugins.ts`、`src/cli/repl.ts`、`src/cli/commands.ts`、`src/index.ts`）：
+  - 挂载内置 `workspace-snapshot` Hook，在 `write`/`edit`/`bash` 改文件前后自动惰性捕获工作区快照（Git 仓库走独立隐藏 ref 不污染 HEAD，非 Git 目录回退文件副本）
+  - 新增 `/undo [N]`（一键按步回滚）、`/diff [fromId] [toId]`（彩色 unified diff 审阅）、`/snapshots [clean]`（查看/清空快照）与 `/restore <id>`（跳转还原/重做，支持 Tab 补全）
 - 新增 **可插拔多范式 Agent 执行引擎（`/pattern` / `/arch`）**（`src/agent/patterns/`、`src/plugin/kernel.ts`、`src/cli/repl.ts`、`src/cli/status-bar.ts`、`src/cli/commands.ts`、`workflows/repo-check.yml`）：
   - 抽象统一 `AgentPattern` + `PatternRegistry` 接口，内置 4 大经典工作模式：`react`（默认 ReAct 循环）、`plan-execute`（Planner 拆结构化步骤 → Executor 逐项推进 → 遇错自动 Re-plan）、`reflexion`（Actor 执行 → Critic 打分批判 → 提炼反思记忆迭代优化）、`workflow`（基于零依赖 YAML 的确定性流水线，`tool`/`shell`/`gate` 节点零 LLM 幻觉直调 + 条件分支 `when` + `{{steps.<id>.output}}` 插值 + 可选 `llm` 汇总节点，内置 `workflows/repo-check.yml`）
   - 支持 `/pattern <name>` 会话级切换（底部状态栏同步显示范式徽章）、`/pattern <name> <任务>` 单次执行、Tab 自动补全（含工作流名），`SKILL.md` frontmatter 支持可选 `pattern:` 字段，且 `PluginKernel` 暴露 `ctx.registerPattern()` 供外部插件热注册自定义范式（如 ToT/Debate）

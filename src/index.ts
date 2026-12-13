@@ -26,6 +26,10 @@ import { RpcEngine } from "./rpc/engine.ts";
 import { startHttpRpcServer } from "./rpc/http-server.ts";
 import { startStdioRpcServer } from "./rpc/stdio-server.ts";
 import { SessionTree } from "./session/tree.ts";
+import {
+  setActiveSnapshotManager,
+  SnapshotManager,
+} from "./snapshot/manager.ts";
 import { createBuiltinRegistry } from "./tools/builtin.ts";
 import { runAgentTurn, startRepl } from "./cli/repl.ts";
 import {
@@ -328,6 +332,10 @@ async function main(): Promise<void> {
   const tools = createBuiltinRegistry();
   const hooks = new HookManager();
   const patterns = createDefaultPatternRegistry();
+  const snapshots = new SnapshotManager({ cwd: config.cwd });
+  setActiveSnapshotManager(snapshots);
+  snapshots.pruneExpired();
+  snapshots.startCleanupTimer();
   const customHooks = await discoverCustomHooks(config.cwd);
   const disabledHookSet = new Set(
     config.disabledHooks.map((n) => n.toLowerCase()),
@@ -546,6 +554,7 @@ async function main(): Promise<void> {
     tools,
     hooks,
     patterns,
+    snapshots,
     plugins,
     customHooks,
     session,

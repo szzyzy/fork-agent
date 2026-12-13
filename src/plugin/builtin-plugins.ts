@@ -2,6 +2,7 @@ import {
   bashGuardHook,
   secretRedactorHook,
   toolOutputSpillerHook,
+  workspaceSnapshotHook,
 } from "../agent/builtin-hooks.ts";
 import { definePlugin, type ForkPlugin } from "./kernel.ts";
 
@@ -14,13 +15,14 @@ export function createCoreGuardrailsPlugin(disabledHooks: string[] = []): ForkPl
   return definePlugin({
     name: "core-guardrails",
     version: "0.3.0",
-    description: "内置安全与上下文护栏包（bash-guard / secret-redactor / tool-output-spiller）",
+    description: "内置安全与上下文护栏包（bash-guard / secret-redactor / tool-output-spiller / workspace-snapshot）",
     source: "builtin",
     setup(ctx) {
       for (const hook of [
         bashGuardHook,
         secretRedactorHook,
         toolOutputSpillerHook,
+        workspaceSnapshotHook,
       ]) {
         ctx.registerHook({
           ...hook,
