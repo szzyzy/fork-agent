@@ -1,0 +1,421 @@
+import { analyzeContextBudget } from "../agent/context.ts";
+import type { HookManager } from "../agent/hooks.ts";
+import { runAgentLoop, type AgentEvent } from "../agent/loop.ts";
+import type { AppConfig } from "../config.ts";
+import type { ImageAttachment, LLMClient, Message } from "../llm/types.ts";
+import type { PluginKernel } from "../plugin/kernel.ts";
+import { SessionTree } from "../session/tree.ts";
+import type { ToolRegistry } from "../tools/types.ts";
+
+export interface JsonRpcRequest {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+export interface JsonRpcSuccess {
+  jsonrpc: "2.0";
+  id: string | number | null;
+  result: unknown;
+}
+
+export interface JsonRpcError {
+  jsonrpc: "2.0";
+  id: string | number | null;
+  error: {
+    code: number;
+    message: string;
+    data?: unknown;
+  };
+}
+
+export type JsonRpcResponse = JsonRpcSuccess | JsonRpcError;
+
+export interface RpcEngineOptions {
+  client: LLMClient;
+  config: AppConfig;
+  tools: ToolRegistry;
+  hooks: HookManager;
+  plugins: PluginKernel;
+  sessionsDir: string;
+  session?: SessionTree;
+}
+
+export interface RpcPromptParams {
+  prompt: string;
+  images?: ImageAttachment[];
+  sessionId?: string;
+  model?: string;
+  maxSteps?: number;
+}
+
+export interface RpcPromptResult {
+  sessionId: string;
+  headId: string | null;
+  steps: number;
+  text: string;
+  finishReason: string | null;
+  hitMaxSteps: boolean;
+  usage?: {
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+  };
+}
+
+/**
+ * 协议无关的无头 Agent 引擎（同时驱动 stdio JSON-RPC 2.0 与 HTTP/SSE + Web UI）
+ */
+export class RpcEngine {
+  private session: SessionTree;
+  private activeAbort: AbortController | null = null;
+  private activeRequestId: string | number | null = null;
+
+  constructor(private readonly opts: RpcEngineOptions) {
+    this.session =
+      opts.session ?? SessionTree.create(opts.sessionsDir, opts.config.cwd);
+  }
+
+  getCurrentSession(): SessionTree {
+    return this.session;
+  }
+
+  /**
+   * 获取系统与当前会话状态快照
+   */
+  getInfo() {
+    const activeMessages = this.session.getActiveMessages(
+      this.opts.config.systemPrompt,
+    );
+    const budget = analyzeContextBudget(activeMessages);
+    return {
+      name: "ForkAgent",
+      version: "0.7.0",
+      cwd: this.opts.config.cwd,
+      model: this.opts.config.model,
+      fastModel: this.opts.config.fastModel,
+      promptProfile: this.opts.config.promptName,
+      sessionId: this.session.sessionId,
+      headId: this.session.headId,
+      nodeCount: this.session.getNodeCount(),
+      context: {
+        usedTokens: budget.totalTokens,
+        maxTokens: this.opts.config.contextMaxTokens,
+        ratio:
+          this.opts.config.contextMaxTokens > 0
+            ? Number(
+                (budget.totalTokens / this.opts.config.contextMaxTokens).toFixed(
+                  3,
+                ),
+              )
+            : 0,
+      },
+      tools: this.opts.tools.definitions().map((d) => ({
+        name: d.name,
+        description: d.description,
+      })),
+      plugins: this.opts.plugins.list().map((p) => ({
+        name: p.name,
+        version: p.version,
+        enabled: p.enabled,
+        description: p.description,
+      })),
+    };
+  }
+
+  /**
+   * 发起一轮完整 AgentLoop 对话：
+   * - 实时通过 onEvent 回调推送全部 AgentEvent
+   * - 自动将 user / assistant / tool 消息落盘至树形 SessionTree
+   */
+  async runPrompt(
+    params: RpcPromptParams,
+    onEvent?: (event: AgentEvent) => void,
+    requestId?: string | number | null,
+  ): Promise<RpcPromptResult> {
+    const prompt = (params.prompt ?? "").trim();
+    if (!prompt && (!params.images || params.images.length === 0)) {
+      throw new Error("prompt 不能为空");
+    }
+
+    if (params.sessionId && params.sessionId !== this.session.sessionId) {
+      const found = SessionTree.findSession(
+        this.opts.sessionsDir,
+        params.sessionId,
+      );
+      if (!found) {
+        throw new Error(`未找到会话: ${params.sessionId}`);
+      }
+      this.session = SessionTree.load(found.filePath);
+    }
+
+    if (this.activeAbort) {
+      throw new Error("当前已有正在执行的任务，请先等待完成或调用 agent.abort 中止");
+    }
+
+    const model = params.model?.trim() || this.opts.config.model;
+    const maxSteps = params.maxSteps ?? this.opts.config.maxSteps;
+
+    const activeMessages: Message[] = this.session.getActiveMessages(
+      this.opts.config.systemPrompt,
+    );
+    const userMsg: Message = {
+      role: "user",
+      content: prompt,
+      ...(params.images && params.images.length > 0
+        ? { images: params.images }
+        : {}),
+    };
+    activeMessages.push(userMsg);
+    const prevLen = activeMessages.length;
+
+    const controller = new AbortController();
+    this.activeAbort = controller;
+    this.activeRequestId = requestId ?? null;
+
+    let steps = 0;
+    let finishReason: string | null = null;
+    let hitMaxSteps = false;
+    let lastAssistantText = "";
+    let stepText = "";
+    let promptTokens = 0;
+    let completionTokens = 0;
+    let totalTokens = 0;
+    let hasUsage = false;
+
+    try {
+      for await (const event of runAgentLoop({
+        client: this.opts.client,
+        model,
+        messages: activeMessages,
+        tools: this.opts.tools,
+        hooks: this.opts.hooks,
+        cwd: this.opts.config.cwd,
+        maxSteps,
+        signal: controller.signal,
+      })) {
+        onEvent?.(event);
+
+        if (event.type === "step_start") {
+          steps = event.step;
+          stepText = "";
+        } else if (event.type === "text_delta") {
+          stepText += event.text;
+          lastAssistantText = stepText;
+        } else if (event.type === "usage") {
+          hasUsage = true;
+          promptTokens += event.usage.promptTokens;
+          completionTokens += event.usage.completionTokens;
+          totalTokens += event.usage.totalTokens;
+        } else if (event.type === "done") {
+          steps = event.steps;
+          finishReason = event.finishReason;
+          hitMaxSteps = event.hitMaxSteps;
+        }
+      }
+
+      // 将本轮产生的 user + assistant + tool 消息原子落盘到 SessionTree
+      this.session.appendMessage({ role: "user", content: prompt });
+      for (const msg of activeMessages.slice(prevLen)) {
+        this.session.appendMessage(msg);
+      }
+
+      return {
+        sessionId: this.session.sessionId,
+        headId: this.session.headId,
+        steps,
+        text: lastAssistantText,
+        finishReason,
+        hitMaxSteps,
+        ...(hasUsage
+          ? { usage: { promptTokens, completionTokens, totalTokens } }
+          : {}),
+      };
+    } finally {
+      this.activeAbort = null;
+      this.activeRequestId = null;
+    }
+  }
+
+  /**
+   * 中止当前正在运行的对话轮次
+   */
+  abort(): { aborted: boolean; requestId: string | number | null } {
+    if (!this.activeAbort) {
+      return { aborted: false, requestId: null };
+    }
+    const reqId = this.activeRequestId;
+    this.activeAbort.abort();
+    return { aborted: true, requestId: reqId };
+  }
+
+  /**
+   * 统一分发 JSON-RPC 2.0 方法调用（供 stdio 与 HTTP POST /rpc 共用）
+   */
+  async dispatch(
+    req: JsonRpcRequest,
+    onEvent?: (event: AgentEvent) => void,
+  ): Promise<JsonRpcResponse> {
+    const id = req.id ?? null;
+    const params = req.params ?? {};
+
+    try {
+      switch (req.method) {
+        case "ping":
+          return { jsonrpc: "2.0", id, result: { ok: true, ts: Date.now() } };
+
+        case "agent.info":
+          return { jsonrpc: "2.0", id, result: this.getInfo() };
+
+        case "agent.prompt": {
+          const result = await this.runPrompt(
+            {
+              prompt: typeof params.prompt === "string" ? params.prompt : "",
+              images: Array.isArray(params.images)
+                ? (params.images as ImageAttachment[])
+                : undefined,
+              sessionId:
+                typeof params.sessionId === "string"
+                  ? params.sessionId
+                  : undefined,
+              model:
+                typeof params.model === "string" ? params.model : undefined,
+              maxSteps:
+                typeof params.maxSteps === "number"
+                  ? params.maxSteps
+                  : undefined,
+            },
+            onEvent,
+            id,
+          );
+          return { jsonrpc: "2.0", id, result };
+        }
+
+        case "agent.abort":
+          return { jsonrpc: "2.0", id, result: this.abort() };
+
+        case "session.list":
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              currentSessionId: this.session.sessionId,
+              sessions: SessionTree.listSessions(this.opts.sessionsDir),
+            },
+          };
+
+        case "session.create": {
+          this.session = SessionTree.create(
+            this.opts.sessionsDir,
+            this.opts.config.cwd,
+          );
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              sessionId: this.session.sessionId,
+              headId: this.session.headId,
+            },
+          };
+        }
+
+        case "session.get": {
+          let target = this.session;
+          if (
+            typeof params.sessionId === "string" &&
+            params.sessionId !== this.session.sessionId
+          ) {
+            const found = SessionTree.findSession(
+              this.opts.sessionsDir,
+              params.sessionId,
+            );
+            if (!found) {
+              throw new Error(`未找到会话: ${params.sessionId}`);
+            }
+            target = SessionTree.load(found.filePath);
+          }
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              sessionId: target.sessionId,
+              headId: target.headId,
+              nodeCount: target.getNodeCount(),
+              messages: target
+                .getActiveMessages(this.opts.config.systemPrompt)
+                .filter((m) => m.role !== "system"),
+            },
+          };
+        }
+
+        case "session.checkout": {
+          const target =
+            typeof params.target === "string" ? params.target.trim() : "";
+          if (!target) throw new Error("session.checkout 必须提供 target 参数");
+          this.session.checkout(target);
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              sessionId: this.session.sessionId,
+              headId: this.session.headId,
+            },
+          };
+        }
+
+        case "session.label": {
+          const label =
+            typeof params.label === "string" ? params.label.trim() : "";
+          if (!label) throw new Error("session.label 必须提供 label 参数");
+          if (!this.session.headId) {
+            throw new Error("当前会话尚无节点可贴标签");
+          }
+          this.session.addLabel(this.session.headId, label);
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              sessionId: this.session.sessionId,
+              headId: this.session.headId,
+              label,
+            },
+          };
+        }
+
+        case "tools.list":
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: { tools: this.opts.tools.definitions() },
+          };
+
+        case "plugins.list":
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: { plugins: this.opts.plugins.list() },
+          };
+
+        default:
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32601,
+              message: `Method not found: ${req.method}`,
+            },
+          };
+      }
+    } catch (err) {
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: {
+          code: -32000,
+          message: err instanceof Error ? err.message : String(err),
+        },
+      };
+    }
+  }
+}

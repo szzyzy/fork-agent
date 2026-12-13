@@ -14,6 +14,9 @@ import {
 } from "./agent/skill-router.ts";
 import { loadConfig } from "./config.ts";
 import { OpenAICompatClient } from "./llm/openai-client.ts";
+import { RpcEngine } from "./rpc/engine.ts";
+import { startHttpRpcServer } from "./rpc/http-server.ts";
+import { startStdioRpcServer } from "./rpc/stdio-server.ts";
 import { SessionTree } from "./session/tree.ts";
 import { createBuiltinRegistry } from "./tools/builtin.ts";
 import { runAgentTurn, startRepl } from "./cli/repl.ts";
@@ -40,6 +43,10 @@ interface CliArgs {
   completionsShell?: string;
   sessionTarget?: string | true;
   debugMode: boolean;
+  rpcMode: boolean;
+  serveMode: boolean;
+  servePort?: number;
+  serveToken?: string;
   help: boolean;
 }
 
@@ -53,6 +60,8 @@ function parseArgs(argv: string[]): CliArgs {
     listSessions: false,
     completeSessions: false,
     debugMode: false,
+    rpcMode: false,
+    serveMode: false,
     help: false,
   };
 
@@ -60,6 +69,24 @@ function parseArgs(argv: string[]): CliArgs {
     const arg = argv[i];
     if (arg === "-h" || arg === "--help") {
       result.help = true;
+    } else if (arg === "--rpc") {
+      result.rpcMode = true;
+    } else if (arg === "--serve") {
+      result.serveMode = true;
+      const next = argv[i + 1];
+      if (next && /^\d+$/.test(next)) {
+        result.servePort = Number(next);
+        i++;
+      }
+    } else if (arg === "--port") {
+      const next = argv[i + 1];
+      if (next && /^\d+$/.test(next)) {
+        result.servePort = Number(next);
+        i++;
+      }
+    } else if (arg === "--token") {
+      result.serveToken = argv[i + 1];
+      i++;
     } else if (arg === "--debug" || arg === "-d") {
       result.debugMode = true;
     } else if (arg === "--models") {
@@ -130,6 +157,8 @@ function printUsage(): void {
   bun run src/index.ts --theme <name>    选择配色主题（如 tokyo-night / catppuccin / dracula / minimal）
   bun run src/index.ts --themes          列出 themes/*.yml 全部可用配色主题（带色板预览）
   bun run src/index.ts --debug           启动单步上下文调试模式（简写 -d，每步按 Enter 继续）
+  bun run src/index.ts --rpc             启动无头 stdio JSON-RPC 2.0 服务（供 IDE / 桌面端 / 脚本接入）
+  bun run src/index.ts --serve [port]    启动 HTTP/SSE + JSON-RPC + 内嵌 Web UI（默认 127.0.0.1:4321，可选 --token）
   bun run src/index.ts -c <path>         指定自定义 YAML 配置文件路径
   bun run src/index.ts -m <model>        临时覆盖大脑模型（如 auto/glm-5.4）
   bun run src/index.ts --fast-model <m>  临时覆盖小脑模型（如 auto/deepseek-v4.1-flash）
@@ -286,6 +315,64 @@ async function main(): Promise<void> {
   );
   for (const e of mountErrors) {
     console.error(`[Plugin:${e.name}] 启动挂载失败（已原子回滚）: ${e.error}`);
+  }
+
+  // Stage 7: 无头 stdio JSON-RPC 2.0 模式（stdout 严格仅输出协议帧）
+  if (args.rpcMode) {
+    const engine = new RpcEngine({
+      client,
+      config,
+      tools,
+      hooks,
+      plugins,
+      sessionsDir,
+    });
+    const onStop = () => {
+      engine.abort();
+      void plugins.disposeAll().finally(() => process.exit(0));
+    };
+    process.on("SIGINT", onStop);
+    process.on("SIGTERM", onStop);
+    try {
+      await startStdioRpcServer({ engine });
+    } finally {
+      await plugins.disposeAll();
+    }
+    return;
+  }
+
+  // Stage 7: HTTP/SSE + JSON-RPC + 零构建内嵌 Web UI 模式
+  if (args.serveMode) {
+    const engine = new RpcEngine({
+      client,
+      config,
+      tools,
+      hooks,
+      plugins,
+      sessionsDir,
+    });
+    const handle = startHttpRpcServer({
+      engine,
+      port: args.servePort ?? 4321,
+      token: args.serveToken ?? process.env.FORKAGENT_RPC_TOKEN,
+    });
+    console.log(
+      `🚀 ForkAgent Headless Server 已启动: ${handle.url}\n` +
+        `   Web UI:   ${handle.url}/\n` +
+        `   SSE Chat: POST ${handle.url}/api/chat\n` +
+        `   JSON-RPC: POST ${handle.url}/rpc\n` +
+        `   按 Ctrl+C 优雅停止服务。`,
+    );
+    await new Promise<void>((resolve) => {
+      const shutdown = () => {
+        engine.abort();
+        handle.stop();
+        void plugins.disposeAll().finally(() => resolve());
+      };
+      process.once("SIGINT", shutdown);
+      process.once("SIGTERM", shutdown);
+    });
+    return;
   }
 
   if (args.printPrompt !== null) {

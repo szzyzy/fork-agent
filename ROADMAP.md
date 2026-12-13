@@ -19,8 +19,9 @@
 - [x] **Stage 5：持久化记忆系统与 MCP 客户端**
   - 跨会话项目/全局记忆工具
   - 手写轻量 MCP Client（stdio JSON-RPC 2.0），动态接入外部生态工具
-- [ ] **Stage 6：子代理（Subagent）与多 Agent 协作**
-  - `spawn_subagent` 独立上下文与权限隔离、并发扇出与结果汇总
-  - 基于 `git worktree` 的代码修改隔离实验
-- [ ] **Stage 7：终端体验升级、扩展系统与 RPC 模式**
-  - 终端 Markdown 流式渲染、热插拔插件机制、无头 JSON-RPC 模式
+- [x] **Stage 6：子代理（Subagent）与多 Agent 协作**
+  - `delegate_subagent` / `parallel_subagents` / `manage_subagent` 统一编排原生引擎与外部 CLI Agent
+  - 基于 `git worktree` 的代码修改隔离、后台任务管理与 `@subagent` / `/subagent` 交互
+- [x] **Stage 7：终端体验升级、扩展系统与 RPC 模式**
+  - 终端 Markdown 流式渲染、多套主题、多行输入/贴图预览、Mini-Cordis 热插拔插件内核
+  - 无头 stdio JSON-RPC 2.0（`--rpc`）与 HTTP/SSE + 内嵌 Web UI 多端接入模式（`--serve`）

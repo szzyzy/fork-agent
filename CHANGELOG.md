@@ -2,6 +2,11 @@
 
 ## [2026-12-13]
 ### 新增
+- Stage 7：实现 **Headless RPC / 多端接入模式**（零第三方依赖，支持 stdio JSON-RPC 2.0 + HTTP/SSE + 内嵌 Web UI）：
+  - 新增协议无关无头引擎 `RpcEngine`（`src/rpc/engine.ts`），完整暴露 `ping` / `agent.info` / `agent.prompt` / `agent.abort` / `session.list|create|get|checkout|label` / `tools.list` / `plugins.list`，复用 `runAgentLoop` 事件流与树形 `SessionTree` 持久化
+  - 新增无头 stdio JSON-RPC 2.0 服务端（`src/rpc/stdio-server.ts`，`bun start -- --rpc`）：NDJSON 流式推送 `rpc.ready` 与 `agent.event` 通知，并发非阻塞支持随时 `agent.abort` 中止，供 IDE / Electron / 外部脚本直接驱动
+  - 新增 HTTP/SSE + 零构建内嵌 Web UI 服务端（`src/rpc/http-server.ts`，`bun start -- --serve [port] [--token <secret>]`）：提供 `GET /`（暗夜风格流式 Web Chat）、`POST /api/chat`（SSE 推流）、`POST /rpc`（JSON-RPC 2.0）、`POST /api/abort`、`GET /api/info|sessions` 与可选 Bearer Token 鉴权
+  - 编写完整多端接入指南 `docs/RPC_GUIDE.md` 并新增端到端测试（`tests/rpc.test.ts`）
 - Stage 6：实现 **Subagent 多代理协作系统**（原生子代理 + 外部 CLI Agent 统一适配 + `git worktree` 隔离）：
   - 新增统一子代理引擎 `SubagentManager`（`src/subagent/types.ts`、`src/subagent/runner.ts`），同时支持 `native`（基于 ForkAgent 自身 `runAgentLoop`、工具白名单与防递归保护）与 `cli`（`src/subagent/cli-backend.ts`，通过 `Bun.spawn` 安全数组传参接入 `claude` / `codex` / `gemini` / 任意自定义 CLI，支持 `{{task}}`/`stdin` 传参、`json`/`text` 解析与 `${ENV_VAR}` 注入）
   - 新增零依赖 `git worktree` 隔离管理器（`src/subagent/worktree.ts`）：写代码子代理自动创建独立分支与目录，无改动自动回收、有改动保留分支并输出 diff 摘要，支持 `/subagent worktrees` 与 `/subagent clean`
