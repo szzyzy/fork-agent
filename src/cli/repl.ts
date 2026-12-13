@@ -666,6 +666,31 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         userInputForTurn =
           extraTask || `请严格按照技能 ${matchedSkill.name} 的步骤执行。`;
       } else if (
+        firstTok!.toLowerCase() === "/grill-me" ||
+        (firstTok!.toLowerCase() === "/plan" &&
+          restToks.length > 0 &&
+          restToks[0]!.toLowerCase() === "/grill-me")
+      ) {
+        // 支持 `/grill-me <需求>` 与组合写法 `/plan /grill-me <需求>`：进入只读 Plan 模式并启动交互式设计拷问
+        permissionMode = "plan";
+        permissionHook.resetSessionApprovals();
+        const isCombined = firstTok!.toLowerCase() === "/plan";
+        const rawTopic = isCombined
+          ? trimmed.replace(/^\/plan\s+\/grill-me\b/i, "").trim()
+          : trimmed.replace(/^\/grill-me\b/i, "").trim();
+        console.log(
+          `${ANSI.yellow}🔥 [Grill-Me 交互拷问 · 只读 Plan 模式]${ANSI.reset} ${ANSI.dim}先只读摸底并向你追问关键设计决策，对齐后再输出最终 Plan（确认后 /proceed 执行）${ANSI.reset}`,
+        );
+        const topicText =
+          rawTopic || "当前项目架构与下一步改造需求（请先了解现状后向我提问）";
+        userInputForTurn =
+          `[Grill-Me 交互式设计拷问指令] 当前处于只读 Plan 模式，严禁修改任何文件或执行写命令。` +
+          `你的目标是帮用户在写代码前彻底消除需求歧义与架构隐患：\n` +
+          `1. 如有必要，先用 1~3 步只读工具（glob / grep / read）快速摸清相关代码现状；\n` +
+          `2. **本轮不要直接输出最终实施代码，也不要替用户做重大设计假设**，而是针对核心权衡（范围边界、数据结构、异常/降级策略、兼容性、性能/体验取舍）提出 **3~5 个最锋利、最关键的选择题或简短追问**，每个问题给出你的「(推荐)」默认选项；\n` +
+          `3. 等待用户回答对齐所有关键决策后，再在下一轮输出结构化最终 Plan（届时用户可直接 /proceed 执行）。\n\n` +
+          `待拷问主题：${topicText}`;
+      } else if (
         firstTok!.toLowerCase() === "/plan" &&
         restToks.length > 0 &&
         !["on", "off", "list", "reject", "cancel", "clean"].includes(

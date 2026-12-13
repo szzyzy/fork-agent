@@ -206,8 +206,15 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
   },
   {
     name: "/plan",
-    usage: "/plan [on|off|<任务>]",
-    desc: "进入只读 Plan 规划模式（自动保存方案，确认后用 /proceed 或 /plando 一键执行）",
+    usage: "/plan [on|off|list|reject|clean|/grill-me|<任务>]",
+    desc: "进入只读 Plan 规划模式（支持 /plan /grill-me 先拷问需求，确认后 /proceed 一键执行）",
+    group: "general",
+    takesArgs: true,
+  },
+  {
+    name: "/grill-me",
+    usage: "/grill-me <需求或方案>",
+    desc: "交互式需求拷问模式（只读摸底后先抛出 3~5 个关键设计追问对齐决策，再出最终 Plan）",
     group: "general",
     takesArgs: true,
   },
@@ -588,6 +595,7 @@ export function computeSlashCompletions(
 
   if (cmd === "/plan") {
     return matchArg([
+      { value: "/grill-me ", label: "/grill-me <需求>", desc: "先进入只读拷问访谈对齐设计决策，再生成最终 Plan", submitOnEnter: false },
       { value: "list", label: "list", desc: "查看所有已保存的 Plan 方案及状态/剩余天数", submitOnEnter: true },
       { value: "reject", label: "reject", desc: "拒绝当前方案并退出 Plan 模式（保留过期天数后自动清理）", submitOnEnter: true },
       { value: "clean", label: "clean", desc: "一键清空所有历史 Plan 方案文件", submitOnEnter: true },

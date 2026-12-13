@@ -109,10 +109,14 @@ describe("Slash 命令自动补全与 desc 说明", () => {
     expect(slashSkill.candidates[0]?.desc).toContain("[skill]");
     expect(slashSkill.candidates[0]?.submitOnEnter).toBe(true);
 
-    // /proceed 与 /plando 补全
+    // /proceed、/plando 与 /grill-me 补全
     const proceedRes = computeSlashCompletions("/pro", mockCtx);
     expect(proceedRes.completions).toContain("/proceed ");
     const plandoArg = computeSlashCompletions("/plando ", mockCtx);
     expect(plandoArg.completions).toContain("--ask ");
+    const grillRes = computeSlashCompletions("/gr", mockCtx);
+    expect(grillRes.completions).toContain("/grill-me ");
+    const planGrillRes = computeSlashCompletions("/plan /g", mockCtx);
+    expect(planGrillRes.completions).toContain("/grill-me ");
   });
 });
