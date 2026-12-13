@@ -113,6 +113,11 @@ import {
   type LoadConfigOverrides,
 } from "../config.ts";
 import {
+  loadCommandUsageStats,
+  recordCommandUsage,
+  type CommandUsageEntry,
+} from "../command/ranker.ts";
+import {
   DEFAULT_USER_NAME,
   getDefaultPreferencesPath,
   loadUserPreferences,
@@ -665,6 +670,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   const copyBuffer = new CopyBuffer();
   const recentImages: ImageAttachment[] = [];
   let recentCommands: string[] = loadUserPreferences().recentCommands ?? [];
+  let commandStats: Record<string, CommandUsageEntry> = loadCommandUsageStats();
 
   // 如果是恢复的历史会话，自动在终端回放之前的对话内容（同时把历史中的代码块/表格加入 CopyBuffer）
   if (session.getNodeCount() > 0) {
@@ -843,6 +849,19 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         getSnapshots: () => snapshotManager.list(),
         getProviders: () => Object.values(config.providers),
         getRecentCommands: () => recentCommands,
+        getCommandStats: () => commandStats,
+        getSituation: () => {
+          const maxTok = getEffectiveContextMaxTokens();
+          return {
+            llmConfigured: config.llmConfigured,
+            inPlanMode: permissionMode === "plan",
+            hasPendingPlan: Boolean(currentPlanFile),
+            contextRatio: maxTok > 0 ? statusBudget.totalTokens / maxTok : 0,
+            snapshotCount: snapshotManager.list().length,
+            nodeCount: session.getNodeCount(),
+            hasHistorySessions: SessionTree.listSessions(opts.sessionsDir).length > 1,
+          };
+        },
         getCwd: () => config.cwd,
       },
     });
@@ -1397,6 +1416,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         const firstCmd = trimmed.split(/\s+/)[0]?.toLowerCase() ?? "";
         if (firstCmd.startsWith("/") && firstCmd !== "/exit" && firstCmd !== "/quit") {
           recentCommands = recordRecentCommand(firstCmd);
+          commandStats = recordCommandUsage(firstCmd);
         }
         const shouldExit = await handleSlashCommand(trimmed, {
           getClient: () => client,

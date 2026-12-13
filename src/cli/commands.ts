@@ -7,6 +7,11 @@ import type { PlanRecord } from "../agent/plan-store.ts";
 import type { PromptProfileInfo } from "../agent/prompt.ts";
 import type { SkillMeta } from "../agent/skills.ts";
 import {
+  rankSlashCandidates,
+  type CommandSituation,
+  type CommandUsageEntry,
+} from "../command/ranker.ts";
+import {
   CommandRegistry,
   type CommandCompleteContext,
   type CommandCompletionCandidate,
@@ -62,8 +67,12 @@ export interface CompletionContext {
   getCheckoutTargets?: () => Array<{ value: string; label: string; desc: string }>;
   getSnapshots?: () => SnapshotEntry[];
   getProviders?: () => ProviderConfig[];
-  /** 最近使用过的斜杠命令列表（MRU 顺序，输入 `/` 时优先置顶展示） */
+  /** 最近使用过的斜杠命令列表（兼容旧版 MRU） */
   getRecentCommands?: () => string[];
+  /** Frecency 频次与时间戳统计（优先用于智能排序算法） */
+  getCommandStats?: () => Record<string, CommandUsageEntry>;
+  /** 实时会话态势快照（用于场景感知智能推荐：未配模型/待批准Plan/高上下文/刚改代码等） */
+  getSituation?: () => CommandSituation;
   getCwd?: () => string;
 }
 
@@ -1019,80 +1028,46 @@ export function computeSlashCompletions(
     return { completions: [], substring: line, candidates: [] };
   }
 
-  // 2. 一级命令补全：内置命令 + 插件命令 + `/技能名`
+  // 2. 一级命令补全：融合「模糊缩写匹配 + 实时会话态势感知 + Frecency (频率×衰减) + 精选先验」
   if (!line.includes(" ")) {
-    const lower = line.toLowerCase();
     const builtinNodes = defaultCommandRegistry.list();
-    const builtinMatches: CompletionCandidate[] = builtinNodes
-      .filter((c) => c.name.toLowerCase().startsWith(lower))
-      .map((c) => ({
+    const builtinNames = new Set(builtinNodes.map((c) => c.name.toLowerCase()));
+
+    const pool: Array<CompletionCandidate & { aliases?: string[] }> = [
+      ...builtinNodes.map((c) => ({
         value: `${c.name} `,
         label: c.usage ?? c.name,
         desc: c.desc,
         submitOnEnter: !c.takesArgs,
-      }));
+        aliases: c.aliases,
+      })),
+      ...(ctx.getPluginCommands ? ctx.getPluginCommands() : [])
+        .filter((c) => !builtinNames.has(c.name.toLowerCase()))
+        .map((c) => ({
+          value: `${c.name} `,
+          label: c.usage ?? c.name,
+          desc: `[plugin] ${c.desc}`,
+          submitOnEnter: !c.takesArgs,
+          aliases: c.aliases,
+        })),
+      ...ctx
+        .getSkills()
+        .filter((s) => !builtinNames.has(`/${s.name.toLowerCase()}`))
+        .map((s) => ({
+          value: `/${s.name} `,
+          label: `/${s.name}`,
+          desc: `[skill] ${s.description}`,
+          submitOnEnter: true,
+        })),
+    ];
 
-    const builtinNames = new Set(builtinNodes.map((c) => c.name.toLowerCase()));
-    const pluginCmdMatches: CompletionCandidate[] = (
-      ctx.getPluginCommands ? ctx.getPluginCommands() : []
-    )
-      .filter((c) => {
-        const key = c.name.toLowerCase();
-        return !builtinNames.has(key) && key.startsWith(lower);
-      })
-      .map((c) => ({
-        value: `${c.name} `,
-        label: c.usage ?? c.name,
-        desc: `[plugin] ${c.desc}`,
-        submitOnEnter: !c.takesArgs,
-      }));
-
-    const skillMatches: CompletionCandidate[] = ctx
-      .getSkills()
-      .filter((s) => {
-        const slashName = `/${s.name.toLowerCase()}`;
-        return !builtinNames.has(slashName) && slashName.startsWith(lower);
-      })
-      .map((s) => ({
-        value: `/${s.name} `,
-        label: `/${s.name}`,
-        desc: `[skill] ${s.description}`,
-        submitOnEnter: true,
-      }));
-
-    const allCandidates = [...builtinMatches, ...pluginCmdMatches, ...skillMatches];
-
-    // 智能排序：最近使用 (🕒 MRU) 优先置顶 → 常用精选命令 (★) → 其余全部命令（仍可上下滚动或继续打字筛选）
-    const recentList = (ctx.getRecentCommands ? ctx.getRecentCommands() : []).map((c) =>
-      c.trim().toLowerCase(),
-    );
-    const recentRank = new Map<string, number>();
-    recentList.forEach((cmdName, idx) => {
-      if (!recentRank.has(cmdName)) recentRank.set(cmdName, idx);
-    });
-    const popularRank = new Map<string, number>();
-    POPULAR_SLASH_COMMANDS.forEach((cmdName, idx) => {
-      popularRank.set(cmdName, idx);
-    });
-
-    const isBareSlash = lower === "/";
-    const ranked = allCandidates
-      .map((cand, originalIdx) => {
-        const key = cand.value.trim().toLowerCase();
-        const rIdx = recentRank.get(key);
-        const pIdx = popularRank.get(key);
-        const tier = rIdx !== undefined ? 0 : pIdx !== undefined ? 1 : 2;
-        const subRank = rIdx !== undefined ? rIdx : pIdx !== undefined ? pIdx : originalIdx;
-        const decorated: CompletionCandidate =
-          isBareSlash && rIdx !== undefined
-            ? { ...cand, desc: `🕒 最近 · ${cand.desc}` }
-            : isBareSlash && pIdx !== undefined && pIdx < 6
-              ? { ...cand, desc: `★ 常用 · ${cand.desc}` }
-              : cand;
-        return { cand: decorated, tier, subRank, originalIdx };
-      })
-      .sort((a, b) => a.tier - b.tier || a.subRank - b.subRank || a.originalIdx - b.originalIdx)
-      .map((x) => x.cand);
+    const ranked = rankSlashCandidates(pool, {
+      query: line,
+      usageStats: ctx.getCommandStats ? ctx.getCommandStats() : undefined,
+      recentFallback: ctx.getRecentCommands ? ctx.getRecentCommands() : undefined,
+      popularOrder: POPULAR_SLASH_COMMANDS,
+      situation: ctx.getSituation ? ctx.getSituation() : undefined,
+    }).map(({ aliases: _aliases, ...cand }) => cand);
 
     return {
       completions: ranked.map((c) => c.value),

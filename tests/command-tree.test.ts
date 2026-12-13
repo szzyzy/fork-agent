@@ -8,6 +8,12 @@ import {
 } from "../src/cli/commands.ts";
 import { shouldAutoOpenMenuOnInsert } from "../src/cli/prompt-input.ts";
 import {
+  computeFrecencyScore,
+  fuzzyMatchCommandScore,
+  loadCommandUsageStats,
+  recordCommandUsage,
+} from "../src/command/ranker.ts";
+import {
   CommandRegistry,
   type CommandNode,
   resolveCommandTreeCompletions,
@@ -188,18 +194,86 @@ describe("去中心化命令注册中心与无限级递归补全/子帮助 (Comm
       const loaded = loadUserPreferences(prefFile);
       expect(loaded.recentCommands).toEqual(["/theme", "/provider"]);
 
-      // 3. 裸 `/` 排序：最近使用置顶带 🕒，紧接常用精选带 ★
+      // 3. 裸 `/` 排序：高频/最近使用带 🔥 常用，紧接新手精选带 ★ 精选
       const res = computeSlashCompletions("/", {
         getPromptProfiles: () => [],
         getSkills: () => [],
         getCachedModels: () => [],
         getRecentCommands: () => loaded.recentCommands ?? [],
       });
-      expect(res.candidates[0]?.value.trim()).toBe("/theme");
-      expect(res.candidates[0]?.desc).toContain("🕒 最近");
-      expect(res.candidates[1]?.value.trim()).toBe("/provider");
-      expect(res.candidates[2]?.value.trim()).toBe("/plan");
-      expect(res.candidates[2]?.desc).toContain("★ 常用");
+      expect(res.candidates[0]?.desc).toContain("🔥 常用");
+      expect(res.candidates.some((c) => c.value.trim() === "/plan" && c.desc.includes("★ 精选"))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("懂人性的智能排序算法：Frecency 胜过死板 MRU + 72h 衰减 + 实时场景感知 + 缩写模糊匹配", () => {
+    const now = 1_750_000_000_000;
+    const hour = 3600_000;
+
+    // 1. Frecency vs 死板 MRU：经常用的 /plan (15次, 2小时前) 稳定压过 15 分钟前偶尔点过 1 次的 /theme
+    const planScore = computeFrecencyScore({ count: 15, lastUsedAt: now - 2 * hour }, now);
+    const themeScore = computeFrecencyScore({ count: 1, lastUsedAt: now - 0.25 * hour }, now);
+    expect(planScore).toBeGreaterThan(themeScore);
+
+    // 2. 指数时间衰减：30 天前的旧习惯平滑让位于今天频繁使用的新命令
+    const oldHabit = computeFrecencyScore({ count: 10, lastUsedAt: now - 30 * 24 * hour }, now);
+    const activeToday = computeFrecencyScore({ count: 4, lastUsedAt: now - 1 * hour }, now);
+    expect(activeToday).toBeGreaterThan(oldHabit);
+
+    // 3. 实时场景态势感知：
+    // 3a. 刚出完 Plan 方案 -> /proceed 跃居第 1 且附带 ✨ 提示
+    const planReady = computeSlashCompletions("/", {
+      getPromptProfiles: () => [],
+      getSkills: () => [],
+      getCachedModels: () => [],
+      getSituation: () => ({ llmConfigured: true, inPlanMode: true, hasPendingPlan: true }),
+    });
+    expect(planReady.candidates[0]?.value.trim()).toBe("/proceed");
+    expect(planReady.candidates[0]?.desc).toContain("✨ 执行已生成方案");
+
+    // 3b. 上下文占用 82% -> /compact 跃居第 1 主动提醒压缩
+    const ctxHigh = computeSlashCompletions("/", {
+      getPromptProfiles: () => [],
+      getSkills: () => [],
+      getCachedModels: () => [],
+      getSituation: () => ({ llmConfigured: true, contextRatio: 0.82 }),
+    });
+    expect(ctxHigh.candidates[0]?.value.trim()).toBe("/compact");
+    expect(ctxHigh.candidates[0]?.desc).toContain("82%");
+
+    // 3c. 新用户未配模型 -> /init 跃居第 1
+    const unconfigured = computeSlashCompletions("/", {
+      getPromptProfiles: () => [],
+      getSkills: () => [],
+      getCachedModels: () => [],
+      getSituation: () => ({ llmConfigured: false }),
+    });
+    expect(unconfigured.candidates[0]?.value.trim()).toBe("/init");
+    expect(unconfigured.candidates[0]?.desc).toContain("首次必配");
+
+    // 4. 人类打字缩写模糊匹配：/cfg -> /config，/fm -> /fast-model，且 /tr 不误伤 /restore
+    expect(fuzzyMatchCommandScore("/cfg", "/config")).toBeGreaterThan(0);
+    expect(fuzzyMatchCommandScore("/fm", "/fast-model")).toBeGreaterThan(0);
+    expect(fuzzyMatchCommandScore("/tr", "/restore")).toBe(0);
+
+    const cfgComp = computeSlashCompletions("/cfg", {
+      getPromptProfiles: () => [],
+      getSkills: () => [],
+      getCachedModels: () => [],
+    });
+    expect(cfgComp.completions[0]).toBe("/config ");
+
+    // 5. 频次与时间戳落盘统计
+    const dir = mkdtempSync(join(tmpdir(), "forkagent-stats-"));
+    try {
+      const statsFile = join(dir, "command-stats.json");
+      recordCommandUsage("/plan", now - 5000, statsFile);
+      recordCommandUsage("/plan", now, statsFile);
+      const loaded = loadCommandUsageStats(statsFile);
+      expect(loaded["/plan"]?.count).toBe(2);
+      expect(loaded["/plan"]?.lastUsedAt).toBe(now);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
