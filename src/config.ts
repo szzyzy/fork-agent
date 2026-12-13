@@ -19,6 +19,7 @@ import {
   type SkillMeta,
 } from "./agent/skills.ts";
 import { DEFAULT_THEME_NAME, loadTheme } from "./cli/theme.ts";
+import { loadUserPreferences } from "./config/preferences.ts";
 import { parseYaml, type YamlValue } from "./config/yaml.ts";
 
 export interface AppConfig {
@@ -260,6 +261,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
   const cwd = overrides?.cwd || process.cwd();
   const configFiles: string[] = [];
   let yamlCfg: YamlConfigShape = {};
+  let localThemeOverride: string | undefined;
 
   if (overrides?.configPath) {
     const absPath = resolve(cwd, overrides.configPath);
@@ -272,7 +274,11 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     for (const filename of ["forkagent.yml", "forkagent.local.yml"]) {
       const candidate = resolve(cwd, filename);
       if (existsSync(candidate)) {
-        yamlCfg = mergeYamlConfigs(yamlCfg, readYamlFile(candidate));
+        const parsedFile = readYamlFile(candidate);
+        if (filename === "forkagent.local.yml" && parsedFile.ui?.theme) {
+          localThemeOverride = parsedFile.ui.theme;
+        }
+        yamlCfg = mergeYamlConfigs(yamlCfg, parsedFile);
         configFiles.push(candidate);
       }
     }
@@ -328,9 +334,13 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
   const disabledSkills = yamlCfg.skills?.disabled ?? [];
   const sessionRetentionDays =
     yamlCfg.session?.retention_days ?? DEFAULT_SESSION_RETENTION_DAYS;
+  const userPrefs = loadUserPreferences();
+  // 主题优先级：CLI --theme > 环境变量 > forkagent.local.yml > 全局偏好 ~/.forkagent/preferences.yml > forkagent.yml > 默认
   const themeSpec =
     overrides?.theme ||
     process.env.FORKAGENT_THEME ||
+    localThemeOverride ||
+    userPrefs.theme ||
     yamlCfg.ui?.theme ||
     DEFAULT_THEME_NAME;
   let themeName = themeSpec;

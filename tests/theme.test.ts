@@ -7,6 +7,10 @@ import {
   listThemes,
   loadTheme,
 } from "../src/cli/theme.ts";
+import {
+  loadUserPreferences,
+  saveUserPreferences,
+} from "../src/config/preferences.ts";
 
 describe("可插拔终端主题系统 (themes/*.yml)", () => {
   let workDir: string;
@@ -46,5 +50,16 @@ describe("可插拔终端主题系统 (themes/*.yml)", () => {
     expect(ocean.name).toBe("ocean");
     expect(ocean.colors.primary).toBe("\x1b[38;2;0;180;216m");
     expect(ocean.icons.assistant).toBe("🌊");
+  });
+
+  test("saveUserPreferences / loadUserPreferences 全局持久化记住用户所选主题", () => {
+    const prefPath = join(workDir, ".forkagent", "preferences.yml");
+    expect(loadUserPreferences(prefPath)).toEqual({});
+
+    saveUserPreferences({ theme: "catppuccin" }, prefPath);
+    expect(loadUserPreferences(prefPath)).toEqual({ theme: "catppuccin" });
+
+    saveUserPreferences({ theme: "dracula" }, prefPath);
+    expect(loadUserPreferences(prefPath)).toEqual({ theme: "dracula" });
   });
 });

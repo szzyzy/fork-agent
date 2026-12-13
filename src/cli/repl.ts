@@ -36,6 +36,10 @@ import {
   type AppConfig,
   type LoadConfigOverrides,
 } from "../config.ts";
+import {
+  getDefaultPreferencesPath,
+  saveUserPreferences,
+} from "../config/preferences.ts";
 import { OpenAICompatClient } from "../llm/openai-client.ts";
 import type { LLMClient, Message, ModelInfo } from "../llm/types.ts";
 import { generateShortTitle } from "../session/namer.ts";
@@ -500,6 +504,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           switchTheme: (spec: string) => {
             const nextTheme = loadTheme(config.cwd, spec);
             setActiveTheme(nextTheme);
+            saveUserPreferences({ theme: nextTheme.name });
             config = {
               ...config,
               themeName: nextTheme.name,
@@ -1100,7 +1105,7 @@ async function handleSlashCommand(
           idx >= 0 && idx < themes.length ? themes[idx]!.name : arg;
         const nextTheme = ctx.switchTheme(target);
         console.log(
-          `${ANSI.green}已切换主题为 [${nextTheme.name}]${ANSI.reset} ${ANSI.dim}— ${nextTheme.description}${ANSI.reset}\n`,
+          `${ANSI.green}已切换并全局记住主题 [${nextTheme.name}]${ANSI.reset} ${ANSI.dim}— ${nextTheme.description} (已写入 ${getDefaultPreferencesPath()})${ANSI.reset}\n`,
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
