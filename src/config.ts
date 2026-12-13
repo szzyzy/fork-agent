@@ -9,6 +9,11 @@ import {
   DEFAULT_PROMPT_PROFILE,
   resolvePromptTemplatePath,
 } from "./agent/prompt.ts";
+import {
+  discoverSkills,
+  formatSkillsIndex,
+  type SkillMeta,
+} from "./agent/skills.ts";
 import { parseYaml, type YamlValue } from "./config/yaml.ts";
 
 export interface AppConfig {
@@ -29,6 +34,10 @@ export interface AppConfig {
   agentsMdFiles: string[];
   /** 合并后的 AGENTS.md 文本块（热切换 Prompt 预设时继续保留） */
   agentsMdContent?: string;
+  /** 自动发现的 Skills 列表（渐进式披露，只注入索引） */
+  skills: SkillMeta[];
+  /** 渲染后的 Skills 索引文本块（热切换 Prompt 预设时继续保留） */
+  skillsIndex?: string;
   /** 附加自定义指令（热切换 Prompt 预设时继续保留） */
   extraInstructions?: string;
   /** 实际加载到的 YAML 配置文件路径（方便 /config 排查） */
@@ -143,9 +152,12 @@ export function getConfigFingerprint(
     : resolvePromptTemplatePath(cwd, DEFAULT_PROMPT_PROFILE).filePath;
   candidates.push(resolvedPrompt);
 
-  // 把自动发现的 AGENTS.md 也纳入指纹，改完保存即自动热更新
+  // 把自动发现的 AGENTS.md 和 Skills 也纳入指纹，改完保存即自动热更新
   for (const f of discoverAgentsMdFiles(cwd)) {
     candidates.push(f.path);
+  }
+  for (const s of discoverSkills(cwd)) {
+    candidates.push(s.filePath);
   }
 
   return candidates
@@ -232,6 +244,9 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
   const agentsMdFiles = discoveredAgents.map((f) => f.path);
   const agentsMdContent = formatAgentsMdBlock(discoveredAgents);
 
+  const skills = discoverSkills(cwd);
+  const skillsIndex = formatSkillsIndex(skills);
+
   const systemPrompt =
     process.env.LLM_SYSTEM_PROMPT ||
     yamlCfg.agent?.system_prompt ||
@@ -239,6 +254,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
       cwd,
       prompt: promptSpec,
       agentsMd: agentsMdContent,
+      skillsIndex,
       extraInstructions,
     });
 
@@ -254,6 +270,8 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     promptTemplateFile: resolvedPrompt.filePath,
     agentsMdFiles,
     agentsMdContent,
+    skills,
+    skillsIndex,
     extraInstructions,
     configFiles,
   };

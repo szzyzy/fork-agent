@@ -6,6 +6,7 @@ export interface SystemPromptContext {
   cwd: string;
   os?: string;
   agentsMd?: string;
+  skillsIndex?: string;
   extraInstructions?: string;
   /** 预设名称（如 "coding" / "research" / "review"）或自定义 .md 路径 */
   prompt?: string;
@@ -137,6 +138,7 @@ export function buildSystemPrompt(ctx: SystemPromptContext): string {
     cwd: ctx.cwd,
     os: ctx.os ?? `${platform()} (${arch()})`,
     agents_md: ctx.agentsMd?.trim() || undefined,
+    skills_index: ctx.skillsIndex?.trim() || undefined,
     extra_instructions: ctx.extraInstructions?.trim() || undefined,
   });
 }

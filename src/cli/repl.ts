@@ -293,6 +293,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
               cwd: config.cwd,
               prompt: spec,
               agentsMd: config.agentsMdContent,
+              skillsIndex: config.skillsIndex,
               extraInstructions: config.extraInstructions,
             });
             config = {
@@ -617,6 +618,24 @@ async function handleSlashCommand(
       return false;
     }
 
+    case "/skills": {
+      const cfg = ctx.getConfig();
+      if (cfg.skills.length === 0) {
+        console.log(`${ANSI.yellow}未发现任何 skills/<name>/SKILL.md。${ANSI.reset}\n`);
+        return false;
+      }
+      console.log(
+        `${ANSI.dim}已发现 Skills (${cfg.skills.length}，渐进式披露——任务命中时模型按需 read 正文):${ANSI.reset}`,
+      );
+      for (const s of cfg.skills) {
+        console.log(
+          `  - ${ANSI.cyan}${s.name}${ANSI.reset} ${ANSI.dim}[${s.source}]${ANSI.reset}: ${s.description}`,
+        );
+      }
+      console.log();
+      return false;
+    }
+
     case "/config": {
       const cfg = ctx.getConfig();
       const files =
@@ -627,12 +646,17 @@ async function handleSlashCommand(
         cfg.agentsMdFiles.length > 0
           ? cfg.agentsMdFiles.join(", ")
           : "(未发现)";
+      const skillsText =
+        cfg.skills.length > 0
+          ? cfg.skills.map((s) => s.name).join(", ")
+          : "(无)";
       console.log(
         [
           `${ANSI.dim}当前生效配置:${ANSI.reset}`,
           `  配置文件:   ${files}`,
           `  Prompt预设: ${cfg.promptName} (${cfg.promptTemplateFile})`,
           `  AGENTS.md:  ${agentsText}`,
+          `  Skills:     ${skillsText}`,
           `  Endpoint:   ${cfg.baseUrl}`,
           `  大脑模型:   ${ctx.getModel()}`,
           `  小脑模型:   ${ctx.getFastModel()}`,
@@ -693,6 +717,7 @@ async function handleSlashCommand(
           "通用命令：",
           "  /prompts               列出 prompts/*.md 全部可用角色预设",
           "  /prompt [名称|序号]    热切换当前会话的 System Prompt 预设",
+          "  /skills                列出已自动发现的 Skills（渐进式披露索引）",
           "  /config                查看当前生效配置（修改 forkagent.yml 或 prompts/*.md 保存即自动生效）",
           "  /models                从 Magpie/网关动态拉取可用模型列表",
           "  /model [id|序号]       查看或切换大脑模型",

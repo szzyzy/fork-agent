@@ -22,6 +22,12 @@
 
 {{agents_md}}
 {{/if}}
+{{#if skills_index}}
+
+# 可用技能（Skills）
+
+{{skills_index}}
+{{/if}}
 {{#if extra_instructions}}
 
 # 附加指令

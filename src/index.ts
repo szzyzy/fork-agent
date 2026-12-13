@@ -14,6 +14,7 @@ interface CliArgs {
   configPath?: string;
   listModels: boolean;
   listPrompts: boolean;
+  listSkills: boolean;
   listSessions: boolean;
   resumeTarget?: string | true;
   help: boolean;
@@ -24,6 +25,7 @@ function parseArgs(argv: string[]): CliArgs {
     printPrompt: null,
     listModels: false,
     listPrompts: false,
+    listSkills: false,
     listSessions: false,
     help: false,
   };
@@ -36,6 +38,8 @@ function parseArgs(argv: string[]): CliArgs {
       result.listModels = true;
     } else if (arg === "--prompts") {
       result.listPrompts = true;
+    } else if (arg === "--skills") {
+      result.listSkills = true;
     } else if (arg === "--sessions") {
       result.listSessions = true;
     } else if (arg === "--resume" || arg === "-r") {
@@ -77,6 +81,7 @@ function printUsage(): void {
   bun run src/index.ts -p "你的任务"      单次执行模式（Print Mode，完整支持工具调用）
   bun run src/index.ts --prompt <name>   选择 Prompt 预设（如 coding / research / review 或 .md 路径）
   bun run src/index.ts --prompts         列出 prompts/*.md 全部可用角色预设
+  bun run src/index.ts --skills          列出已自动发现的 Skills（渐进式披露索引）
   bun run src/index.ts -c <path>         指定自定义 YAML 配置文件路径
   bun run src/index.ts -m <model>        临时覆盖大脑模型（如 auto/glm-5.4）
   bun run src/index.ts --fast-model <m>  临时覆盖小脑模型（如 auto/deepseek-v4.1-flash）
@@ -108,6 +113,15 @@ async function main(): Promise<void> {
     for (const p of profiles) {
       const mark = p.name === config.promptName ? "*" : " ";
       console.log(` ${mark} ${p.name} — ${p.summary} (${p.filePath})`);
+    }
+    return;
+  }
+
+  if (args.listSkills) {
+    console.log(`已发现 Skills (${config.skills.length}):\n`);
+    for (const s of config.skills) {
+      console.log(`  - ${s.name} [${s.source}] — ${s.description}`);
+      console.log(`    ${s.filePath}`);
     }
     return;
   }
