@@ -161,6 +161,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   let configFingerprint = getConfigFingerprint(
     config.cwd,
     opts.reloadOverrides?.configPath,
+    config.promptTemplateFile,
   );
 
   console.log(
@@ -183,6 +184,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     const latest = getConfigFingerprint(
       config.cwd,
       opts.reloadOverrides?.configPath,
+      config.promptTemplateFile,
     );
     if (latest === configFingerprint) return;
 
@@ -199,7 +201,11 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         cwd: config.cwd,
         configPath: opts.reloadOverrides?.configPath,
       });
-      configFingerprint = latest;
+      configFingerprint = getConfigFingerprint(
+        next.cwd,
+        opts.reloadOverrides?.configPath,
+        next.promptTemplateFile,
+      );
       config = next;
       currentModel = next.model;
       currentFastModel = next.fastModel;
@@ -541,6 +547,7 @@ async function handleSlashCommand(
         [
           `${ANSI.dim}当前生效配置:${ANSI.reset}`,
           `  配置文件:   ${files}`,
+          `  提示词模板: ${cfg.promptTemplateFile}`,
           `  Endpoint:   ${cfg.baseUrl}`,
           `  大脑模型:   ${ctx.getModel()}`,
           `  小脑模型:   ${ctx.getFastModel()}`,

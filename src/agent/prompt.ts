@@ -1,47 +1,99 @@
+import { existsSync, readFileSync } from "node:fs";
 import { arch, platform } from "node:os";
+import { resolve } from "node:path";
 
 export interface SystemPromptContext {
   cwd: string;
   os?: string;
   extraInstructions?: string;
+  /** Markdown 模板文件路径（默认 prompts/system.md） */
+  templatePath?: string;
+}
+
+export const DEFAULT_PROMPT_TEMPLATE_FILE = "prompts/system.md";
+
+/** ForkAgent 自身内置的 prompts/system.md 绝对路径（在其他目录运行时自动回退到这里） */
+const BUILTIN_PROMPT_TEMPLATE_PATH = resolve(
+  import.meta.dir,
+  "../../prompts/system.md",
+);
+
+/** 当外部模板文件不存在时的兜底 Markdown 模板 */
+const FALLBACK_TEMPLATE = `# 角色
+
+你是 **ForkAgent**，一个运行在终端里的务实 Coding Agent。
+
+# 运行环境
+
+- 工作目录 (cwd): {{cwd}}
+- 操作系统: {{os}}
+{{#if extra_instructions}}
+
+# 附加指令
+
+{{extra_instructions}}
+{{/if}}`;
+
+/**
+ * 零依赖轻量模板渲染器（面向 Markdown Prompt 模板）：
+ * 1. 支持条件块：{{#if key}}...{{/if}}（当 vars[key] 非空时保留块内容，否则整体移除）
+ * 2. 支持变量插值：{{key}}
+ */
+export function renderTemplate(
+  template: string,
+  vars: Record<string, string | undefined>,
+): string {
+  // 先处理 {{#if key}}...{{/if}} 条件块
+  const withConditionals = template.replace(
+    /\{\{#if\s+([a-zA-Z0-9_]+)\s*\}\}([\s\S]*?)\{\{\/if\}\}/g,
+    (_match, key: string, body: string) => {
+      const val = vars[key]?.trim();
+      return val ? body : "";
+    },
+  );
+
+  // 再替换 {{key}} 变量占位符
+  const rendered = withConditionals.replace(
+    /\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g,
+    (_match, key: string) => vars[key] ?? "",
+  );
+
+  // 清理多余连续空行，保持 Markdown 整洁
+  return rendered.replace(/\n{3,}/g, "\n\n").trim();
 }
 
 /**
- * 静态前缀（字节级稳定，利于大模型服务端命中 Prompt Cache，降低 5~10 倍输入成本）
+ * 解析 Markdown Prompt 模板文件路径：
+ * 1. 若显式指定 templatePath -> 按 cwd 解析
+ * 2. 优先查找当前项目目录下的 prompts/system.md（允许项目级覆盖）
+ * 3. 回退到 ForkAgent 内置的 prompts/system.md
  */
-export const STATIC_SYSTEM_PREFIX = [
-  "# 角色",
-  "你是 ForkAgent，一个运行在终端里的务实 Coding Agent。",
-  "",
-  "# 工具使用边界（正反成对约束）",
-  "- 必须用工具查证的场景：未读过的文件、当前目录结构、git 状态、代码运行/测试结果、可能已变化的实时状态，严禁凭空猜测。",
-  "- 禁止重复调工具的场景：同一会话上下文中已经查明且未发生变化的静态事实（如本机硬件型号、未修改过的文件内容），直接基于上下文简明回答，不要重复执行 bash 或 read——除非用户明确要求“重新检测/再查一次”。",
-  "- 文件编辑规范：修改已有文件优先用 edit 做局部精准替换；创建新文件或整文件重写再用 write。",
-  "- 错误自纠：工具返回错误时，先分析原因修正参数重试，再给出最终结论。",
-  "",
-  "# 输出规范",
-  "- 结论先行、简洁准确，避免无意义客套。",
-  "- 给出文件路径或命令结果时，忠实反映工具实际输出，不编造细节。",
-].join("\n");
+export function resolvePromptTemplatePath(
+  cwd: string,
+  templatePath?: string,
+): string {
+  if (templatePath) {
+    const explicit = resolve(cwd, templatePath);
+    if (existsSync(explicit)) return explicit;
+  }
+  const projectLocal = resolve(cwd, DEFAULT_PROMPT_TEMPLATE_FILE);
+  if (existsSync(projectLocal)) return projectLocal;
+  return BUILTIN_PROMPT_TEMPLATE_PATH;
+}
 
 /**
- * 分层组装 System Prompt：
- *   [静态指令前缀（可缓存）] + [运行环境动态尾部] + [可选追加指令]
+ * 从 Markdown 模板文件读取并渲染最终 System Prompt：
+ * 静态指令段落位于文件前半部分（利于 Prompt Cache），动态变量 {{cwd}}/{{os}} 置于末尾。
  */
 export function buildSystemPrompt(ctx: SystemPromptContext): string {
-  const osInfo = ctx.os ?? `${platform()} (${arch()})`;
-  const sections = [
-    STATIC_SYSTEM_PREFIX,
-    [
-      "# 运行环境",
-      `- 工作目录 (cwd): ${ctx.cwd}`,
-      `- 操作系统: ${osInfo}`,
-    ].join("\n"),
-  ];
+  const absPath = resolvePromptTemplatePath(ctx.cwd, ctx.templatePath);
+  const template = existsSync(absPath)
+    ? readFileSync(absPath, "utf-8")
+    : FALLBACK_TEMPLATE;
 
-  if (ctx.extraInstructions?.trim()) {
-    sections.push(`# 附加指令\n${ctx.extraInstructions.trim()}`);
-  }
-
-  return sections.join("\n\n");
+  return renderTemplate(template, {
+    cwd: ctx.cwd,
+    os: ctx.os ?? `${platform()} (${arch()})`,
+    extra_instructions: ctx.extraInstructions?.trim() || undefined,
+  });
 }

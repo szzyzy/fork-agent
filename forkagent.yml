@@ -19,11 +19,14 @@ agent:
   # 单轮对话最大工具循环步数，防止死循环烧 token
   max_steps: 15
 
-  # 追加在内置 System Prompt 尾部的自定义指令（支持 YAML `|` 多行文本块）
+  # System Prompt Markdown 模板路径（支持 {{cwd}} / {{os}} / {{#if extra_instructions}}，修改保存即自动热更新）
+  system_prompt_file: prompts/system.md
+
+  # 追加在模板末尾的自定义指令（会渲染到 prompts/system.md 的 {{#if extra_instructions}} 区块）
   # extra_instructions: |
   #   - 所有代码注释统一使用中文
   #   - 修改代码后主动运行 bun test 验证
 
-  # 如需完全替换内置 System Prompt，可取消下方注释：
+  # 如需完全跳过 Markdown 模板直接内联写死 System Prompt，可取消下方注释：
   # system_prompt: |
   #   你是一个极简终端助手。

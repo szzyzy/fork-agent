@@ -1,6 +1,10 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
-import { buildSystemPrompt } from "./agent/prompt.ts";
+import {
+  buildSystemPrompt,
+  DEFAULT_PROMPT_TEMPLATE_FILE,
+  resolvePromptTemplatePath,
+} from "./agent/prompt.ts";
 import { parseYaml, type YamlValue } from "./config/yaml.ts";
 
 export interface AppConfig {
@@ -13,6 +17,8 @@ export interface AppConfig {
   cwd: string;
   maxSteps: number;
   systemPrompt: string;
+  /** 当前使用的 Markdown System Prompt 模板路径 */
+  promptTemplateFile: string;
   /** 实际加载到的 YAML 配置文件路径（方便 /config 排查） */
   configFiles: string[];
 }
@@ -38,6 +44,7 @@ interface YamlConfigShape {
   };
   agent?: {
     max_steps?: number;
+    system_prompt_file?: string;
     system_prompt?: string;
     extra_instructions?: string;
   };
@@ -73,6 +80,7 @@ function readYamlFile(filePath: string): YamlConfigShape {
     },
     agent: {
       max_steps: asNumber(agentObj.max_steps),
+      system_prompt_file: asString(agentObj.system_prompt_file),
       system_prompt: asString(agentObj.system_prompt),
       extra_instructions: asString(agentObj.extra_instructions),
     },
@@ -92,6 +100,8 @@ function mergeYamlConfigs(
     },
     agent: {
       max_steps: override.agent?.max_steps ?? base.agent?.max_steps,
+      system_prompt_file:
+        override.agent?.system_prompt_file ?? base.agent?.system_prompt_file,
       system_prompt: override.agent?.system_prompt ?? base.agent?.system_prompt,
       extra_instructions:
         override.agent?.extra_instructions ?? base.agent?.extra_instructions,
@@ -106,10 +116,15 @@ function mergeYamlConfigs(
 export function getConfigFingerprint(
   cwd: string,
   configPath?: string,
+  promptTemplateFile?: string,
 ): string {
   const candidates = configPath
     ? [resolve(cwd, configPath)]
     : [resolve(cwd, "forkagent.yml"), resolve(cwd, "forkagent.local.yml")];
+
+  candidates.push(
+    resolvePromptTemplatePath(cwd, promptTemplateFile || DEFAULT_PROMPT_TEMPLATE_FILE),
+  );
 
   return candidates
     .map((p) => {
@@ -182,11 +197,17 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     yamlCfg.agent?.max_steps ||
     DEFAULT_MAX_STEPS;
 
+  const promptTemplateFile = resolvePromptTemplatePath(
+    cwd,
+    yamlCfg.agent?.system_prompt_file,
+  );
+
   const systemPrompt =
     process.env.LLM_SYSTEM_PROMPT ||
     yamlCfg.agent?.system_prompt ||
     buildSystemPrompt({
       cwd,
+      templatePath: yamlCfg.agent?.system_prompt_file,
       extraInstructions: yamlCfg.agent?.extra_instructions,
     });
 
@@ -198,6 +219,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     cwd,
     maxSteps,
     systemPrompt,
+    promptTemplateFile,
     configFiles,
   };
 }

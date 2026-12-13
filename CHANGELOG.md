@@ -8,6 +8,7 @@
 - 新增树形会话分叉与持久化单元测试（`tests/session-tree.test.ts`）
 
 ### 优化
+- 将 System Prompt 迁移至独立 Markdown 模板 `prompts/system.md`，手写零依赖模板渲染器（支持 `{{var}}` 与 `{{#if}}`），并纳入文件指纹实现保存即自动热更新（`src/agent/prompt.ts`、`src/config.ts`、`forkagent.yml`）
 - 移除手动 `/refresh` 命令，改为基于文件指纹（`mtimeMs + size`）的无感自动热更新：改完 `forkagent.yml` 保存后下一次对话自动生效，不打断终端输入且兼容编辑器原子保存（`src/config.ts`、`src/cli/repl.ts`）
 
 ### 新增
