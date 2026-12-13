@@ -1474,6 +1474,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       syncWindowTokensFromSession();
     }
     const activeMessages = mainCompact.activeMessages;
+    const historyOnly = activeMessages.filter((m) => m.role !== "system");
 
     const checkpointLen = activeMessages.length;
 
