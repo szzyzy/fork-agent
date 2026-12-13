@@ -152,7 +152,100 @@ export async function* runAgentLoop(
       return;
     }
 
-    // 3. 依次执行工具，并把每个结果经 afterTool Hook 治理后以 role="tool" 追加回上下文
+    // 3. 执行工具：若本步全部为只读工具且数量 >=2，自动并发执行（显著提速）；否则串行执行保证写安全
+    const allReadOnly =
+      toolCalls.length > 1 &&
+      toolCalls.every((c) => Boolean(options.tools.get(c.name)?.readOnly));
+
+    if (allReadOnly) {
+      // 3a. 先依次过 beforeTool Hook（保证安全护栏与 /debug 断点顺序一致）
+      const prepared: Array<{ call: ToolCall; blockedReason?: string }> = [];
+      for (const call of toolCalls) {
+        let blockedReason: string | undefined;
+        if (options.hooks) {
+          const preTool = await options.hooks.runBeforeTool({
+            step,
+            call,
+            cwd: options.cwd,
+          });
+          if (preTool.aborted) {
+            yield {
+              type: "done",
+              steps: step,
+              finishReason: preTool.reason || "aborted_by_hook",
+              hitMaxSteps: false,
+            };
+            return;
+          }
+          if (preTool.blocked) blockedReason = preTool.reason;
+        }
+        yield { type: "tool_call_start", call };
+        prepared.push({ call, blockedReason });
+      }
+
+      // 3b. 并发执行所有未拦截的只读工具
+      const executed = await Promise.all(
+        prepared.map(async ({ call, blockedReason }) => {
+          const startTime = performance.now();
+          const result: ToolResult = blockedReason
+            ? { output: blockedReason, isError: true }
+            : await options.tools.execute(call.name, call.arguments, {
+                cwd: options.cwd,
+                signal: options.signal,
+              });
+          return {
+            call,
+            result,
+            durationMs: Math.round(performance.now() - startTime),
+          };
+        }),
+      );
+
+      // 3c. 按原始调用顺序跑 afterTool Hook 并写入消息与发射事件
+      for (const item of executed) {
+        let result = item.result;
+        let abortedAfterTool = false;
+        let abortAfterReason: string | undefined;
+        if (options.hooks) {
+          const postTool = await options.hooks.runAfterTool({
+            step,
+            call: item.call,
+            result,
+            durationMs: item.durationMs,
+            cwd: options.cwd,
+          });
+          result = postTool.result;
+          abortedAfterTool = postTool.aborted;
+          abortAfterReason = postTool.reason;
+        }
+
+        options.messages.push({
+          role: "tool",
+          toolCallId: item.call.id,
+          name: item.call.name,
+          content: result.output,
+        });
+
+        yield {
+          type: "tool_call_end",
+          call: item.call,
+          result,
+          durationMs: item.durationMs,
+        };
+
+        if (abortedAfterTool) {
+          yield {
+            type: "done",
+            steps: step,
+            finishReason: abortAfterReason || "aborted_by_hook",
+            hitMaxSteps: false,
+          };
+          return;
+        }
+      }
+      continue;
+    }
+
     for (const call of toolCalls) {
       let blockedReason: string | undefined;
       if (options.hooks) {

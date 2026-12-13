@@ -2,6 +2,10 @@
 
 ## [2026-12-13]
 ### 新增
+- P0-1 强工具原语与只读工具并发执行（`src/tools/builtin.ts`、`src/tools/types.ts`、`src/agent/loop.ts`）：
+  - 新增零依赖只读搜索工具 `grep`（文本/正则搜索，自动跳过二进制与 `.git`/`node_modules`）与 `glob`（基于 `Bun.Glob` 极速路径扫描）
+  - 升级 `edit` 工具支持 `edits: [{ oldText, newText }]` 同文件多处原子批量替换（任一校验失败则整文件不写入）
+  - `Tool` 新增 `readOnly` 标记，`runAgentLoop` 检测到单步多个只读工具调用时自动走 `Promise.all` 并发执行并按原序回报结果
 - Stage 7：实现 **Headless RPC / 多端接入模式**（零第三方依赖，支持 stdio JSON-RPC 2.0 + HTTP/SSE + 内嵌 Web UI）：
   - 新增协议无关无头引擎 `RpcEngine`（`src/rpc/engine.ts`），完整暴露 `ping` / `agent.info` / `agent.prompt` / `agent.abort` / `session.list|create|get|checkout|label` / `tools.list` / `plugins.list`，复用 `runAgentLoop` 事件流与树形 `SessionTree` 持久化
   - 新增无头 stdio JSON-RPC 2.0 服务端（`src/rpc/stdio-server.ts`，`bun start -- --rpc`）：NDJSON 流式推送 `rpc.ready` 与 `agent.event` 通知，并发非阻塞支持随时 `agent.abort` 中止，供 IDE / Electron / 外部脚本直接驱动

@@ -13,6 +13,8 @@ export interface ToolResult {
 
 export interface Tool {
   definition: ToolDefinition;
+  /** 标记为纯只读无副作用工具：当模型单步返回多个只读工具调用时，AgentLoop 自动并发执行 */
+  readOnly?: boolean;
   execute(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult>;
 }
 

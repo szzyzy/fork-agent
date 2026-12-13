@@ -11,6 +11,7 @@ import {
  * 1. read：带行号分页读取文件（Pi 极简 4 工具之一）
  */
 export const readTool: Tool = {
+  readOnly: true,
   definition: {
     name: "read",
     description:
@@ -127,34 +128,77 @@ export const editTool: Tool = {
         },
         oldText: {
           type: "string",
-          description: "要被替换的原始文本（必须与文件内容完全一致，含缩进）",
+          description: "单处替换时的原始文本（与 edits 二选一）",
         },
         newText: {
           type: "string",
-          description: "替换后的新文本",
+          description: "单处替换后的新文本",
         },
         replaceAll: {
           type: "boolean",
-          description: "是否替换全部匹配项（默认 false，仅允许唯一匹配）",
+          description: "是否替换全部匹配项（默认 false）",
+        },
+        edits: {
+          type: "array",
+          description: "同文件多处原子批量替换（全部校验通过才写盘）",
+          items: {
+            type: "object",
+            properties: {
+              oldText: { type: "string" },
+              newText: { type: "string" },
+              replaceAll: { type: "boolean" },
+            },
+            required: ["oldText", "newText"],
+          },
         },
       },
-      required: ["path", "oldText", "newText"],
+      required: ["path"],
     },
   },
   async execute(args, ctx) {
     const targetPath = String(args.path ?? "").trim();
-    const oldText = args.oldText;
-    const newText = args.newText;
-    const replaceAll = Boolean(args.replaceAll);
-
     if (!targetPath) {
       return { output: "Error: 缺少 path 参数", isError: true };
     }
-    if (typeof oldText !== "string" || oldText.length === 0) {
-      return { output: "Error: oldText 必须是非空字符串", isError: true };
-    }
-    if (typeof newText !== "string") {
-      return { output: "Error: newText 必须是字符串", isError: true };
+
+    const editItems: Array<{
+      oldText: string;
+      newText: string;
+      replaceAll: boolean;
+    }> = [];
+
+    if (Array.isArray(args.edits) && args.edits.length > 0) {
+      for (const raw of args.edits) {
+        const obj =
+          typeof raw === "object" && raw !== null
+            ? (raw as Record<string, unknown>)
+            : {};
+        if (typeof obj.oldText !== "string" || obj.oldText.length === 0) {
+          return { output: "Error: edits 中存在非法的 oldText", isError: true };
+        }
+        if (typeof obj.newText !== "string") {
+          return { output: "Error: edits 中存在非法的 newText", isError: true };
+        }
+        editItems.push({
+          oldText: obj.oldText,
+          newText: obj.newText,
+          replaceAll: Boolean(obj.replaceAll),
+        });
+      }
+    } else {
+      const oldText = args.oldText;
+      const newText = args.newText;
+      if (typeof oldText !== "string" || oldText.length === 0) {
+        return { output: "Error: 必须提供 oldText 或 edits 数组", isError: true };
+      }
+      if (typeof newText !== "string") {
+        return { output: "Error: newText 必须是字符串", isError: true };
+      }
+      editItems.push({
+        oldText,
+        newText,
+        replaceAll: Boolean(args.replaceAll),
+      });
     }
 
     const absPath = resolveToolPath(ctx.cwd, targetPath);
@@ -163,31 +207,34 @@ export const editTool: Tool = {
       return { output: `Error: 文件不存在: ${absPath}`, isError: true };
     }
 
-    const content = await file.text();
-    const occurrences = content.split(oldText).length - 1;
+    let content = await file.text();
+    let totalReplaced = 0;
 
-    if (occurrences === 0) {
-      return {
-        output: `Error: 在 ${absPath} 中未找到匹配的 oldText，请先用 read 确认原文与缩进。`,
-        isError: true,
-      };
+    // 原子批量校验并按序应用，任意一处失败则整文件不写入
+    for (let i = 0; i < editItems.length; i++) {
+      const item = editItems[i]!;
+      const occurrences = content.split(item.oldText).length - 1;
+      if (occurrences === 0) {
+        return {
+          output: `Error: 第 ${i + 1} 处修改在 ${absPath} 中未找到匹配的 oldText，已中止写入，请先用 read 确认原文与缩进。`,
+          isError: true,
+        };
+      }
+      if (occurrences > 1 && !item.replaceAll) {
+        return {
+          output: `Error: 第 ${i + 1} 处 oldText 在 ${absPath} 中出现了 ${occurrences} 次，无法唯一确定位置。请包含更多上下文行，或传 replaceAll: true。`,
+          isError: true,
+        };
+      }
+      content = item.replaceAll
+        ? content.replaceAll(item.oldText, item.newText)
+        : content.replace(item.oldText, item.newText);
+      totalReplaced += item.replaceAll ? occurrences : 1;
     }
 
-    if (occurrences > 1 && !replaceAll) {
-      return {
-        output: `Error: oldText 在 ${absPath} 中出现了 ${occurrences} 次，无法唯一确定位置。请包含更多上下文行，或传 replaceAll: true。`,
-        isError: true,
-      };
-    }
-
-    const updated = replaceAll
-      ? content.replaceAll(oldText, newText)
-      : content.replace(oldText, newText);
-
-    await Bun.write(absPath, updated);
-    const count = replaceAll ? occurrences : 1;
+    await Bun.write(absPath, content);
     return {
-      output: `已更新 ${absPath}（替换 ${count} 处）`,
+      output: `已更新 ${absPath}（共替换 ${totalReplaced} 处）`,
     };
   },
 };
@@ -272,13 +319,167 @@ export const bashTool: Tool = {
   },
 };
 
+const IGNORED_SCAN_SEGMENTS = new Set([
+  ".git",
+  "node_modules",
+  ".forkagent",
+  "dist",
+  ".next",
+]);
+
+function shouldSkipRelPath(relPath: string): boolean {
+  const parts = relPath.split(/[\\/]/);
+  return parts.some((p) => IGNORED_SCAN_SEGMENTS.has(p));
+}
+
 /**
- * 创建内置默认工具集（Pi 经典 4 工具：read / write / edit / bash）
+ * 5. glob：零依赖快速文件路径检索（自动跳过 .git / node_modules）
+ */
+export const globTool: Tool = {
+  readOnly: true,
+  definition: {
+    name: "glob",
+    description: "按 glob 模式快速查找文件（如 src/**/*.ts），自动跳过 .git 和 node_modules。",
+    parameters: {
+      type: "object",
+      properties: {
+        pattern: { type: "string", description: "glob 匹配模式（如 **/*.ts）" },
+        path: { type: "string", description: "可选起始子目录（默认 cwd）" },
+        maxResults: { type: "integer", description: "最多返回条数（默认 100）" },
+      },
+      required: ["pattern"],
+    },
+  },
+  async execute(args, ctx) {
+    const pattern = String(args.pattern ?? "").trim();
+    if (!pattern) return { output: "Error: 缺少 pattern 参数", isError: true };
+
+    const baseDir = args.path ? resolveToolPath(ctx.cwd, String(args.path)) : ctx.cwd;
+    const maxResults = Math.min(500, Math.max(1, Number(args.maxResults) || 100));
+    const glob = new Bun.Glob(pattern);
+    const matches: string[] = [];
+
+    try {
+      for await (const rel of glob.scan({ cwd: baseDir, onlyFiles: true })) {
+        if (shouldSkipRelPath(rel)) continue;
+        matches.push(rel);
+        if (matches.length >= maxResults) break;
+      }
+    } catch (err) {
+      return {
+        output: `Error: glob 扫描失败: ${err instanceof Error ? err.message : String(err)}`,
+        isError: true,
+      };
+    }
+
+    matches.sort();
+    if (matches.length === 0) {
+      return { output: `未找到匹配 "${pattern}" 的文件。` };
+    }
+    const suffix =
+      matches.length >= maxResults ? `\n...（已达上限 ${maxResults} 条）` : "";
+    return { output: `${matches.join("\n")}${suffix}` };
+  },
+};
+
+/**
+ * 6. grep：零依赖快速内容搜索（支持纯文本或正则，自动跳过二进制与锁文件）
+ */
+export const grepTool: Tool = {
+  readOnly: true,
+  definition: {
+    name: "grep",
+    description: "在项目文件中快速搜索文本或正则，返回 file:line: content（只读、可并发）。",
+    parameters: {
+      type: "object",
+      properties: {
+        pattern: { type: "string", description: "搜索关键词或正则表达式" },
+        path: { type: "string", description: "可选搜索目录（默认 cwd）" },
+        glob: { type: "string", description: "可选文件过滤模式（默认 **/*）" },
+        regex: { type: "boolean", description: "是否按正则表达式匹配（默认 false）" },
+        caseSensitive: { type: "boolean", description: "是否区分大小写（默认 true）" },
+        maxResults: { type: "integer", description: "最多返回匹配行数（默认 60）" },
+      },
+      required: ["pattern"],
+    },
+  },
+  async execute(args, ctx) {
+    const pattern = String(args.pattern ?? "");
+    if (!pattern) return { output: "Error: 缺少 pattern 参数", isError: true };
+
+    const baseDir = args.path ? resolveToolPath(ctx.cwd, String(args.path)) : ctx.cwd;
+    const fileGlob = String(args.glob ?? "**/*").trim() || "**/*";
+    const useRegex = Boolean(args.regex);
+    const caseSensitive = args.caseSensitive !== false;
+    const maxResults = Math.min(200, Math.max(1, Number(args.maxResults) || 60));
+
+    let matcher: (line: string) => boolean;
+    if (useRegex) {
+      try {
+        const re = new RegExp(pattern, caseSensitive ? "" : "i");
+        matcher = (line) => re.test(line);
+      } catch (err) {
+        return {
+          output: `Error: 非法正则表达式: ${err instanceof Error ? err.message : String(err)}`,
+          isError: true,
+        };
+      }
+    } else {
+      const needle = caseSensitive ? pattern : pattern.toLowerCase();
+      matcher = (line) =>
+        (caseSensitive ? line : line.toLowerCase()).includes(needle);
+    }
+
+    const glob = new Bun.Glob(fileGlob);
+    const hits: string[] = [];
+
+    for await (const rel of glob.scan({ cwd: baseDir, onlyFiles: true })) {
+      if (shouldSkipRelPath(rel)) continue;
+      if (/\.(png|jpe?g|gif|webp|ico|pdf|zip|gz|wasm|sqlite|db|lock)$/i.test(rel)) {
+        continue;
+      }
+      const abs = join(baseDir, rel);
+      const file = Bun.file(abs);
+      if (file.size > 1_500_000) continue;
+
+      let text: string;
+      try {
+        text = await file.text();
+      } catch {
+        continue;
+      }
+      if (text.includes("\x00")) continue; // 跳过二进制文件
+
+      const lines = text.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]!;
+        if (matcher(line)) {
+          const clipped = line.length > 220 ? `${line.slice(0, 220)}…` : line;
+          hits.push(`${rel}:${i + 1}: ${clipped}`);
+          if (hits.length >= maxResults) break;
+        }
+      }
+      if (hits.length >= maxResults) break;
+    }
+
+    if (hits.length === 0) {
+      return { output: `未找到包含 "${pattern}" 的匹配项。` };
+    }
+    const suffix =
+      hits.length >= maxResults ? `\n...（已达上限 ${maxResults} 条）` : "";
+    return { output: `${hits.join("\n")}${suffix}` };
+  },
+};
+
+/**
+ * 创建内置默认工具集（read / write / edit / bash / grep / glob）
  */
 export function createBuiltinRegistry(): ToolRegistry {
   return new ToolRegistry()
     .register(readTool)
     .register(writeTool)
     .register(editTool)
-    .register(bashTool);
+    .register(bashTool)
+    .register(grepTool)
+    .register(globTool);
 }

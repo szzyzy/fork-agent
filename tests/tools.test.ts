@@ -98,4 +98,78 @@ describe("builtin tools (read / write / edit / bash)", () => {
     expect(res.isError).toBe(true);
     expect(res.output).toContain("JSON 解析失败");
   });
+
+  test("edit 支持 edits 数组多处原子批量替换（任一失败则整文件不落盘）", async () => {
+    await registry.execute(
+      "write",
+      JSON.stringify({
+        path: "multi.ts",
+        content: "const x = 1;\nconst y = 2;\nconst z = 3;\n",
+      }),
+      { cwd: workDir },
+    );
+
+    // 失败一处 -> 整文件保持原样
+    const fail = await registry.execute(
+      "edit",
+      JSON.stringify({
+        path: "multi.ts",
+        edits: [
+          { oldText: "const x = 1;", newText: "const x = 10;" },
+          { oldText: "const notFound = 999;", newText: "const a = 0;" },
+        ],
+      }),
+      { cwd: workDir },
+    );
+    expect(fail.isError).toBe(true);
+    expect(await Bun.file(join(workDir, "multi.ts")).text()).toContain(
+      "const x = 1;",
+    );
+
+    // 全部命中 -> 一次性写入
+    const ok = await registry.execute(
+      "edit",
+      JSON.stringify({
+        path: "multi.ts",
+        edits: [
+          { oldText: "const x = 1;", newText: "const x = 10;" },
+          { oldText: "const z = 3;", newText: "const z = 30;" },
+        ],
+      }),
+      { cwd: workDir },
+    );
+    expect(ok.isError).toBeUndefined();
+    expect(await Bun.file(join(workDir, "multi.ts")).text()).toBe(
+      "const x = 10;\nconst y = 2;\nconst z = 30;\n",
+    );
+  });
+
+  test("glob 与 grep 只读搜索工具（跳过 node_modules 并支持正则）", async () => {
+    await registry.execute(
+      "write",
+      JSON.stringify({ path: "src/app.ts", content: "export const MAGIC_KEY = 42;\n" }),
+      { cwd: workDir },
+    );
+    await registry.execute(
+      "write",
+      JSON.stringify({ path: "node_modules/pkg/index.ts", content: "export const MAGIC_KEY = 99;\n" }),
+      { cwd: workDir },
+    );
+
+    const globRes = await registry.execute(
+      "glob",
+      JSON.stringify({ pattern: "**/*.ts" }),
+      { cwd: workDir },
+    );
+    expect(globRes.output).toContain("src/app.ts");
+    expect(globRes.output).not.toContain("node_modules");
+
+    const grepRes = await registry.execute(
+      "grep",
+      JSON.stringify({ pattern: "MAGIC_\\w+", regex: true }),
+      { cwd: workDir },
+    );
+    expect(grepRes.output).toContain("src/app.ts:1:");
+    expect(grepRes.output).not.toContain("node_modules");
+  });
 });
