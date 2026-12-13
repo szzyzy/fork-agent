@@ -2,6 +2,8 @@
 
 ## [2026-12-13]
 ### 新增
+- 从零手写零依赖 YAML 子集解析器（`src/config/yaml.ts`），支持缩进嵌套对象、块级/行内列表、`|`/`>` 多行文本块、注释与带行号语法报错，并附单元测试（`tests/yaml.test.ts`）
+- 迁移至 `forkagent.yml`（及忽略提交的 `forkagent.local.yml`）配置体系，支持 `-c/--config` 参数与 REPL `/config` 查看生效配置（`src/config.ts`、`src/cli/repl.ts`、`src/index.ts`）
 - 拆分结构化 System Prompt 组装模块（`src/agent/prompt.ts`）：采用静态前缀（保 Prompt Cache）+ 动态环境尾部，补全正反成对工具边界约束，抑制同会话重复调工具
 - 引入大脑/小脑双模型配置（`model` + `fastModel`）与小脑补全封装 `completeText`（`src/llm/complete.ts`、`src/config.ts`），CLI/REPL 新增 `--fast-model` 与 `/fast-model` 命令
 - 新增 System Prompt 单元测试（`tests/prompt.test.ts`）

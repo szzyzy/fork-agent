@@ -1,0 +1,29 @@
+# ForkAgent 主配置文件（由 src/config/yaml.ts 零依赖手写解析器读取）
+# 如需放私人云端 API Key 或本机临时覆盖，可新建 forkagent.local.yml（已被 .gitignore 忽略）
+#
+# 配置优先级（高 -> 低）：
+#   CLI 参数 (-m / --fast-model) > 环境变量 (LLM_*) > forkagent.local.yml > forkagent.yml > 内置默认值
+
+llm:
+  # 默认直连本地 Magpie 网关（可用 `bun start -- --models` 查看全部可用模型）
+  base_url: http://127.0.0.1:3425/v1
+  api_key: magpie
+
+  # 大脑模型：负责主 AgentLoop 推理、工具编排与写代码（可换 auto/glm-5.4、auto/deepseek-v4-pro 等）
+  model: auto/deepseek-v4.1-flash
+
+  # 小脑模型：负责后台轻量任务（起标题、上下文压缩、记忆提炼，建议用快且便宜的 flash 模型）
+  fast_model: auto/deepseek-v4.1-flash
+
+agent:
+  # 单轮对话最大工具循环步数，防止死循环烧 token
+  max_steps: 15
+
+  # 追加在内置 System Prompt 尾部的自定义指令（支持 YAML `|` 多行文本块）
+  # extra_instructions: |
+  #   - 所有代码注释统一使用中文
+  #   - 修改代码后主动运行 bun test 验证
+
+  # 如需完全替换内置 System Prompt，可取消下方注释：
+  # system_prompt: |
+  #   你是一个极简终端助手。

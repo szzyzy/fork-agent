@@ -155,7 +155,7 @@ export async function startRepl(
     `${ANSI.dim}CWD: ${config.cwd} | Tools: ${tools.list().map((t) => t.definition.name).join(", ")}${ANSI.reset}`,
   );
   console.log(
-    `${ANSI.dim}输入任务开始对话；内置命令: /help /models /model /fast-model /tools /clear /history /exit${ANSI.reset}\n`,
+    `${ANSI.dim}输入任务开始对话；内置命令: /help /config /models /model /fast-model /tools /clear /history /exit${ANSI.reset}\n`,
   );
 
   let cachedModels: ModelInfo[] = [];
@@ -176,6 +176,7 @@ export async function startRepl(
       if (trimmed.startsWith("/")) {
         const shouldExit = await handleSlashCommand(trimmed, {
           client,
+          config,
           messages,
           tools,
           getModel: () => currentModel,
@@ -226,6 +227,7 @@ async function handleSlashCommand(
   inputText: string,
   ctx: {
     client: LLMClient;
+    config: AppConfig;
     messages: Message[];
     tools: ToolRegistry;
     getModel: () => string;
@@ -312,6 +314,26 @@ async function handleSlashCommand(
       }
       return false;
 
+    case "/config": {
+      const files =
+        ctx.config.configFiles.length > 0
+          ? ctx.config.configFiles.join(", ")
+          : "(未加载 YAML 文件，使用内置默认/环境变量)";
+      console.log(
+        [
+          `${ANSI.dim}当前生效配置:${ANSI.reset}`,
+          `  配置文件:   ${files}`,
+          `  Endpoint:   ${ctx.config.baseUrl}`,
+          `  大脑模型:   ${ctx.getModel()}`,
+          `  小脑模型:   ${ctx.getFastModel()}`,
+          `  最大步数:   ${ctx.config.maxSteps}`,
+          `  工作目录:   ${ctx.config.cwd}`,
+          "",
+        ].join("\n"),
+      );
+      return false;
+    }
+
     case "/tools":
       console.log(`${ANSI.dim}已注册工具 (${ctx.tools.list().length}):${ANSI.reset}`);
       for (const tool of ctx.tools.list()) {
@@ -346,8 +368,9 @@ async function handleSlashCommand(
       console.log(
         [
           "内置命令：",
-          "  /help             查看帮助",
-          "  /models              从 Magpie/网关动态拉取可用模型列表",
+          "  /help                 查看帮助",
+          "  /config               查看当前生效的配置与加载的 YAML 文件",
+          "  /models               从 Magpie/网关动态拉取可用模型列表",
           "  /model [id|序号]     查看或切换大脑模型（主循环推理/工具编排）",
           "  /fast-model [id|序号] 查看或切换小脑模型（后台命名/压缩/记忆提炼）",
           "  /tools            查看已注册工具列表",

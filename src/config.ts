@@ -1,4 +1,7 @@
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { buildSystemPrompt } from "./agent/prompt.ts";
+import { parseYaml, type YamlValue } from "./config/yaml.ts";
 
 export interface AppConfig {
   apiKey: string;
@@ -10,6 +13,15 @@ export interface AppConfig {
   cwd: string;
   maxSteps: number;
   systemPrompt: string;
+  /** 实际加载到的 YAML 配置文件路径（方便 /config 排查） */
+  configFiles: string[];
+}
+
+export interface LoadConfigOverrides {
+  model?: string;
+  fastModel?: string;
+  cwd?: string;
+  configPath?: string;
 }
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:3425/v1";
@@ -17,18 +29,105 @@ const DEFAULT_MODEL = "auto/deepseek-v4.1-flash";
 const DEFAULT_FAST_MODEL = "auto/deepseek-v4.1-flash";
 const DEFAULT_MAX_STEPS = 15;
 
+interface YamlConfigShape {
+  llm?: {
+    base_url?: string;
+    api_key?: string;
+    model?: string;
+    fast_model?: string;
+  };
+  agent?: {
+    max_steps?: number;
+    system_prompt?: string;
+    extra_instructions?: string;
+  };
+}
+
+function asObject(val: YamlValue | undefined): Record<string, YamlValue> {
+  if (typeof val === "object" && val !== null && !Array.isArray(val)) {
+    return val;
+  }
+  return {};
+}
+
+function asString(val: YamlValue | undefined): string | undefined {
+  return typeof val === "string" && val.trim() !== "" ? val.trim() : undefined;
+}
+
+function asNumber(val: YamlValue | undefined): number | undefined {
+  return typeof val === "number" && Number.isFinite(val) ? val : undefined;
+}
+
+function readYamlFile(filePath: string): YamlConfigShape {
+  const text = readFileSync(filePath, "utf-8");
+  const parsed = parseYaml(text);
+  const llmObj = asObject(parsed.llm);
+  const agentObj = asObject(parsed.agent);
+
+  return {
+    llm: {
+      base_url: asString(llmObj.base_url),
+      api_key: asString(llmObj.api_key),
+      model: asString(llmObj.model),
+      fast_model: asString(llmObj.fast_model),
+    },
+    agent: {
+      max_steps: asNumber(agentObj.max_steps),
+      system_prompt: asString(agentObj.system_prompt),
+      extra_instructions: asString(agentObj.extra_instructions),
+    },
+  };
+}
+
+function mergeYamlConfigs(
+  base: YamlConfigShape,
+  override: YamlConfigShape,
+): YamlConfigShape {
+  return {
+    llm: {
+      base_url: override.llm?.base_url ?? base.llm?.base_url,
+      api_key: override.llm?.api_key ?? base.llm?.api_key,
+      model: override.llm?.model ?? base.llm?.model,
+      fast_model: override.llm?.fast_model ?? base.llm?.fast_model,
+    },
+    agent: {
+      max_steps: override.agent?.max_steps ?? base.agent?.max_steps,
+      system_prompt: override.agent?.system_prompt ?? base.agent?.system_prompt,
+      extra_instructions:
+        override.agent?.extra_instructions ?? base.agent?.extra_instructions,
+    },
+  };
+}
+
 /**
- * 从环境变量加载配置（Bun 启动时会自动读取当前目录的 .env 文件）。
- * 优先读取 LLM_*，兼容常见的 OPENAI_* 命名；默认直连本地 Magpie :3425。
+ * 加载配置（优先级：CLI 参数 > 环境变量 > forkagent.local.yml > forkagent.yml > 内置默认值）
  */
-export function loadConfig(overrides?: {
-  model?: string;
-  fastModel?: string;
-  cwd?: string;
-}): AppConfig {
+export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
+  const cwd = overrides?.cwd || process.cwd();
+  const configFiles: string[] = [];
+  let yamlCfg: YamlConfigShape = {};
+
+  if (overrides?.configPath) {
+    const absPath = resolve(cwd, overrides.configPath);
+    if (!existsSync(absPath)) {
+      throw new Error(`指定的配置文件不存在: ${absPath}`);
+    }
+    yamlCfg = readYamlFile(absPath);
+    configFiles.push(absPath);
+  } else {
+    for (const filename of ["forkagent.yml", "forkagent.local.yml"]) {
+      const candidate = resolve(cwd, filename);
+      if (existsSync(candidate)) {
+        yamlCfg = mergeYamlConfigs(yamlCfg, readYamlFile(candidate));
+        configFiles.push(candidate);
+      }
+    }
+  }
+
   const rawBaseUrl =
     process.env.LLM_BASE_URL ||
     process.env.OPENAI_BASE_URL ||
+    yamlCfg.llm?.base_url ||
     DEFAULT_BASE_URL;
   // 去掉末尾斜杠，避免拼出 .../v1//chat/completions
   const baseUrl = rawBaseUrl.replace(/\/+$/, "");
@@ -38,19 +137,34 @@ export function loadConfig(overrides?: {
   const apiKey =
     process.env.LLM_API_KEY ||
     process.env.OPENAI_API_KEY ||
+    yamlCfg.llm?.api_key ||
     (isLocalGateway ? "magpie" : "");
 
   const model =
     overrides?.model ||
     process.env.LLM_MODEL ||
     process.env.OPENAI_MODEL ||
+    yamlCfg.llm?.model ||
     DEFAULT_MODEL;
+
   const fastModel =
     overrides?.fastModel ||
     process.env.LLM_FAST_MODEL ||
+    yamlCfg.llm?.fast_model ||
     DEFAULT_FAST_MODEL;
-  const cwd = overrides?.cwd || process.cwd();
-  const maxSteps = Number(process.env.LLM_MAX_STEPS) || DEFAULT_MAX_STEPS;
+
+  const maxSteps =
+    Number(process.env.LLM_MAX_STEPS) ||
+    yamlCfg.agent?.max_steps ||
+    DEFAULT_MAX_STEPS;
+
+  const systemPrompt =
+    process.env.LLM_SYSTEM_PROMPT ||
+    yamlCfg.agent?.system_prompt ||
+    buildSystemPrompt({
+      cwd,
+      extraInstructions: yamlCfg.agent?.extra_instructions,
+    });
 
   return {
     apiKey,
@@ -59,7 +173,7 @@ export function loadConfig(overrides?: {
     fastModel,
     cwd,
     maxSteps,
-    systemPrompt:
-      process.env.LLM_SYSTEM_PROMPT || buildSystemPrompt({ cwd }),
+    systemPrompt,
+    configFiles,
   };
 }
