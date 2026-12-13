@@ -24,6 +24,7 @@ import {
   applyCompletionToLine,
   expandTokensForSubmit,
   findAtomicTokenSpan,
+  findClickedTokenByColumn,
   formatCollapsedTextToken,
   formatImageToken,
   getMultilineCursorInfo,
@@ -32,6 +33,7 @@ import {
   isSubmitKeySequence,
   moveCursorVertical,
   moveMenuSelection,
+  parseSgrMouseEvent,
   shouldCollapsePastedText,
   terminalWidth,
   unfoldTextTokensInBuffer,
@@ -332,5 +334,22 @@ describe("交互式补全菜单辅助函数 (↑/↓ + Enter)", () => {
     expect(unfolded.text).toContain("[🖼 #1 demo.png]");
     expect(unfolded.remainingTokens.length).toBe(1);
     expect(unfolded.remainingTokens[0]?.kind).toBe("image");
+
+    // SGR 鼠标左键点击解析与令牌列命中
+    const clickEv = parseSgrMouseEvent("\x1b[<0;15;20M");
+    expect(clickEv).toEqual({ button: 0, col: 15, row: 20, pressed: true });
+    expect(parseSgrMouseEvent("\x1b[<0;15;20m")?.pressed).toBe(false);
+
+    const hitToken = findClickedTokenByColumn(
+      ["看看 [📋 #2 8行/80字] 和 [🖼 #1 demo.png]"],
+      6, // prompt "you> "
+      4,
+      [
+        { id: 1, kind: "image", token: "[🖼 #1 demo.png]", image: att },
+        { id: 2, kind: "text", token: "[📋 #2 8行/80字]", text: "L1\nL2" },
+      ],
+      14, // 落在 [📋 #2 ...] 列范围内
+    );
+    expect(hitToken?.id).toBe(2);
   });
 });

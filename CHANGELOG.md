@@ -18,7 +18,7 @@
 - 新增 **CLI 路径 Tab 自动补全** 与 **剪贴板文字/图片多模态粘贴**（`src/cli/commands.ts`、`src/cli/clipboard.ts`、`src/cli/prompt-input.ts`、`src/llm/openai-client.ts`、`src/cli/repl.ts`）：
   - 句子任意位置输入 `./`、`../`、`~/`、`src/...` 或绝对路径按 `Tab` 即可上下键补全（目录带 `📁` 优先、文件带 `📄`、图片带 `🖼` 与大小，自动跳过 `.git`/`node_modules`）
   - 支持 `Ctrl+V` / `Cmd+V`（兼容 Kitty CSI-u 协议 `\x1b[118;5u`、空 Bracketed Paste 及 macOS `PNGf`/`TIFF+sips`）粘贴截图图片与拖入本地图片，自动生成 `[🖼 #N ...]` 原子标记；粘贴超过 6 行或 400 字的长文本自动折叠为 `[📋 #N X行/Y字]` 原子标记；所有图片与折叠长文本标记均支持一次 `Backspace`/`Delete` 整块删除（删掉即同步移除附件），提交时自动无损展开保留的标记
-  - 新增 **多模态附件预览与展开编辑**（`src/cli/preview.ts`、`src/cli/prompt-input.ts`）：输入时按 `Ctrl+O` 展开/收起实时预览面板（展示图片分辨率/大小/路径与折叠长文本前 10 行）、按 `Ctrl+X` 将折叠长文本原地展开为可自由修改的多行原文、按 `Ctrl+P` 发送前直接弹窗查看图片原图；发送图片与 `/preview [编号|open]` 自动按终端能力渲染 Kitty/Ghostty 或 iTerm2/WezTerm/Warp/VS Code 原生内联高清图
+  - 新增 **多模态附件预览、鼠标点击交互与展开编辑**（`src/cli/preview.ts`、`src/cli/prompt-input.ts`）：有附件时按需开启 SGR 鼠标点击监听（无附件时零干扰终端划词复制），左键点击 `[🖼 #N ...]` 立即弹窗看原图，点击 `[📋 #N ...]` 首次弹出实时预览面板、再点一次原地展开为可自由修改的多行原文；同步支持快捷键 `Ctrl+O`（预览）、`Ctrl+X`（展开编辑）、`Ctrl+P`（看原图）及 `/preview [编号|open]`
 - 完善远期 MCP 支持（`src/mcp/types.ts`、`src/mcp/http-client.ts`、`src/plugin/mcp-plugin.ts`、`docs/MCP_GUIDE.md`）：
   - 新增零依赖 **Streamable HTTP 远程 MCP 客户端**，同时兼容 `2025-03-26` 有状态（自动维护 `Mcp-Session-Id`）与 `2026-07-28` 无状态（`stateless: true`），复用手写 `parseSSEStream` 支持 `application/json` 与 `text/event-stream` 双响应
   - 统一支持 `structuredContent` 解析、MCP `resources/list` + `resources/read`（自动注册 `mcp_<server>_read_resource` 工具）及 `headers`/`env` 的 `${ENV_VAR}` 安全环境变量展开

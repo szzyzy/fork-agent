@@ -17,6 +17,8 @@ const ENABLE_BRACKETED_PASTE = "\x1b[?2004h";
 const DISABLE_BRACKETED_PASTE = "\x1b[?2004l";
 const ENABLE_KITTY_KEYBOARD = "\x1b[>1u";
 const DISABLE_KITTY_KEYBOARD = "\x1b[<u";
+const ENABLE_SGR_MOUSE = "\x1b[?1000h\x1b[?1006h";
+const DISABLE_SGR_MOUSE = "\x1b[?1006l\x1b[?1000l";
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
 
@@ -147,18 +149,25 @@ export function findAtomicTokenSpan(
 }
 
 /**
- * 纯函数：将输入框中折叠的长文本令牌原地展开为可自由修改的多行原文（保留图片令牌不变）
+ * 纯函数：将输入框中折叠的长文本令牌原地展开为可自由修改的多行原文（支持指定单个 targetId 或展开全部）
  */
 export function unfoldTextTokensInBuffer(
   rawText: string,
   tokens: PasteToken[],
+  targetId?: number,
 ): { text: string; remainingTokens: PasteToken[]; unfoldedCount: number } {
   let text = rawText;
   const remainingTokens: PasteToken[] = [];
   let unfoldedCount = 0;
 
   for (const tk of tokens) {
-    if (tk.kind === "text" && tk.text !== undefined && text.includes(tk.token)) {
+    const matchTarget = targetId === undefined || tk.id === targetId;
+    if (
+      matchTarget &&
+      tk.kind === "text" &&
+      tk.text !== undefined &&
+      text.includes(tk.token)
+    ) {
       text = text.replace(tk.token, () => tk.text!);
       unfoldedCount++;
     } else {
@@ -166,6 +175,61 @@ export function unfoldTextTokensInBuffer(
     }
   }
   return { text, remainingTokens, unfoldedCount };
+}
+
+export interface SgrMouseEvent {
+  button: number;
+  col: number;
+  row: number;
+  pressed: boolean;
+}
+
+/**
+ * 纯函数：解析 SGR 鼠标事件序列（\x1b[<button;col;rowM 或 m）
+ */
+export function parseSgrMouseEvent(seq: string): SgrMouseEvent | null {
+  const m = seq.match(/\x1b\[<(\d+);(\d+);(\d+)([Mm])/);
+  if (!m) return null;
+  return {
+    button: Number(m[1]),
+    col: Number(m[2]),
+    row: Number(m[3]),
+    pressed: m[4] === "M",
+  };
+}
+
+/**
+ * 纯函数：根据鼠标左键点击的 1-based 终端列号，定位命中的附件令牌
+ */
+export function findClickedTokenByColumn(
+  lines: string[],
+  promptCols: number,
+  contCols: number,
+  tokens: PasteToken[],
+  clickCol1Based: number,
+): PasteToken | null {
+  if (tokens.length === 0) return null;
+  const col0 = Math.max(0, clickCol1Based - 1);
+
+  for (let rowIdx = 0; rowIdx < lines.length; rowIdx++) {
+    const line = lines[rowIdx]!;
+    const prefixCols = rowIdx === 0 ? promptCols : contCols;
+    for (const tk of tokens) {
+      const pos = line.indexOf(tk.token);
+      if (pos < 0) continue;
+      const startCol = prefixCols + terminalWidth(line.slice(0, pos));
+      const endCol = startCol + terminalWidth(tk.token);
+      if (col0 >= startCol && col0 < endCol) {
+        return tk;
+      }
+    }
+  }
+
+  // 若点击在下方预览提示条区域且只有一个令牌，默认命中该唯一令牌
+  if (tokens.length === 1) {
+    return tokens[0]!;
+  }
+  return null;
 }
 
 /**
@@ -416,10 +480,23 @@ export async function readInteractiveInput(
     let historyIdx = opts.history.length;
     let draftBeforeHistory = "";
 
-    // 原子粘贴令牌管理（图片 & 折叠长文本，支持一键 Backspace/Delete 整块删除与 Ctrl+O 预览）
+    // 原子粘贴令牌管理（图片 & 折叠长文本，支持鼠标点击预览/再点编辑、一键删除与 Ctrl+O/X/P）
     let tokens: PasteToken[] = [];
     let nextTokenId = 1;
     let previewOpen = false;
+    let lastPreviewedTokenId: number | null = null;
+    let mouseTrackingEnabled = false;
+
+    const syncMouseTracking = () => {
+      const shouldEnable = tokens.length > 0;
+      if (shouldEnable && !mouseTrackingEnabled) {
+        mouseTrackingEnabled = true;
+        output.write(ENABLE_SGR_MOUSE);
+      } else if (!shouldEnable && mouseTrackingEnabled) {
+        mouseTrackingEnabled = false;
+        output.write(DISABLE_SGR_MOUSE);
+      }
+    };
 
     let menuOpen = false;
     let menuCandidates: CompletionCandidate[] = [];
@@ -453,6 +530,7 @@ export async function readInteractiveInput(
       const id = nextTokenId++;
       const token = formatImageToken(id, img.label);
       tokens.push({ id, kind: "image", token, image: img });
+      syncMouseTracking();
       menuOpen = false;
       insertRawText(`${token} `);
     };
@@ -467,11 +545,12 @@ export async function readInteractiveInput(
           return;
         }
       }
-      // 2. 长文本（>6 行或 >400 字）自动折叠为紧凑原子标记，支持一键删除、提交时无损展开
+      // 2. 长文本（>6 行或 >400 字）自动折叠为紧凑原子标记，支持一键删除、点击预览、再点编辑
       if (shouldCollapsePastedText(normalized)) {
         const id = nextTokenId++;
         const token = formatCollapsedTextToken(id, normalized);
         tokens.push({ id, kind: "text", token, text: normalized });
+        syncMouseTracking();
         menuOpen = false;
         insertRawText(`${token} `);
         return;
@@ -601,9 +680,9 @@ export async function readInteractiveInput(
             const hasText = tokens.some((t) => t.kind === "text");
             const hasImage = tokens.some((t) => t.kind === "image");
             const hints = [
-              "Ctrl+O 预览",
-              ...(hasText ? ["Ctrl+X 展开编辑文字"] : []),
-              ...(hasImage ? ["Ctrl+P 看原图"] : []),
+              "点击标记或 Ctrl+O 预览",
+              ...(hasText ? ["再点或 Ctrl+X 编辑文字"] : []),
+              ...(hasImage ? ["点图或 Ctrl+P 看原图"] : []),
               "Backspace 整块删除",
             ].join(" · ");
             buf += `\n${c.muted}  📎 已挂载 ${tokens.length} 个附件（${hints}）${c.reset}`;
@@ -643,7 +722,8 @@ export async function readInteractiveInput(
       if (moveDown > 0) {
         tail += `\x1b[${moveDown}B`;
       }
-      tail += `\n${DISABLE_KITTY_KEYBOARD}${DISABLE_BRACKETED_PASTE}`;
+      tail += `\n${DISABLE_KITTY_KEYBOARD}${DISABLE_BRACKETED_PASTE}${mouseTrackingEnabled ? DISABLE_SGR_MOUSE : ""}`;
+      mouseTrackingEnabled = false;
       output.write(tail);
 
       input.off("data", onData);
@@ -710,6 +790,61 @@ export async function readInteractiveInput(
         return;
       }
 
+      // 1b. 处理 SGR 鼠标点击事件（仅在有附件令牌时按需开启：点图片弹窗看原图；点长文本首次预览、再点展开编辑！）
+      const mouseEv = parseSgrMouseEvent(s);
+      if (mouseEv) {
+        if (mouseEv.pressed && mouseEv.button === 0 && tokens.length > 0) {
+          const info = getMultilineCursorInfo(chars, cursor);
+          const promptCols = terminalWidth(opts.prompt);
+          const contCols = terminalWidth("  │ ");
+          const hit = findClickedTokenByColumn(
+            info.lines,
+            promptCols,
+            contCols,
+            tokens,
+            mouseEv.col,
+          );
+          if (hit) {
+            if (hit.kind === "image") {
+              previewOpen = true;
+              lastPreviewedTokenId = hit.id;
+              menuOpen = false;
+              render();
+              if (hit.image?.filePath) {
+                void openImageExternally(hit.image.filePath);
+              }
+            } else if (hit.kind === "text") {
+              if (previewOpen && lastPreviewedTokenId === hit.id) {
+                // 第二次点击同一长文本标记 -> 原地展开为可自由修改的多行原文！
+                const unfolded = unfoldTextTokensInBuffer(
+                  getText(),
+                  tokens,
+                  hit.id,
+                );
+                if (unfolded.unfoldedCount > 0) {
+                  tokens = unfolded.remainingTokens;
+                  if (tokens.length === 0) {
+                    previewOpen = false;
+                    lastPreviewedTokenId = null;
+                  }
+                  syncMouseTracking();
+                  setText(unfolded.text);
+                  menuOpen = false;
+                  render();
+                }
+              } else {
+                // 第一次点击 -> 弹出实时预览面板
+                previewOpen = true;
+                lastPreviewedTokenId = hit.id;
+                menuOpen = false;
+                render();
+              }
+            }
+          }
+        }
+        return;
+      }
+
       const parsedKey = parseTerminalKey(s);
       if (parsedKey?.isRelease) {
         return;
@@ -730,6 +865,9 @@ export async function readInteractiveInput(
         if (chars.length > 0 || menuOpen || tokens.length > 0) {
           setText("");
           tokens = [];
+          previewOpen = false;
+          lastPreviewedTokenId = null;
+          syncMouseTracking();
           menuOpen = false;
           render();
         } else {
@@ -785,7 +923,11 @@ export async function readInteractiveInput(
         const res = unfoldTextTokensInBuffer(getText(), tokens);
         if (res.unfoldedCount > 0) {
           tokens = res.remainingTokens;
-          if (tokens.length === 0) previewOpen = false;
+          if (tokens.length === 0) {
+            previewOpen = false;
+            lastPreviewedTokenId = null;
+          }
+          syncMouseTracking();
           setText(res.text);
           menuOpen = false;
           render();
@@ -924,6 +1066,9 @@ export async function readInteractiveInput(
       if (s === "\x15" || isCtrlLetter(117)) {
         setText("");
         tokens = [];
+        previewOpen = false;
+        lastPreviewedTokenId = null;
+        syncMouseTracking();
         menuOpen = false;
         render();
         return;
@@ -948,7 +1093,11 @@ export async function readInteractiveInput(
             chars.splice(span.start, deleteEnd - span.start);
             cursor = span.start;
             tokens = tokens.filter((t) => t.id !== span.token.id);
-            if (tokens.length === 0) previewOpen = false;
+            if (tokens.length === 0) {
+              previewOpen = false;
+              lastPreviewedTokenId = null;
+            }
+            syncMouseTracking();
           } else {
             chars.splice(cursor - 1, 1);
             cursor--;
@@ -969,6 +1118,11 @@ export async function readInteractiveInput(
             chars.splice(span.start, deleteEnd - span.start);
             cursor = span.start;
             tokens = tokens.filter((t) => t.id !== span.token.id);
+            if (tokens.length === 0) {
+              previewOpen = false;
+              lastPreviewedTokenId = null;
+            }
+            syncMouseTracking();
           } else {
             chars.splice(cursor, 1);
           }
