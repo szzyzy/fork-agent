@@ -2,13 +2,19 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { analyzeContextBudget } from "../agent/context.ts";
 import type { HookManager } from "../agent/hooks.ts";
-import { runAgentLoop, type AgentEvent } from "../agent/loop.ts";
+import { runAgentLoop } from "../agent/loop.ts";
+import {
+  createDefaultPatternRegistry,
+  type PatternRegistry,
+} from "../agent/patterns/registry.ts";
+import type { PatternEvent } from "../agent/patterns/types.ts";
 import {
   buildSystemPrompt,
   listPromptProfiles,
   resolvePromptTemplatePath,
 } from "../agent/prompt.ts";
 import type { AppConfig } from "../config.ts";
+import { EMBEDDED_VERSION } from "../embedded-assets.ts";
 import type {
   ImageAttachment,
   LLMClient,
@@ -17,6 +23,7 @@ import type {
 } from "../llm/types.ts";
 import type { PluginKernel } from "../plugin/kernel.ts";
 import { SessionTree } from "../session/tree.ts";
+import { SnapshotManager } from "../snapshot/manager.ts";
 import type { ToolRegistry } from "../tools/types.ts";
 
 export interface JsonRpcRequest {
@@ -52,6 +59,9 @@ export interface RpcEngineOptions {
   plugins: PluginKernel;
   sessionsDir: string;
   session?: SessionTree;
+  patterns?: PatternRegistry;
+  snapshots?: SnapshotManager;
+  initialPattern?: string;
 }
 
 export interface RpcPromptParams {
@@ -59,6 +69,7 @@ export interface RpcPromptParams {
   images?: ImageAttachment[];
   sessionId?: string;
   model?: string;
+  pattern?: string;
   maxSteps?: number;
 }
 
@@ -85,8 +96,11 @@ export class RpcEngine {
   private activeRequestId: string | number | null = null;
   private currentModel: string;
   private currentPromptName: string;
+  private currentPatternName: string;
   private currentSystemPrompt: string;
   private cachedModels: ModelInfo[] = [];
+  private readonly patterns: PatternRegistry;
+  private readonly snapshots: SnapshotManager;
 
   constructor(private readonly opts: RpcEngineOptions) {
     this.session =
@@ -94,6 +108,14 @@ export class RpcEngine {
     this.currentModel = opts.config.model;
     this.currentPromptName = opts.config.promptName;
     this.currentSystemPrompt = opts.config.systemPrompt;
+    this.patterns = opts.patterns ?? createDefaultPatternRegistry();
+    this.currentPatternName =
+      opts.initialPattern && this.patterns.has(opts.initialPattern)
+        ? opts.initialPattern
+        : "react";
+    this.snapshots =
+      opts.snapshots ?? new SnapshotManager({ cwd: opts.config.cwd });
+    this.snapshots.setSessionId(this.session.sessionId);
   }
 
   private getEffectiveContextMaxTokens(): number {
@@ -156,11 +178,12 @@ export class RpcEngine {
     const maxTokens = this.getEffectiveContextMaxTokens();
     return {
       name: "ForkAgent",
-      version: "0.7.0",
+      version: EMBEDDED_VERSION,
       cwd: this.opts.config.cwd,
       model: this.currentModel,
       fastModel: this.opts.config.fastModel,
       promptProfile: this.currentPromptName,
+      pattern: this.currentPatternName,
       sessionId: this.session.sessionId,
       headId: this.session.headId,
       nodeCount: this.session.getNodeCount(),
@@ -192,7 +215,7 @@ export class RpcEngine {
    */
   async runPrompt(
     params: RpcPromptParams,
-    onEvent?: (event: AgentEvent) => void,
+    onEvent?: (event: PatternEvent) => void,
     requestId?: string | number | null,
   ): Promise<RpcPromptResult> {
     const prompt = (params.prompt ?? "").trim();
@@ -246,16 +269,26 @@ export class RpcEngine {
     let hasUsage = false;
 
     try {
-      for await (const event of runAgentLoop({
+      const targetPatternName = params.pattern?.trim() || this.currentPatternName;
+      const selectedPattern = this.patterns.get(targetPatternName);
+      const runCtx = {
         client: this.opts.client,
         model,
+        fastModel: this.opts.config.fastModel,
         messages: activeMessages,
         tools: this.opts.tools,
         hooks: this.opts.hooks,
         cwd: this.opts.config.cwd,
         maxSteps,
         signal: controller.signal,
-      })) {
+        patternArgs:
+          selectedPattern?.name === "workflow" ? prompt : undefined,
+      };
+      const stream = selectedPattern
+        ? selectedPattern.run(runCtx)
+        : runAgentLoop(runCtx);
+
+      for await (const event of stream) {
         onEvent?.(event);
 
         if (event.type === "step_start") {
@@ -328,7 +361,7 @@ export class RpcEngine {
    */
   async dispatch(
     req: JsonRpcRequest,
-    onEvent?: (event: AgentEvent) => void,
+    onEvent?: (event: PatternEvent) => void,
   ): Promise<JsonRpcResponse> {
     const id = req.id ?? null;
     const params = req.params ?? {};
@@ -400,6 +433,40 @@ export class RpcEngine {
           return { jsonrpc: "2.0", id, result: this.getInfo() };
         }
 
+        case "agent.patterns": {
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              currentPattern: this.currentPatternName,
+              patterns: this.patterns.list().map((p) => ({
+                name: p.name,
+                label: p.label,
+                icon: p.icon,
+                description: p.description,
+                source: p.source ?? "builtin",
+              })),
+            },
+          };
+        }
+
+        case "agent.setPattern": {
+          const patName =
+            typeof params.pattern === "string"
+              ? params.pattern.trim().toLowerCase()
+              : "";
+          if (!patName || !this.patterns.has(patName)) {
+            throw new Error(
+              `未知执行范式 "${patName}"，可用: ${this.patterns
+                .list()
+                .map((p) => p.name)
+                .join(", ")}`,
+            );
+          }
+          this.currentPatternName = patName;
+          return { jsonrpc: "2.0", id, result: this.getInfo() };
+        }
+
         case "agent.prompt": {
           const result = await this.runPrompt(
             {
@@ -413,6 +480,8 @@ export class RpcEngine {
                   : undefined,
               model:
                 typeof params.model === "string" ? params.model : undefined,
+              pattern:
+                typeof params.pattern === "string" ? params.pattern : undefined,
               maxSteps:
                 typeof params.maxSteps === "number"
                   ? params.maxSteps
@@ -585,6 +654,64 @@ export class RpcEngine {
             id,
             result: { plugins: this.opts.plugins.list() },
           };
+
+        case "snapshot.list": {
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              backend: this.snapshots.backend,
+              headId: this.snapshots.head()?.id ?? null,
+              snapshots: this.snapshots.list(),
+            },
+          };
+        }
+
+        case "snapshot.undo": {
+          const steps =
+            typeof params.steps === "number" && params.steps >= 1
+              ? Math.floor(params.steps)
+              : 1;
+          const outcome = await this.snapshots.undo(steps);
+          return { jsonrpc: "2.0", id, result: outcome };
+        }
+
+        case "snapshot.diff": {
+          let fromId =
+            typeof params.fromId === "string" && params.fromId.trim()
+              ? params.fromId.trim()
+              : null;
+          let toId =
+            typeof params.toId === "string" && params.toId.trim()
+              ? params.toId.trim()
+              : null;
+          if (!fromId) {
+            const head = this.snapshots.head();
+            if (!head) {
+              return {
+                jsonrpc: "2.0",
+                id,
+                result: { files: [], patch: "", totalFiles: 0, truncated: false },
+              };
+            }
+            const live = await this.snapshots.diff(head.id, null);
+            if (live.totalFiles > 0) {
+              fromId = head.id;
+              toId = null;
+            } else if (head.parentId) {
+              fromId = head.parentId;
+              toId = head.id;
+            } else {
+              return {
+                jsonrpc: "2.0",
+                id,
+                result: { files: [], patch: "", totalFiles: 0, truncated: false },
+              };
+            }
+          }
+          const diff = await this.snapshots.diff(fromId, toId);
+          return { jsonrpc: "2.0", id, result: diff };
+        }
 
         default:
           return {

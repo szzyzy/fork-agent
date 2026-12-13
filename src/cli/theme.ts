@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
 import { parseYaml, type YamlValue } from "../config/yaml.ts";
+import { getBuiltinAssetsRoot } from "../embedded-assets.ts";
 
 export interface ThemePalette {
   reset: string;
@@ -62,7 +63,9 @@ export interface ThemeInfo {
 
 export const DEFAULT_THEME_NAME = "tokyo-night";
 
-const BUILTIN_THEMES_DIR = resolve(import.meta.dir, "../../themes");
+function getBuiltinThemesDir(): string {
+  return join(getBuiltinAssetsRoot(), "themes");
+}
 
 const NAMED_FG: Record<string, string> = {
   black: "\x1b[30m",
@@ -284,12 +287,13 @@ export function listThemes(
     }
   };
 
-  scanDir(BUILTIN_THEMES_DIR, "builtin");
+  const builtinDir = getBuiltinThemesDir();
+  scanDir(builtinDir, "builtin");
   if (options?.includeGlobal !== false) {
     scanDir(join(homedir(), ".forkagent", "themes"), "global");
   }
   const projectThemesDir = resolve(cwd, "themes");
-  if (projectThemesDir !== BUILTIN_THEMES_DIR) {
+  if (projectThemesDir !== resolve(builtinDir)) {
     scanDir(projectThemesDir, "project");
   }
 

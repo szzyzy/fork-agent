@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { parseYaml } from "../config/yaml.ts";
+import { getBuiltinAssetsRoot } from "../embedded-assets.ts";
 
 export interface SkillMeta {
   name: string;
@@ -24,7 +25,9 @@ export interface SkillMeta {
   source: "builtin" | "global" | "project";
 }
 
-const BUILTIN_SKILLS_DIR = resolve(import.meta.dir, "../../skills");
+function getBuiltinSkillsDir(): string {
+  return join(getBuiltinAssetsRoot(), "skills");
+}
 const RESOURCE_SUBDIRS = ["scripts", "references", "assets"];
 const MAX_LISTED_RESOURCES = 20;
 
@@ -232,15 +235,16 @@ export function discoverSkills(
     }
   };
 
+  const builtinDir = getBuiltinSkillsDir();
   if (options?.includeBuiltin !== false) {
-    scanRoot(BUILTIN_SKILLS_DIR, "builtin");
+    scanRoot(builtinDir, "builtin");
   }
   if (options?.includeGlobal !== false) {
     scanRoot(join(homedir(), ".forkagent", "skills"), "global");
   }
 
   const projectSkillsDir = resolve(cwd, "skills");
-  if (projectSkillsDir !== BUILTIN_SKILLS_DIR) {
+  if (projectSkillsDir !== resolve(builtinDir)) {
     scanRoot(projectSkillsDir, "project");
   }
 

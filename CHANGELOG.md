@@ -2,6 +2,14 @@
 
 ## [2026-12-13]
 ### 新增
+- 完成 **开源全链路就绪与功能增强包（P0 + P1）**：
+  - **单文件二进制资源内嵌**（`src/embedded-assets.ts`、`src/agent/prompt.ts`、`src/cli/theme.ts`、`src/agent/skills.ts`、`src/agent/patterns/workflow.ts`、`src/cli/doc-server.ts`）：通过 Bun 原生文本内嵌打包全部内置 Prompts / Themes / Skills / Workflows / Docs，单文件二进制在任意空目录运行均可自动解包至 `~/.forkagent/runtime-assets/v<version>/` 零崩溃启动
+  - **全局配置与首次向导**（`src/config.ts`、`src/cli/init-wizard.ts`、`src/index.ts`、`src/cli/repl.ts`）：补齐全局 `~/.forkagent/config.yml` 配置层，新增 `--init` 与 REPL `/init` 交互式配置向导（内置 DeepSeek / OpenRouter / OpenAI / Ollama / Magpie / 自定义网关预设，保存即热生效）
+  - **安装分发入口**（`package.json`、`src/index.ts`、`scripts/install.sh`）：补齐 `bin.forkagent`、`#!/usr/bin/env bun` 与 GitHub Releases 一键安装脚本
+  - **零依赖联网阅读工具 `web_fetch`**（`src/tools/web-fetch.ts`、`src/tools/builtin.ts`）：自动将 HTML 转为干净 Markdown，内置私网/回环/元数据地址与重定向防 SSRF 校验及 1.5MB 流式体积保护
+  - **会话累计用量统计 `/usage`**（`src/cli/repl.ts`、`src/cli/commands.ts`）：统计当前会话累计轮次、推理步数、工具调用次数、输入/输出/总 Token、活跃耗时与窗口占用率（支持 `/usage reset`）
+  - **Web UI & RPC 能力对齐**（`src/rpc/engine.ts`、`src/rpc/web-ui.ts`）：新增 `agent.patterns` / `agent.setPattern` 与 `snapshot.list` / `snapshot.diff` / `snapshot.undo` RPC 接口，网页端顶部同步支持切换 4 大执行范式、流式展示 `pattern_phase`、一键查看 `± Diff` 与 `⏪ Undo` 回滚
+  - **路线图与社区文档**（`ROADMAP.md`、`CONTRIBUTING.md`）：补齐 Stage 8 里程碑与开源贡献规范
 - 完善 **GitHub 开源发布与 GitHub Releases 自动升级闭环**（`src/cli/updater.ts`、`src/config.ts`、`.github/workflows/ci.yml`、`.github/workflows/release.yml`、`LICENSE`、`package.json`）：
   - `updater.ts` 自动识别 `github.com` 远端（或 `forkagent.yml` `update.github_repo` / `FORKAGENT_GITHUB_REPO`），对接 GitHub Releases API 检查 SemVer 新版并匹配本机平台产物（`forkagent-darwin-arm64/x64`、`linux-x64`、`windows-x64.exe`），独立二进制支持下载原子替换与一键 `rollback` 恢复备份
   - 新增 MIT `LICENSE`、`bun run build` 单文件编译脚本，以及 GitHub Actions CI（`ci.yml`）与打 `v*` 标签自动跨平台编译发布 Release（`release.yml`）

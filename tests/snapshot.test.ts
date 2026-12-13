@@ -1,12 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SnapshotManager } from "../src/snapshot/manager.ts";
@@ -65,7 +58,7 @@ describe("SnapshotManager / git 后端", () => {
     const cwd = repo();
     const mgr = new SnapshotManager({ cwd });
     expect(mgr.backend).toBe("git");
-    expect(mgr.workRoot.endsWith("forkagent-snap-" + mgr.workRoot.split("forkagent-snap-")[1])).toBe(true);
+    expect(realpathSync(mgr.workRoot)).toBe(realpathSync(cwd));
   });
 
   test("惰性捕获：无变化不建点，有变化才建点并正确统计", async () => {
@@ -163,7 +156,7 @@ describe("SnapshotManager / git 后端", () => {
     writeFileSync(join(cwd, "cert.pem"), "pem\n", "utf-8");
     const mgr = new SnapshotManager({ cwd });
     const entry = await mgr.captureIfChanged({ tool: "write", step: 1 });
-    const tree = run(cwd, ["ls-tree", "-r", "--name-only", `${entry!.treeRef}^{tree}`]);
+    const tree = run(cwd, ["git", "ls-tree", "-r", "--name-only", `${entry!.treeRef}^{tree}`]);
     expect(tree).not.toContain(".env");
     expect(tree).not.toContain("cert.pem");
     expect(tree).toContain("a.txt");
@@ -210,7 +203,6 @@ describe("SnapshotManager / 非 git 目录回退", () => {
 
     const base = await mgr.captureIfChanged({ tool: "write", step: 1 });
     expect(base).not.toBeNull();
-    expect(mgr.captureIfChangedSameCheck()).toBeUndefined();
     expect(await mgr.captureIfChanged({ tool: "bash", step: 2 })).toBeNull();
 
     writeFileSync(join(cwd, "a.txt"), "hello v2\n", "utf-8");

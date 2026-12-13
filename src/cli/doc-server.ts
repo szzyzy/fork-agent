@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
+import { getBuiltinAssetsRoot } from "../embedded-assets.ts";
 
 export interface DocItem {
   id: string;
@@ -28,7 +29,13 @@ function extractMarkdownTitle(filePath: string, fallback: string): string {
  * 自动发现仓库内所有文档（README / docs/*.md / ROADMAP / CHANGELOG / skills / workflows）
  */
 export function discoverDocItems(cwd: string): DocItem[] {
-  const root = resolve(cwd);
+  const candidateRoot = resolve(cwd);
+  // 若在任意外部目录执行 `forkagent --doc`（当前目录无 ForkAgent 自身的 README/docs），自动回退展示内置解包文档
+  const root =
+    existsSync(join(candidateRoot, "docs", "USER_GUIDE.md")) ||
+    existsSync(join(candidateRoot, "README.md"))
+      ? candidateRoot
+      : getBuiltinAssetsRoot();
   const items: DocItem[] = [];
   const addFile = (absPath: string, group: string, kind: "markdown" | "yaml" = "markdown") => {
     if (!existsSync(absPath)) return;

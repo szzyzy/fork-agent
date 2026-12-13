@@ -25,3 +25,9 @@
 - [x] **Stage 7：终端体验升级、扩展系统与 RPC 模式**
   - 终端 Markdown 流式渲染、多套主题、多行输入/贴图预览、Mini-Cordis 热插拔插件内核
   - 无头 stdio JSON-RPC 2.0（`--rpc`）与 HTTP/SSE + 内嵌 Web UI 多端接入模式（`--serve`）
+- [x] **Stage 8：多范式执行引擎、安全网、代码语义理解与开源工程化**
+  - 可插拔 `PatternRegistry` 4 大工作模式（`react` / `plan-execute` / `reflexion` / 零幻觉 YAML `workflow`）与插件扩展接口
+  - `Goal = Skill + Loop` 持久自治循环（`--verify` 硬门禁 + 小脑 `done_criteria` DoD 软验收）与 `/plan` + `/grill-me` → `/proceed` 设计对齐闭环
+  - 工作区自动快照安全网（Git 隐藏 ref / 文件副本双后端，支持 `/undo` `/diff` `/snapshots` `/restore`）
+  - 零依赖 AST-lite 代码语义索引（`code_outline` / `find_symbol` / `find_references`）与防 SSRF 联网阅读工具 `web_fetch`
+  - 开箱工程化：单文件二进制资源内嵌（`bun run build`）、全局 `~/.forkagent/config.yml`、`--init` 配置向导、`--doc` 本地文档中心、GitHub Releases 自升级与一键回滚

@@ -15,7 +15,7 @@ ForkAgent 是从零手写的终端 Coding & Multi-Agent 系统：**零第三方�
 | **可插拔多范式引擎 (`/pattern`)** | 内置 `react`、`plan-execute`（规划-执行-重规划）、`reflexion`（执行-批判-反思记忆）、`workflow`（确定性 YAML 流水线，零幻觉直调工具） |
 | **持久自治闭环 (`/goal`)** | `Goal = Skill + Loop`：多轮自动接力，支持 `--verify` 硬验收门禁 + 小脑 `done_criteria`（DoD）软验收 + 自动 Compaction 防爆窗 |
 | **一键后悔药 (`/undo` · `/diff`)** | `workspace-snapshot` 自动捕获（Git 走独立隐藏 ref 不污染 HEAD，非 Git 走文件副本），支持按步回滚、彩色 diff 审阅与 `/restore` 救回 |
-| **语义代码索引** | 内置只读并发工具 `code_outline`、`find_symbol`、`find_references`（TS/JS/Python/Go/Rust/Java），跨文件定位定义/导入/调用并标注外层函数 |
+| **语义代码与联网阅读** | 内置只读并发工具 `code_outline`、`find_symbol`、`find_references`（TS/JS/Python/Go/Rust/Java）与防 SSRF 网页抓取工具 `web_fetch`（HTML 自动转干净 Markdown） |
 | **树形会话 & 无损压缩** | Git 级会话树（`/tree` `/fork` `/checkout` `/label` `/new` `/rename` `/export`），无损 Compaction 后仍可回溯任意历史分支 |
 | **设计对齐工作流** | `/mode auto\|plan\|ask`、`/grill-me` 逐题交互卡片（鼠标点击 + `↑/↓` + 自定义输入）、`/plan` 隔离落盘与 `/proceed` 一键执行 |
 | **渐进式 Skills & 自学习** | `$skill` 行内触发、小脑动态路由、`/learn` 从实战对话沉淀与增量更新 `SKILL.md` |
@@ -30,7 +30,13 @@ ForkAgent 是从零手写的终端 Coding & Multi-Agent 系统：**零第三方�
 - [Bun](https://bun.sh/) >= 1.2（推荐最新稳定版）
 
 ### 2. 配置模型网关
-主配置在 [`forkagent.yml`](./forkagent.yml)。如需放私有 API Key 或本机覆盖，新建 `forkagent.local.yml`（已被 `.gitignore` 忽略）：
+推荐首次运行交互式向导（一键选择 DeepSeek / OpenAI / OpenRouter / Ollama / 自定义网关，写入全局 `~/.forkagent/config.yml`，跨所有项目目录生效）：
+
+```bash
+bun start -- --init   # 或进入 REPL 后输入 /init
+```
+
+主配置在 [`forkagent.yml`](./forkagent.yml)。如需放项目级私有 API Key，可新建 `forkagent.local.yml`（已被 `.gitignore` 忽略）：
 
 ```yaml
 llm:
@@ -40,7 +46,7 @@ llm:
   fast_model: auto/deepseek-v4.1-flash  # 小脑模型
 ```
 
-配置优先级：`CLI 参数 > 环境变量 (LLM_*) > forkagent.local.yml > forkagent.yml > 默认值`（修改保存自动热更新）。
+配置优先级：`CLI 参数 > 环境变量 (LLM_*) > 项目 forkagent.local.yml > 项目 forkagent.yml > 全局 ~/.forkagent/config.yml > 默认值`（修改保存自动热更新）。
 
 ### 3. 启动与验证
 
@@ -102,6 +108,7 @@ cli/ & rpc/  表现层（主题化 REPL、语法高亮、多模态输入预览�
 | `--doc [port]`（`--docs`） | 在浏览器打开本地零依赖文档中心（默认 `127.0.0.1:4322`，可加 `--no-open`） |
 | `--upgrade [check\|apply\|rollback]` | 检查更新、一键安全升级（可加 `--stash`）或回退到升级前版本 |
 | `-v` / `--version` | 查看当前版本号、Git 提交与 Bun 运行时信息 |
+| `--init` | 交互式首次配置向导（生成全局 `~/.forkagent/config.yml` 或项目 `forkagent.local.yml`） |
 
 ---
 
@@ -114,7 +121,7 @@ cli/ & rpc/  表现层（主题化 REPL、语法高亮、多模态输入预览�
 | [**MCP 接入指南 (`docs/MCP_GUIDE.md`)**](./docs/MCP_GUIDE.md) | 本地 stdio 与远程 Streamable HTTP（2025/2026）MCP 服务器接入与环境变量注入 |
 | [**Subagent 多代理指南 (`docs/SUBAGENT_GUIDE.md`)**](./docs/SUBAGENT_GUIDE.md) | 原生子代理、外部 CLI（Claude/Codex/Gemini）接入、`git worktree` 隔离与后台作业管理 |
 | [**Headless RPC & Web UI (`docs/RPC_GUIDE.md`)**](./docs/RPC_GUIDE.md) | stdio JSON-RPC 2.0、HTTP/SSE 接口规范与外部前端/IDE 接入 |
-| [**路线图 (`ROADMAP.md`)**](./ROADMAP.md) · [**变更日志 (`CHANGELOG.md`)**](./CHANGELOG.md) | 演进路线与按日期倒序的详细改动记录 |
+| [**路线图 (`ROADMAP.md`)**](./ROADMAP.md) · [**变更日志 (`CHANGELOG.md`)**](./CHANGELOG.md) · [**贡献指南 (`CONTRIBUTING.md`)**](./CONTRIBUTING.md) | 演进路线、详细改动记录与开源贡献规范 |
 
 ---
 

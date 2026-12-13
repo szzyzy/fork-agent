@@ -54,6 +54,7 @@ import {
 } from "./clipboard.ts";
 import { formatHelpText } from "./commands.ts";
 import { createStepDebuggerHook } from "./debugger.ts";
+import { runInitWizard } from "./init-wizard.ts";
 import { appendInputHistory, loadInputHistory } from "./input-history.ts";
 import { readGitBranchFast, renderStatusBar } from "./status-bar.ts";
 import {
@@ -223,13 +224,21 @@ export async function runAgentTurn(options: {
   pattern?: AgentPattern;
   fastModel?: string;
   patternArgs?: string;
-}): Promise<{ steps: number; hadToolError: boolean }> {
+}): Promise<{
+  steps: number;
+  toolCalls: number;
+  promptTokens: number;
+  completionTokens: number;
+  durationMs: number;
+  hadToolError: boolean;
+}> {
   let inReasoning = false;
   let wroteTextInStep = false;
   let totalPrompt = 0;
   let totalCompletion = 0;
   let hasUsage = false;
   let steps = 0;
+  let toolCalls = 0;
   let hadToolError = false;
   let mdRenderer: StreamingMarkdownRenderer | null = null;
 
@@ -357,6 +366,7 @@ export async function runAgentTurn(options: {
           break;
 
         case "tool_call_end": {
+          toolCalls++;
           if (event.result.isError) hadToolError = true;
           const badge = event.result.isError
             ? `${ANSI.red}✗${ANSI.reset}`
@@ -406,7 +416,14 @@ export async function runAgentTurn(options: {
     stopSpinner();
   }
 
-  return { steps, hadToolError };
+  return {
+    steps,
+    toolCalls,
+    promptTokens: totalPrompt,
+    completionTokens: totalCompletion,
+    durationMs: Math.round(performance.now() - turnStart),
+    hadToolError,
+  };
 }
 
 export interface StartReplOptions {
@@ -450,6 +467,28 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   /** 当前会话专属的最新 Plan 方案文件路径（多终端/多方案彼此隔离，不互相覆盖） */
   let currentPlanFile: string | null = null;
   let executingPlanFile: string | null = null;
+  const sessionUsage = {
+    turns: 0,
+    steps: 0,
+    toolCalls: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    durationMs: 0,
+  };
+  const recordTurnUsage = (u: {
+    steps: number;
+    toolCalls: number;
+    promptTokens: number;
+    completionTokens: number;
+    durationMs: number;
+  }) => {
+    sessionUsage.turns += 1;
+    sessionUsage.steps += u.steps;
+    sessionUsage.toolCalls += u.toolCalls;
+    sessionUsage.promptTokens += u.promptTokens;
+    sessionUsage.completionTokens += u.completionTokens;
+    sessionUsage.durationMs += u.durationMs;
+  };
 
   const askToolApproval = (call: {
     name: string;
@@ -1051,6 +1090,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
               showMeta: true,
             });
             totalGoalSteps += turnRes.steps;
+            recordTurnUsage(turnRes);
 
             session.appendMessage({ role: "user", content: roundPrompt });
             const added = goalMessages.slice(prevLen);
@@ -1304,6 +1344,15 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           },
           getActivePattern: () => activePatternName,
           getEffectiveContextMaxTokens,
+          getSessionUsage: () => sessionUsage,
+          resetSessionUsage: () => {
+            sessionUsage.turns = 0;
+            sessionUsage.steps = 0;
+            sessionUsage.toolCalls = 0;
+            sessionUsage.promptTokens = 0;
+            sessionUsage.completionTokens = 0;
+            sessionUsage.durationMs = 0;
+          },
           snapshots: snapshotManager,
           getHooks: () => hookManager,
           plugins: opts.plugins,
@@ -1340,6 +1389,13 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
               theme: opts.reloadOverrides?.theme,
             });
             config = next;
+            currentModel = next.model;
+            currentFastModel = next.fastModel;
+            client = new OpenAICompatClient({
+              apiKey: next.apiKey,
+              baseUrl: next.baseUrl,
+              clientName: next.clientName,
+            });
             configFingerprint = getConfigFingerprint(
               next.cwd,
               opts.reloadOverrides?.configPath,
@@ -1610,6 +1666,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         pattern: turnPattern,
         patternArgs: oneShotPatternArgs,
       });
+      recordTurnUsage(turnSummary);
 
       // 持久化到树形 JSONL 时保留干净的原始用户输入（不把临时装配块写进历史树）
       const newMessages = activeMessages.slice(checkpointLen);
@@ -1732,6 +1789,15 @@ async function handleSlashCommand(
     clearCurrentPlanFile: () => void;
     getActivePattern: () => string;
     getEffectiveContextMaxTokens: () => number;
+    getSessionUsage: () => {
+      turns: number;
+      steps: number;
+      toolCalls: number;
+      promptTokens: number;
+      completionTokens: number;
+      durationMs: number;
+    };
+    resetSessionUsage: () => void;
     snapshots: SnapshotManager;
     getHooks: () => HookManager;
     plugins: PluginKernel;
@@ -1777,6 +1843,7 @@ async function handleSlashCommand(
       ctx.snapshots.setSessionId(fresh.sessionId);
       ctx.deactivateSkill();
       ctx.clearCurrentPlanFile();
+      ctx.resetSessionUsage();
       ctx.recentImages.length = 0;
       ctx.copyBuffer.clear();
       const prevHint = wasEmpty
@@ -1967,6 +2034,7 @@ async function handleSlashCommand(
       ctx.snapshots.setSessionId(loaded.sessionId);
       ctx.deactivateSkill();
       ctx.clearCurrentPlanFile();
+      ctx.resetSessionUsage();
       ctx.recentImages.length = 0;
       ctx.copyBuffer.clear();
       console.log(
@@ -2267,6 +2335,17 @@ async function handleSlashCommand(
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         console.error(`${ANSI.red}[错误] ${msg}${ANSI.reset}\n`);
+      }
+      return false;
+    }
+
+    case "/init": {
+      const res = await runInitWizard({ cwd: ctx.getConfig().cwd });
+      if (res.saved) {
+        ctx.refreshConfigNow();
+        console.log(
+          `${ANSI.green}✓ 已热加载新配置（当前模型: ${ctx.getModel()} · 网关: ${ctx.getConfig().baseUrl}）${ANSI.reset}\n`,
+        );
       }
       return false;
     }
@@ -2840,6 +2919,35 @@ async function handleSlashCommand(
           `${ANSI.dim}当前终端不支持内联图片协议，可输入 /preview open 在系统看图器中打开原图。${ANSI.reset}\n`,
         );
       }
+      return false;
+    }
+
+    case "/usage": {
+      if (arg.toLowerCase() === "reset") {
+        ctx.resetSessionUsage();
+        console.log(`${ANSI.green}✓ 已清零当前会话的累计用量统计。${ANSI.reset}\n`);
+        return false;
+      }
+      const u = ctx.getSessionUsage();
+      const totalTok = u.promptTokens + u.completionTokens;
+      const totalSec = (u.durationMs / 1000).toFixed(1);
+      const cfg = ctx.getConfig();
+      const b = analyzeContextBudget(session.getActiveMessages(cfg.systemPrompt));
+      const effMax = ctx.getEffectiveContextMaxTokens();
+      console.log(
+        [
+          `${ANSI.cyan}当前会话累计用量 (/usage)${ANSI.reset} ${ANSI.dim}(Session: ${session.sessionId})${ANSI.reset}`,
+          `  大脑模型:       ${ctx.getModel()} (小脑: ${ctx.getFastModel()})`,
+          `  累计对话轮次:   ${u.turns} 轮 | 推理步数: ${u.steps} 步 | 工具调用: ${u.toolCalls} 次`,
+          `  累计输入 Token: ${u.promptTokens.toLocaleString()}`,
+          `  累计输出 Token: ${u.completionTokens.toLocaleString()}`,
+          `  累计总计 Token: ${totalTok.toLocaleString()}`,
+          `  累计活跃耗时:   ${totalSec}s`,
+          `  当前窗口占用:   ~${b.totalTokens.toLocaleString()} / ${effMax.toLocaleString()} tokens (${Math.round((b.totalTokens / Math.max(1, effMax)) * 100)}%)`,
+          `${ANSI.dim}  提示: 输入 /usage reset 可清零计数器${ANSI.reset}`,
+          "",
+        ].join("\n"),
+      );
       return false;
     }
 

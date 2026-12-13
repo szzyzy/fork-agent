@@ -240,10 +240,13 @@ export const WEB_UI_HTML = `<!doctype html>
     <div class="meta">
       <select class="ctrl-select" id="sel-model" title="切换大脑模型"></select>
       <select class="ctrl-select" id="sel-prompt" title="切换 System Prompt 角色预设"></select>
+      <select class="ctrl-select" id="sel-pattern" title="切换 Agent 执行范式 (ReAct / Plan-Execute / Reflexion / Workflow)"></select>
       <span class="ctx-pill">
         <span id="meta-ctx">◔ 0/64k</span>
         <span class="ctx-bar"><span class="ctx-bar-fill" id="meta-ctx-fill" style="width:0%"></span></span>
       </span>
+      <button class="btn-icon" id="btn-diff" title="审阅最近一次工作区文件改动 (/diff)">± Diff</button>
+      <button class="btn-icon" id="btn-undo" title="一键回滚最近一步 AI 文件改动 (/undo)">⏪ Undo</button>
       <button class="btn-icon" id="btn-tree" title="查看会话分支树 / Fork 分叉 / Checkout">🌳 分支树</button>
     </div>
   </header>
@@ -294,6 +297,18 @@ export const WEB_UI_HTML = `<!doctype html>
   </div>
 </div>
 
+<div class="modal-mask" id="diff-modal">
+  <div class="modal-card">
+    <div class="modal-head">
+      <span>± 工作区最近改动审阅 (/diff)</span>
+      <button class="btn-icon" id="btn-diff-close">×</button>
+    </div>
+    <div class="modal-body">
+      <pre class="tree-pre" id="diff-pre">加载中...</pre>
+    </div>
+  </div>
+</div>
+
 <script>
 const sidebar = document.getElementById("sidebar");
 const workspace = document.getElementById("workspace");
@@ -313,6 +328,12 @@ const lightbox = document.getElementById("lightbox");
 const lightboxImg = document.getElementById("lightbox-img");
 const selModel = document.getElementById("sel-model");
 const selPrompt = document.getElementById("sel-prompt");
+const selPattern = document.getElementById("sel-pattern");
+const btnDiff = document.getElementById("btn-diff");
+const btnUndo = document.getElementById("btn-undo");
+const diffModal = document.getElementById("diff-modal");
+const diffPre = document.getElementById("diff-pre");
+const btnDiffClose = document.getElementById("btn-diff-close");
 const btnTree = document.getElementById("btn-tree");
 const treeModal = document.getElementById("tree-modal");
 const treePre = document.getElementById("tree-pre");
@@ -643,6 +664,9 @@ async function refreshInfo() {
     } else if ([...selPrompt.options].some((o) => o.value === info.promptProfile)) {
       selPrompt.value = info.promptProfile;
     }
+    if (info.pattern && [...selPattern.options].some((o) => o.value === info.pattern)) {
+      selPattern.value = info.pattern;
+    }
     const pct = Math.min(100, Math.round(info.context.ratio * 100));
     document.getElementById("meta-ctx").textContent =
       "◔ " + formatK(info.context.usedTokens) + "/" + formatK(info.context.maxTokens) + " (" + pct + "%)";
@@ -654,9 +678,10 @@ async function refreshInfo() {
 
 async function loadSelectors() {
   try {
-    const [mRes, pRes] = await Promise.all([
+    const [mRes, pRes, patRes] = await Promise.all([
       callRpc("agent.models"),
       callRpc("agent.prompts"),
+      callRpc("agent.patterns"),
     ]);
     const models = mRes.models || [];
     selModel.innerHTML = "";
@@ -681,6 +706,17 @@ async function loadSelectors() {
       selPrompt.appendChild(opt);
     }
     if (pRes.currentPrompt) selPrompt.value = pRes.currentPrompt;
+
+    const pats = (patRes && patRes.patterns) || [];
+    selPattern.innerHTML = "";
+    for (const pat of pats) {
+      const opt = document.createElement("option");
+      opt.value = pat.name;
+      opt.textContent = (pat.icon || "⚡") + " " + pat.label;
+      opt.title = pat.description || "";
+      selPattern.appendChild(opt);
+    }
+    if (patRes && patRes.currentPattern) selPattern.value = patRes.currentPattern;
   } catch {}
 }
 
@@ -872,7 +908,12 @@ async function sendMessage() {
           if (!dataStr) continue;
           const payload = JSON.parse(dataStr);
           if (eventName === "agent_event") {
-            if (payload.type === "reasoning_delta") {
+            if (payload.type === "pattern_phase") {
+              const card = document.createElement("div");
+              card.className = "tool-card";
+              card.textContent = "▸ [" + payload.pattern + "] " + payload.phase + (payload.detail ? " — " + payload.detail : "");
+              ui.tools.appendChild(card);
+            } else if (payload.type === "reasoning_delta") {
               ui.thinking.style.display = "block";
               ui.thinkingBody.textContent += payload.text;
             } else if (payload.type === "text_delta") {
@@ -946,6 +987,40 @@ selPrompt.onchange = async () => {
   if (busy) return;
   await callRpc("agent.setPrompt", { prompt: selPrompt.value });
   await refreshInfo();
+};
+selPattern.onchange = async () => {
+  if (busy) return;
+  await callRpc("agent.setPattern", { pattern: selPattern.value });
+  await refreshInfo();
+};
+
+btnDiff.onclick = async () => {
+  diffModal.classList.add("show");
+  diffPre.textContent = "加载中...";
+  try {
+    const res = await callRpc("snapshot.diff");
+    diffPre.textContent = res.totalFiles > 0 ? res.patch || ("共变更 " + res.totalFiles + " 个文件") : "(当前无工作区文件差异)";
+  } catch (err) {
+    diffPre.textContent = "加载失败: " + err.message;
+  }
+};
+btnDiffClose.onclick = () => diffModal.classList.remove("show");
+diffModal.onclick = (e) => {
+  if (e.target === diffModal) diffModal.classList.remove("show");
+};
+btnUndo.onclick = async () => {
+  if (busy) return;
+  try {
+    const res = await callRpc("snapshot.undo", { steps: 1 });
+    if (!res.target || res.applied === 0) {
+      alert("当前没有可回滚的工作区快照。");
+    } else {
+      const r = res.result || {};
+      alert("已回滚到快照 " + res.target.id + "（恢复 " + (r.restored || 0) + " 个文件，删除 " + (r.deleted || 0) + " 个新增文件）");
+    }
+  } catch (err) {
+    alert("Undo 失败: " + err.message);
+  }
 };
 
 async function openTreeModal() {

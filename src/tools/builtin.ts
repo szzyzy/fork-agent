@@ -6,6 +6,7 @@ import {
   createFindReferencesTool,
   createFindSymbolTool,
 } from "./code-index.ts";
+import { createWebFetchTool } from "./web-fetch.ts";
 import {
   resolveToolPath,
   ToolRegistry,
@@ -519,5 +520,6 @@ export function createBuiltinRegistry(): ToolRegistry {
     .register(globTool)
     .register(createCodeOutlineTool())
     .register(createFindSymbolTool())
-    .register(createFindReferencesTool());
+    .register(createFindReferencesTool())
+    .register(createWebFetchTool());
 }

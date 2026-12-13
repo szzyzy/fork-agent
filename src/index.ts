@@ -1,3 +1,4 @@
+#!/usr/bin/env bun
 import { join } from "node:path";
 import { discoverCustomHooks, HookManager } from "./agent/hooks.ts";
 import { createDefaultPatternRegistry } from "./agent/patterns/registry.ts";
@@ -32,6 +33,7 @@ import {
 } from "./snapshot/manager.ts";
 import { createBuiltinRegistry } from "./tools/builtin.ts";
 import { startDocsServer } from "./cli/doc-server.ts";
+import { runInitWizard } from "./cli/init-wizard.ts";
 import {
   applyUpgrade,
   checkForUpdates,
@@ -73,6 +75,7 @@ interface CliArgs {
   docPort?: number;
   noOpen: boolean;
   showVersion: boolean;
+  initMode: boolean;
   upgradeAction?: "check" | "apply" | "rollback";
   upgradeStash: boolean;
   help: boolean;
@@ -94,6 +97,7 @@ function parseArgs(argv: string[]): CliArgs {
     docMode: false,
     noOpen: false,
     showVersion: false,
+    initMode: false,
     upgradeStash: false,
     help: false,
   };
@@ -122,6 +126,8 @@ function parseArgs(argv: string[]): CliArgs {
       result.noOpen = true;
     } else if (arg === "-v" || arg === "--version") {
       result.showVersion = true;
+    } else if (arg === "--init") {
+      result.initMode = true;
     } else if (arg === "--upgrade" || arg === "--update") {
       const next = argv[i + 1]?.toLowerCase();
       if (next === "check" || next === "apply" || next === "rollback") {
@@ -227,6 +233,7 @@ function printUsage(): void {
   bun run src/index.ts --debug           启动单步上下文调试模式（简写 -d，每步按 Enter 继续）
   bun run src/index.ts --rpc             启动无头 stdio JSON-RPC 2.0 服务（供 IDE / 桌面端 / 脚本接入）
   bun run src/index.ts --serve [port]    启动 HTTP/SSE + JSON-RPC + 内嵌 Web UI（默认 127.0.0.1:4321，可选 --token）
+  bun run src/index.ts --init            运行交互式首次配置向导（选择服务商并生成 ~/.forkagent/config.yml）
   bun run src/index.ts --doc [port]      在浏览器打开本地文档中心（默认 127.0.0.1:4322，别名 --docs，可加 --no-open）
   bun run src/index.ts --upgrade [cmd]   检查或升级 ForkAgent（check / apply / rollback，脏工作区可加 --stash）
   bun run src/index.ts -v / --version    查看当前版本号、Git 提交与 Bun 运行时信息
@@ -271,6 +278,11 @@ async function main(): Promise<void> {
       ? ` (${info.commit ?? "unknown"} @ ${info.branch ?? "detached"}${info.latestTag ? ` · ${info.latestTag}` : ""})`
       : "";
     console.log(`ForkAgent v${info.version}${gitPart} | Bun ${Bun.version}`);
+    return;
+  }
+
+  if (args.initMode) {
+    await runInitWizard({ cwd: process.cwd() });
     return;
   }
 
@@ -502,6 +514,9 @@ async function main(): Promise<void> {
       hooks,
       plugins,
       sessionsDir,
+      patterns,
+      snapshots,
+      initialPattern: args.pattern,
     });
     const onStop = () => {
       engine.abort();
@@ -526,6 +541,9 @@ async function main(): Promise<void> {
       hooks,
       plugins,
       sessionsDir,
+      patterns,
+      snapshots,
+      initialPattern: args.pattern,
     });
     const handle = startHttpRpcServer({
       engine,

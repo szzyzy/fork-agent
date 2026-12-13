@@ -144,6 +144,12 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     group: "model",
   },
   {
+    name: "/init",
+    usage: "/init",
+    desc: "交互式配置向导：一键配置服务商、API Key 与大小脑模型（全局或当前项目）",
+    group: "model",
+  },
+  {
     name: "/theme",
     usage: "/theme [名称|序号]",
     desc: "查看或热切换终端配色主题（全局自动记忆，别名 /themes）",
@@ -184,6 +190,13 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     usage: "/context",
     desc: "可视化查看当前上下文 Token 预算与各部分占比",
     group: "general",
+  },
+  {
+    name: "/usage",
+    usage: "/usage [reset]",
+    desc: "查看当前会话累计 Token 消耗、步数、工具调用次数与耗时统计",
+    group: "general",
+    takesArgs: true,
   },
   {
     name: "/compact",
@@ -641,6 +654,17 @@ export function computeSlashCompletions(
         value: "clean",
         label: "clean",
         desc: "清空全部工作区快照与存储",
+        submitOnEnter: true,
+      },
+    ]);
+  }
+
+  if (cmd === "/usage") {
+    return matchArg([
+      {
+        value: "reset",
+        label: "reset",
+        desc: "清零当前会话的累计用量计数器",
         submitOnEnter: true,
       },
     ]);

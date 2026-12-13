@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { EMBEDDED_VERSION } from "../embedded-assets.ts";
 
 export const DEFAULT_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
@@ -184,7 +185,7 @@ async function runGit(
 export async function getCurrentVersionInfo(
   repoRoot: string = resolve(import.meta.dir, "..", ".."),
 ): Promise<VersionInfo> {
-  let version = "0.0.0";
+  let version = EMBEDDED_VERSION;
   const pkgPath = join(repoRoot, "package.json");
   if (existsSync(pkgPath)) {
     try {

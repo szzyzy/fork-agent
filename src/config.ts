@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
+import { getForkAgentHome } from "./embedded-assets.ts";
 import {
   discoverAgentsMdFiles,
   formatAgentsMdBlock,
@@ -433,9 +434,14 @@ export function getConfigFingerprint(
   promptTemplateFile?: string,
   themeFile?: string,
 ): string {
+  const globalCfgPath = join(getForkAgentHome(), "config.yml");
   const candidates = configPath
     ? [resolve(cwd, configPath)]
-    : [resolve(cwd, "forkagent.yml"), resolve(cwd, "forkagent.local.yml")];
+    : [
+        globalCfgPath,
+        resolve(cwd, "forkagent.yml"),
+        resolve(cwd, "forkagent.local.yml"),
+      ];
 
   const resolvedPrompt = promptTemplateFile
     ? resolve(cwd, promptTemplateFile)
@@ -482,15 +488,20 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     yamlCfg = readYamlFile(absPath);
     configFiles.push(absPath);
   } else {
-    for (const filename of ["forkagent.yml", "forkagent.local.yml"]) {
-      const candidate = resolve(cwd, filename);
-      if (existsSync(candidate)) {
-        const parsedFile = readYamlFile(candidate);
-        if (filename === "forkagent.local.yml" && parsedFile.ui?.theme) {
+    const globalCfgPath = join(getForkAgentHome(), "config.yml");
+    const layeredCandidates: Array<{ path: string; isLocalOverride?: boolean }> = [
+      { path: globalCfgPath },
+      { path: resolve(cwd, "forkagent.yml") },
+      { path: resolve(cwd, "forkagent.local.yml"), isLocalOverride: true },
+    ];
+    for (const item of layeredCandidates) {
+      if (existsSync(item.path)) {
+        const parsedFile = readYamlFile(item.path);
+        if (item.isLocalOverride && parsedFile.ui?.theme) {
           localThemeOverride = parsedFile.ui.theme;
         }
         yamlCfg = mergeYamlConfigs(yamlCfg, parsedFile);
-        configFiles.push(candidate);
+        configFiles.push(item.path);
       }
     }
   }

@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { parseYaml, type YamlValue } from "../../config/yaml.ts";
+import { getBuiltinAssetsRoot } from "../../embedded-assets.ts";
 import { completeText } from "../../llm/complete.ts";
 import type { ToolCall } from "../../llm/types.ts";
 import type { AgentPattern, PatternEvent, PatternRunContext } from "./types.ts";
@@ -183,7 +184,7 @@ export function loadWorkflowFile(
 export function discoverWorkflows(cwd: string): WorkflowDef[] {
   const byName = new Map<string, WorkflowDef>();
   const dirs: Array<{ dir: string; source: "builtin" | "project" }> = [
-    { dir: join(import.meta.dir, "..", "..", "..", "workflows"), source: "builtin" },
+    { dir: join(getBuiltinAssetsRoot(), "workflows"), source: "builtin" },
     { dir: join(cwd, "workflows"), source: "project" },
     { dir: join(cwd, ".forkagent", "workflows"), source: "project" },
   ];

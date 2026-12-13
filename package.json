@@ -1,9 +1,12 @@
 {
   "name": "fork-agent",
   "version": "0.1.0",
-  "private": true,
+  "license": "MIT",
   "type": "module",
-  "description": "From-scratch CLI coding & multi-agent system built with Bun + TypeScript",
+  "description": "From-scratch zero-dependency CLI coding & multi-agent harness built with Bun + TypeScript",
+  "bin": {
+    "forkagent": "./src/index.ts"
+  },
   "scripts": {
     "start": "bun run src/index.ts",
     "dev": "bun --watch src/index.ts",

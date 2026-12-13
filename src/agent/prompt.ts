@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { arch, platform } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
+import { getBuiltinAssetsRoot } from "../embedded-assets.ts";
 
 export interface SystemPromptContext {
   cwd: string;
@@ -21,8 +22,10 @@ export interface PromptProfileInfo {
 
 export const DEFAULT_PROMPT_PROFILE = "coding";
 
-/** ForkAgent 内置 prompts/ 目录（在其他仓库运行时作为默认回退） */
-const BUILTIN_PROMPTS_DIR = resolve(import.meta.dir, "../../prompts");
+/** ForkAgent 内置 prompts/ 目录（兼容源码模式与单文件二进制内嵌解包目录） */
+function getBuiltinPromptsDir(): string {
+  return join(getBuiltinAssetsRoot(), "prompts");
+}
 
 const FALLBACK_TEMPLATE = `# 角色
 
@@ -80,7 +83,7 @@ export function resolvePromptTemplatePath(
     const byCwd = resolve(cwd, spec);
     const name = basename(spec, extname(spec));
     if (existsSync(byCwd)) return { name, filePath: byCwd };
-    const byBuiltin = resolve(BUILTIN_PROMPTS_DIR, basename(spec));
+    const byBuiltin = resolve(getBuiltinPromptsDir(), basename(spec));
     if (existsSync(byBuiltin)) return { name, filePath: byBuiltin };
     return { name, filePath: byCwd };
   }
@@ -90,7 +93,7 @@ export function resolvePromptTemplatePath(
     return { name: spec, filePath: projectCandidate };
   }
 
-  const builtinCandidate = join(BUILTIN_PROMPTS_DIR, `${spec}.md`);
+  const builtinCandidate = join(getBuiltinPromptsDir(), `${spec}.md`);
   return { name: spec, filePath: builtinCandidate };
 }
 
@@ -116,9 +119,10 @@ export function listPromptProfiles(cwd: string): PromptProfileInfo[] {
     }
   };
 
-  scanDir(BUILTIN_PROMPTS_DIR, "builtin");
+  const builtinDir = getBuiltinPromptsDir();
+  scanDir(builtinDir, "builtin");
   const projectPromptsDir = join(cwd, "prompts");
-  if (resolve(projectPromptsDir) !== resolve(BUILTIN_PROMPTS_DIR)) {
+  if (resolve(projectPromptsDir) !== resolve(builtinDir)) {
     scanDir(projectPromptsDir, "project");
   }
 
