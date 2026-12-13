@@ -3,6 +3,10 @@ import * as readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { runAgentLoop } from "../agent/loop.ts";
 import {
+  computeSlashCompletions,
+  formatHelpText,
+} from "./commands.ts";
+import {
   buildSystemPrompt,
   listPromptProfiles,
   resolvePromptTemplatePath,
@@ -259,7 +263,34 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     }
   }
 
-  const rl = readline.createInterface({ input, output });
+  let rl!: readline.Interface;
+  const completer = (line: string): [string[], string] => {
+    const res = computeSlashCompletions(line, {
+      getPromptProfiles: () => listPromptProfiles(config.cwd),
+      getSkills: () => config.skills,
+      getCachedModels: () => cachedModels,
+    });
+
+    // 多个候选时，在终端直接打印带 desc 的对齐清单，再让 readline 重绘当前输入行
+    if (res.candidates.length > 1) {
+      output.write("\n");
+      for (const item of res.candidates) {
+        const label = item.label.padEnd(26);
+        output.write(
+          `  ${ANSI.cyan}${label}${ANSI.reset} ${ANSI.dim}${item.desc}${ANSI.reset}\n`,
+        );
+      }
+      if (rl) {
+        rl.prompt(true);
+      }
+      // 返回空列表给 readline，避免它再重复打印一遍无 desc 的原始网格
+      return [[], res.substring];
+    }
+
+    return [res.completions, res.substring];
+  };
+
+  rl = readline.createInterface({ input, output, completer });
 
   try {
     while (true) {
@@ -933,34 +964,7 @@ async function handleSlashCommand(
     }
 
     case "/help":
-      console.log(
-        [
-          "树形会话与分叉命令（Stage 3）：",
-          "  /tree                  可视化查看当前会话树与所有分叉",
-          "  /fork [id] [label]     定位到指定节点分叉（下一条消息长出新分支）",
-          "  /checkout <id|label>   切换到历史节点、分支标签或 root（简写 /co）",
-          "  /label <name>          给当前 HEAD 节点贴书签标签",
-          "  /sessions              列出历史会话",
-          "  /resume [id前缀]       切换到指定或最近一条历史会话",
-          "",
-          "通用命令：",
-          "  /prompts               列出 prompts/*.md 全部可用角色预设",
-          "  /prompt [名称|序号]    热切换当前会话的 System Prompt 预设",
-          "  /skills                列出已自动发现的 Skills（渐进式披露索引）",
-          "  /skill [name|off]      查看/激活/卸载多轮粘性技能（也支持对话内直接写 $技能名）",
-          "  /learn [-g] [主题]     由小脑从当前对话提炼新 Skill（-g 写入全局）",
-          "  /learn -u <名> [说明]  定向增量更新指定旧 Skill（保留旧步骤并汇报变更）",
-          "  /config                查看当前生效配置（修改 forkagent.yml 或 prompts/*.md 保存即自动生效）",
-          "  /models                从 Magpie/网关动态拉取可用模型列表",
-          "  /model [id|序号]       查看或切换大脑模型",
-          "  /fast-model [id|序号]  查看或切换小脑模型",
-          "  /tools                 查看已注册工具列表",
-          "  /history               查看当前活跃分支发给 LLM 的完整 messages",
-          "  /clear                 将 HEAD 切回 root 开启干净分支（不删历史）",
-          "  /exit                  退出 ForkAgent",
-          "",
-        ].join("\n"),
-      );
+      console.log(`${formatHelpText()}\n`);
       return false;
 
     default:

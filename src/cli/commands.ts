@@ -1,0 +1,297 @@
+import type { PromptProfileInfo } from "../agent/prompt.ts";
+import type { SkillMeta } from "../agent/skills.ts";
+import type { ModelInfo } from "../llm/types.ts";
+
+export interface SlashCommandSpec {
+  name: string;
+  usage: string;
+  desc: string;
+  group: "session" | "skill" | "model" | "general";
+  aliases?: string[];
+}
+
+/**
+ * 统一斜杠命令注册表（Single Source of Truth）：
+ * 同时驱动 /help 分组文档与 Tab 自动补全 + 命令 desc 提示。
+ */
+export const SLASH_COMMANDS: SlashCommandSpec[] = [
+  // 树形会话与分叉
+  {
+    name: "/tree",
+    usage: "/tree",
+    desc: "可视化查看当前会话树与所有分叉",
+    group: "session",
+  },
+  {
+    name: "/fork",
+    usage: "/fork [id] [label]",
+    desc: "定位到指定节点分叉（下一条消息长出新分支）",
+    group: "session",
+  },
+  {
+    name: "/checkout",
+    usage: "/checkout <id|label|root>",
+    desc: "切换到历史节点、分支标签或 root（简写 /co）",
+    group: "session",
+    aliases: ["/co"],
+  },
+  {
+    name: "/label",
+    usage: "/label <name>",
+    desc: "给当前 HEAD 节点贴书签标签",
+    group: "session",
+  },
+  {
+    name: "/sessions",
+    usage: "/sessions",
+    desc: "列出 .forkagent/sessions/ 下历史会话",
+    group: "session",
+  },
+  {
+    name: "/resume",
+    usage: "/resume [id前缀]",
+    desc: "切换到指定或最近一条历史会话",
+    group: "session",
+  },
+
+  // Prompt 与 Skills
+  {
+    name: "/prompts",
+    usage: "/prompts",
+    desc: "列出 prompts/*.md 全部可用角色预设",
+    group: "skill",
+  },
+  {
+    name: "/prompt",
+    usage: "/prompt [名称|序号]",
+    desc: "热切换当前会话的 System Prompt 预设",
+    group: "skill",
+  },
+  {
+    name: "/skills",
+    usage: "/skills",
+    desc: "列出已自动发现的 Skills（渐进式披露索引）",
+    group: "skill",
+  },
+  {
+    name: "/skill",
+    usage: "/skill [name|off]",
+    desc: "查看/激活/卸载多轮粘性技能（支持对话内 $技能名）",
+    group: "skill",
+  },
+  {
+    name: "/learn",
+    usage: "/learn [-g] [-u <名>] [主题]",
+    desc: "由小脑从当前对话提炼新 Skill，或 -u 定向增量更新旧 Skill",
+    group: "skill",
+  },
+
+  // 模型与配置
+  {
+    name: "/models",
+    usage: "/models",
+    desc: "从 Magpie/网关动态拉取可用模型列表",
+    group: "model",
+  },
+  {
+    name: "/model",
+    usage: "/model [id|序号]",
+    desc: "查看或切换大脑模型（主循环推理与工具编排）",
+    group: "model",
+  },
+  {
+    name: "/fast-model",
+    usage: "/fast-model [id|序号]",
+    desc: "查看或切换小脑模型（命名/技能路由/提炼/压缩）",
+    group: "model",
+  },
+  {
+    name: "/config",
+    usage: "/config",
+    desc: "查看当前生效配置（修改 YAML/MD 保存自动热更新）",
+    group: "model",
+  },
+
+  // 通用
+  {
+    name: "/tools",
+    usage: "/tools",
+    desc: "查看已注册工具列表",
+    group: "general",
+  },
+  {
+    name: "/history",
+    usage: "/history",
+    desc: "查看当前活跃分支发给 LLM 的完整 messages",
+    group: "general",
+  },
+  {
+    name: "/clear",
+    usage: "/clear",
+    desc: "将 HEAD 切回 root 开启干净分支（不删历史）",
+    group: "general",
+  },
+  {
+    name: "/help",
+    usage: "/help",
+    desc: "显示全部内置命令与说明（也支持输入 / 按 Tab 补全）",
+    group: "general",
+  },
+  {
+    name: "/exit",
+    usage: "/exit",
+    desc: "保存会话并退出 ForkAgent（简写 /quit）",
+    group: "general",
+    aliases: ["/quit"],
+  },
+];
+
+export interface CompletionCandidate {
+  value: string;
+  label: string;
+  desc: string;
+}
+
+export interface CompletionContext {
+  getPromptProfiles: () => PromptProfileInfo[];
+  getSkills: () => SkillMeta[];
+  getCachedModels: () => ModelInfo[];
+}
+
+export interface CompletionResult {
+  /** 传给 readline completer 的替换候选列表 */
+  completions: string[];
+  /** readline 需要被替换的子串 */
+  substring: string;
+  /** 带 desc 介绍的结构化候选（供多候选时在终端友好展示） */
+  candidates: CompletionCandidate[];
+}
+
+/**
+ * 纯函数斜杠命令补全引擎（支持一级 /xxx 补全 + 二级参数补全，附带 desc 介绍）
+ */
+export function computeSlashCompletions(
+  line: string,
+  ctx: CompletionContext,
+): CompletionResult {
+  if (!line.startsWith("/")) {
+    return { completions: [], substring: line, candidates: [] };
+  }
+
+  // 一级补全：仍在输入命令名（无空格）
+  if (!line.includes(" ")) {
+    const lower = line.toLowerCase();
+    const matched = SLASH_COMMANDS.filter((c) =>
+      c.name.toLowerCase().startsWith(lower),
+    );
+    const candidates: CompletionCandidate[] = matched.map((c) => ({
+      value: `${c.name} `,
+      label: c.usage,
+      desc: c.desc,
+    }));
+    return {
+      completions: candidates.map((c) => c.value),
+      substring: line,
+      candidates,
+    };
+  }
+
+  // 二级补全：根据命令与当前参数前缀动态补全
+  const parts = line.split(/\s+/);
+  const cmd = parts[0]!.toLowerCase();
+  const endsWithSpace = /\s$/.test(line);
+  const currentToken = endsWithSpace ? "" : (parts[parts.length - 1] ?? "");
+  const prevToken = endsWithSpace
+    ? parts[parts.length - 1]
+    : parts[parts.length - 2];
+
+  const matchArg = (list: CompletionCandidate[]): CompletionResult => {
+    const lower = currentToken.toLowerCase();
+    const filtered = list.filter((item) =>
+      item.value.toLowerCase().startsWith(lower),
+    );
+    return {
+      completions: filtered.map((c) => c.value),
+      substring: currentToken,
+      candidates: filtered,
+    };
+  };
+
+  if (cmd === "/prompt") {
+    const profiles = ctx.getPromptProfiles().map((p) => ({
+      value: p.name,
+      label: p.name,
+      desc: p.summary,
+    }));
+    return matchArg(profiles);
+  }
+
+  if (cmd === "/skill") {
+    const skills = ctx.getSkills().map((s) => ({
+      value: s.name,
+      label: s.name,
+      desc: s.description,
+    }));
+    return matchArg([
+      { value: "off", label: "off [技能名]", desc: "卸载全部或指定粘性技能" },
+      ...skills,
+    ]);
+  }
+
+  if (cmd === "/learn") {
+    if (prevToken === "-u" || prevToken === "--update") {
+      return matchArg(
+        ctx.getSkills().map((s) => ({
+          value: s.name,
+          label: s.name,
+          desc: s.description,
+        })),
+      );
+    }
+    return matchArg([
+      { value: "-u", label: "-u <技能名>", desc: "定向增量更新指定旧 Skill" },
+      { value: "-g", label: "-g", desc: "写入全局 ~/.forkagent/skills/" },
+    ]);
+  }
+
+  if (cmd === "/model" || cmd === "/fast-model") {
+    return matchArg(
+      ctx.getCachedModels().map((m) => ({
+        value: m.id,
+        label: m.id,
+        desc: m.label || m.displayName || "可用模型",
+      })),
+    );
+  }
+
+  if (cmd === "/checkout" || cmd === "/co") {
+    return matchArg([
+      { value: "root", label: "root", desc: "回到空根开启干净分支" },
+    ]);
+  }
+
+  return { completions: [], substring: currentToken, candidates: [] };
+}
+
+/**
+ * 从统一命令注册表生成 /help 分组说明文本
+ */
+export function formatHelpText(): string {
+  const groups: Array<{ key: SlashCommandSpec["group"]; title: string }> = [
+    { key: "session", title: "树形会话与分叉（Stage 3）：" },
+    { key: "skill", title: "Prompt 预设与 Skills：" },
+    { key: "model", title: "模型与配置：" },
+    { key: "general", title: "通用命令：" },
+  ];
+
+  const lines: string[] = [];
+  for (const g of groups) {
+    lines.push(g.title);
+    for (const c of SLASH_COMMANDS.filter((x) => x.group === g.key)) {
+      lines.push(`  ${c.usage.padEnd(28)} ${c.desc}`);
+    }
+    lines.push("");
+  }
+  lines.push("提示: 输入 / 或命令前缀后按 Tab 可自动补全并显示命令说明。");
+  return lines.join("\n");
+}

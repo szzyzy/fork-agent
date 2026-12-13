@@ -2,6 +2,7 @@
 
 ## [2026-12-13]
 ### 新增
+- 新增斜杠命令统一注册表与 Tab 自动补全引擎（`src/cli/commands.ts`、`src/cli/repl.ts`）：支持一级 `/xxx` 命令补全与二级参数动态补全（`/prompt`、`/skill`、`/learn -u`、`/model`、`/checkout`），多候选时自动展示带 `desc` 介绍的对齐清单，并统一驱动 `/help` 分组文档（`tests/commands.test.ts`）
 - 增强旧 Skill 增量更新能力：支持 `/learn -u <name> [说明]` 定向原位修订旧技能并输出 `change_summary`、自动感知当前激活的粘性技能优先增量更新而非重复造轮子，同时更新 `skills/skill-creator/SKILL.md` 规范 `read -> edit` 修订流程（`src/agent/skill-learner.ts`、`src/cli/repl.ts`、`tests/skill-learner.test.ts`）
 - 实现 **Skills 实战学习进化机制**：新增小脑提炼与增量融合引擎 `learnSkillFromSession`（`src/agent/skill-learner.ts`）、REPL `/learn [-g] [主题]` 一键沉淀命令、内置元技能 `skills/skill-creator/SKILL.md`，以及复杂多步排查后的轻量提醒（`src/cli/repl.ts`、`tests/skill-learner.test.ts`）
 - 补齐生产级 Skills 5 项能力：多轮粘性技能（`/skill off` 卸载 + 小脑路由附带最近对话摘要）、附带资源目录（`scripts/`、`references/`、`assets/`）与 `skill_dir` 注入、对话内 `$skill-name` 行内 0ms 快捷挂载、单技能正文超长截断与 `allowed_tools` 约束提示、`forkagent.yml` 的 `skills.disabled` 屏蔽列表（`src/agent/skills.ts`、`src/agent/skill-router.ts`、`src/config.ts`、`src/cli/repl.ts`、`src/index.ts`）
