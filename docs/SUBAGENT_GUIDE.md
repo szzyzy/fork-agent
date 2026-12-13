@@ -1,0 +1,105 @@
+# ForkAgent Subagent 多代理协作指南
+
+ForkAgent 的 Subagent 系统以标准插件 `subagent`（`src/plugin/subagent-plugin.ts`）挂载在 Mini-Cordis 内核中，核心设计目标是**一套统一的编排协议同时驾驭两类子代理**：
+
+1. **原生内置子代理（`backend: native`）**：直接复用 ForkAgent 自身的 `runAgentLoop` + 独立消息上下文 + `prompts/*.md` 角色模板 + 工具白名单，自动过滤递归调度工具防止套娃。
+2. **外部 CLI Agent（`backend: cli`）**：通过 `Bun.spawn` 安全数组传参（零 Shell 注入），无缝调度本机安装的 **Claude Code (`claude`)、OpenAI Codex (`codex`)、Gemini CLI (`gemini`)、Aider、甚至自定义脚本或其他 ForkAgent 实例**。
+
+两类子代理共享同一套 **`git worktree` 独立分支隔离**、超时控制、**并发扇出 (`parallel_subagents`)** 与结果汇总格式。
+
+---
+
+## 1. 开箱即用的内置角色
+
+启动 ForkAgent 后，在 REPL 输入 `/subagent` 即可查看全部可用角色及外部 CLI 检测状态（`✓` 已就绪 / `✗` 未安装）：
+
+| 角色名 | Backend | 默认模型 / 命令 | 定位 |
+| :--- | :--- | :--- | :--- |
+| `researcher` | `native` | `fast`（小脑模型） | 只读代码库调研（仅授权 `read` + `bash`） |
+| `coder` | `native` | `main`（主模型） | 全功能代码编写与测试（推荐搭配 `worktree: true`） |
+| `reviewer` | `native` | `main`（主模型） | 只读代码审查专家（找 bug、架构风险、边界条件） |
+| `claude` | `cli` | `claude -p "{{task}}" --output-format json` | Claude Code 无头模式（自动解析 JSON `result` 字段） |
+| `codex` | `cli` | `codex exec "{{task}}"` | OpenAI Codex CLI |
+| `gemini` | `cli` | `gemini -p "{{task}}"` | Gemini CLI |
+
+---
+
+## 2. 在 `forkagent.yml` 中自定义或接入任意 CLI
+
+在项目根目录的 `forkagent.yml`（或私有的 `forkagent.local.yml`）中配置 `subagents:`，可覆盖内置角色或新增任意角色：
+
+```yaml
+subagents:
+  # 示例 A：自定义原生角色（例如专注安全的只读审计员）
+  security-auditor:
+    backend: native
+    description: 专注认证鉴权、注入漏洞与密钥泄露的只读审计子代理
+    prompt: review          # 复用 prompts/review.md；也可用 system_prompt 内联写死
+    model: main             # 支持 "main" / "fast" / 具体模型名（如 auto/deepseek-v4-pro）
+    tools: [read, bash]     # 工具白名单
+    max_steps: 8
+    timeout_ms: 90000
+
+  # 示例 B：覆盖内置 claude CLI，默认开启 worktree 隔离并注入特定环境变量
+  claude:
+    backend: cli
+    command: claude
+    args: ["-p", "{{task}}", "--output-format", "json"]
+    output_mode: json       # 自动从 JSON/JSONL 中提取 result/content/text 字段
+    worktree: true
+    timeout_ms: 180000
+    env:
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY}"
+
+  # 示例 C：通过 stdin 传超长任务给任意自定义 CLI 或其他 Agent
+  my-cli-agent:
+    backend: cli
+    description: 自定义外部 CLI 分析脚本
+    command: bun
+    args: ["run", "scripts/custom-agent.ts", "--cwd", "{{cwd}}"]
+    input_mode: stdin       # 将完整 prompt 写入子进程 stdin 并关闭流
+    output_mode: text
+```
+
+### 参数模板与安全说明
+- `args` 支持 `{{task}}`、`{{prompt}}`（等价于 `{{task}}`）与 `{{cwd}}` 占位符。
+- 底层使用 `Bun.spawn([command, ...resolvedArgs])` **直接数组传参**，绝不拼接 `sh -c`，彻底杜绝多行代码、引号或反引号引发的命令注入。
+- `env` 支持 `${ENV_VAR}` 占位符展开，避免将 API Key 写入受版本控制的 `forkagent.yml`。
+
+---
+
+## 3. 主代理自动调度与混合并发
+
+挂载插件后，主代理会自动获得两个工具：
+
+1. **`delegate_subagent`**：单任务委派，参数 `{ agent, task, context?, worktree? }`。
+2. **`parallel_subagents`**：多子代理并行扇出，参数 `{ tasks: [{ agent, task, context?, worktree? }, ...] }`。
+
+你可以直接用自然语言让主代理编排混合团队，例如：
+> “并行派 `researcher` 梳理 `src/session/` 的数据流，同时派 `claude` 从安全角度审查 `src/mcp/`，最后把两边结论汇总给我。”
+
+或者并行写代码：
+> “用 `parallel_subagents` 分别开启 `worktree: true`，派 `coder` 实现模块 A、派 `codex` 实现模块 B，互不干扰。”
+
+---
+
+## 4. `git worktree` 隔离机制
+
+当角色配置 `worktree: true` 或调用时传入 `worktree: true`：
+1. 自动在 `.forkagent/worktrees/<agent>-<ts>` 基于当前 `HEAD` 创建独立工作目录和分支 `subagent/<agent>-<ts>`。
+2. 无论是 `native` 还是外部 `cli` 子代理，其 `cwd` 都会自动切到该隔离目录，**不会污染主工作区，也不会与并发子代理互相覆盖文件**。
+3. 执行结束后：
+   - **无文件改动**（如纯只读调研）：自动销毁 worktree 和临时分支，零残留。
+   - **有代码改动**：保留分支和目录，并在返回结果中附上分支名、`git status --short` / `git diff --stat` 与 `git diff HEAD..<branch>` 审查提示。
+
+---
+
+## 5. REPL 交互式命令
+
+```text
+/subagent                                       # 查看所有原生 & 外部 CLI 角色及可用状态
+/subagent run researcher 分析 src/plugin/ 架构   # 手动测试调用指定子代理
+/subagent run coder --worktree 给 foo.ts 补单测  # 开启独立 git worktree 手动运行
+/subagent worktrees                             # 查看当前保留的所有 subagent worktree
+/subagent clean                                 # 一键清理所有临时 worktree 与分支
+```

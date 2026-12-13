@@ -5,6 +5,7 @@ import { createCoreGuardrailsPlugin } from "./plugin/builtin-plugins.ts";
 import { discoverPlugins, PluginKernel } from "./plugin/kernel.ts";
 import { createMcpPlugin } from "./plugin/mcp-plugin.ts";
 import { createMemoryPlugin } from "./plugin/memory-plugin.ts";
+import { createSubagentPlugin } from "./plugin/subagent-plugin.ts";
 import {
   extractInlineSkillMentions,
   formatAssembledSkillsForTurn,
@@ -269,6 +270,14 @@ async function main(): Promise<void> {
     createCoreGuardrailsPlugin(config.disabledHooks),
     createMemoryPlugin(),
     createMcpPlugin(config.mcpServers),
+    createSubagentPlugin({
+      client,
+      model: config.model,
+      fastModel: config.fastModel,
+      tools,
+      hooks,
+      customProfiles: config.subagents,
+    }),
     ...(await discoverPlugins(config.cwd)),
   ];
   const mountErrors = await plugins.registerAll(

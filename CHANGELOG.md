@@ -2,6 +2,11 @@
 
 ## [2026-12-13]
 ### 新增
+- Stage 6：实现 **Subagent 多代理协作系统**（原生子代理 + 外部 CLI Agent 统一适配 + `git worktree` 隔离）：
+  - 新增统一子代理引擎 `SubagentManager`（`src/subagent/types.ts`、`src/subagent/runner.ts`），同时支持 `native`（基于 ForkAgent 自身 `runAgentLoop`、工具白名单与防递归保护）与 `cli`（`src/subagent/cli-backend.ts`，通过 `Bun.spawn` 安全数组传参接入 `claude` / `codex` / `gemini` / 任意自定义 CLI，支持 `{{task}}`/`stdin` 传参、`json`/`text` 解析与 `${ENV_VAR}` 注入）
+  - 新增零依赖 `git worktree` 隔离管理器（`src/subagent/worktree.ts`）：写代码子代理自动创建独立分支与目录，无改动自动回收、有改动保留分支并输出 diff 摘要，支持 `/subagent worktrees` 与 `/subagent clean`
+  - 以标准插件 `subagent` 挂载进 Mini-Cordis 内核（`src/plugin/subagent-plugin.ts`）：提供 `delegate_subagent`、`parallel_subagents`（支持原生与外部 CLI 混合并发扇出）、`/subagent` 命令与 `subagent` 服务 DI
+  - 扩展 `forkagent.yml` 支持 `subagents:` 自定义/覆盖配置，新增完整指南 `docs/SUBAGENT_GUIDE.md` 与端到端单元测试（`tests/subagent.test.ts`）
 - 完善远期 MCP 支持（`src/mcp/types.ts`、`src/mcp/http-client.ts`、`src/plugin/mcp-plugin.ts`、`docs/MCP_GUIDE.md`）：
   - 新增零依赖 **Streamable HTTP 远程 MCP 客户端**，同时兼容 `2025-03-26` 有状态（自动维护 `Mcp-Session-Id`）与 `2026-07-28` 无状态（`stateless: true`），复用手写 `parseSSEStream` 支持 `application/json` 与 `text/event-stream` 双响应
   - 统一支持 `structuredContent` 解析、MCP `resources/list` + `resources/read`（自动注册 `mcp_<server>_read_resource` 工具）及 `headers`/`env` 的 `${ENV_VAR}` 安全环境变量展开

@@ -81,6 +81,24 @@ mcp:
   #       Authorization: "Bearer ${MCP_API_TOKEN}"
   #     stateless: false
 
+subagents:
+  # Stage 6 多代理协作配置（内置开箱角色：researcher / coder / reviewer + 外部 CLI 预设：claude / codex / gemini）
+  # 可覆盖内置角色或新增自定义 native / 外部 cli 子代理，详见 docs/SUBAGENT_GUIDE.md：
+  # security-auditor:
+  #   backend: native
+  #   description: 专注安全审计的只读子代理
+  #   prompt: review
+  #   model: main
+  #   tools: [read, bash]
+  #   max_steps: 8
+  # claude:
+  #   backend: cli
+  #   command: claude
+  #   args: ["-p", "{{task}}", "--output-format", "json"]
+  #   output_mode: json
+  #   worktree: true
+  #   timeout_ms: 180000
+
 ui:
   # 终端配色与图标主题（自动发现 themes/<name>.yml，内置 tokyo-night / catppuccin / dracula / minimal）
   # 也可在 ~/.forkagent/themes/ 或当前项目 themes/ 下放自定义 .yml 主题，修改保存自动热更新

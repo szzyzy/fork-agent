@@ -22,6 +22,7 @@ import { DEFAULT_THEME_NAME, loadTheme } from "./cli/theme.ts";
 import { loadUserPreferences } from "./config/preferences.ts";
 import { parseYaml, type YamlValue } from "./config/yaml.ts";
 import type { McpServerConfig } from "./mcp/types.ts";
+import type { SubagentConfigEntry } from "./subagent/types.ts";
 
 export interface AppConfig {
   apiKey: string;
@@ -69,8 +70,10 @@ export interface AppConfig {
   disabledPlugins: string[];
   /** 插件专属配置映射（来自 forkagent.yml 的 plugins.<name> 对象，透传给 ctx.config） */
   pluginConfigs: Record<string, Record<string, YamlValue>>;
-  /** MCP stdio Server 配置（来自 forkagent.yml 的 mcp.servers） */
+  /** MCP stdio/HTTP Server 配置（来自 forkagent.yml 的 mcp.servers） */
   mcpServers: Record<string, McpServerConfig>;
+  /** Subagent 自定义/覆盖配置（来自 forkagent.yml 的 subagents，支持 native 与外部 cli） */
+  subagents: Record<string, SubagentConfigEntry>;
   /** 终端 UI 主题名（如 tokyo-night / catppuccin / dracula / minimal） */
   themeName: string;
   /** 当前主题 YAML 文件路径（用于自动热更新） */
@@ -142,6 +145,7 @@ interface YamlConfigShape {
   mcp?: {
     servers?: Record<string, McpServerConfig>;
   };
+  subagents?: Record<string, SubagentConfigEntry>;
   ui?: {
     theme?: string;
   };
@@ -198,6 +202,7 @@ function readYamlFile(filePath: string): YamlConfigShape {
   const hooksObj = asObject(parsed.hooks);
   const pluginsObj = asObject(parsed.plugins);
   const mcpObj = asObject(parsed.mcp);
+  const subagentsObj = asObject(parsed.subagents);
   const uiObj = asObject(parsed.ui);
 
   const pluginConfigs: Record<string, Record<string, YamlValue>> = {};
@@ -231,6 +236,50 @@ function readYamlFile(filePath: string): YamlConfigShape {
       stateless: typeof obj.stateless === "boolean" ? obj.stateless : undefined,
       timeoutMs: asNumber(obj.timeout_ms),
     };
+  }
+
+  const subagents: Record<string, SubagentConfigEntry> = {};
+  for (const [agentName, agentVal] of Object.entries(subagentsObj)) {
+    const obj = asObject(agentVal);
+    const rawBackend = asString(obj.backend);
+    const rawInputMode = asString(obj.input_mode);
+    const rawOutputMode = asString(obj.output_mode);
+    const entry: SubagentConfigEntry = {};
+
+    const description = asString(obj.description);
+    if (description) entry.description = description;
+    if (rawBackend === "native" || rawBackend === "cli") {
+      entry.backend = rawBackend;
+    }
+    const promptProfile = asString(obj.prompt);
+    if (promptProfile) entry.promptProfile = promptProfile;
+    const systemPrompt = asString(obj.system_prompt);
+    if (systemPrompt) entry.systemPrompt = systemPrompt;
+    const model = asString(obj.model);
+    if (model) entry.model = model;
+    const tools = asStringArray(obj.tools);
+    if (tools) entry.tools = tools;
+    const maxSteps = asNumber(obj.max_steps);
+    if (maxSteps !== undefined) entry.maxSteps = maxSteps;
+    const command = asString(obj.command);
+    if (command) entry.command = command;
+    const args = asStringArray(obj.args);
+    if (args) entry.args = args;
+    if (rawInputMode === "arg" || rawInputMode === "stdin") {
+      entry.inputMode = rawInputMode;
+    }
+    if (rawOutputMode === "text" || rawOutputMode === "json") {
+      entry.outputMode = rawOutputMode;
+    }
+    const env = asStringRecord(obj.env);
+    if (env) entry.env = env;
+    if (typeof obj.worktree === "boolean") entry.worktree = obj.worktree;
+    const timeoutMs = asNumber(obj.timeout_ms);
+    if (timeoutMs !== undefined) entry.timeoutMs = timeoutMs;
+
+    if (Object.keys(entry).length > 0) {
+      subagents[agentName] = entry;
+    }
   }
 
   return {
@@ -272,6 +321,7 @@ function readYamlFile(filePath: string): YamlConfigShape {
     mcp: {
       servers: mcpServers,
     },
+    subagents,
     ui: {
       theme: asString(uiObj.theme),
     },
@@ -338,6 +388,15 @@ function mergeYamlConfigs(
         ...(override.mcp?.servers ?? {}),
       },
     },
+    subagents: (() => {
+      const merged: Record<string, SubagentConfigEntry> = {
+        ...(base.subagents ?? {}),
+      };
+      for (const [k, v] of Object.entries(override.subagents ?? {})) {
+        merged[k] = { ...(merged[k] ?? {}), ...v };
+      }
+      return merged;
+    })(),
     ui: {
       theme: override.ui?.theme ?? base.ui?.theme,
     },
@@ -481,6 +540,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
   const disabledPlugins = yamlCfg.plugins?.disabled ?? [];
   const pluginConfigs = yamlCfg.plugins?.configs ?? {};
   const mcpServers = yamlCfg.mcp?.servers ?? {};
+  const subagents = yamlCfg.subagents ?? {};
   const userPrefs = loadUserPreferences();
   // 主题优先级：CLI --theme > 环境变量 > forkagent.local.yml > 全局偏好 ~/.forkagent/preferences.yml > forkagent.yml > 默认
   const themeSpec =
@@ -552,6 +612,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     disabledPlugins,
     pluginConfigs,
     mcpServers,
+    subagents,
     themeName,
     themeFile,
     extraInstructions,
