@@ -2,6 +2,11 @@ import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { stdin as input, stdout as output } from "node:process";
 import * as readline from "node:readline/promises";
+import {
+  DEFAULT_USER_NAME,
+  loadUserPreferences,
+  saveUserPreferences,
+} from "../config/preferences.ts";
 import { getForkAgentHome } from "../embedded-assets.ts";
 import { OpenAICompatClient } from "../llm/openai-client.ts";
 import { promptInteractiveChoice } from "./choice-picker.ts";
@@ -79,6 +84,7 @@ export interface InitConfigInput {
   model: string;
   fastModel: string;
   theme?: string;
+  userName?: string;
 }
 
 export function getGlobalConfigPath(): string {
@@ -100,8 +106,14 @@ export function generateInitConfigYaml(cfg: InitConfigInput): string {
     `  model: ${JSON.stringify(cfg.model.trim())}`,
     `  fast_model: ${JSON.stringify(cfg.fastModel.trim())}`,
   ];
-  if (cfg.theme?.trim()) {
-    lines.push("", "ui:", `  theme: ${cfg.theme.trim()}`);
+  if (cfg.theme?.trim() || cfg.userName?.trim()) {
+    lines.push("", "ui:");
+    if (cfg.theme?.trim()) {
+      lines.push(`  theme: ${cfg.theme.trim()}`);
+    }
+    if (cfg.userName?.trim()) {
+      lines.push(`  user_name: ${JSON.stringify(cfg.userName.trim())}`);
+    }
   }
   return `${lines.join("\n")}\n`;
 }
@@ -301,11 +313,20 @@ export async function runInitWizard(options?: {
     return { saved: false };
   }
 
+  const existingPrefs = loadUserPreferences();
+  const rawUserName = await askLineWithDefault(
+    "你的显示称呼 (提示符与所有会话显示名，随时可用 /name 修改)",
+    existingPrefs.userName || DEFAULT_USER_NAME,
+  );
+  const userName = rawUserName.trim().slice(0, 24) || DEFAULT_USER_NAME;
+  saveUserPreferences({ userName });
+
   const written = writeInitConfigFile(targetPath, {
     baseUrl,
     apiKey: apiKey || (preset.needsKey ? "YOUR_API_KEY" : "local"),
     model,
     fastModel,
+    userName,
   });
   console.log(`\n\x1b[32m✓ 配置已安全写入 (权限 600):\x1b[0m \x1b[36m${written}\x1b[0m`);
   if (!apiKey && preset.needsKey) {

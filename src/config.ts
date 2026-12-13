@@ -20,7 +20,10 @@ import {
   type SkillMeta,
 } from "./agent/skills.ts";
 import { DEFAULT_THEME_NAME, loadTheme } from "./cli/theme.ts";
-import { loadUserPreferences } from "./config/preferences.ts";
+import {
+  DEFAULT_USER_NAME,
+  loadUserPreferences,
+} from "./config/preferences.ts";
 import { parseYaml, type YamlValue } from "./config/yaml.ts";
 import type { McpServerConfig } from "./mcp/types.ts";
 import type { SubagentConfigEntry } from "./subagent/types.ts";
@@ -87,6 +90,8 @@ export interface AppConfig {
   themeName: string;
   /** 当前主题 YAML 文件路径（用于自动热更新） */
   themeFile?: string;
+  /** 用户显示称呼（聊天提示符与所有会话记录显示名，默认 "you"，跨所有会话全局记忆） */
+  userName: string;
   /** 附加自定义指令（热切换 Prompt 预设时继续保留） */
   extraInstructions?: string;
   /** 可选：GitHub 开源仓库名（如 owner/fork-agent），用于 GitHub Releases 自动升级 */
@@ -183,6 +188,7 @@ interface YamlConfigShape {
   subagents?: Record<string, SubagentConfigEntry>;
   ui?: {
     theme?: string;
+    user_name?: string;
   };
   update?: {
     github_repo?: string;
@@ -364,6 +370,7 @@ function readYamlFile(filePath: string): YamlConfigShape {
     subagents,
     ui: {
       theme: asString(uiObj.theme),
+      user_name: asString(uiObj.user_name),
     },
     update: {
       github_repo: asString(updateObj.github_repo),
@@ -445,6 +452,7 @@ function mergeYamlConfigs(
     })(),
     ui: {
       theme: override.ui?.theme ?? base.ui?.theme,
+      user_name: override.ui?.user_name ?? base.ui?.user_name,
     },
     update: {
       github_repo: override.update?.github_repo ?? base.update?.github_repo,
@@ -507,6 +515,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
   const configFiles: string[] = [];
   let yamlCfg: YamlConfigShape = {};
   let localThemeOverride: string | undefined;
+  let localUserNameOverride: string | undefined;
   let yamlModelSource: string | undefined;
 
   if (overrides?.configPath) {
@@ -531,6 +540,9 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
         const parsedFile = readYamlFile(item.path);
         if (item.isLocalOverride && parsedFile.ui?.theme) {
           localThemeOverride = parsedFile.ui.theme;
+        }
+        if (item.isLocalOverride && parsedFile.ui?.user_name) {
+          localUserNameOverride = parsedFile.ui.user_name;
         }
         if (parsedFile.llm?.model || parsedFile.llm?.base_url || parsedFile.llm?.api_key) {
           yamlModelSource = item.path;
@@ -621,6 +633,14 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
   const mcpServers = yamlCfg.mcp?.servers ?? {};
   const subagents = yamlCfg.subagents ?? {};
   const userPrefs = loadUserPreferences();
+  const userName =
+    (
+      process.env.FORKAGENT_USER_NAME ||
+      localUserNameOverride ||
+      userPrefs.userName ||
+      yamlCfg.ui?.user_name ||
+      DEFAULT_USER_NAME
+    ).trim() || DEFAULT_USER_NAME;
   // 主题优先级：CLI --theme > 环境变量 > forkagent.local.yml > 全局偏好 ~/.forkagent/preferences.yml > forkagent.yml > 默认
   const themeSpec =
     overrides?.theme ||
@@ -698,6 +718,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     subagents,
     themeName,
     themeFile,
+    userName,
     extraInstructions,
     updateGithubRepo:
       process.env.FORKAGENT_GITHUB_REPO?.trim() ||

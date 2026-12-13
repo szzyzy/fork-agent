@@ -14,6 +14,10 @@ import {
   resolvePromptTemplatePath,
 } from "../agent/prompt.ts";
 import type { AppConfig } from "../config.ts";
+import {
+  DEFAULT_USER_NAME,
+  saveUserPreferences,
+} from "../config/preferences.ts";
 import { EMBEDDED_VERSION } from "../embedded-assets.ts";
 import type {
   ImageAttachment,
@@ -97,6 +101,7 @@ export class RpcEngine {
   private currentModel: string;
   private currentPromptName: string;
   private currentPatternName: string;
+  private currentUserName: string;
   private currentSystemPrompt: string;
   private cachedModels: ModelInfo[] = [];
   private readonly patterns: PatternRegistry;
@@ -107,6 +112,7 @@ export class RpcEngine {
       opts.session ?? SessionTree.create(opts.sessionsDir, opts.config.cwd);
     this.currentModel = opts.config.model;
     this.currentPromptName = opts.config.promptName;
+    this.currentUserName = opts.config.userName || DEFAULT_USER_NAME;
     this.currentSystemPrompt = opts.config.systemPrompt;
     this.patterns = opts.patterns ?? createDefaultPatternRegistry();
     this.currentPatternName =
@@ -184,6 +190,7 @@ export class RpcEngine {
       fastModel: this.opts.config.fastModel,
       promptProfile: this.currentPromptName,
       pattern: this.currentPatternName,
+      userName: this.currentUserName,
       sessionId: this.session.sessionId,
       headId: this.session.headId,
       nodeCount: this.session.getNodeCount(),
@@ -464,6 +471,18 @@ export class RpcEngine {
             );
           }
           this.currentPatternName = patName;
+          return { jsonrpc: "2.0", id, result: this.getInfo() };
+        }
+
+        case "agent.setUserName": {
+          const raw =
+            typeof params.userName === "string" ? params.userName.trim() : "";
+          const nextName =
+            raw.toLowerCase() === "reset" || raw.toLowerCase() === "default"
+              ? DEFAULT_USER_NAME
+              : raw.slice(0, 24) || DEFAULT_USER_NAME;
+          this.currentUserName = nextName;
+          saveUserPreferences({ userName: nextName });
           return { jsonrpc: "2.0", id, result: this.getInfo() };
         }
 

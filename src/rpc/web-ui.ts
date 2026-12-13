@@ -344,6 +344,7 @@ const btnTreeCheckout = document.getElementById("btn-tree-checkout");
 const btnTreeFork = document.getElementById("btn-tree-fork");
 
 let busy = false;
+let currentUserName = "you";
 let currentSessionId = "";
 let pendingImages = []; // [{ mimeType, dataBase64, label, sizeBytes, dataUrl }]
 
@@ -667,6 +668,9 @@ async function refreshInfo() {
     if (info.pattern && [...selPattern.options].some((o) => o.value === info.pattern)) {
       selPattern.value = info.pattern;
     }
+    if (info.userName) {
+      currentUserName = info.userName;
+    }
     const pct = Math.min(100, Math.round(info.context.ratio * 100));
     document.getElementById("meta-ctx").textContent =
       "◔ " + formatK(info.context.usedTokens) + "/" + formatK(info.context.maxTokens) + " (" + pct + "%)";
@@ -755,6 +759,19 @@ function appendUser(text, imgs) {
   clearEmptyTip();
   const div = document.createElement("div");
   div.className = "msg user";
+  const head = document.createElement("div");
+  head.style.cssText = "font-size:11px;opacity:0.75;margin-bottom:4px;cursor:pointer;";
+  head.title = "点击修改显示称呼（全局同步 CLI 与所有会话）";
+  head.textContent = "❯ " + currentUserName;
+  head.onclick = async () => {
+    const next = prompt("修改你的显示称呼（留空或填 reset 恢复默认 you）：", currentUserName);
+    if (next === null) return;
+    await callRpc("agent.setUserName", { userName: next.trim() || "reset" });
+    await refreshInfo();
+    const s = await callRpc("session.get");
+    renderMessageHistory(s.messages);
+  };
+  div.appendChild(head);
   if (text) {
     const t = document.createElement("div");
     t.textContent = text;

@@ -124,6 +124,11 @@ describe("Slash 命令自动补全与 desc 说明", () => {
 
     const rmSessRes = computeSlashCompletions("/sessions rm 2026", mockCtx);
     expect(rmSessRes.completions).toEqual(["20261213-132501-a1b2"]);
+
+    const nameRes = computeSlashCompletions("/na", mockCtx);
+    expect(nameRes.completions).toEqual(["/name "]);
+    const nameResetRes = computeSlashCompletions("/name r", mockCtx);
+    expect(nameResetRes.completions).toEqual(["reset"]);
   });
 
   test("所有命令均具备非空 desc，且 formatHelpText 完整覆盖", () => {

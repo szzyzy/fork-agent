@@ -15,7 +15,9 @@
   - 粘贴超过 6 行或 400 字的文本自动折叠为 `[📋 #1]`，退格可原子删除；
   - `Ctrl+O` 预览最近图片/展开粘贴文本、`Ctrl+X` 外部编辑器修改粘贴文本、`/preview [编号|open]` 终端内联预览（Kitty/iTerm2）或系统看图器打开。
 - **代码高亮与复制**：输出自动流式渲染 Markdown 并按当前主题语法高亮，输入 `/copy [编号]` 一键复制最近代码块或表格原文到剪贴板。
-- **主题持久化**：`/theme` 列出主题，`/theme catppuccin` 热切换并全局记住至 `~/.forkagent/preferences.yml`。
+- **主题与自定义称呼全局持久化**：
+  - `/theme` 列出主题，`/theme catppuccin` 热切换配色；
+  - `/name <新称呼>`（别名 `/user` / `/whoami`，或在 `--init` 向导中设置）修改聊天提示符 `❯ you>` 中的称呼（支持中英文昵称，`/name reset` 恢复默认 `you`），自动写入 `~/.forkagent/preferences.yml`，跨所有项目、历史回放、Markdown 导出与 Web UI 会话永久生效。
 
 ---
 

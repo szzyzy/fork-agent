@@ -157,6 +157,14 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     takesArgs: true,
     aliases: ["/themes"],
   },
+  {
+    name: "/name",
+    usage: "/name [新称呼|reset]",
+    desc: "查看或修改聊天提示符与会话记录中的用户称呼（默认 you，全局跨所有会话记忆，别名 /user）",
+    group: "model",
+    takesArgs: true,
+    aliases: ["/user", "/whoami"],
+  },
 
   // 通用
   {
@@ -724,6 +732,17 @@ export function computeSlashCompletions(
         submitOnEnter: true,
       })),
     );
+  }
+
+  if (cmd === "/name" || cmd === "/user" || cmd === "/whoami") {
+    return matchArg([
+      {
+        value: "reset",
+        label: "reset",
+        desc: "恢复默认显示称呼 (you)",
+        submitOnEnter: true,
+      },
+    ]);
   }
 
   if (cmd === "/debug") {

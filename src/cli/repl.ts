@@ -105,6 +105,7 @@ import {
   type LoadConfigOverrides,
 } from "../config.ts";
 import {
+  DEFAULT_USER_NAME,
   getDefaultPreferencesPath,
   saveUserPreferences,
 } from "../config/preferences.ts";
@@ -171,6 +172,7 @@ function printSessionReplay(
   messages: Message[],
   copyBuffer?: CopyBuffer,
   maxMessages = 20,
+  userName = DEFAULT_USER_NAME,
 ): void {
   const history = messages.filter((m) => m.role !== "system");
   if (history.length === 0) return;
@@ -181,10 +183,11 @@ function printSessionReplay(
     omitted > 0 ? `（共 ${history.length} 条，省略更早 ${omitted} 条）` : `（共 ${history.length} 条）`;
 
   const { colors: c, icons } = T();
+  const displayUser = userName.trim() || DEFAULT_USER_NAME;
   console.log(`${c.muted}──── 历史对话回放 ${headerExtra} ────${c.reset}`);
   for (const m of shown) {
     if (m.role === "user") {
-      console.log(`${c.user}${icons.user} you${c.reset} ${m.content}`);
+      console.log(`${c.user}${icons.user} ${displayUser}${c.reset} ${m.content}`);
     } else if (m.role === "assistant") {
       if (m.content.trim()) {
         console.log(
@@ -658,7 +661,12 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
 
   // 如果是恢复的历史会话，自动在终端回放之前的对话内容（同时把历史中的代码块/表格加入 CopyBuffer）
   if (session.getNodeCount() > 0) {
-    printSessionReplay(session.getActiveMessages(config.systemPrompt), copyBuffer);
+    printSessionReplay(
+      session.getActiveMessages(config.systemPrompt),
+      copyBuffer,
+      20,
+      config.userName,
+    );
   }
 
   /** 检测 YAML 配置文件是否变更，若变更则无感热更新（保留当前对话树） */
@@ -772,8 +780,9 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         ?.listJobs()
         .filter((j) => j.status === "running").length ?? 0;
 
+    const displayUser = config.userName || DEFAULT_USER_NAME;
     const inputResult = await readInteractiveInput({
-      prompt: `${debugTag}${pc.user}${pi.user} you${headTag}${pc.user}>${pc.reset} `,
+      prompt: `${debugTag}${pc.user}${pi.user} ${displayUser}${headTag}${pc.user}>${pc.reset} `,
       history: inputHistory,
       readClipboard: async () => {
         const clip = await readSystemClipboard(config.cwd);
@@ -1474,6 +1483,17 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
             );
             return nextTheme;
           },
+          switchUserName: (spec: string) => {
+            const cleaned = spec.trim();
+            const nextName =
+              cleaned.toLowerCase() === "reset" ||
+              cleaned.toLowerCase() === "default"
+                ? DEFAULT_USER_NAME
+                : cleaned.slice(0, 24) || DEFAULT_USER_NAME;
+            saveUserPreferences({ userName: nextName });
+            config = { ...config, userName: nextName };
+            return nextName;
+          },
           switchPrompt: (spec: string) => {
             const resolved = resolvePromptTemplatePath(config.cwd, spec);
             if (!existsSync(resolved.filePath)) {
@@ -1886,6 +1906,7 @@ async function handleSlashCommand(
     deactivateSkill: (name?: string) => number;
     refreshConfigNow: () => void;
     switchTheme: (spec: string) => Theme;
+    switchUserName: (spec: string) => string;
     switchPrompt: (spec: string) => { name: string; filePath: string };
   },
 ): Promise<boolean> {
@@ -1958,7 +1979,7 @@ async function handleSlashCommand(
       const outPath = arg ? resolve(cfg.cwd, arg) : defaultPath;
       try {
         mkdirSync(dirname(outPath), { recursive: true });
-        writeFileSync(outPath, session.exportBranchMarkdown(), "utf-8");
+        writeFileSync(outPath, session.exportBranchMarkdown(cfg.userName), "utf-8");
         console.log(
           `${ANSI.green}📄 已导出当前活跃分支到:${ANSI.reset} ${ANSI.cyan}${outPath}${ANSI.reset}\n`,
         );
@@ -2119,9 +2140,12 @@ async function handleSlashCommand(
         `${ANSI.green}已切换到会话 ${loaded.sessionId}${loaded.title ? ` (${loaded.title})` : ""}${ANSI.reset} ${ANSI.dim}(nodes=${loaded.getNodeCount()}, HEAD=${loaded.headId ?? "root"})${ANSI.reset}\n`,
       );
       if (loaded.getNodeCount() > 0) {
+        const cfg = ctx.getConfig();
         printSessionReplay(
-          loaded.getActiveMessages(ctx.getConfig().systemPrompt),
+          loaded.getActiveMessages(cfg.systemPrompt),
           ctx.copyBuffer,
+          20,
+          cfg.userName,
         );
       }
       return false;
@@ -2417,6 +2441,23 @@ async function handleSlashCommand(
       return false;
     }
 
+    case "/name":
+    case "/user":
+    case "/whoami": {
+      const cfg = ctx.getConfig();
+      if (!arg) {
+        console.log(
+          `${ANSI.dim}当前你的显示称呼: ${ANSI.cyan}${cfg.userName}${ANSI.reset} ${ANSI.dim}（用法: /name <新称呼> 修改并全局记住所有会话，/name reset 恢复默认 you）${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      const nextName = ctx.switchUserName(arg);
+      console.log(
+        `${ANSI.green}✓ 已切换并全局记住你的称呼为 [${nextName}]${ANSI.reset} ${ANSI.dim}(已写入 ${getDefaultPreferencesPath()}，所有项目与历史/新建会话自动生效)${ANSI.reset}\n`,
+      );
+      return false;
+    }
+
     case "/init": {
       const res = await runInitWizard({ cwd: ctx.getConfig().cwd });
       if (res.saved) {
@@ -2458,6 +2499,7 @@ async function handleSlashCommand(
           `${ANSI.dim}当前生效配置与运行态:${ANSI.reset}`,
           `  配置文件:   ${files}`,
           `  模型状态:   ${llmStatus}`,
+          `  用户称呼:   ${cfg.userName} (全局记忆，用 /name <新称呼> 修改)`,
           `  配色主题:   ${cfg.themeName}${cfg.themeFile ? ` (${cfg.themeFile})` : ""}`,
           `  Prompt预设: ${cfg.promptName} (${cfg.promptTemplateFile})`,
           `  权限模式:   ${ctx.getPermissionMode()}`,

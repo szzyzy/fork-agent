@@ -9,6 +9,10 @@ import {
 } from "../src/cli/init-wizard.ts";
 import { isPlaceholderApiKey, loadConfig, maskApiKey } from "../src/config.ts";
 import {
+  loadUserPreferences,
+  saveUserPreferences,
+} from "../src/config/preferences.ts";
+import {
   EMBEDDED_VERSION,
   materializeEmbeddedAssets,
 } from "../src/embedded-assets.ts";
@@ -115,6 +119,17 @@ describe("开源就绪套件：内嵌资源、全局配置、--init、web_fetch 
       const cfg2 = loadConfig({ cwd: emptyProject });
       expect(cfg2.model).toBe("project-override-model");
       expect(cfg2.baseUrl).toBe("https://api.deepseek.com/v1");
+      expect(cfg2.userName).toBe("you");
+
+      // 5. 全局记忆用户自定义称呼（跨所有项目与会话生效，支持中文昵称与增量保留 theme）
+      saveUserPreferences({ theme: "dracula" });
+      saveUserPreferences({ userName: "吴哥" });
+      const prefs = loadUserPreferences();
+      expect(prefs.theme).toBe("dracula");
+      expect(prefs.userName).toBe("吴哥");
+
+      const cfg3 = loadConfig({ cwd: emptyProject });
+      expect(cfg3.userName).toBe("吴哥");
     } finally {
       if (prevHome === undefined) delete process.env.FORKAGENT_HOME;
       else process.env.FORKAGENT_HOME = prevHome;
@@ -225,6 +240,23 @@ describe("开源就绪套件：内嵌资源、全局配置、--init、web_fetch 
         params: { pattern: "reflexion" },
       });
       expect((setRes as { result: { pattern: string } }).result.pattern).toBe("reflexion");
+
+      const fakeHome = mkdtempSync(join(tmpdir(), "forkagent-rpc-home-"));
+      const prevHome = process.env.FORKAGENT_HOME;
+      process.env.FORKAGENT_HOME = fakeHome;
+      try {
+        const nameRes = await engine.dispatch({
+          method: "agent.setUserName",
+          id: 21,
+          params: { userName: "Alex" },
+        });
+        expect((nameRes as { result: { userName: string } }).result.userName).toBe("Alex");
+        expect(loadUserPreferences().userName).toBe("Alex");
+      } finally {
+        if (prevHome === undefined) delete process.env.FORKAGENT_HOME;
+        else process.env.FORKAGENT_HOME = prevHome;
+        rmSync(fakeHome, { recursive: true, force: true });
+      }
 
       const diffRes = await engine.dispatch({ method: "snapshot.diff", id: 3 });
       expect((diffRes as { result: { patch: string } }).result.patch).toContain("+after");

@@ -2,6 +2,9 @@
 
 ## [2026-12-13]
 ### 新增
+- 新增 **用户自定义显示称呼与跨会话全局记忆（`--init` + `/name`）**（`src/config/preferences.ts`、`src/config.ts`、`src/cli/init-wizard.ts`、`src/cli/repl.ts`、`src/cli/commands.ts`、`src/session/tree.ts`、`src/rpc/engine.ts`、`src/rpc/web-ui.ts`）：
+  - 支持在 `--init` / `/init` 初始化向导阶段设置提示符称呼，也支持随时通过 `/name <新称呼>`（别名 `/user` / `/whoami`，`/name reset` 恢复默认 `you`）或点击 Web UI 气泡头即时修改
+  - 自动写入 `~/.forkagent/preferences.yml` 全局持久化，跨所有项目、新建/恢复的历史会话回放、`/export` Markdown 导出与 Web UI 统一生效
 - 完善 **配置三层物理隔离与新用户首次启动自动引导**（`forkagent.yml`、`src/config.ts`、`src/cli/init-wizard.ts`、`src/cli/repl.ts`、`src/index.ts`）：
   - **配置物理隔离**：从仓库公共 `forkagent.yml` 移除私有网关/模型硬编码（仓库仅保留团队共享工程策略），个人模型与 API Key 严格隔离至全局 `~/.forkagent/config.yml` 或项目私有 `forkagent.local.yml`（写入自动收敛 `0600` 权限，`/config` 支持脱敏展示来源与 Key 状态）
   - **首次启动即时引导**：精准检测未配置模型或占位符 Key（`llmConfigured`），新用户启动 REPL 自动提示并一键唤起配置向导（填完网关与 Key 自动实时探测网关 `/models` 弹出上下键/鼠标模型选择卡片，保存即热生效，发消息前未配置也会自动拦截引导）

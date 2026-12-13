@@ -514,7 +514,8 @@ export class SessionTree {
   /**
    * 将当前活跃分支导出为可读 Markdown 文档（跳过 system prompt，保留完整问答与工具摘要）
    */
-  exportBranchMarkdown(): string {
+  exportBranchMarkdown(userName = "you"): string {
+    const displayUser = userName.trim() || "you";
     const active = this.getActiveMessages("");
     const header = [
       `# ${this.title || `ForkAgent 会话 ${this.sessionId}`}`,
@@ -532,7 +533,7 @@ export class SessionTree {
     for (const m of active) {
       if (m.role === "system") continue;
       if (m.role === "user") {
-        body.push("## 👤 User", "", m.content.trim(), "");
+        body.push(`## 👤 ${displayUser}`, "", m.content.trim(), "");
       } else if (m.role === "assistant") {
         body.push("## ✦ ForkAgent", "");
         if (m.content.trim()) {
