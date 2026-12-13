@@ -50,7 +50,7 @@ export function formatMessagesSnapshot(
 }
 
 /**
- * 等待用户单键调试指令（Enter/Space=下一步，m=展开完整内容，s=放行本轮，q/Ctrl+C=中止）
+ * 等待用户单键调试指令（Enter/Space/n=下一步，m=展开完整内容，c=放行本轮，q/Ctrl+C=中止）
  */
 async function waitForDebugKey(promptText: string): Promise<DebugAction> {
   if (!input.isTTY || !output.isTTY) {
@@ -59,8 +59,8 @@ async function waitForDebugKey(promptText: string): Promise<DebugAction> {
 
   output.write(promptText);
   return new Promise<DebugAction>((resolve) => {
-    const finish = (action: DebugAction) => {
-      output.write("\n");
+    const finish = (action: DebugAction, echo: string) => {
+      output.write(`${echo}\n`);
       input.off("data", onData);
       if (input.isTTY) input.setRawMode(false);
       input.pause();
@@ -69,14 +69,14 @@ async function waitForDebugKey(promptText: string): Promise<DebugAction> {
 
     const onData = (chunk: Buffer | string) => {
       const s = typeof chunk === "string" ? chunk : chunk.toString("utf-8");
-      if (s === "\r" || s === "\n" || s === " ") {
-        finish("next");
+      if (s === "\r" || s === "\n" || s === " " || s === "n" || s === "N") {
+        finish("next", "→ 下一步");
       } else if (s === "m" || s === "M") {
-        finish("inspect");
-      } else if (s === "s" || s === "S") {
-        finish("skip");
+        finish("inspect", "→ 展开详情");
+      } else if (s === "c" || s === "C") {
+        finish("skip", "→ 放行本轮剩余断点");
       } else if (s === "q" || s === "Q" || s === "\x03" || s === "\x1b") {
-        finish("abort");
+        finish("abort", "→ 中止本轮");
       }
     };
 
@@ -124,7 +124,7 @@ export function createStepDebuggerHooks(maxTokens: number): AgentLoopHooks {
 
       while (true) {
         const action = await waitForDebugKey(
-          `${c.warning}⏸ [Step ${step} · 即将调用 ${model}]${c.reset} ${c.muted}Enter 下一步 · m 展开上下文 · s 放行本轮 · q 中止 > ${c.reset}`,
+          `${c.warning}⏸ [Step ${step} · 即将调用 ${model}]${c.reset} ${c.muted}Enter/n 下一步 · m 展开上下文 · c 放行本轮 · q 中止 > ${c.reset}`,
         );
         if (action === "inspect") {
           printFullMessagesDump(messages);
@@ -145,11 +145,13 @@ export function createStepDebuggerHooks(maxTokens: number): AgentLoopHooks {
     async beforeTool({ step, call }) {
       if (skipRestOfTurn) return true;
       const { colors: c } = getActiveTheme();
+      // 先重置 ANSI（防止前一段 [思考] 的暗色残留影响调试块）
+      output.write(`${c.reset}\n`);
       console.log(
-        `\n${c.warning}🐞 [Step ${step} · 准备执行工具 ${call.name}]${c.reset}\n${c.muted}args: ${call.arguments}${c.reset}`,
+        `${c.warning}🐞 [Step ${step} · 准备执行工具 ${call.name}]${c.reset}\n${c.muted}args: ${call.arguments}${c.reset}`,
       );
       const action = await waitForDebugKey(
-        `${c.warning}⏸ [工具断点]${c.reset} ${c.muted}Enter 执行工具 · s 放行本轮 · q 中止 > ${c.reset}`,
+        `${c.warning}⏸ [工具断点]${c.reset} ${c.muted}Enter/n 执行工具 · c 放行本轮 · q 中止 > ${c.reset}`,
       );
       if (action === "skip") {
         skipRestOfTurn = true;
@@ -172,7 +174,7 @@ export function createStepDebuggerHooks(maxTokens: number): AgentLoopHooks {
 
       while (true) {
         const action = await waitForDebugKey(
-          `${c.warning}⏸ [结果已写入上下文]${c.reset} ${c.muted}Enter 进入下一步 · m 看完整工具输出 · s 放行本轮 · q 中止 > ${c.reset}`,
+          `${c.warning}⏸ [结果已写入上下文]${c.reset} ${c.muted}Enter/n 进入下一步 · m 看完整工具输出 · c 放行本轮 · q 中止 > ${c.reset}`,
         );
         if (action === "inspect") {
           console.log(`\n${c.primary}── 工具 [${call.name}] 完整输出 ──${c.reset}`);

@@ -1267,7 +1267,7 @@ async function handleSlashCommand(
       ctx.setDebugMode(next);
       console.log(
         next
-          ? `${ANSI.yellow}🐞 已开启单步上下文调试模式${ANSI.reset} ${ANSI.dim}（每步发给 LLM 和工具执行前后都会暂停，按 Enter 下一步 / m 展开上下文 / s 放行本轮 / q 中止）${ANSI.reset}\n`
+          ? `${ANSI.yellow}🐞 已开启单步上下文调试模式${ANSI.reset} ${ANSI.dim}（每步发给 LLM 和工具执行前后都会暂停，按 Enter/n 下一步 / m 展开上下文 / c 放行本轮 / q 中止）${ANSI.reset}\n`
           : `${ANSI.green}已关闭单步调试模式，恢复自动连续执行。${ANSI.reset}\n`,
       );
       return false;

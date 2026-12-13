@@ -27,6 +27,9 @@
 - Stage 3：CLI/REPL 全面接入树形会话，新增 `--sessions`、`--resume [id]` 及 `/tree`、`/fork`、`/checkout`、`/label`、`/sessions`、`/resume` 命令（`src/cli/repl.ts`、`src/index.ts`）
 - 新增树形会话分叉与持久化单元测试（`tests/session-tree.test.ts`）
 
+### 修复
+- 优化 `/debug` 单步调试按键与回显：放行本轮由易与 step 混淆的 `s` 改为标准调试键 `c`（Continue），所有按键即时回显动作（`→ 下一步` / `→ 放行本轮剩余断点`），并在 `beforeTool` 前重置 ANSI 避免 `[思考]` 暗色残留；移除 `package.json` 中会触发联网下载的 `bunx tsc` 脚本（`src/cli/debugger.ts`、`src/cli/repl.ts`、`package.json`）
+
 ### 优化
 - 为 `OpenAICompatClient` 的 HTTP 请求显式设置可配置的客户端标识 `llm.client_name`（默认 `ForkAgent`，自动同步至 `User-Agent` 与 `X-Title`），避免在 Magpie 等网关中被识别为 `bun`（`src/llm/openai-client.ts`、`src/config.ts`、`forkagent.yml`）
 - 通过 `-s` 或 `/resume` 进入历史会话时，自动在终端回放当前分支的历史对话内容（含 `you>`、`bot>` 及折叠的工具调用记录），直观接上上次进度（`src/cli/repl.ts`）
