@@ -13,6 +13,11 @@ import {
   formatSubagentDirectiveForTurn,
   type SubagentManager,
 } from "../subagent/runner.ts";
+import {
+  extractImageAttachmentsFromText,
+  formatBytesCompact,
+  readSystemClipboard,
+} from "./clipboard.ts";
 import { formatHelpText } from "./commands.ts";
 import { createStepDebuggerHook } from "./debugger.ts";
 import { appendInputHistory, loadInputHistory } from "./input-history.ts";
@@ -56,7 +61,7 @@ import {
   saveUserPreferences,
 } from "../config/preferences.ts";
 import { OpenAICompatClient } from "../llm/openai-client.ts";
-import type { LLMClient, Message, ModelInfo } from "../llm/types.ts";
+import type { ImageAttachment, LLMClient, Message, ModelInfo } from "../llm/types.ts";
 import { generateShortTitle } from "../session/namer.ts";
 import { SessionTree } from "../session/tree.ts";
 import type { ToolRegistry } from "../tools/types.ts";
@@ -493,9 +498,25 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         ?.listJobs()
         .filter((j) => j.status === "running").length ?? 0;
 
+    const pendingImages: ImageAttachment[] = [];
+
     const line = await readInteractiveLine({
       prompt: `${debugTag}${pc.user}${pi.user} you${headTag}${pc.user}>${pc.reset} `,
       history: inputHistory,
+      onClipboardPaste: async () => {
+        const clip = await readSystemClipboard(config.cwd);
+        if (clip.kind === "image") {
+          pendingImages.push(clip.attachment);
+          const idx = pendingImages.length;
+          return {
+            insertText: `[🖼 #${idx} ${clip.attachment.label ?? "image.png"}] `,
+          };
+        }
+        if (clip.kind === "text") {
+          return { insertText: clip.text };
+        }
+        return null;
+      },
       statusLine: (termCols) =>
         renderStatusBar(
           {
@@ -525,6 +546,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         getSubagents: () =>
           opts.plugins.getService<SubagentManager>("subagent")?.listStatuses() ??
           [],
+        getCwd: () => config.cwd,
       },
     });
     if (line === null) {
@@ -803,7 +825,38 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       }
     }
 
-    activeMessages.push({ role: "user", content: llmUserContent });
+    // 5. 收集本轮多模态图片附件（Ctrl+V 剪贴板截图 + 拖入终端/行内引用的本地图片路径）
+    const inlineImages = extractImageAttachmentsFromText(
+      effectivePrompt,
+      config.cwd,
+    );
+    const seenImgPaths = new Set(
+      pendingImages.map((img) => img.filePath).filter(Boolean),
+    );
+    const turnImages: ImageAttachment[] = [...pendingImages];
+    for (const img of inlineImages) {
+      if (!img.filePath || !seenImgPaths.has(img.filePath)) {
+        if (img.filePath) seenImgPaths.add(img.filePath);
+        turnImages.push(img);
+      }
+    }
+    if (turnImages.length > 0) {
+      const desc = turnImages
+        .map(
+          (img) =>
+            `${img.label ?? "image"} (${formatBytesCompact(img.sizeBytes ?? 0)})`,
+        )
+        .join(", ");
+      console.log(
+        `${ANSI.dim}🖼 [已附带图片 x${turnImages.length}] ${desc}${ANSI.reset}`,
+      );
+    }
+
+    activeMessages.push({
+      role: "user",
+      content: llmUserContent,
+      ...(turnImages.length > 0 ? { images: turnImages } : {}),
+    });
 
     const turnAbort = new AbortController();
     const onTurnSigint = () => {

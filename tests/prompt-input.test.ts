@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { extractImageAttachmentsFromText } from "../src/cli/clipboard.ts";
+import { computeSlashCompletions } from "../src/cli/commands.ts";
 import {
   appendInputHistory,
   loadInputHistory,
@@ -159,5 +161,53 @@ describe("交互式补全菜单辅助函数 (↑/↓ + Enter)", () => {
 
     // 恢复默认主题
     setActiveTheme(loadTheme(process.cwd(), "tokyo-night"));
+  });
+
+  test("CLI 路径 Tab 自动补全：支持句子内相对路径、目录优先、跳过 .git/node_modules 且不误拦行首 /命令", () => {
+    const ctx = {
+      getPromptProfiles: () => [],
+      getSkills: () => [],
+      getCachedModels: () => [],
+      getCwd: () => process.cwd(),
+    };
+
+    // 句子中补全 src/cli/st -> src/cli/status-bar.ts
+    const res1 = computeSlashCompletions("帮我看看 src/cli/st", ctx);
+    expect(res1.completions).toContain("src/cli/status-bar.ts ");
+    expect(res1.candidates[0]?.label).toContain("📄");
+
+    // 补全 ./pro -> ./prompts/（目录带 📁 与尾斜杠）
+    const res2 = computeSlashCompletions("/prompt ./pro", ctx);
+    expect(res2.completions).toContain("./prompts/");
+    expect(res2.candidates[0]?.label).toContain("📁");
+
+    // 行首 /hel 依然走斜杠命令补全，不误当成根目录路径
+    const res3 = computeSlashCompletions("/hel", ctx);
+    expect(res3.completions).toEqual(["/help "]);
+  });
+
+  test("拖入/粘贴图片路径自动解析为多模态 ImageAttachment（含引号与转义空格）", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "forkagent-img-"));
+    try {
+      // 写入极简 1x1 PNG 合法字节头
+      const pngBytes = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        "base64",
+      );
+      const imgFile = join(dir, "my screen.png");
+      await writeFile(imgFile, pngBytes);
+
+      const escapedPath = imgFile.replace(/ /g, "\\ ");
+      const atts = extractImageAttachmentsFromText(
+        `帮我看看这张图 ${escapedPath} 哪里错位了`,
+        dir,
+      );
+      expect(atts.length).toBe(1);
+      expect(atts[0]?.mimeType).toBe("image/png");
+      expect(atts[0]?.label).toBe("my screen.png");
+      expect(atts[0]?.dataBase64).toBe(pngBytes.toString("base64"));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

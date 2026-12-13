@@ -157,6 +157,8 @@ export interface InteractivePromptOptions {
   completionCtx: CompletionContext;
   /** 可选底部常驻状态栏渲染器（输入时贴底显示，补全菜单展开或提交消息时自动隐藏/擦除） */
   statusLine?: (termCols: number) => string;
+  /** 可选 Ctrl+V 剪贴板粘贴回调（支持粘贴系统剪贴板截图图片或文字） */
+  onClipboardPaste?: () => Promise<{ insertText?: string } | null>;
 }
 
 /**
@@ -571,6 +573,17 @@ export async function readInteractiveLine(
         setText("");
         menuOpen = false;
         render();
+        return;
+      }
+
+      // Ctrl+V -> 智能粘贴系统剪贴板（有截图图片则保存为多模态附件并插入占位标签，否则粘贴文字）
+      if (s === "\x16" && opts.onClipboardPaste) {
+        void opts.onClipboardPaste().then((res) => {
+          if (res?.insertText) {
+            menuOpen = false;
+            insertText(res.insertText);
+          }
+        });
         return;
       }
 

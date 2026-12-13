@@ -1,3 +1,6 @@
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import type { PromptProfileInfo } from "../agent/prompt.ts";
 import type { SkillMeta } from "../agent/skills.ts";
 import type { ModelInfo } from "../llm/types.ts";
@@ -240,6 +243,7 @@ export interface CompletionContext {
   getPlugins?: () => PluginSummary[];
   getPluginCommands?: () => PluginCommandSpec[];
   getSubagents?: () => SubagentStatus[];
+  getCwd?: () => string;
 }
 
 export interface CompletionResult {
@@ -305,6 +309,22 @@ export function computeSlashCompletions(
       substring: token,
       candidates,
     };
+  }
+
+  // 1c. 通用文件路径 Tab 自动补全（支持句子任意位置的 ./ ../ ~/ src/... 或绝对路径，跳过行首 /命令）
+  if (ctx.getCwd) {
+    const pathMatch = line.match(/(?:^|\s)((?:~\/|\.\.?\/|\/|[a-zA-Z0-9_.-]+\/)[^\s]*)$/);
+    if (pathMatch) {
+      const token = pathMatch[1]!;
+      const isLeadingSlashCmd =
+        !line.includes(" ") && token.startsWith("/") && !token.slice(1).includes("/");
+      if (!isLeadingSlashCmd) {
+        const pathComp = computePathCompletions(token, ctx.getCwd());
+        if (pathComp.candidates.length > 0) {
+          return pathComp;
+        }
+      }
+    }
   }
 
   if (!line.startsWith("/")) {
@@ -661,6 +681,93 @@ export function computeSlashCompletions(
   }
 
   return { completions: [], substring: currentToken, candidates: [] };
+}
+
+const IGNORED_PATH_NAMES = new Set(["node_modules", ".git", ".DS_Store"]);
+const IMAGE_EXT_REGEX = /\.(png|jpe?g|webp|gif)$/i;
+
+/**
+ * 纯函数：基于当前输入路径片段扫描文件系统，生成带 📁/📄/🖼 图标的路径补全候选
+ */
+export function computePathCompletions(
+  token: string,
+  cwd: string,
+): CompletionResult {
+  const lastSlash = token.lastIndexOf("/");
+  if (lastSlash < 0) {
+    return { completions: [], substring: token, candidates: [] };
+  }
+
+  const rawDirPart = token.slice(0, lastSlash + 1); // 如 "./" / "src/cli/" / "~/" / "/"
+  const namePrefix = token.slice(lastSlash + 1);
+  const showHidden = namePrefix.startsWith(".");
+
+  let fsDir: string;
+  if (rawDirPart === "~/") {
+    fsDir = homedir();
+  } else if (rawDirPart.startsWith("~/")) {
+    fsDir = join(homedir(), rawDirPart.slice(2));
+  } else {
+    fsDir = resolve(cwd, rawDirPart);
+  }
+
+  if (!existsSync(fsDir)) {
+    return { completions: [], substring: token, candidates: [] };
+  }
+
+  try {
+    const entries = readdirSync(fsDir, { withFileTypes: true });
+    const lowerPrefix = namePrefix.toLowerCase();
+    const matched = entries
+      .filter((ent) => {
+        if (!showHidden && ent.name.startsWith(".")) return false;
+        if (IGNORED_PATH_NAMES.has(ent.name)) return false;
+        return ent.name.toLowerCase().startsWith(lowerPrefix);
+      })
+      .sort((a, b) => {
+        // 目录优先，其次按字母排序
+        if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      })
+      .slice(0, 40);
+
+    const candidates: CompletionCandidate[] = matched.map((ent) => {
+      const isDir = ent.isDirectory();
+      const value = `${rawDirPart}${ent.name}${isDir ? "/" : " "}`;
+      const icon = isDir
+        ? "📁"
+        : IMAGE_EXT_REGEX.test(ent.name)
+          ? "🖼"
+          : "📄";
+      let desc = isDir ? "目录" : "文件";
+      if (!isDir) {
+        try {
+          const st = statSync(join(fsDir, ent.name));
+          const kb =
+            st.size < 1024
+              ? `${st.size} B`
+              : `${(st.size / 1024).toFixed(1)} KB`;
+          desc = IMAGE_EXT_REGEX.test(ent.name) ? `图片 · ${kb}` : kb;
+        } catch {
+          // 忽略
+        }
+      }
+      return {
+        value,
+        label: `${icon} ${ent.name}${isDir ? "/" : ""}`,
+        desc,
+        submitOnEnter: false,
+      };
+    });
+
+    return {
+      completions: candidates.map((c) => c.value),
+      substring: token,
+      candidates,
+    };
+  } catch {
+    return { completions: [], substring: token, candidates: [] };
+  }
 }
 
 /**

@@ -61,8 +61,25 @@ export interface OpenAIClientConfig {
 function toOpenAIMessage(msg: Message): Record<string, unknown> {
   switch (msg.role) {
     case "system":
+      return { role: "system", content: msg.content };
+
     case "user":
-      return { role: msg.role, content: msg.content };
+      if (msg.images && msg.images.length > 0) {
+        const parts: Array<Record<string, unknown>> = [];
+        if (msg.content) {
+          parts.push({ type: "text", text: msg.content });
+        }
+        for (const img of msg.images) {
+          parts.push({
+            type: "image_url",
+            image_url: {
+              url: `data:${img.mimeType};base64,${img.dataBase64}`,
+            },
+          });
+        }
+        return { role: "user", content: parts };
+      }
+      return { role: "user", content: msg.content };
 
     case "assistant": {
       const out: Record<string, unknown> = {

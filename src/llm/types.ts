@@ -16,9 +16,17 @@ export interface ToolDefinition {
   parameters: Record<string, unknown>;
 }
 
+export interface ImageAttachment {
+  mimeType: string;
+  dataBase64: string;
+  filePath?: string;
+  label?: string;
+  sizeBytes?: number;
+}
+
 export type Message =
   | { role: "system"; content: string }
-  | { role: "user"; content: string }
+  | { role: "user"; content: string; images?: ImageAttachment[] }
   | { role: "assistant"; content: string; toolCalls?: ToolCall[] }
   | { role: "tool"; toolCallId: string; name: string; content: string };
 
