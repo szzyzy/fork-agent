@@ -1,6 +1,12 @@
 # Changelog
 
 ## [2026-12-13]
+### 新增（架构底座演进）
+- **落地 `AgentRuntime` + `InteractionPort` + `ContextPipeline` + `TraceRecorder` 四大核心架构底座**（`src/agent/runtime.ts`、`src/agent/interaction.ts`、`src/cli/interaction-cli.ts`、`src/agent/context-pipeline.ts`、`src/agent/trace.ts`、`src/rpc/engine.ts`、`src/cli/repl.ts`、`src/cli/turn-runner.ts`、`src/cli/slash-handlers/session.ts`、`tests/architecture-core.test.ts`）：
+  - **协议无关统一内核 `AgentRuntime`**：统一封装会话状态、模型上限缓存、上下文装配、自动 Compaction、Trace 旁路落盘与单轮执行；`RpcEngine`（Web UI / JSON-RPC）已全面切换至 `AgentRuntime` 驱动，代码精简 94 行同时获得多端一致能力
+  - **人在回路交互抽象 `InteractionPort`**：定义 `choose` / `confirm` / `notify` 多端契约，提供 `createHeadlessInteractionPort`（非交互降级）与 `createCliInteractionPort`（TTY 方向键卡片适配器），为 Web UI / IDE 审批与澄清卡片预留统一接口
+  - **可观测上下文管线 `ContextPipeline`**：严格保持 System Prompt Cache 静态前缀，自动在内存中折叠同文件同范围/被整文件读取覆盖的陈旧重复 `read` 输出（磁盘 JSONL 100% 无损），并在 `/context detail` 与 `RpcEngine.getInfo()` 暴露 Top 文件 Token 归因
+  - **轻量结构化事件 Trace 底座 `TraceRecorder`**：CLI 与 RPC 每轮自动将 `turn_start` / `step_start` / `tool_call` / `usage` / `turn_end` 旁路落盘至 `.forkagent/traces/<session>.jsonl`，并提供 `summarizeTrace` 支撑耗时/Token 剖析与回归 Eval
 ### 优化（架构重构与多端统一）
 - **拆分 `src/cli/repl.ts` 巨石文件（3,883 → 1,858 行）并统一 CLI / `/goal` / RPC 运行时口径**（`src/agent/session-runtime.ts`、`src/cli/turn-runner.ts`、`src/cli/slash-handlers/{types,session,config,extensions,index}.ts`、`src/rpc/engine.ts`、`src/tools/output-spill.ts`、`src/session/compaction-format.ts`、`src/config/preferences.ts`、`tests/usage-window.test.ts`）：
   - **统一共享运行时内核**：新增 `src/agent/session-runtime.ts`（`resolveContextWindowInfo` / `maybeAutoCompact` / `appendTurnMessagesWithWindowTokens`），CLI 主循环、`/goal` 多轮循环与 `RpcEngine`（Web UI / JSON-RPC）共用同一套窗口实测口径与自动压缩逻辑（顺带修复 `/goal` 自动压缩漏传 `keptMessages` 与漏同步窗口、以及 `RpcEngine` 未持久化/未还原 `windowTokens` 的缺口）

@@ -1,16 +1,11 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { HookManager } from "../agent/hooks.ts";
-import { runAgentLoop } from "../agent/loop.ts";
-import {
-  appendTurnMessagesWithWindowTokens,
-  maybeAutoCompact,
-  resolveContextWindowInfo,
-} from "../agent/session-runtime.ts";
 import {
   createDefaultPatternRegistry,
   type PatternRegistry,
 } from "../agent/patterns/registry.ts";
+import { AgentRuntime } from "../agent/runtime.ts";
 import type { PatternEvent } from "../agent/patterns/types.ts";
 import {
   buildSystemPrompt,
@@ -109,9 +104,7 @@ export class RpcEngine {
   private currentPatternName: string;
   private currentUserName: string;
   private currentSystemPrompt: string;
-  private cachedModels: ModelInfo[] = [];
-  private modelContextCache: Record<string, number> = loadModelContextCache();
-  private lastReportedWindowTokens = 0;
+  private readonly runtime: AgentRuntime;
   private readonly patterns: PatternRegistry;
   private readonly snapshots: SnapshotManager;
 
@@ -130,23 +123,26 @@ export class RpcEngine {
     this.snapshots =
       opts.snapshots ?? new SnapshotManager({ cwd: opts.config.cwd });
     this.snapshots.setSessionId(this.session.sessionId);
-    this.lastReportedWindowTokens = this.session.getHeadWindowTokens();
+    this.runtime = new AgentRuntime({
+      client: opts.client,
+      session: this.session,
+      tools: opts.tools,
+      hooks: opts.hooks,
+      patterns: this.patterns,
+      cwd: opts.config.cwd,
+      model: this.currentModel,
+      fastModel: opts.config.fastModel,
+      systemPrompt: this.currentSystemPrompt,
+      maxSteps: opts.config.maxSteps,
+      contextMaxTokens: opts.config.contextMaxTokens,
+      contextCompactThreshold: opts.config.contextCompactThreshold,
+      contextKeepRecent: opts.config.contextKeepRecent,
+      patternName: this.currentPatternName,
+    });
   }
 
-  private syncWindowTokensFromSession(): void {
-    this.lastReportedWindowTokens = this.session.getHeadWindowTokens();
-  }
-
-  private getEffectiveContextMaxTokens(): number {
-    const meta = this.cachedModels.find((m) => m.id === this.currentModel);
-    if (meta?.contextWindow && meta.contextWindow > 1000) {
-      return meta.contextWindow;
-    }
-    const cached = this.modelContextCache[this.currentModel];
-    if (cached && cached > 1000) {
-      return cached;
-    }
-    return this.opts.config.contextMaxTokens;
+  private syncSessionToRuntime(): void {
+    this.runtime.setSession(this.session);
   }
 
   /**
@@ -194,13 +190,7 @@ export class RpcEngine {
    * 获取系统与当前会话状态快照
    */
   getInfo() {
-    const win = resolveContextWindowInfo({
-      session: this.session,
-      systemPrompt: this.currentSystemPrompt,
-      toolDefinitions: this.opts.tools.definitions(),
-      lastReportedWindowTokens: this.lastReportedWindowTokens,
-    });
-    const maxTokens = this.getEffectiveContextMaxTokens();
+    const snap = this.runtime.getContextSnapshot();
     return {
       name: "ForkAgent",
       version: EMBEDDED_VERSION,
@@ -214,13 +204,13 @@ export class RpcEngine {
       headId: this.session.headId,
       nodeCount: this.session.getNodeCount(),
       context: {
-        usedTokens: win.tokens,
-        source: win.source,
-        maxTokens,
-        ratio:
-          maxTokens > 0
-            ? Number((win.tokens / maxTokens).toFixed(3))
-            : 0,
+        usedTokens: snap.usedTokens,
+        source: snap.source,
+        maxTokens: snap.maxTokens,
+        ratio: snap.ratio,
+        foldedReadCount: snap.foldedReadCount,
+        savedTokens: snap.savedTokens,
+        topReadFiles: snap.topReadFiles.slice(0, 8),
       },
       tools: this.opts.tools.definitions().map((d) => ({
         name: d.name,
@@ -259,132 +249,46 @@ export class RpcEngine {
         throw new Error(`未找到会话: ${params.sessionId}`);
       }
       this.session = SessionTree.load(found.filePath);
-      this.syncWindowTokensFromSession();
+      this.syncSessionToRuntime();
     }
 
     if (this.activeAbort) {
       throw new Error("当前已有正在执行的任务，请先等待完成或调用 agent.abort 中止");
     }
 
-    const model = params.model?.trim() || this.currentModel;
-    const maxSteps = params.maxSteps ?? this.opts.config.maxSteps;
-
-    const compactRes = await maybeAutoCompact({
-      session: this.session,
-      client: this.opts.client,
-      fastModel: this.opts.config.fastModel,
-      systemPrompt: this.currentSystemPrompt,
-      toolDefinitions: this.opts.tools.definitions(),
-      lastReportedWindowTokens: this.lastReportedWindowTokens,
-      maxTokens: this.getEffectiveContextMaxTokens(),
-      compactThreshold: this.opts.config.contextCompactThreshold,
-      keepRecentMessages: this.opts.config.contextKeepRecent,
-    });
-    if (compactRes.compacted) {
-      this.syncWindowTokensFromSession();
-    }
-    const activeMessages: Message[] = compactRes.activeMessages;
-    const userMsg: Message = {
-      role: "user",
-      content: prompt,
-      ...(params.images && params.images.length > 0
-        ? { images: params.images }
-        : {}),
-    };
-    activeMessages.push(userMsg);
-    const prevLen = activeMessages.length;
-
     const controller = new AbortController();
     this.activeAbort = controller;
     this.activeRequestId = requestId ?? null;
 
-    let steps = 0;
-    let finishReason: string | null = null;
-    let hitMaxSteps = false;
-    let lastAssistantText = "";
-    let stepText = "";
-    let promptTokens = 0;
-    let completionTokens = 0;
-    let totalTokens = 0;
-    let lastWindowTokens = 0;
-    let hasUsage = false;
-
     try {
-      const targetPatternName = params.pattern?.trim() || this.currentPatternName;
-      const selectedPattern = this.patterns.get(targetPatternName);
-      const runCtx = {
-        client: this.opts.client,
-        model,
-        fastModel: this.opts.config.fastModel,
-        messages: activeMessages,
-        tools: this.opts.tools,
-        hooks: this.opts.hooks,
-        cwd: this.opts.config.cwd,
-        maxSteps,
-        signal: controller.signal,
-        patternArgs:
-          selectedPattern?.name === "workflow" ? prompt : undefined,
-      };
-      const stream = selectedPattern
-        ? selectedPattern.run(runCtx)
-        : runAgentLoop(runCtx);
-
-      for await (const event of stream) {
-        onEvent?.(event);
-
-        if (event.type === "step_start") {
-          steps = event.step;
-          stepText = "";
-        } else if (event.type === "text_delta") {
-          stepText += event.text;
-          lastAssistantText = stepText;
-        } else if (event.type === "usage") {
-          hasUsage = true;
-          promptTokens += event.usage.promptTokens;
-          completionTokens += event.usage.completionTokens;
-          totalTokens += event.usage.totalTokens;
-          lastWindowTokens =
-            event.usage.promptTokens + event.usage.completionTokens;
-          if (lastWindowTokens > 0) {
-            this.lastReportedWindowTokens = lastWindowTokens;
-          }
-        } else if (event.type === "done") {
-          steps = event.steps;
-          finishReason = event.finishReason;
-          hitMaxSteps = event.hitMaxSteps;
-        }
-      }
-
-      // 将本轮产生的 user（含持久化图片引用）+ assistant + tool 消息原子落盘到 SessionTree
-      const isFirstMessage = this.session.getNodeCount() === 0;
       const persistedImages = this.persistImageAttachments(params.images);
-      this.session.appendMessage({
-        role: "user",
-        content: prompt,
-        ...(persistedImages && persistedImages.length > 0
-          ? { images: persistedImages }
-          : {}),
-      });
-      appendTurnMessagesWithWindowTokens(
-        this.session,
-        activeMessages.slice(prevLen),
-        lastWindowTokens,
+      const turnRes = await this.runtime.runTurn(
+        {
+          prompt,
+          images: params.images,
+          persistedUserMessage: {
+            role: "user",
+            content: prompt,
+            ...(persistedImages && persistedImages.length > 0
+              ? { images: persistedImages }
+              : {}),
+          },
+          model: params.model,
+          pattern: params.pattern,
+          maxSteps: params.maxSteps,
+          signal: controller.signal,
+        },
+        onEvent,
       );
-      if (isFirstMessage && prompt) {
-        const autoTitle = prompt.replace(/\s+/g, " ").slice(0, 28);
-        this.session.setTitle(autoTitle);
-      }
 
       return {
-        sessionId: this.session.sessionId,
-        headId: this.session.headId,
-        steps,
-        text: lastAssistantText,
-        finishReason,
-        hitMaxSteps,
-        ...(hasUsage
-          ? { usage: { promptTokens, completionTokens, totalTokens } }
-          : {}),
+        sessionId: turnRes.sessionId,
+        headId: turnRes.headId,
+        steps: turnRes.steps,
+        text: turnRes.text,
+        finishReason: turnRes.finishReason,
+        hitMaxSteps: turnRes.hitMaxSteps,
+        ...(turnRes.usage ? { usage: turnRes.usage } : {}),
       };
     } finally {
       this.activeAbort = null;
@@ -427,8 +331,7 @@ export class RpcEngine {
             try {
               const list = await this.opts.client.listModels();
               if (list.length > 0) {
-                this.cachedModels = list;
-                this.modelContextCache = saveModelContextCache(list);
+                this.runtime.updateCachedModels(list);
               }
             } catch {
               // 网关暂不可用时返回已有缓存
@@ -439,7 +342,7 @@ export class RpcEngine {
             id,
             result: {
               currentModel: this.currentModel,
-              models: this.cachedModels,
+              models: this.runtime.getCachedModels(),
             },
           };
         }
@@ -449,6 +352,7 @@ export class RpcEngine {
             typeof params.model === "string" ? params.model.trim() : "";
           if (!model) throw new Error("agent.setModel 必须提供 model 参数");
           this.currentModel = model;
+          this.runtime.model = model;
           return { jsonrpc: "2.0", id, result: this.getInfo() };
         }
 
@@ -481,6 +385,7 @@ export class RpcEngine {
             skillsIndex: this.opts.config.skillsIndex,
             extraInstructions: this.opts.config.extraInstructions,
           });
+          this.runtime.systemPrompt = this.currentSystemPrompt;
           return { jsonrpc: "2.0", id, result: this.getInfo() };
         }
 
@@ -515,6 +420,7 @@ export class RpcEngine {
             );
           }
           this.currentPatternName = patName;
+          this.runtime.patternName = patName;
           return { jsonrpc: "2.0", id, result: this.getInfo() };
         }
 
@@ -574,7 +480,7 @@ export class RpcEngine {
             this.opts.sessionsDir,
             this.opts.config.cwd,
           );
-          this.syncWindowTokensFromSession();
+          this.syncSessionToRuntime();
           return {
             jsonrpc: "2.0",
             id,
@@ -594,7 +500,7 @@ export class RpcEngine {
             throw new Error(`未找到会话: ${sid}`);
           }
           this.session = SessionTree.load(found.filePath);
-          this.syncWindowTokensFromSession();
+          this.syncSessionToRuntime();
           return {
             jsonrpc: "2.0",
             id,
@@ -628,7 +534,7 @@ export class RpcEngine {
           const label =
             typeof params.label === "string" ? params.label.trim() : undefined;
           const forked = this.session.fork(target, label);
-          this.syncWindowTokensFromSession();
+          this.runtime.syncWindowTokensFromSession();
           return {
             jsonrpc: "2.0",
             id,
@@ -678,7 +584,7 @@ export class RpcEngine {
             typeof params.target === "string" ? params.target.trim() : "";
           if (!target) throw new Error("session.checkout 必须提供 target 参数");
           this.session.checkout(target);
-          this.syncWindowTokensFromSession();
+          this.runtime.syncWindowTokensFromSession();
           return {
             jsonrpc: "2.0",
             id,

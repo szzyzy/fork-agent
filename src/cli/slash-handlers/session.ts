@@ -7,6 +7,7 @@ import {
   estimateToolsSchemaTokens,
   renderBudgetBar,
 } from "../../agent/context.ts";
+import { runContextPipeline } from "../../agent/context-pipeline.ts";
 import { parseSkillFrontmatter } from "../../agent/skills.ts";
 import type { McpService } from "../../plugin/mcp-plugin.ts";
 import { SessionTree } from "../../session/tree.ts";
@@ -313,7 +314,12 @@ export async function handleSessionSlashCommand(
       const msgs = session.getActiveMessages(cfg.systemPrompt);
       const toolDefs = ctx.tools.list().map((t) => t.definition);
       const toolBreakdown = estimateToolsSchemaTokens(toolDefs);
-      const b = analyzeContextBudget(msgs, toolDefs);
+      const pipe = runContextPipeline({
+        messages: msgs,
+        toolDefinitions: toolDefs,
+        foldDuplicateReads: true,
+      });
+      const b = pipe.budget;
       const effMax = ctx.getEffectiveContextMaxTokens();
 
       // 估算当前会话已挂载粘性技能的正文开销（下一轮发送时随用户消息注入）
@@ -372,6 +378,24 @@ export async function handleSessionSlashCommand(
         lines.push(
           `  已挂载 Skills:   ~${mountedSkillsTokens} tokens ${ANSI.dim}(下轮随请求注入，保 System Prompt Cache)${ANSI.reset}`,
         );
+      }
+      if (pipe.foldedReadCount > 0) {
+        lines.push(
+          `  重复读自动折叠:  已折叠 ${pipe.foldedReadCount} 次旧版 read ${ANSI.dim}(下轮发请求约省 ~${pipe.savedTokens} tokens，磁盘历史完整保留)${ANSI.reset}`,
+        );
+      }
+      if (detail && pipe.topReadFiles.length > 0) {
+        lines.push("");
+        lines.push(
+          `${ANSI.cyan}文件读取 Token 归因 Top ${Math.min(5, pipe.topReadFiles.length)}${ANSI.reset}`,
+        );
+        for (const f of pipe.topReadFiles.slice(0, 5)) {
+          const foldNote =
+            f.foldedReads > 0 ? ` · 已折叠 ${f.foldedReads} 次` : "";
+          lines.push(
+            `  ${ANSI.dim}${f.path}${ANSI.reset} — ~${f.tokens} tokens ${ANSI.dim}(${f.reads} 次${foldNote})${ANSI.reset}`,
+          );
+        }
       }
 
       // Skills 装配明细

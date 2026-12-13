@@ -8,11 +8,13 @@ import {
   estimateToolsSchemaTokens,
   renderBudgetBar,
 } from "../agent/context.ts";
+import { runContextPipeline } from "../agent/context-pipeline.ts";
 import {
   appendTurnMessagesWithWindowTokens,
   maybeAutoCompact,
   resolveContextWindowInfo,
 } from "../agent/session-runtime.ts";
+import { TraceRecorder } from "../agent/trace.ts";
 import {
   buildGoalContinuePrompt,
   buildGoalInitialPrompt,
@@ -1699,6 +1701,14 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       ...(turnImages.length > 0 ? { images: turnImages } : {}),
     });
 
+    // 通过 ContextPipeline 自动折叠陈旧重复 read 输出（仅作用于内存请求，磁盘 JSONL 100% 无损）
+    const pipelineRes = runContextPipeline({
+      messages: activeMessages,
+      toolDefinitions: opts.tools.definitions(),
+      foldDuplicateReads: true,
+    });
+    const turnMessages = pipelineRes.messages;
+
     const turnAbort = new AbortController();
     const onTurnSigint = () => {
       turnAbort.abort();
@@ -1718,12 +1728,23 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         : undefined) ??
       patternRegistry.get(activePatternName);
 
+    const tracer = new TraceRecorder(
+      session.sessionId,
+      join(config.cwd, ".forkagent", "traces"),
+    );
+    tracer.startTurn({
+      model: currentModel,
+      pattern: turnPattern?.name ?? "react",
+      foldedReadCount: pipelineRes.foldedReadCount,
+      savedTokens: pipelineRes.savedTokens,
+    });
+
     try {
       const turnSummary = await runAgentTurn({
         client,
         model: currentModel,
         fastModel: currentFastModel,
-        messages: activeMessages,
+        messages: turnMessages,
         tools: opts.tools,
         cwd: config.cwd,
         maxSteps: config.maxSteps,
@@ -1735,11 +1756,12 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         patternArgs: oneShotPatternArgs,
         onActivityChange: bindTurnActivity(),
         onUsageUpdate: bindTurnUsageUpdates(),
+        trace: tracer,
       });
       recordTurnUsage(turnSummary);
 
       // 持久化到树形 JSONL 时保留干净的原始用户输入（不把临时装配块写进历史树）
-      const newMessages = activeMessages.slice(checkpointLen);
+      const newMessages = turnMessages.slice(checkpointLen);
       if (newMessages[0]?.role === "user") {
         newMessages[0] = { role: "user", content: trimmed };
       }

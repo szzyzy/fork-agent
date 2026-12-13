@@ -2,6 +2,7 @@ import { stdout as output } from "node:process";
 import type { HookManager } from "../agent/hooks.ts";
 import { runAgentLoop } from "../agent/loop.ts";
 import type { AgentPattern } from "../agent/patterns/types.ts";
+import type { TraceRecorder } from "../agent/trace.ts";
 import { DEFAULT_USER_NAME } from "../config/preferences.ts";
 import type { LLMClient, Message } from "../llm/types.ts";
 import type { ToolRegistry } from "../tools/types.ts";
@@ -129,6 +130,8 @@ export async function runAgentTurn(options: {
    * 每步的 prompt_tokens 本身已包含 system+全部历史+工具 schema，跨步累加会虚高数倍。
    */
   onUsageUpdate?: (windowTokens: number) => void;
+  /** 可选：旁路结构化事件 Trace 记录器（写入 .forkagent/traces/<session>.jsonl） */
+  trace?: TraceRecorder;
 }): Promise<{
   steps: number;
   toolCalls: number;
@@ -212,6 +215,7 @@ export async function runAgentTurn(options: {
       ? options.pattern.run(options)
       : runAgentLoop(options);
     for await (const event of eventStream) {
+      options.trace?.recordEvent(event);
       switch (event.type) {
         case "pattern_phase": {
           stopSpinner();
