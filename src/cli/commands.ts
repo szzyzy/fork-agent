@@ -207,9 +207,17 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
   {
     name: "/plan",
     usage: "/plan [on|off|<任务>]",
-    desc: "开关只读 Plan 规划模式，或直接 /plan <任务> 一步进入只读调研规划",
+    desc: "进入只读 Plan 规划模式（自动保存方案，确认后用 /proceed 或 /plando 一键执行）",
     group: "general",
     takesArgs: true,
+  },
+  {
+    name: "/proceed",
+    usage: "/proceed [--ask] [补充范围]",
+    desc: "批准当前 Plan 方案，自动解除只读并立即按计划执行（别名 /plando）",
+    group: "general",
+    takesArgs: true,
+    aliases: ["/plando", "/go"],
   },
   {
     name: "/copy",
@@ -582,6 +590,17 @@ export function computeSlashCompletions(
     return matchArg([
       { value: "on", label: "on", desc: "开启只读 Plan 模式", submitOnEnter: true },
       { value: "off", label: "off", desc: "关闭 Plan 模式，恢复 auto", submitOnEnter: true },
+    ]);
+  }
+
+  if (cmd === "/proceed" || cmd === "/plando" || cmd === "/go") {
+    return matchArg([
+      {
+        value: "--ask ",
+        label: "--ask [补充范围]",
+        desc: "切换为审批模式 (ask) 按计划执行（每次写文件前询问确认）",
+        submitOnEnter: false,
+      },
     ]);
   }
 

@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import process, { stdout as output } from "node:process";
 import { compactHistoryWithFastModel } from "../agent/compactor.ts";
 import {
@@ -669,6 +669,31 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           `[Plan 只读规划指令] 当前处于只读 Plan 模式，禁止修改任何文件或执行写命令。` +
           `调研纪律：最多用 3~5 步并行只读工具（glob / grep / read）快速摸清核心结构，不要陷入逐文件精读，尽快收束并输出结构清晰的实施计划（包含：现状诊断、按优先级排列的改造方案、涉及文件与步骤、验证方式），末尾等待用户确认后再动手。\n\n` +
           `用户需求：${planTask}`;
+      } else if (
+        firstTok!.toLowerCase() === "/proceed" ||
+        firstTok!.toLowerCase() === "/plando" ||
+        firstTok!.toLowerCase() === "/go"
+      ) {
+        // 一键批准 Plan 方案并执行：自动解除只读 Plan 模式，无需手动 /plan off
+        let rawNote = trimmed.slice(firstTok!.length).trim();
+        let nextMode: PermissionMode = "auto";
+        if (rawNote === "--ask" || rawNote.startsWith("--ask ")) {
+          nextMode = "ask";
+          rawNote = rawNote.slice("--ask".length).trim();
+        }
+        permissionMode = nextMode;
+        permissionHook.resetSessionApprovals();
+        const modeLabel =
+          nextMode === "ask" ? "ask（每步写操作询问审批）" : "auto（自动执行）";
+        console.log(
+          `${ANSI.green}🚀 [已批准计划 · 切换至 ${modeLabel}]${ANSI.reset} ${ANSI.dim}开始按方案逐步实现并运行测试验证...${ANSI.reset}`,
+        );
+        const scopeClause = rawNote
+          ? `\n用户补充执行范围/要求：${rawNote}`
+          : "";
+        userInputForTurn =
+          `[执行批准指令] 用户已批准上一轮的 Plan 方案，已自动解除只读限制（当前模式: ${nextMode}）。` +
+          `请严格按照刚才的实施计划逐步动手修改代码，每完成一个阶段务必运行测试确保全部通过，完成后简要汇报改动与验证结果。${scopeClause}`;
       } else {
         const shouldExit = await handleSlashCommand(trimmed, {
           getClient: () => client,
@@ -1012,6 +1037,28 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       });
 
       // 复杂多步排查或纠错后轻量提醒（只提醒不擅自落盘，防止 Skill 库被噪音污染）
+      // Plan 模式下产出方案后，自动落盘 .forkagent/plans/latest.md 并展示一键 Proceed 卡片
+      if (permissionMode === "plan") {
+        const lastAssistant = [...newMessages]
+          .reverse()
+          .find((m) => m.role === "assistant" && m.content.trim().length > 0);
+        if (lastAssistant) {
+          try {
+            const plansDir = join(config.cwd, ".forkagent", "plans");
+            mkdirSync(plansDir, { recursive: true });
+            const latestFile = join(plansDir, "latest.md");
+            writeFileSync(latestFile, `${lastAssistant.content.trim()}\n`, "utf-8");
+            const { colors: tc } = T();
+            console.log(
+              `${tc.primary}╭─ 📋 Plan 方案已就绪${tc.reset} ${tc.muted}(.forkagent/plans/latest.md)${tc.reset}\n` +
+                `${tc.primary}╰─${tc.reset} 输入 ${tc.success}${tc.bold}/proceed${tc.reset}${tc.muted}（或 ${tc.success}/plando${tc.muted}）[补充范围] 自动解除只读并立即执行 · ${tc.warning}/proceed --ask${tc.muted} 审批执行 · 直接打字可继续修改方案${tc.reset}\n`,
+            );
+          } catch {
+            // 写计划文件失败不影响主流程
+          }
+        }
+      }
+
       if (
         turnSummary.steps >= 4 ||
         (turnSummary.hadToolError && turnSummary.steps >= 3)

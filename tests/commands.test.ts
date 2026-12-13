@@ -108,5 +108,11 @@ describe("Slash 命令自动补全与 desc 说明", () => {
     expect(slashSkill.completions).toEqual(["/git-commit-review "]);
     expect(slashSkill.candidates[0]?.desc).toContain("[skill]");
     expect(slashSkill.candidates[0]?.submitOnEnter).toBe(true);
+
+    // /proceed 与 /plando 补全
+    const proceedRes = computeSlashCompletions("/pro", mockCtx);
+    expect(proceedRes.completions).toContain("/proceed ");
+    const plandoArg = computeSlashCompletions("/plando ", mockCtx);
+    expect(plandoArg.completions).toContain("--ask ");
   });
 });
