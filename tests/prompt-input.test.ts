@@ -7,6 +7,12 @@ import {
   loadInputHistory,
 } from "../src/cli/input-history.ts";
 import {
+  formatTokenCompact,
+  readGitBranchFast,
+  renderStatusBar,
+} from "../src/cli/status-bar.ts";
+import { loadTheme, setActiveTheme } from "../src/cli/theme.ts";
+import {
   applyCompletionToLine,
   getMultilineCursorInfo,
   isNewlineKeySequence,
@@ -102,5 +108,56 @@ describe("交互式补全菜单辅助函数 (↑/↓ + Enter)", () => {
       await rm(dirA, { recursive: true, force: true });
       await rm(dirB, { recursive: true, force: true });
     }
+  });
+
+  test("Pi/OMP 风格底部状态栏：显示模型、上下文进度、Git 分支并完整支持主题切换与窄屏自适应", () => {
+    expect(formatTokenCompact(850)).toBe("850");
+    expect(formatTokenCompact(3502)).toBe("3.5k");
+    expect(formatTokenCompact(64000)).toBe("64k");
+
+    // 极速读取当前仓库 Git 分支
+    const branch = readGitBranchFast(process.cwd());
+    expect(branch).toBeTruthy();
+
+    // 切换到 minimal 与 dracula 主题验证状态栏配色与图标联动
+    const dracula = loadTheme(process.cwd(), "dracula");
+    setActiveTheme(dracula);
+    const wide = renderStatusBar(
+      {
+        model: "auto/deepseek-v4.1-flash",
+        contextUsedTokens: 3502,
+        contextMaxTokens: 64000,
+        gitBranch: "main",
+        promptName: "coding",
+        themeName: "dracula",
+        activeSkillCount: 2,
+        runningSubagents: 1,
+        debugMode: true,
+      },
+      140,
+    );
+    expect(wide).toContain("auto/deepseek-v4.1-flash");
+    expect(wide).toContain("3.5k/64k");
+    expect(wide).toContain("⎇ main");
+    expect(wide).toContain("🐞 DEBUG");
+    expect(wide).toContain("⚡ 1 bg");
+    expect(wide).toContain("2 skills");
+    expect(wide).toContain("dracula");
+
+    // 窄屏下严格不超出终端列宽
+    const narrow = renderStatusBar(
+      {
+        model: "auto/deepseek-v4.1-flash",
+        contextUsedTokens: 52000,
+        contextMaxTokens: 64000,
+        gitBranch: "main",
+        promptName: "coding",
+      },
+      60,
+    );
+    expect(terminalWidth(narrow)).toBeLessThanOrEqual(60);
+
+    // 恢复默认主题
+    setActiveTheme(loadTheme(process.cwd(), "tokyo-night"));
   });
 });

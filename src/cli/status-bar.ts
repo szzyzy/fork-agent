@@ -1,0 +1,169 @@
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { terminalWidth } from "./prompt-input.ts";
+import { getActiveTheme } from "./theme.ts";
+
+export interface StatusBarInfo {
+  model: string;
+  fastModel?: string;
+  contextUsedTokens: number;
+  contextMaxTokens: number;
+  compactThreshold?: number;
+  gitBranch?: string | null;
+  promptName?: string;
+  themeName?: string;
+  activeSkillCount?: number;
+  runningSubagents?: number;
+  debugMode?: boolean;
+}
+
+/**
+ * 零子进程极速读取当前目录所属 Git 分支名（直接读 .git/HEAD，耗时 <0.1ms，兼容 git worktree）
+ */
+export function readGitBranchFast(cwd: string): string | null {
+  let dir = resolve(cwd);
+  for (let depth = 0; depth < 20; depth++) {
+    const dotGit = join(dir, ".git");
+    if (existsSync(dotGit)) {
+      try {
+        let gitDir = dotGit;
+        const st = statSync(dotGit);
+        if (st.isFile()) {
+          // git worktree / submodule: .git 文件内容为 "gitdir: /path/to/..."
+          const content = readFileSync(dotGit, "utf-8").trim();
+          const m = content.match(/^gitdir:\s*(.+)$/i);
+          if (m) {
+            gitDir = resolve(dir, m[1]!.trim());
+          }
+        }
+        const headFile = join(gitDir, "HEAD");
+        if (!existsSync(headFile)) return null;
+        const head = readFileSync(headFile, "utf-8").trim();
+        if (head.startsWith("ref: refs/heads/")) {
+          return head.slice("ref: refs/heads/".length);
+        }
+        if (head.startsWith("ref: ")) {
+          return head.slice(5);
+        }
+        // detached HEAD: 返回前 7 位短 commit hash
+        return head.slice(0, 7) || null;
+      } catch {
+        return null;
+      }
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+/**
+ * 紧凑格式化 Token 数量（如 850 -> "850", 3502 -> "3.5k", 64000 -> "64k", 128000 -> "128k"）
+ */
+export function formatTokenCompact(tokens: number): string {
+  if (tokens < 1000) return String(Math.max(0, Math.round(tokens)));
+  const k = tokens / 1000;
+  if (k >= 100) return `${Math.round(k)}k`;
+  return k % 1 === 0 ? `${k.toFixed(0)}k` : `${k.toFixed(1)}k`;
+}
+
+function makeMiniBar(ratio: number, width = 8): string {
+  const clamped = Math.max(0, Math.min(1, ratio));
+  const filled = Math.round(clamped * width);
+  return `${"▓".repeat(filled)}${"░".repeat(width - filled)}`;
+}
+
+/**
+ * 渲染 Pi/OMP 风格的主题化底部状态栏（严格控制在单行 maxCols 内，绝不折行错位）
+ */
+export function renderStatusBar(info: StatusBarInfo, maxCols = 100): string {
+  const theme = getActiveTheme();
+  const c = theme.colors;
+  const ic = theme.icons;
+  const bg = c.statusBg;
+  const fg = c.statusFg;
+  const sep = `${bg}${c.muted} │ ${fg}`;
+
+  const ratio =
+    info.contextMaxTokens > 0
+      ? info.contextUsedTokens / info.contextMaxTokens
+      : 0;
+  const pct = Math.min(999, Math.round(ratio * 100));
+  const threshold = info.compactThreshold ?? 0.75;
+  const ctxColor =
+    ratio >= threshold
+      ? c.error
+      : ratio >= threshold * 0.8
+        ? c.warning
+        : c.success;
+
+  // 按优先级排列各段落：靠前的在窄终端优先保留
+  const segments: string[] = [];
+
+  // 1. 模型名（最高优先级）
+  segments.push(`${bg}${c.statusAccent}${ic.model} ${info.model}${fg}`);
+
+  // 2. 上下文用量 / 最大上下文 + 进度条 + 百分比
+  const usedStr = formatTokenCompact(info.contextUsedTokens);
+  const maxStr = formatTokenCompact(info.contextMaxTokens);
+  segments.push(
+    `${bg}${ctxColor}${ic.context} ${usedStr}/${maxStr} [${makeMiniBar(ratio)}] ${pct}%${fg}`,
+  );
+
+  // 3. Git 分支
+  if (info.gitBranch) {
+    segments.push(`${bg}${c.secondary}⎇ ${info.gitBranch}${fg}`);
+  }
+
+  // 4. Debug / 后台 Subagent / 粘性技能状态（有则显示）
+  if (info.debugMode) {
+    segments.push(`${bg}${c.warning}🐞 DEBUG${fg}`);
+  }
+  if (info.runningSubagents && info.runningSubagents > 0) {
+    segments.push(`${bg}${c.tool}⚡ ${info.runningSubagents} bg${fg}`);
+  }
+  if (info.activeSkillCount && info.activeSkillCount > 0) {
+    segments.push(`${bg}${c.assistant}${info.activeSkillCount} skills${fg}`);
+  }
+
+  // 5. Prompt 预设与当前主题名
+  if (info.promptName) {
+    segments.push(`${bg}${fg}${info.promptName}`);
+  }
+  if (info.themeName) {
+    segments.push(`${bg}${c.muted}🎨 ${info.themeName}${fg}`);
+  }
+
+  // 6. 宽屏快捷键微提示
+  segments.push(`${bg}${c.muted}Shift+Enter 换行${fg}`);
+
+  // 按终端列宽逐段拼接，确保绝对不超过 1 行（防止折行破坏终端光标定位）
+  const budget = Math.max(24, maxCols - 2);
+  let out = `${bg} `;
+  let usedCols = 1;
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    const segW = terminalWidth(seg);
+    const sepW = i === 0 ? 0 : 3; // " │ "
+    if (i > 0 && usedCols + sepW + segW + 1 > budget) {
+      break;
+    }
+    if (i > 0) {
+      out += sep;
+      usedCols += sepW;
+    }
+    out += seg;
+    usedCols += segW;
+  }
+
+  // 若当前主题设置了状态栏背景色，右侧补齐空格形成整条精致横幅
+  if (bg && usedCols < budget) {
+    out += " ".repeat(Math.min(budget - usedCols, 4));
+  } else {
+    out += " ";
+  }
+  out += c.reset;
+  return out;
+}

@@ -17,6 +17,9 @@ colors:
   link: "blue"
   code_bg: ""
   highlight_bg: "#3a3f4b"
+  status_bg: ""
+  status_fg: "dim"
+  status_accent: "cyan"
 
 icons:
   user: ">"
@@ -28,3 +31,5 @@ icons:
   h1: "#"
   h2: "##"
   selected: ">"
+  model: "M:"
+  context: "C:"

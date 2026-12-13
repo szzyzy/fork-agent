@@ -12,6 +12,9 @@
 - 升级 **多行终端输入框与按项目持久化输入历史**（`src/cli/prompt-input.ts`、`src/cli/input-history.ts`、`src/cli/repl.ts`）：
   - 支持 `Shift+Enter`（开启 Kitty 键盘协议与 xterm modifyOtherKeys）、`Alt+Enter`、`Ctrl+J` 与行尾 `\`+`Enter` 插入换行而不发送，纯 `Enter` 发出整段多行内容；开启 Bracketed Paste 粘贴多行代码/日志不误提交
   - 新增按当前项目/目录独立的 JSONL 输入历史（`.forkagent/input-history.jsonl`），按「整条提交」存储并完整保留多行内容；`↑`/`↓` 在多行内自动移动，到达首行/末行时翻阅整条历史并支持回车即发出
+- 新增 **Pi/OMP 风格可主题化底部状态栏**（`src/cli/status-bar.ts`、`src/cli/theme.ts`、`themes/*.yml`、`src/cli/prompt-input.ts`、`src/cli/repl.ts`）：
+  - 输入框正下方常驻显示当前模型、上下文用量/最大上下文 + 8 格彩色预警进度条、零子进程极速读取的 Git 分支（兼容 worktree）、Prompt 预设、粘性技能、后台 Subagent 数、Debug 状态与当前主题名；菜单展开或提交消息时自动擦除零残留，窄终端自动裁剪防折行
+  - 扩展主题 YAML 规范（`status_bg` / `status_fg` / `status_accent` 与 `icons.model` / `icons.context`），4 套内置主题全适配并兼容旧自定义主题
 - 完善远期 MCP 支持（`src/mcp/types.ts`、`src/mcp/http-client.ts`、`src/plugin/mcp-plugin.ts`、`docs/MCP_GUIDE.md`）：
   - 新增零依赖 **Streamable HTTP 远程 MCP 客户端**，同时兼容 `2025-03-26` 有状态（自动维护 `Mcp-Session-Id`）与 `2026-07-28` 无状态（`stateless: true`），复用手写 `parseSSEStream` 支持 `application/json` 与 `text/event-stream` 双响应
   - 统一支持 `structuredContent` 解析、MCP `resources/list` + `resources/read`（自动注册 `mcp_<server>_read_resource` 工具）及 `headers`/`env` 的 `${ENV_VAR}` 安全环境变量展开

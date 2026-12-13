@@ -155,6 +155,8 @@ export interface InteractivePromptOptions {
   prompt: string;
   history: string[];
   completionCtx: CompletionContext;
+  /** 可选底部常驻状态栏渲染器（输入时贴底显示，补全菜单展开或提交消息时自动隐藏/擦除） */
+  statusLine?: (termCols: number) => string;
 }
 
 /**
@@ -221,6 +223,8 @@ export async function readInteractiveLine(
         if (menuIndex >= menuCandidates.length) menuIndex = 0;
       }
     };
+
+    let renderedStatusVisible = true;
 
     const render = () => {
       const theme = getActiveTheme();
@@ -306,6 +310,12 @@ export async function readInteractiveLine(
           }
           renderedMenuLines++;
         }
+      } else if (renderedStatusVisible && opts.statusLine) {
+        const footer = opts.statusLine(termCols);
+        if (footer) {
+          buf += `\n${footer}`;
+          renderedMenuLines++;
+        }
       }
 
       // 4. 将光标从底部精确移回目标逻辑光标位置
@@ -326,6 +336,7 @@ export async function readInteractiveLine(
 
     const cleanupAndResolve = (result: string | null) => {
       menuOpen = false;
+      renderedStatusVisible = false;
       render();
       // 光标移到多行输入的最后一行末尾后再换行，完整保留本次输入在终端屏幕上
       const moveDown = lastInputVisualRows - 1 - lastCursorVisualRow;

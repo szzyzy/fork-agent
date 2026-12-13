@@ -17,6 +17,9 @@ colors:
   link: "#7dcfff"
   code_bg: "#24283b"
   highlight_bg: "#292e42"
+  status_bg: "#1f2335"
+  status_fg: "#a9b1d6"
+  status_accent: "#7aa2f7"
 
 icons:
   user: "❯"
@@ -28,3 +31,5 @@ icons:
   h1: "◆"
   h2: "▸"
   selected: "❯"
+  model: "◈"
+  context: "◔"

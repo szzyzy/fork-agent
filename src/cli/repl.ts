@@ -16,6 +16,7 @@ import {
 import { formatHelpText } from "./commands.ts";
 import { createStepDebuggerHook } from "./debugger.ts";
 import { appendInputHistory, loadInputHistory } from "./input-history.ts";
+import { readGitBranchFast, renderStatusBar } from "./status-bar.ts";
 import {
   CopyBuffer,
   copyToClipboard,
@@ -482,9 +483,34 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       ? `${pc.muted}@${session.headId}${pc.reset}`
       : "";
     const debugTag = debugMode ? `${pc.warning}[DEBUG] ${pc.reset}` : "";
+    const budget = analyzeContextBudget(activeMessages, config.contextMaxTokens);
+    const gitBranch = readGitBranchFast(config.cwd);
+    const runningSubagents =
+      opts.plugins
+        .getService<SubagentManager>("subagent")
+        ?.listJobs()
+        .filter((j) => j.status === "running").length ?? 0;
+
     const line = await readInteractiveLine({
       prompt: `${debugTag}${pc.user}${pi.user} you${headTag}${pc.user}>${pc.reset} `,
       history: inputHistory,
+      statusLine: (termCols) =>
+        renderStatusBar(
+          {
+            model: currentModel,
+            fastModel: currentFastModel,
+            contextUsedTokens: budget.totalTokens,
+            contextMaxTokens: budget.maxTokens,
+            compactThreshold: config.contextCompactThreshold,
+            gitBranch,
+            promptName: config.promptName,
+            themeName: config.themeName,
+            activeSkillCount: activeSkills.length,
+            runningSubagents,
+            debugMode,
+          },
+          termCols,
+        ),
       completionCtx: {
         getPromptProfiles: () => listPromptProfiles(config.cwd),
         getSkills: () => config.skills,

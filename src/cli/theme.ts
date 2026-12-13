@@ -24,6 +24,9 @@ export interface ThemePalette {
   link: string;
   codeBg: string;
   highlightBg: string;
+  statusBg: string;
+  statusFg: string;
+  statusAccent: string;
 }
 
 export interface ThemeIcons {
@@ -36,6 +39,8 @@ export interface ThemeIcons {
   h1: string;
   h2: string;
   selected: string;
+  model: string;
+  context: string;
 }
 
 export interface Theme {
@@ -136,6 +141,9 @@ const FALLBACK_THEME: Theme = {
     link: colorToAnsiFg("#7dcfff", "\x1b[34m"),
     codeBg: colorToAnsiBg("#24283b", ""),
     highlightBg: colorToAnsiBg("#292e42", "\x1b[48;5;237m"),
+    statusBg: colorToAnsiBg("#1f2335", ""),
+    statusFg: colorToAnsiFg("#a9b1d6", "\x1b[37m"),
+    statusAccent: colorToAnsiFg("#7aa2f7", "\x1b[36m"),
   },
   icons: {
     user: "❯",
@@ -147,6 +155,8 @@ const FALLBACK_THEME: Theme = {
     h1: "◆",
     h2: "▸",
     selected: "❯",
+    model: "◈",
+    context: "◔",
   },
 };
 
@@ -211,6 +221,15 @@ function parseThemeFile(
       link: colorToAnsiFg(asStr(cObj.link), fbC.link),
       codeBg: colorToAnsiBg(asStr(cObj.code_bg), fbC.codeBg),
       highlightBg: colorToAnsiBg(asStr(cObj.highlight_bg), fbC.highlightBg),
+      statusBg: colorToAnsiBg(asStr(cObj.status_bg), ""),
+      statusFg: colorToAnsiFg(
+        asStr(cObj.status_fg),
+        colorToAnsiFg(asStr(cObj.muted), fbC.statusFg),
+      ),
+      statusAccent: colorToAnsiFg(
+        asStr(cObj.status_accent),
+        colorToAnsiFg(asStr(cObj.primary), fbC.statusAccent),
+      ),
     },
     icons: {
       user: asStr(iObj.user) ?? fbI.user,
@@ -222,6 +241,8 @@ function parseThemeFile(
       h1: asStr(iObj.h1) ?? fbI.h1,
       h2: asStr(iObj.h2) ?? fbI.h2,
       selected: asStr(iObj.selected) ?? fbI.selected,
+      model: asStr(iObj.model) ?? fbI.model,
+      context: asStr(iObj.context) ?? fbI.context,
     },
   };
 }
