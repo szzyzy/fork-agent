@@ -2,6 +2,8 @@
 
 ## [2026-12-13]
 ### 新增
+- P1-2 流式 Markdown 正文零延迟输出（`src/cli/markdown.ts`）：
+  - `StreamingMarkdownRenderer` 新增安全纯文本前缀即时刷出算法：普通正文段落无需等待 `\n` 即可逐 token 实时输出，遇到行内语法（`` ` ``/`*`/`[`）或块级语法自动无缝切回完整 Markdown 渲染
 - P1-1 权限审批与只读 Plan 模式（`src/agent/permission.ts`、`src/cli/repl.ts`、`src/cli/status-bar.ts`）：
   - 基于 Hook 管道新增 `permission-guard`，支持 `/mode auto|plan|ask` 与 `/plan` 一键开关只读规划模式（`plan` 模式放行 `read`/`grep`/`glob` 与只读 `bash`，硬拦截写操作；`ask` 模式执行写工具前交互询问 `[y] 放行一次 / [a] 本会话自动放行 / [n] 拒绝`），状态栏实时高亮 `📋 PLAN` / `🛡 ASK`
 - P0-2 LLM 容错与动态模型上下文上限（`src/llm/openai-client.ts`、`src/cli/repl.ts`）：

@@ -64,4 +64,23 @@ describe("流式 Markdown 渲染与代码块/表格复制缓冲", () => {
     expect(saved.kind).toBe("table");
     expect(saved.content).toContain("| read | 读取文件 |");
   });
+
+  test("P1-2 普通正文零延迟逐 token 即时吐出（无需等待换行符），且行内粗体无缝衔接", () => {
+    const chunks: string[] = [];
+    const renderer = new StreamingMarkdownRenderer((c) => chunks.push(c));
+
+    // 推入不带换行符的普通正文 -> 立刻实时输出
+    renderer.push("你好，我是 ");
+    expect(chunks.join("")).toBe("你好，我是 ");
+
+    // 遇到 ** 暂缓刷出，直到行结束由 renderInlineMarkdown 渲染粗体
+    renderer.push("**Fork");
+    expect(chunks.join("")).toBe("你好，我是 ");
+
+    renderer.push("Agent**！\n");
+    const full = chunks.join("");
+    expect(full).toContain("你好，我是 ");
+    expect(full).toContain("ForkAgent");
+    expect(full).not.toContain("**");
+  });
 });

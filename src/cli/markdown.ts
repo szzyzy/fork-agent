@@ -269,6 +269,8 @@ function renderNormalLine(line: string): string {
  */
 export class StreamingMarkdownRenderer {
   private lineBuffer = "";
+  /** 当前普通行已经提前零延迟输出到终端的前缀长度 */
+  private streamedPrefixLen = 0;
   private mode: "normal" | "code" | "table" = "normal";
   private codeLang = "";
   private codeLines: string[] = [];
@@ -287,6 +289,7 @@ export class StreamingMarkdownRenderer {
     for (const line of parts) {
       this.processLine(line);
     }
+    this.tryStreamSafePlainText();
   }
 
   flush(): void {
@@ -302,7 +305,55 @@ export class StreamingMarkdownRenderer {
     }
   }
 
+  /**
+   * 零延迟流式吐字优化：
+   * 在 normal 模式下，若当前未换行缓冲区确定不是块级 Markdown 开头，
+   * 将不含待闭合行内语法 (` / * / [) 的安全纯文本前缀立即刷出，彻底消除长段憋行感。
+   */
+  private tryStreamSafePlainText(): void {
+    if (this.mode !== "normal" || this.lineBuffer.length === 0) return;
+
+    if (this.streamedPrefixLen === 0) {
+      const trimmed = this.lineBuffer.trimStart();
+      if (trimmed.length === 0) return;
+      // 若可能是标题/列表/引用/表格/代码块/分隔线开头，等待行结束再完整渲染
+      const first = trimmed[0]!;
+      if (
+        first === "#" ||
+        first === ">" ||
+        first === "|" ||
+        first === "`" ||
+        first === "-" ||
+        first === "*" ||
+        first === "_" ||
+        (first >= "0" && first <= "9")
+      ) {
+        return;
+      }
+    }
+
+    const tail = this.lineBuffer.slice(this.streamedPrefixLen);
+    if (!tail) return;
+
+    // 遇到行内语法起始符（` / * / [）时停止提前刷出，等待闭合或换行后走 renderInlineMarkdown
+    const specialIdx = tail.search(/[`*[]/);
+    const safeChunk = specialIdx >= 0 ? tail.slice(0, specialIdx) : tail;
+    if (safeChunk.length > 0) {
+      this.writeOut(safeChunk);
+      this.streamedPrefixLen += safeChunk.length;
+    }
+  }
+
   private processLine(line: string): void {
+    const alreadyStreamed = this.streamedPrefixLen;
+    this.streamedPrefixLen = 0;
+
+    if (alreadyStreamed > 0) {
+      const rest = line.slice(alreadyStreamed);
+      this.writeOut(`${rest ? renderInlineMarkdown(rest) : ""}\n`);
+      return;
+    }
+
     const theme = getActiveTheme();
     const c = theme.colors;
     const icons = theme.icons;
