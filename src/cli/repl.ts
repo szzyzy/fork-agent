@@ -6,6 +6,18 @@ import {
   analyzeContextBudget,
   renderBudgetBar,
 } from "../agent/context.ts";
+import {
+  buildGoalContinuePrompt,
+  buildGoalInitialPrompt,
+  cleanAllGoals,
+  createGoalRecord,
+  DEFAULT_GOAL_DONE_RETENTION_HOURS,
+  hasGoalDoneSignal,
+  listGoalRecords,
+  parseGoalArgs,
+  runGoalVerifyCommand,
+  updateGoalRecord,
+} from "../agent/goal-runner.ts";
 import type { ContextHook, HookManager } from "../agent/hooks.ts";
 import { runAgentLoop } from "../agent/loop.ts";
 import {
@@ -767,6 +779,258 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         userInputForTurn =
           `[执行批准指令] 用户已批准本会话的 Plan 方案，已自动解除只读限制（当前模式: ${nextMode}）。` +
           `请严格按照已批准的实施计划逐步动手修改代码，每完成一个阶段务必运行测试确保全部通过，完成后简要汇报改动与验证结果。${scopeClause}${planContext}`;
+      } else if (
+        firstTok!.toLowerCase() === "/goal" ||
+        firstTok!.toLowerCase() === "/task"
+      ) {
+        const rawGoalArg = trimmed.slice(firstTok!.length).trim();
+        const parsedGoal = parseGoalArgs(rawGoalArg);
+        const goalsDir = join(config.cwd, ".forkagent", "goals");
+
+        if (parsedGoal.subcommand === "list") {
+          const recs = listGoalRecords(goalsDir);
+          if (recs.length === 0) {
+            console.log(
+              `${ANSI.dim}暂无自治目标记录。用法: /goal [--verify "bun test"] [--max-rounds 10] <目标>${ANSI.reset}\n`,
+            );
+          } else {
+            console.log(`\n自治目标记录 (${recs.length}) — 目录: ${goalsDir}`);
+            for (const r of recs.slice(0, 15)) {
+              const badge =
+                r.status === "done"
+                  ? `${ANSI.green}[done]${ANSI.reset}`
+                  : r.status === "stopped"
+                    ? `${ANSI.yellow}[stopped]${ANSI.reset}`
+                    : r.status === "failed"
+                      ? `${ANSI.red}[failed]${ANSI.reset}`
+                      : `${ANSI.cyan}[running]${ANSI.reset}`;
+              const rem =
+                r.status === "done"
+                  ? `剩余 ${r.remainingHours}h`
+                  : `剩余 ${r.remainingDays} 天`;
+              console.log(
+                `  - ${ANSI.cyan}${r.fileName}${ANSI.reset} ${badge} (${r.rounds}/${r.maxRounds}轮 · ${rem}) — ${r.goal}`,
+              );
+            }
+            console.log("");
+          }
+          continue;
+        }
+
+        if (parsedGoal.subcommand === "clean") {
+          const n = cleanAllGoals(goalsDir);
+          console.log(`${ANSI.green}已清理 ${n} 个自治目标记录文件。${ANSI.reset}\n`);
+          continue;
+        }
+
+        if (!parsedGoal.goal) {
+          console.log(
+            `${ANSI.yellow}用法: /goal [--verify "bun test"] [--max-rounds 10] <总目标>${ANSI.reset}\n`,
+          );
+          continue;
+        }
+
+        // 若此前停在只读 Plan 模式，启动 /goal 时自动切回 auto 放开执行权限
+        if (permissionMode === "plan") {
+          permissionMode = "auto";
+          permissionHook.resetSessionApprovals();
+        }
+
+        const goalStart = performance.now();
+        const goalRec = createGoalRecord(goalsDir, {
+          sessionId: session.sessionId,
+          goal: parsedGoal.goal,
+          verifyCmd: parsedGoal.verifyCmd,
+          maxRounds: parsedGoal.maxRounds,
+        });
+
+        const { colors: gc } = T();
+        console.log(
+          `${gc.primary}╭─ 🎯 启动持久自治目标 (/goal)${gc.reset} ${gc.muted}(最多 ${parsedGoal.maxRounds} 轮${parsedGoal.verifyCmd ? ` · 验收: ${parsedGoal.verifyCmd}` : ""})${gc.reset}\n` +
+            `${gc.primary}╰─${gc.reset} ${parsedGoal.goal} ${gc.muted}(随时按 Ctrl+C 安全刹车)${gc.reset}\n`,
+        );
+
+        let roundPrompt = buildGoalInitialPrompt(
+          parsedGoal.goal,
+          parsedGoal.verifyCmd,
+          parsedGoal.maxRounds,
+        );
+        let totalGoalSteps = 0;
+        let idleRounds = 0;
+        let finalStatus: "done" | "stopped" | "failed" = "stopped";
+        let completedRounds = 0;
+
+        for (let round = 1; round <= parsedGoal.maxRounds; round++) {
+          completedRounds = round;
+          console.log(
+            `${ANSI.dim}──── 🎯 [Goal 第 ${round}/${parsedGoal.maxRounds} 轮] ────${ANSI.reset}`,
+          );
+
+          let goalMessages = session.getActiveMessages(config.systemPrompt);
+          // 每轮自动检查上下文预算，必要时小脑无损压缩防爆窗
+          const gBudget = analyzeContextBudget(goalMessages);
+          const gTrigger = Math.floor(
+            getEffectiveContextMaxTokens() * config.contextCompactThreshold,
+          );
+          const gHistory = goalMessages.filter((m) => m.role !== "system");
+          if (
+            gBudget.totalTokens >= gTrigger &&
+            gHistory.length > config.contextKeepRecent
+          ) {
+            console.log(
+              `${ANSI.dim}🗜️ [Goal 自动压缩上下文] ~${gBudget.totalTokens} tokens，小脑无损压缩中...${ANSI.reset}`,
+            );
+            try {
+              const compacted = await compactHistoryWithFastModel({
+                client,
+                fastModel: currentFastModel,
+                historyMessages: gHistory,
+                keepRecentMessages: config.contextKeepRecent,
+              });
+              session.appendCompaction({
+                summary: compacted.summary,
+                compactedCount: compacted.compactedCount,
+              });
+              goalMessages = session.getActiveMessages(config.systemPrompt);
+            } catch {
+              // 压缩失败不阻断目标推进
+            }
+          }
+
+          goalMessages.push({ role: "user", content: roundPrompt });
+          const prevLen = goalMessages.length;
+
+          const roundAbort = new AbortController();
+          const onGoalSigint = () => roundAbort.abort();
+          process.once("SIGINT", onGoalSigint);
+
+          try {
+            const turnRes = await runAgentTurn({
+              client,
+              model: currentModel,
+              messages: goalMessages,
+              tools: opts.tools,
+              hooks: hookManager,
+              cwd: config.cwd,
+              maxSteps: config.maxSteps,
+              copyBuffer,
+              signal: roundAbort.signal,
+              showMeta: true,
+            });
+            totalGoalSteps += turnRes.steps;
+
+            session.appendMessage({ role: "user", content: roundPrompt });
+            const added = goalMessages.slice(prevLen);
+            for (const m of added) session.appendMessage(m);
+
+            const lastAssistant = [...added]
+              .reverse()
+              .find((m) => m.role === "assistant" && m.content.trim().length > 0);
+            const replyText = lastAssistant?.content ?? "";
+            const hadToolCall = added.some(
+              (m) =>
+                m.role === "tool" ||
+                (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0),
+            );
+
+            if (hasGoalDoneSignal(replyText)) {
+              if (parsedGoal.verifyCmd) {
+                console.log(
+                  `${ANSI.dim}🔍 [Goal 验收门禁] 正在执行: ${parsedGoal.verifyCmd}${ANSI.reset}`,
+                );
+                const verifyRes = await runGoalVerifyCommand(
+                  parsedGoal.verifyCmd,
+                  config.cwd,
+                  roundAbort.signal,
+                );
+                if (verifyRes.ok) {
+                  console.log(
+                    `${ANSI.green}✓ [验收通过] exit_code=0${ANSI.reset}`,
+                  );
+                  finalStatus = "done";
+                  break;
+                }
+                console.log(
+                  `${ANSI.red}✗ [验收未通过] exit_code=${verifyRes.exitCode}，自动驳回并进入下一轮修复...${ANSI.reset}\n`,
+                );
+                idleRounds = 0;
+                roundPrompt = buildGoalContinuePrompt({
+                  round: round + 1,
+                  maxRounds: parsedGoal.maxRounds,
+                  goal: parsedGoal.goal,
+                  verifyFailure: verifyRes.output,
+                });
+                continue;
+              }
+              finalStatus = "done";
+              break;
+            }
+
+            // 停滞保护：连续 2 轮无工具调用且未标记完成，说明卡住或等待人类输入
+            if (!hadToolCall) {
+              idleRounds++;
+              if (idleRounds >= 2) {
+                console.log(
+                  `${ANSI.yellow}⏸ [Goal 自动暂停] 连续 2 轮无工具进展且未完成，已交还控制权给你。${ANSI.reset}\n`,
+                );
+                finalStatus = "stopped";
+                break;
+              }
+            } else {
+              idleRounds = 0;
+            }
+
+            roundPrompt = buildGoalContinuePrompt({
+              round: round + 1,
+              maxRounds: parsedGoal.maxRounds,
+              goal: parsedGoal.goal,
+            });
+          } catch (err) {
+            if (roundAbort.signal.aborted) {
+              console.log(
+                `\n${ANSI.yellow}⏹ [Goal 已由用户 Ctrl+C 刹车] 已保留前 ${round} 轮所有进度。${ANSI.reset}\n`,
+              );
+              finalStatus = "stopped";
+            } else {
+              console.error(
+                `\n${ANSI.red}[Goal 异常中止] ${err instanceof Error ? err.message : String(err)}${ANSI.reset}\n`,
+              );
+              finalStatus = "failed";
+            }
+            break;
+          } finally {
+            process.off("SIGINT", onGoalSigint);
+            updateGoalRecord(goalRec.filePath, {
+              status: finalStatus === "done" ? "done" : "running",
+              goal: parsedGoal.goal,
+              verifyCmd: parsedGoal.verifyCmd,
+              rounds: completedRounds,
+              maxRounds: parsedGoal.maxRounds,
+              createdAt: goalRec.createdAt,
+            });
+          }
+        }
+
+        updateGoalRecord(goalRec.filePath, {
+          status: finalStatus,
+          goal: parsedGoal.goal,
+          verifyCmd: parsedGoal.verifyCmd,
+          rounds: completedRounds,
+          maxRounds: parsedGoal.maxRounds,
+          createdAt: goalRec.createdAt,
+        });
+
+        const elapsedSec = ((performance.now() - goalStart) / 1000).toFixed(1);
+        if (finalStatus === "done") {
+          console.log(
+            `${ANSI.green}🏁 [Goal 目标已彻底达成]${ANSI.reset} ${ANSI.dim}共 ${completedRounds} 轮 · ${totalGoalSteps} 步 · ${elapsedSec}s（记录保留 ${DEFAULT_GOAL_DONE_RETENTION_HOURS}h 后自动清理）${ANSI.reset}\n`,
+          );
+        } else if (completedRounds >= parsedGoal.maxRounds && finalStatus !== "failed") {
+          console.log(
+            `${ANSI.yellow}⚠ [Goal 达到最大轮次上限 (${parsedGoal.maxRounds})]${ANSI.reset} ${ANSI.dim}共 ${totalGoalSteps} 步 · ${elapsedSec}s，可增大 --max-rounds 继续推进。${ANSI.reset}\n`,
+          );
+        }
+        continue;
       } else {
         const shouldExit = await handleSlashCommand(trimmed, {
           getClient: () => client,

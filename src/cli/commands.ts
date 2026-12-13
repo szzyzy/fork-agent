@@ -227,6 +227,14 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     aliases: ["/plando", "/go"],
   },
   {
+    name: "/goal",
+    usage: "/goal [--verify \"<cmd>\"] [--max-rounds N] <目标>",
+    desc: "持久自治目标循环：自动多轮接力推进直到完工并通过验收（别名 /task）",
+    group: "general",
+    takesArgs: true,
+    aliases: ["/task"],
+  },
+  {
     name: "/copy",
     usage: "/copy [编号]",
     desc: "复制最近或指定编号的代码块/表格到系统剪贴板",
@@ -611,6 +619,35 @@ export function computeSlashCompletions(
         label: "--ask [补充范围]",
         desc: "切换为审批模式 (ask) 按计划执行（每次写文件前询问确认）",
         submitOnEnter: false,
+      },
+    ]);
+  }
+
+  if (cmd === "/goal" || cmd === "/task") {
+    return matchArg([
+      {
+        value: '--verify "bun test" ',
+        label: '--verify "<命令>" <目标>',
+        desc: "带硬性验收门禁的自治循环（验收不通过自动驳回继续修）",
+        submitOnEnter: false,
+      },
+      {
+        value: "--max-rounds 12 ",
+        label: "--max-rounds <N> <目标>",
+        desc: "指定最大自动接力轮次（默认 8 轮）",
+        submitOnEnter: false,
+      },
+      {
+        value: "list",
+        label: "list",
+        desc: "查看所有自治目标记录及状态",
+        submitOnEnter: true,
+      },
+      {
+        value: "clean",
+        label: "clean",
+        desc: "一键清空所有历史目标记录",
+        submitOnEnter: true,
       },
     ]);
   }

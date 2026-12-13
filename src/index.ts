@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { discoverCustomHooks, HookManager } from "./agent/hooks.ts";
+import { pruneExpiredGoals } from "./agent/goal-runner.ts";
 import {
   pruneExpiredPlans,
   startPlanCleanupTimer,
@@ -229,9 +230,11 @@ async function main(): Promise<void> {
 
   const sessionsDir = join(config.cwd, ".forkagent", "sessions");
   const plansDir = join(config.cwd, ".forkagent", "plans");
-  // 启动时自动清理超过保留天数（默认 3 天）的过期会话与过期/已拒绝 Plan 方案，并开启后台定时清理器（unref 不阻塞退出）
+  const goalsDir = join(config.cwd, ".forkagent", "goals");
+  // 启动时自动清理超过保留天数（默认 3 天）的过期会话与过期/已拒绝 Plan/Goal 方案，并开启后台定时清理器（unref 不阻塞退出）
   SessionTree.pruneExpired(sessionsDir, config.sessionRetentionDays);
   pruneExpiredPlans(plansDir, config.planRetentionDays);
+  pruneExpiredGoals(goalsDir);
   startPlanCleanupTimer(plansDir, config.planRetentionDays);
 
   if (args.completionsShell) {
