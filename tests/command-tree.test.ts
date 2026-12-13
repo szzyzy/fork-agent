@@ -77,11 +77,16 @@ describe("去中心化命令注册中心与无限级递归补全/子帮助 (Comm
     const l3 = resolveCommandTreeCompletions(root, "/cloud k8s pod ");
     expect(l3.candidates.some((c) => c.value.trim() === "restart")).toBe(true);
 
-    // 第 4 级位置参数: /cloud k8s pod restart -> api-0 / worker-1 + --env / --force
+    // 第 4 级位置参数: /cloud k8s pod restart -> 仅提示位置参数 api-0 / worker-1，不抢弹 --env
     const l4 = resolveCommandTreeCompletions(root, "/cloud k8s pod restart ");
     expect(l4.candidates.some((c) => c.value === "api-0 ")).toBe(true);
-    expect(l4.candidates.some((c) => c.value === "--env ")).toBe(true);
+    expect(l4.candidates.some((c) => c.value === "--env ")).toBe(false);
     expect(l4.candidates.some((c) => c.value.trim() === "restart")).toBe(false);
+
+    // 显式输入 `-` 才弹出可用选项 --env / --force / --help
+    const l4Opt = resolveCommandTreeCompletions(root, "/cloud k8s pod restart -");
+    expect(l4Opt.candidates.some((c) => c.value === "--env ")).toBe(true);
+    expect(l4Opt.candidates.some((c) => c.value === "--force ")).toBe(true);
 
     // 第 5 级选项值: /cloud k8s pod restart api-0 --env -> staging / prod
     const l5 = resolveCommandTreeCompletions(root, "/cloud k8s pod restart api-0 --env ");

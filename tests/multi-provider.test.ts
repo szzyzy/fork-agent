@@ -299,10 +299,13 @@ describe("多模型提供商与按需协议架构 (provider.yml + MultiProviderL
     expect(top.candidates.some((c) => c.value === "protocols")).toBe(true);
     expect(top.candidates.some((c) => c.value.trim() === "add")).toBe(true);
 
-    // 2 级与 3 级补全：/provider add 后不再泄漏父级 list/use/rm，而是展示 add 专属选项与 --api 协议值
-    const addLvl = computeSlashCompletions("/provider add ", ctx);
-    expect(addLvl.candidates.some((c) => c.value.trim() === "list")).toBe(false);
-    expect(addLvl.candidates.some((c) => c.value === "--api ")).toBe(true);
+    // 2 级与 3 级补全：/provider add 后带空格不误弹 --api（免劫持 Enter），输入 `-` 才弹出选项，--api 后弹出协议值
+    const addSpaceLvl = computeSlashCompletions("/provider add ", ctx);
+    expect(addSpaceLvl.candidates).toEqual([]);
+
+    const addDashLvl = computeSlashCompletions("/provider add -", ctx);
+    expect(addDashLvl.candidates.some((c) => c.value === "--api ")).toBe(true);
+    expect(addDashLvl.candidates.some((c) => c.value === "--help")).toBe(true);
 
     const apiValLvl = computeSlashCompletions(
       "/provider add claude https://api.anthropic.com/v1 sk-123 --api ",

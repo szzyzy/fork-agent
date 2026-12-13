@@ -49,6 +49,8 @@ export interface CommandOptionSpec {
   /** 参数占位提示（如 "<协议>"）；省略表示布尔开关 */
   valueHint?: string;
   desc: string;
+  /** 是否在未输入 `-` 时也主动展示（默认 false：仅输入 `-`/`--` 时才弹出选项，避免空格后劫持 Enter） */
+  suggestWithoutDash?: boolean;
   /** 选项值的静态或动态补全候选 */
   choices?:
     | CommandCompletionCandidate[]
@@ -350,8 +352,9 @@ export function resolveCommandTreeCompletions(
       rawCandidates.push(...walk.node.complete(ctx));
     }
     rawCandidates.push(...walk.node.subcommands.map(subcommandToCandidate));
-    if (unusedOptions.length > 0) {
-      rawCandidates.push(...unusedOptions.map(optionToCandidate));
+    const eagerOptions = unusedOptions.filter((o) => o.suggestWithoutDash);
+    if (eagerOptions.length > 0) {
+      rawCandidates.push(...eagerOptions.map(optionToCandidate));
     }
     rawCandidates.push({
       value: "help",
@@ -367,7 +370,9 @@ export function resolveCommandTreeCompletions(
     };
   }
 
-  // 4. 当前节点是叶子命令或正在填写位置参数
+  // 4. 当前节点是叶子命令或正在填写位置参数：
+  //    仅展示明确配置的动态补全（complete / args[i].complete）或显式声明 suggestWithoutDash 的选项；
+  //    普通 `--flag` 选项仅在用户输入 `-` 时才弹出，避免空格后误弹选项劫持 Enter！
   if (walk.node.complete) {
     rawCandidates.push(...walk.node.complete(ctx));
   }
@@ -377,34 +382,9 @@ export function resolveCommandTreeCompletions(
     rawCandidates.push(...activeArg.complete(ctx));
   }
 
-  // 附带当前节点的可用选项（如 `/provider add ` 下直接弹出 --api / --model / --fast-model / --help）
-  if (unusedOptions.length > 0) {
-    rawCandidates.push(...unusedOptions.map(optionToCandidate));
-  }
-
-  // 若该节点本身有参数或选项说明，提供 --help 快速查看当前层级的子帮助
-  if (
-    rawCandidates.length > 0 ||
-    (walk.node.args?.length ?? 0) > 0 ||
-    (walk.node.options?.length ?? 0) > 0
-  ) {
-    const hasCustom = rawCandidates.length > 0;
-    if (!hasCustom && activeArg) {
-      // 仅用于展示当前需要填什么参数，不误弹父级子命令
-      rawCandidates.push({
-        value: "--help",
-        label: `<${activeArg.name}> (--help)`,
-        desc: `${activeArg.desc}（按 Enter 查看详细用法）`,
-        submitOnEnter: true,
-      });
-    } else if (unusedOptions.length > 0) {
-      rawCandidates.push({
-        value: "--help",
-        label: "--help",
-        desc: `查看 ${walk.path.join(" ")} 的详细用法与参数说明`,
-        submitOnEnter: true,
-      });
-    }
+  const eagerOptions = unusedOptions.filter((o) => o.suggestWithoutDash);
+  if (eagerOptions.length > 0) {
+    rawCandidates.push(...eagerOptions.map(optionToCandidate));
   }
 
   const filtered = filterCandidates(rawCandidates, currentToken);

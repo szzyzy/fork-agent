@@ -631,7 +631,11 @@ const GENERAL_COMMANDS: CommandNode[] = [
     takesArgs: true,
     aliases: ["/plando", "/go"],
     options: [
-      { flag: "--ask", desc: "切换为审批模式 (ask) 按计划执行（每次写文件前询问确认）" },
+      {
+        flag: "--ask",
+        desc: "切换为审批模式 (ask) 按计划执行（每次写文件前询问确认）",
+        suggestWithoutDash: true,
+      },
     ],
     args: [
       {
