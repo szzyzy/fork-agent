@@ -10,6 +10,8 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ContextHook, HookManager } from "../agent/hooks.ts";
+import type { PatternRegistry } from "../agent/patterns/registry.ts";
+import type { AgentPattern } from "../agent/patterns/types.ts";
 import type { YamlValue } from "../config/yaml.ts";
 import type { Tool, ToolRegistry } from "../tools/types.ts";
 
@@ -34,6 +36,8 @@ export interface PluginContext {
   registerHook(hook: ContextHook): Disposer;
   /** 注册自定义斜杠命令（冲突检测 + 自动进入 /help 与 Tab 补全，卸载时自动移除） */
   registerCommand(cmd: PluginCommandSpec): Disposer;
+  /** 注册自定义 Agent 执行范式（如 ToT / Debate / Custom Loop，卸载时自动移除） */
+  registerPattern?(pattern: AgentPattern): Disposer;
   /** 向内核服务表提供跨插件共享服务（DI / Seam），卸载时自动撤销 */
   provide<T>(serviceName: string, impl: T): Disposer;
   /** 获取其他插件提供的服务实例 */
@@ -100,6 +104,7 @@ export class PluginKernel {
   private readonly hookOwners = new Map<string, string>();
   private readonly commandOwners = new Map<string, string>();
   private readonly serviceOwners = new Map<string, string>();
+  private readonly patternOwners = new Map<string, string>();
 
   private pluginConfigs: Record<string, Record<string, YamlValue>>;
 
@@ -108,6 +113,7 @@ export class PluginKernel {
       cwd: string;
       tools: ToolRegistry;
       hooks: HookManager;
+      patterns?: PatternRegistry;
       pluginConfigs?: Record<string, Record<string, YamlValue>>;
     },
   ) {
@@ -241,6 +247,31 @@ export class PluginKernel {
           if (this.hookOwners.get(hookName) === pluginName) {
             this.deps.hooks.unregister(hookName);
             this.hookOwners.delete(hookName);
+          }
+        };
+        rec.disposers.push(dispose);
+        return dispose;
+      },
+      registerPattern: (pattern) => {
+        if (!this.deps.patterns) {
+          throw new Error("当前宿主未启用 PatternRegistry，无法注册自定义执行范式");
+        }
+        const key = pattern.name.trim().toLowerCase();
+        const owner = this.patternOwners.get(key);
+        if (owner && owner !== pluginName) {
+          throw new Error(
+            `执行范式名冲突: "${key}" 已被插件 "${owner}" 注册`,
+          );
+        }
+        if (!owner && this.deps.patterns.has(key)) {
+          throw new Error(`执行范式名冲突: "${key}" 与内置范式重名`);
+        }
+        this.deps.patterns.register({ ...pattern, source: "plugin" });
+        this.patternOwners.set(key, pluginName);
+        const dispose = () => {
+          if (this.patternOwners.get(key) === pluginName) {
+            this.deps.patterns?.unregister(key);
+            this.patternOwners.delete(key);
           }
         };
         rec.disposers.push(dispose);

@@ -1,0 +1,28 @@
+name: repo-check
+description: 确定性仓库健康自检流水线（git 状态 -> 单元测试 -> 条件门禁 -> 摘要）
+steps:
+  - id: git_status
+    type: shell
+    command: git status --short
+  - id: test_suite
+    type: shell
+    command: bun test
+    continue_on_error: true
+  - id: src_files
+    type: tool
+    tool: glob
+    args:
+      pattern: "src/agent/patterns/*.ts"
+  - id: summary
+    type: llm
+    model: fast
+    prompt: |
+      基于以下确定性检查结果，用 3~5 行中文给出简洁的仓库健康摘要（不要编造未出现的事实）：
+      - 附加说明: {{input}}
+      - Git 状态:
+      {{steps.git_status.output}}
+      - 测试是否通过: {{steps.test_suite.ok}}
+      - 测试输出节选:
+      {{steps.test_suite.output}}
+      - 匹配到的模式模块:
+      {{steps.src_files.output}}

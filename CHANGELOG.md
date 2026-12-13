@@ -2,6 +2,9 @@
 
 ## [2026-12-13]
 ### 新增
+- 新增 **可插拔多范式 Agent 执行引擎（`/pattern` / `/arch`）**（`src/agent/patterns/`、`src/plugin/kernel.ts`、`src/cli/repl.ts`、`src/cli/status-bar.ts`、`src/cli/commands.ts`、`workflows/repo-check.yml`）：
+  - 抽象统一 `AgentPattern` + `PatternRegistry` 接口，内置 4 大经典工作模式：`react`（默认 ReAct 循环）、`plan-execute`（Planner 拆结构化步骤 → Executor 逐项推进 → 遇错自动 Re-plan）、`reflexion`（Actor 执行 → Critic 打分批判 → 提炼反思记忆迭代优化）、`workflow`（基于零依赖 YAML 的确定性流水线，`tool`/`shell`/`gate` 节点零 LLM 幻觉直调 + 条件分支 `when` + `{{steps.<id>.output}}` 插值 + 可选 `llm` 汇总节点，内置 `workflows/repo-check.yml`）
+  - 支持 `/pattern <name>` 会话级切换（底部状态栏同步显示范式徽章）、`/pattern <name> <任务>` 单次执行、Tab 自动补全（含工作流名），`SKILL.md` frontmatter 支持可选 `pattern:` 字段，且 `PluginKernel` 暴露 `ctx.registerPattern()` 供外部插件热注册自定义范式（如 ToT/Debate）
 - 升级 **`/goal` 为 `Skill + Loop` 架构**（`src/agent/skills.ts`、`src/agent/goal-runner.ts`、`src/cli/repl.ts`、`skills/feature-delivery/SKILL.md`）：`SKILL.md` frontmatter 支持声明 `verify`（默认硬验收命令）、`max_rounds` 与 `done_criteria`（完成判定清单 DoD）；输入 `/goal $skill-name <目标>` 自动继承该 Skill 的 SOP 与双层验收（先跑硬验收命令，再由小脑 `fastModel` 逐条核对 `done_criteria`，缺项自动驳回继续补齐），并内置 `feature-delivery` 示例 Goal Skill
 - 新增 **`/goal`（别名 `/task`）持久自治目标循环引擎**（`src/agent/goal-runner.ts`、`src/cli/repl.ts`、`src/cli/commands.ts`、`src/index.ts`）：支持多轮自动接力推进直到输出 `<GOAL_DONE>`、可选 `--verify "<命令>"` 硬验收门禁（不通过自动驳回并喂回报错继续修）、`--max-rounds N` 轮次上限、连续停滞保护、每轮自动 Compaction 防爆窗、`Ctrl+C` 即时安全刹车，以及 `.forkagent/goals/` 持久化台账（`done` 保留 12 小时，其余保留 3 天自动清理）
 - 新增 **CLI 代码块零依赖语法高亮**（`src/cli/highlight.ts`、`src/cli/markdown.ts`）：单遍词法扫描支持 TS/JS/Python/Go/Rust/JSON/YAML/Bash/SQL/Diff 与跨行块注释，自动跟随当前 Theme 24-bit TrueColor 配色（`/copy` 仍保持纯净无 ANSI 原文）

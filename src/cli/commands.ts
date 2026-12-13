@@ -1,6 +1,8 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import type { AgentPattern } from "../agent/patterns/types.ts";
+import type { WorkflowDef } from "../agent/patterns/workflow.ts";
 import type { PromptProfileInfo } from "../agent/prompt.ts";
 import type { SkillMeta } from "../agent/skills.ts";
 import type { ModelInfo } from "../llm/types.ts";
@@ -235,6 +237,14 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     aliases: ["/task"],
   },
   {
+    name: "/pattern",
+    usage: "/pattern [react|plan-execute|reflexion|workflow] [任务或工作流名]",
+    desc: "查看/切换 Agent 执行范式，或单次以指定范式运行任务（支持插件扩展）",
+    group: "general",
+    takesArgs: true,
+    aliases: ["/arch"],
+  },
+  {
     name: "/copy",
     usage: "/copy [编号]",
     desc: "复制最近或指定编号的代码块/表格到系统剪贴板",
@@ -287,6 +297,8 @@ export interface CompletionContext {
   getPlugins?: () => PluginSummary[];
   getPluginCommands?: () => PluginCommandSpec[];
   getSubagents?: () => SubagentStatus[];
+  getPatterns?: () => AgentPattern[];
+  getWorkflows?: () => WorkflowDef[];
   getCwd?: () => string;
 }
 
@@ -547,6 +559,34 @@ export function computeSlashCompletions(
         };
       }),
     );
+  }
+
+  if (cmd === "/pattern" || cmd === "/arch") {
+    if (prevToken === "workflow") {
+      const wfs = ctx.getWorkflows ? ctx.getWorkflows() : [];
+      return matchArg(
+        wfs.map((w) => ({
+          value: `${w.name} `,
+          label: w.name,
+          desc: `[${w.source}] ${w.description}`,
+          submitOnEnter: false,
+        })),
+      );
+    }
+    const patterns = ctx.getPatterns ? ctx.getPatterns() : [];
+    const items: CompletionCandidate[] = patterns.map((p) => ({
+      value: p.name,
+      label: `${p.icon} ${p.name}`,
+      desc: p.description,
+      submitOnEnter: true,
+    }));
+    items.push({
+      value: "list",
+      label: "list",
+      desc: "列出全部已注册执行范式与确定性工作流",
+      submitOnEnter: true,
+    });
+    return matchArg(items);
   }
 
   if (cmd === "/theme") {

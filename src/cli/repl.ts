@@ -22,6 +22,12 @@ import {
 import type { ContextHook, HookManager } from "../agent/hooks.ts";
 import { runAgentLoop } from "../agent/loop.ts";
 import {
+  createDefaultPatternRegistry,
+  type PatternRegistry,
+} from "../agent/patterns/registry.ts";
+import type { AgentPattern } from "../agent/patterns/types.ts";
+import { discoverWorkflows } from "../agent/patterns/workflow.ts";
+import {
   createPermissionHook,
   type ApprovalDecision,
   type PermissionMode,
@@ -203,6 +209,10 @@ export async function runAgentTurn(options: {
   hooks?: HookManager;
   signal?: AbortSignal;
   showMeta?: boolean;
+  /** 可选执行范式（默认 ReAct runAgentLoop；支持 plan-execute / reflexion / workflow 及插件自定义） */
+  pattern?: AgentPattern;
+  fastModel?: string;
+  patternArgs?: string;
 }): Promise<{ steps: number; hadToolError: boolean }> {
   let inReasoning = false;
   let wroteTextInStep = false;
@@ -262,8 +272,29 @@ export async function runAgentTurn(options: {
   };
 
   try {
-    for await (const event of runAgentLoop(options)) {
+    const eventStream = options.pattern
+      ? options.pattern.run(options)
+      : runAgentLoop(options);
+    for await (const event of eventStream) {
       switch (event.type) {
+        case "pattern_phase": {
+          stopSpinner();
+          if (inReasoning) {
+            inReasoning = false;
+            output.write(`${ANSI.reset}\n`);
+          }
+          if (wroteTextInStep) {
+            flushMarkdownIfOpen();
+            wroteTextInStep = false;
+          }
+          const c = T().colors;
+          const detailStr = event.detail ? ` ${c.muted}${event.detail}${c.reset}` : "";
+          output.write(
+            `${c.primary}▸ [${event.pattern}] ${event.phase}${c.reset}${detailStr}\n`,
+          );
+          break;
+        }
+
         case "step_start":
           flushMarkdownIfOpen();
           wroteTextInStep = false;
@@ -373,6 +404,7 @@ export interface StartReplOptions {
   config: AppConfig;
   tools: ToolRegistry;
   hooks: HookManager;
+  patterns?: PatternRegistry;
   plugins: PluginKernel;
   customHooks?: ContextHook[];
   session: SessionTree;
@@ -393,6 +425,8 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   let currentFastModel = config.fastModel;
   let debugMode = Boolean(opts.debugMode);
   let permissionMode: PermissionMode = "auto";
+  const patternRegistry = opts.patterns ?? createDefaultPatternRegistry();
+  let activePatternName = "react";
   /** 当前会话专属的最新 Plan 方案文件路径（多终端/多方案彼此隔离，不互相覆盖） */
   let currentPlanFile: string | null = null;
   let executingPlanFile: string | null = null;
@@ -622,8 +656,9 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       },
       resolveDroppedImage: (rawText) =>
         loadImageFileAsAttachment(rawText, config.cwd),
-      statusLine: (termCols) =>
-        renderStatusBar(
+      statusLine: (termCols) => {
+        const activePat = patternRegistry.get(activePatternName);
+        return renderStatusBar(
           {
             model: currentModel,
             fastModel: currentFastModel,
@@ -637,9 +672,14 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
             runningSubagents,
             debugMode,
             permissionMode,
+            patternBadge:
+              activePat && activePat.name !== "react"
+                ? `${activePat.icon} ${activePat.label}`
+                : undefined,
           },
           termCols,
-        ),
+        );
+      },
       completionCtx: {
         getPromptProfiles: () => listPromptProfiles(config.cwd),
         getSkills: () => config.skills,
@@ -652,6 +692,8 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         getSubagents: () =>
           opts.plugins.getService<SubagentManager>("subagent")?.listStatuses() ??
           [],
+        getPatterns: () => patternRegistry.list(),
+        getWorkflows: () => discoverWorkflows(config.cwd),
         getCwd: () => config.cwd,
       },
     });
@@ -670,6 +712,8 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     autoReloadIfChanged();
 
     let userInputForTurn: string | null = trimmed;
+    let oneShotPattern: AgentPattern | undefined;
+    let oneShotPatternArgs: string | undefined;
 
     if (trimmed.startsWith("/")) {
       // 支持 `/技能名 [补充任务]` 一步直达立刻执行该技能
@@ -1093,6 +1137,81 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           );
         }
         continue;
+      } else if (
+        firstTok!.toLowerCase() === "/pattern" ||
+        firstTok!.toLowerCase() === "/arch"
+      ) {
+        const rawPatArg = trimmed.slice(firstTok!.length).trim();
+        if (!rawPatArg || rawPatArg.toLowerCase() === "list") {
+          const allPats = patternRegistry.list();
+          console.log(`\nAgent 执行范式 (当前: ${ANSI.cyan}${activePatternName}${ANSI.reset}):`);
+          for (const p of allPats) {
+            const mark = p.name === activePatternName ? `${ANSI.green}*${ANSI.reset}` : " ";
+            const srcTag = p.source === "plugin" ? " [plugin]" : "";
+            console.log(
+              `  ${mark} ${p.icon} ${ANSI.cyan}${p.name.padEnd(14)}${ANSI.reset} ${p.description}${ANSI.dim}${srcTag}${ANSI.reset}`,
+            );
+          }
+          const wfs = discoverWorkflows(config.cwd);
+          if (wfs.length > 0) {
+            console.log(`\n已发现确定性工作流 (用法: /pattern workflow <名称> [参数]):`);
+            for (const w of wfs) {
+              console.log(
+                `    ⛓ ${ANSI.cyan}${w.name.padEnd(14)}${ANSI.reset} ${w.description} ${ANSI.dim}(${w.steps.length} 节点 · ${w.source})${ANSI.reset}`,
+              );
+            }
+          }
+          console.log(
+            `\n${ANSI.dim}用法: /pattern <名称> 持久切换 · /pattern <名称> <任务> 单次运行${ANSI.reset}\n`,
+          );
+          continue;
+        }
+
+        const spIdx = rawPatArg.indexOf(" ");
+        const targetPatName = (
+          spIdx === -1 ? rawPatArg : rawPatArg.slice(0, spIdx)
+        ).toLowerCase();
+        const trailingTask = spIdx === -1 ? "" : rawPatArg.slice(spIdx + 1).trim();
+        const foundPat = patternRegistry.get(targetPatName);
+        if (!foundPat) {
+          console.log(
+            `${ANSI.yellow}未找到执行范式 "${targetPatName}"，可用: ${patternRegistry
+              .list()
+              .map((p) => p.name)
+              .join(" | ")}${ANSI.reset}\n`,
+          );
+          continue;
+        }
+
+        if (!trailingTask) {
+          activePatternName = foundPat.name;
+          console.log(
+            `${ANSI.green}${foundPat.icon} 已切换当前会话执行范式为 [${foundPat.label}] (${foundPat.name})${ANSI.reset} ${ANSI.dim}— ${foundPat.description}${ANSI.reset}\n`,
+          );
+          continue;
+        }
+
+        // 单次以指定范式执行任务（不改变会话默认范式）
+        oneShotPattern = foundPat;
+        if (foundPat.name === "workflow") {
+          oneShotPatternArgs = trailingTask;
+          userInputForTurn = trailingTask;
+        } else if (foundPat.name === "reflexion") {
+          const optMatch = trailingTask.match(
+            /^((?:--(?:max-iters|threshold)\s+\d+\s*)+)([\s\S]*)$/,
+          );
+          if (optMatch) {
+            oneShotPatternArgs = optMatch[1]!.trim();
+            userInputForTurn = optMatch[2]!.trim() || trailingTask;
+          } else {
+            userInputForTurn = trailingTask;
+          }
+        } else {
+          userInputForTurn = trailingTask;
+        }
+        console.log(
+          `${ANSI.dim}${foundPat.icon} [单次范式执行: ${foundPat.label}]${ANSI.reset}`,
+        );
       } else {
         const shouldExit = await handleSlashCommand(trimmed, {
           getClient: () => client,
@@ -1408,10 +1527,20 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       ? hookManager.forkWith([createStepDebuggerHook(config.contextMaxTokens)])
       : hookManager;
 
+    const turnPattern =
+      oneShotPattern ??
+      (activePatternName === "react"
+        ? activeSkills
+            .map((s) => (s.pattern ? patternRegistry.get(s.pattern) : undefined))
+            .find(Boolean)
+        : undefined) ??
+      patternRegistry.get(activePatternName);
+
     try {
       const turnSummary = await runAgentTurn({
         client,
         model: currentModel,
+        fastModel: currentFastModel,
         messages: activeMessages,
         tools: opts.tools,
         cwd: config.cwd,
@@ -1420,6 +1549,8 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         hooks: turnHooks,
         signal: turnAbort.signal,
         showMeta: true,
+        pattern: turnPattern,
+        patternArgs: oneShotPatternArgs,
       });
 
       // 持久化到树形 JSONL 时保留干净的原始用户输入（不把临时装配块写进历史树）

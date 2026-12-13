@@ -1,0 +1,37 @@
+import type { AgentEvent, AgentLoopOptions } from "../loop.ts";
+
+/**
+ * 执行范式对外发射的统一事件流：
+ * 完全兼容底层 ReAct AgentEvent，并扩展 `pattern_phase` 阶段通知事件，
+ * 使终端 REPL、RPC、Web UI 都能以同一套消费逻辑渲染任意工作模式。
+ */
+export type PatternEvent =
+  | AgentEvent
+  | {
+      type: "pattern_phase";
+      pattern: string;
+      phase: string;
+      detail?: string;
+    };
+
+export interface PatternRunContext extends AgentLoopOptions {
+  /** 小脑模型名（供 Plan-Execute 重规划、Reflexion Critic 批判、Workflow 轻量节点使用） */
+  fastModel?: string;
+  /** 可选范式参数（如 workflow 名称、reflexion 的 --max-iters 等） */
+  patternArgs?: string;
+}
+
+export interface AgentPattern {
+  /** 唯一标识（如 "react" | "plan-execute" | "reflexion" | "workflow"） */
+  readonly name: string;
+  /** 状态栏/标题短标签 */
+  readonly label: string;
+  /** 终端图标 */
+  readonly icon: string;
+  /** 一句话中文简介（用于 /pattern 列表与 Tab 补全） */
+  readonly description: string;
+  /** 来源标记 */
+  readonly source?: "builtin" | "plugin";
+  /** 核心执行生成器 */
+  run(ctx: PatternRunContext): AsyncGenerator<PatternEvent>;
+}

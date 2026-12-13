@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { discoverCustomHooks, HookManager } from "./agent/hooks.ts";
+import { createDefaultPatternRegistry } from "./agent/patterns/registry.ts";
 import { pruneExpiredGoals } from "./agent/goal-runner.ts";
 import {
   pruneExpiredPlans,
@@ -290,6 +291,7 @@ async function main(): Promise<void> {
 
   const tools = createBuiltinRegistry();
   const hooks = new HookManager();
+  const patterns = createDefaultPatternRegistry();
   const customHooks = await discoverCustomHooks(config.cwd);
   const disabledHookSet = new Set(
     config.disabledHooks.map((n) => n.toLowerCase()),
@@ -303,6 +305,7 @@ async function main(): Promise<void> {
     cwd: config.cwd,
     tools,
     hooks,
+    patterns,
     pluginConfigs: config.pluginConfigs,
   });
   const allPlugins = [
@@ -482,6 +485,7 @@ async function main(): Promise<void> {
     config,
     tools,
     hooks,
+    patterns,
     plugins,
     customHooks,
     session,

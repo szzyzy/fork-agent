@@ -91,7 +91,33 @@ export function parseYaml(source: string): Record<string, YamlValue> {
       } else if (rest === "|" || rest === ">") {
         result.push(parseBlockScalar(expectedIndent, rest));
       } else {
-        result.push(parseScalar(rest));
+        const inlineColon = findKeyValueColon(rest);
+        if (inlineColon !== -1) {
+          // 支持标准 YAML 对象列表项：`- id: step1\n    type: shell`
+          const itemIndent = expectedIndent + 2;
+          const key = rest.slice(0, inlineColon).trim();
+          const rawValue = stripInlineComment(rest.slice(inlineColon + 1)).trim();
+          const itemObj: Record<string, YamlValue> = {};
+          if (rawValue === "|" || rawValue === ">") {
+            itemObj[key] = parseBlockScalar(itemIndent, rawValue);
+          } else if (rawValue === "") {
+            skipIgnorable();
+            if (cursor < lines.length && lines[cursor]!.indent > itemIndent) {
+              itemObj[key] = parseBlock(lines[cursor]!.indent);
+            } else {
+              itemObj[key] = null;
+            }
+          } else {
+            itemObj[key] = parseScalar(rawValue);
+          }
+          skipIgnorable();
+          if (cursor < lines.length && lines[cursor]!.indent > expectedIndent) {
+            Object.assign(itemObj, parseMapping(lines[cursor]!.indent));
+          }
+          result.push(itemObj);
+        } else {
+          result.push(parseScalar(rest));
+        }
       }
     }
 

@@ -19,6 +19,8 @@ export interface SkillMeta {
   maxRounds?: number;
   /** 可选：Goal 自治模式软验收完成判定清单（DoD，由小脑模型核对） */
   doneCriteria?: string[];
+  /** 可选：该技能推荐的默认执行范式（如 "plan-execute" | "reflexion" | "workflow"） */
+  pattern?: string;
   source: "builtin" | "global" | "project";
 }
 
@@ -41,6 +43,7 @@ export function parseSkillFrontmatter(raw: string): {
   verify?: string;
   maxRounds?: number;
   doneCriteria?: string[];
+  pattern?: string;
   body: string;
 } {
   const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
@@ -83,6 +86,11 @@ export function parseSkillFrontmatter(raw: string): {
           .map((x) => x.trim())
       : undefined;
 
+    const pattern =
+      typeof meta.pattern === "string" && meta.pattern.trim() !== ""
+        ? meta.pattern.trim().toLowerCase()
+        : undefined;
+
     return {
       name,
       description,
@@ -92,6 +100,7 @@ export function parseSkillFrontmatter(raw: string): {
       maxRounds,
       doneCriteria:
         doneCriteria && doneCriteria.length > 0 ? doneCriteria : undefined,
+      pattern,
       body: (match[2] ?? "").trim(),
     };
   } catch {
@@ -214,6 +223,7 @@ export function discoverSkills(
           verify: parsed.verify,
           maxRounds: parsed.maxRounds,
           doneCriteria: parsed.doneCriteria,
+          pattern: parsed.pattern,
           source,
         });
       } catch {

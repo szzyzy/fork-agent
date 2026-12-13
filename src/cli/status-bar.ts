@@ -16,6 +16,8 @@ export interface StatusBarInfo {
   runningSubagents?: number;
   debugMode?: boolean;
   permissionMode?: "auto" | "plan" | "ask";
+  /** 当前激活的 Agent 执行范式（非 react 时高亮展示，如 "🗺 Plan-Execute"） */
+  patternBadge?: string;
 }
 
 /**
@@ -123,6 +125,9 @@ export function renderStatusBar(info: StatusBarInfo, maxCols = 100): string {
     segments.push(`${bg}${c.warning}📋 PLAN${fg}`);
   } else if (info.permissionMode === "ask") {
     segments.push(`${bg}${c.warning}🛡 ASK${fg}`);
+  }
+  if (info.patternBadge) {
+    segments.push(`${bg}${c.primary}${info.patternBadge}${fg}`);
   }
   if (info.debugMode) {
     segments.push(`${bg}${c.warning}🐞 DEBUG${fg}`);
