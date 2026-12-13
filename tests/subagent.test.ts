@@ -334,4 +334,138 @@ subagents:
       timeoutMs: 90000,
     });
   });
+
+  test("AI 自助对接闭环 (manage_subagent): probe 探测 --help -> upsert 持久化热生效 -> test 验证 -> 启停与删除", async () => {
+    const projectStore = join(workDir, ".forkagent", "subagents.yml");
+    const globalStore = join(workDir, "fake-global-subagents.yml");
+    const mockTool = join(workDir, "my-agent-cli.ts");
+    await writeFile(
+      mockTool,
+      `
+const arg = process.argv[2] ?? "";
+if (arg === "--help") {
+  console.log("Usage: my-agent-cli --prompt <task>");
+} else {
+  console.log("MY_AGENT_REPLY:" + (process.argv[3] ?? arg));
+}
+`,
+      "utf-8",
+    );
+
+    const tools = createBuiltinRegistry();
+    const hooks = new HookManager();
+    const { client } = createMockLLMClient(() => "ok");
+    const kernel = new PluginKernel({ cwd: workDir, tools, hooks });
+
+    await kernel.register(
+      createSubagentPlugin({
+        client,
+        model: "brain",
+        fastModel: "fast",
+        tools,
+        hooks,
+        projectStorePath: projectStore,
+        globalStorePath: globalStore,
+      }),
+    );
+
+    // 1. probe 探测本机可执行命令
+    const probeRes = await tools.execute(
+      "manage_subagent",
+      JSON.stringify({ action: "probe", command: process.execPath }),
+      { cwd: workDir },
+    );
+    expect(probeRes.isError).toBe(false);
+    expect(probeRes.output).toContain("路径:");
+
+    // 2. upsert 持久化写入项目级 subagents.yml 并立刻热生效
+    const upsertRes = await tools.execute(
+      "manage_subagent",
+      JSON.stringify({
+        action: "upsert",
+        name: "my-cli",
+        scope: "project",
+        backend: "cli",
+        description: "AI 自动对接的测试 CLI",
+        command: process.execPath,
+        args: ["run", mockTool, "--prompt", "{{task}}"],
+      }),
+      { cwd: workDir },
+    );
+    expect(upsertRes.isError).toBe(false);
+    expect(existsSync(projectStore)).toBe(true);
+
+    // 3. test 连通性自检直接走刚热生效的角色
+    const testRes = await tools.execute(
+      "manage_subagent",
+      JSON.stringify({ action: "test", name: "my-cli" }),
+      { cwd: workDir },
+    );
+    expect(testRes.isError).toBe(false);
+    expect(testRes.output).toContain("MY_AGENT_REPLY:");
+
+    // 4. disable 后拒绝执行，enable 后恢复，remove 后彻底移除
+    await tools.execute(
+      "manage_subagent",
+      JSON.stringify({ action: "disable", name: "my-cli" }),
+      { cwd: workDir },
+    );
+    const blocked = await tools.execute(
+      "delegate_subagent",
+      JSON.stringify({ agent: "my-cli", task: "hi" }),
+      { cwd: workDir },
+    );
+    expect(blocked.isError).toBe(true);
+    expect(blocked.output).toContain("已禁用");
+
+    await tools.execute(
+      "manage_subagent",
+      JSON.stringify({ action: "remove", name: "my-cli" }),
+      { cwd: workDir },
+    );
+    const listRes = await tools.execute(
+      "manage_subagent",
+      JSON.stringify({ action: "list" }),
+      { cwd: workDir },
+    );
+    expect(listRes.output).not.toContain("my-cli");
+  });
+
+  test("后台异步运行 + 任务台账 (jobs / logs) + stop 强杀中止", async () => {
+    const slowCli = join(workDir, "slow-cli.ts");
+    await writeFile(
+      slowCli,
+      `await Bun.sleep(4000); console.log("DONE");`,
+      "utf-8",
+    );
+
+    const { client } = createMockLLMClient(() => "unused");
+    const manager = new SubagentManager({
+      cwd: workDir,
+      client,
+      model: "brain",
+      fastModel: "fast",
+      tools: createBuiltinRegistry(),
+      projectStorePath: join(workDir, ".forkagent", "subagents.yml"),
+      globalStorePath: join(workDir, "fake-global.yml"),
+      customProfiles: {
+        "bg-slow": {
+          backend: "cli",
+          command: process.execPath,
+          args: ["run", slowCli],
+          timeoutMs: 10_000,
+        },
+      },
+    });
+
+    const job = manager.startBackground({ agent: "bg-slow", task: "长任务" });
+    expect(job.status).toBe("running");
+    expect(manager.listJobs().length).toBe(1);
+
+    // 立即强杀中止
+    expect(manager.stopJob(job.runId)).toBe(true);
+    await Bun.sleep(80);
+    const updated = manager.getJob(job.runId)!;
+    expect(updated.status).toBe("aborted");
+  });
 });

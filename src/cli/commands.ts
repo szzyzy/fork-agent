@@ -522,6 +522,89 @@ export function computeSlashCompletions(
     ]);
   }
 
+  if (cmd === "/subagent") {
+    return matchArg([
+      {
+        value: "list",
+        label: "list",
+        desc: "查看全部原生 & 外部 CLI 子代理状态",
+        submitOnEnter: true,
+      },
+      {
+        value: "scan",
+        label: "scan",
+        desc: "一键扫描本机 PATH 中已安装的外部 AI CLI（claude/codex/gemini/opencode/aider 等）",
+        submitOnEnter: true,
+      },
+      {
+        value: "run ",
+        label: "run <名> [--bg] [--worktree] <任务>",
+        desc: "前台或后台(--bg)运行指定子代理",
+        submitOnEnter: false,
+      },
+      {
+        value: "jobs",
+        label: "jobs",
+        desc: "查看当前运行中与历史子代理任务台账（runId / 状态 / 耗时）",
+        submitOnEnter: true,
+      },
+      {
+        value: "logs ",
+        label: "logs <runId>",
+        desc: "查看指定子代理任务的完整输出与 diff",
+        submitOnEnter: false,
+      },
+      {
+        value: "stop ",
+        label: "stop <runId>",
+        desc: "立即中止正在运行的后台子代理",
+        submitOnEnter: false,
+      },
+      {
+        value: "add ",
+        label: "add <名> --cli|--native ...",
+        desc: "交互式新增外部 CLI 或原生子代理（--global 写全局）",
+        submitOnEnter: false,
+      },
+      {
+        value: "show ",
+        label: "show <名>",
+        desc: "查看指定子代理的完整 JSON 配置",
+        submitOnEnter: false,
+      },
+      {
+        value: "enable ",
+        label: "enable <名>",
+        desc: "启用指定子代理",
+        submitOnEnter: false,
+      },
+      {
+        value: "disable ",
+        label: "disable <名>",
+        desc: "禁用指定子代理",
+        submitOnEnter: false,
+      },
+      {
+        value: "remove ",
+        label: "remove <名>",
+        desc: "移除自定义/覆盖子代理配置",
+        submitOnEnter: false,
+      },
+      {
+        value: "worktrees",
+        label: "worktrees",
+        desc: "查看保留的 subagent git worktree 隔离分支",
+        submitOnEnter: true,
+      },
+      {
+        value: "clean",
+        label: "clean",
+        desc: "一键清理全部临时 subagent worktree 及分支",
+        submitOnEnter: true,
+      },
+    ]);
+  }
+
   return { completions: [], substring: currentToken, candidates: [] };
 }
 

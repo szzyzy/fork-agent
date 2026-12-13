@@ -8,6 +8,7 @@
  */
 
 export type SubagentBackendKind = "native" | "cli";
+export type SubagentSource = "builtin" | "global" | "project" | "config";
 
 export interface SubagentProfile {
   /** 角色唯一标识（如 researcher / coder / reviewer / claude / codex / gemini） */
@@ -16,8 +17,10 @@ export interface SubagentProfile {
   description: string;
   /** 后端类型：native（内置引擎）或 cli（外部命令行 Agent） */
   backend: SubagentBackendKind;
-  /** 来源：builtin（开箱预设）或 config（forkagent.yml 自定义/覆盖） */
-  source: "builtin" | "config";
+  /** 来源：builtin（开箱预设）/ global（~/.forkagent/subagents.yml）/ project（.forkagent/subagents.yml）/ config（forkagent.yml） */
+  source: SubagentSource;
+  /** 是否已禁用（禁用后不可被调用，但仍保留在列表中可随时 enable） */
+  disabled?: boolean;
 
   // ── Native 后端配置 ──
   /** 复用的 prompts/<name>.md 预设名（如 research / coding / review） */
@@ -90,6 +93,20 @@ export interface SubagentStatus {
   profile: SubagentProfile;
   available: boolean;
   unavailableReason?: string;
+}
+
+export type SubagentJobStatus = "running" | "done" | "failed" | "aborted";
+
+export interface SubagentJobRecord {
+  runId: string;
+  agent: string;
+  backend: SubagentBackendKind;
+  task: string;
+  status: SubagentJobStatus;
+  background: boolean;
+  startedAt: number;
+  endedAt?: number;
+  result?: SubagentRunResult;
 }
 
 /**

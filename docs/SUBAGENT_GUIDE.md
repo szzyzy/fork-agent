@@ -94,12 +94,38 @@ subagents:
 
 ---
 
-## 5. REPL 交互式命令
+## 5. 让 AI 自动帮你对接外部 CLI 或新建子代理
+
+你不需要手写 YAML！通过内置的 `manage_subagent` 工具，你可以直接用自然语言让 ForkAgent 自己完成对接：
+
+- **「帮我扫描一下本机装了哪些 AI CLI，把 `opencode` 接进来当全局 subagent」**
+- **「帮我把 `aider` 接进来，顺便测试一下能不能跑通」**
+- **「帮我配一个叫 `test-writer` 的原生子代理，用小脑模型，专门给代码补单元测试」**
+
+AI 会自动按以下闭环执行：
+1. 调用 `manage_subagent(action="scan")` 或 `probe(command="...")` 自动查找可执行路径并阅读目标 CLI 的 `--help` 与 `--version`；
+2. 根据 `--help` 解析出正确的非交互参数模板（如 `-p "{{task}}"` / `--output-format json` / `stdin`），调用 `manage_subagent(action="upsert", scope="project"|"global")` 持久化写入 `.forkagent/subagents.yml` 或 `~/.forkagent/subagents.yml` 并**立刻热生效**；
+3. 自动调用 `manage_subagent(action="test", name="...")` 发一条极简验证指令确认连通！
+
+> 配置合并优先级（低 → 高）：`内置预设 < 全局 ~/.forkagent/subagents.yml < 项目 .forkagent/subagents.yml < forkagent.yml / forkagent.local.yml`。
+
+---
+
+## 6. 当前 CLI 下的全生命周期管理（`/subagent`）
+
+在 REPL 输入 `/subagent ` 按 **Tab** 即可上下键选择全部子命令：
 
 ```text
 /subagent                                       # 查看所有原生 & 外部 CLI 角色及可用状态
-/subagent run researcher 分析 src/plugin/ 架构   # 手动测试调用指定子代理
-/subagent run coder --worktree 给 foo.ts 补单测  # 开启独立 git worktree 手动运行
-/subagent worktrees                             # 查看当前保留的所有 subagent worktree
-/subagent clean                                 # 一键清理所有临时 worktree 与分支
+/subagent scan                                  # 一键扫描本机 PATH 中已安装的外部 AI CLI
+/subagent show <name>                           # 查看指定子代理的完整配置详情
+/subagent add <name> --cli <cmd> [args...] [-g] # 快速接入外部 CLI（-g/--global 写入全局）
+/subagent add <name> --native --prompt review   # 快速创建原生子代理
+/subagent enable <name> | disable <name>        # 启停指定子代理（持久化生效）
+/subagent remove <name> [--global]              # 删除托管配置（内置角色恢复默认）
+/subagent run <name> [--bg] [--worktree] <任务>  # 前台或后台(--bg)运行指定子代理
+/subagent jobs                                  # 查看运行中与历史子代理任务台账（runId/状态/耗时）
+/subagent logs <runId>                          # 查看指定任务的完整输出与 diff 摘要
+/subagent stop <runId>                          # 立即强杀中止正在运行的后台子代理
+/subagent worktrees | /subagent clean           # 查看或一键清理隔离分支
 ```

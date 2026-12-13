@@ -4,11 +4,19 @@ import type { HookManager } from "../agent/hooks.ts";
 import type { LLMClient, Message } from "../llm/types.ts";
 import { ToolRegistry } from "../tools/types.ts";
 import { isCliCommandAvailable, runCliSubagent } from "./cli-backend.ts";
+import {
+  getSubagentStorePath,
+  loadSubagentStore,
+  saveSubagentStore,
+  type SubagentStoreScope,
+} from "./store.ts";
 import type {
   SubagentConfigEntry,
+  SubagentJobRecord,
   SubagentProfile,
   SubagentRunRequest,
   SubagentRunResult,
+  SubagentSource,
   SubagentStatus,
 } from "./types.ts";
 import {
@@ -24,6 +32,7 @@ import {
 const SUBAGENT_META_TOOLS = new Set([
   "delegate_subagent",
   "parallel_subagents",
+  "manage_subagent",
 ]);
 
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -118,28 +127,65 @@ export interface SubagentManagerOptions {
   hooks?: HookManager;
   /** 来自 forkagent.yml 的自定义/覆盖子代理配置 */
   customProfiles?: Record<string, SubagentConfigEntry>;
+  /** 可选覆盖托管存储路径（主要用于测试隔离） */
+  projectStorePath?: string;
+  globalStorePath?: string;
 }
 
 /**
- * 统一 Subagent 调度管理器：
- * 屏蔽 native（ForkAgent 自身循环）与 cli（外部命令行 Agent）差异，
- * 提供角色发现、可用性探测、git worktree 隔离、单任务委派与多代理并行扇出。
+ * 统一 Subagent 调度与全生命周期管理器：
+ * - 分层配置：builtin < global (~/.forkagent/subagents.yml) < project (.forkagent/subagents.yml) < forkagent.yml
+ * - 运行期热增删改查 + 持久化（供 AI 自动对接外部 CLI 与用户 /subagent 命令共用）
+ * - 运行时任务台账（runId / 前后台运行 / 日志查看 / AbortController 强杀中止 / 退出全量回收）
  */
 export class SubagentManager {
   private readonly profiles = new Map<string, SubagentProfile>();
+  private readonly projectStorePath: string;
+  private readonly globalStorePath: string;
+  private readonly jobs = new Map<string, SubagentJobRecord>();
+  private readonly activeControllers = new Map<string, AbortController>();
+  private nextRunSeq = 1;
 
   constructor(private readonly options: SubagentManagerOptions) {
+    this.projectStorePath =
+      options.projectStorePath ?? getSubagentStorePath(options.cwd, "project");
+    this.globalStorePath =
+      options.globalStorePath ?? getSubagentStorePath(options.cwd, "global");
+    this.reloadProfiles();
+  }
+
+  /**
+   * 按优先级重新加载全部子代理配置：
+   * builtin < global (~/.forkagent/subagents.yml) < project (.forkagent/subagents.yml) < forkagent.yml
+   */
+  reloadProfiles(): void {
+    this.profiles.clear();
     for (const builtin of BUILTIN_SUBAGENT_PROFILES) {
       this.profiles.set(builtin.name, { ...builtin });
     }
-    if (options.customProfiles) {
-      for (const [name, entry] of Object.entries(options.customProfiles)) {
-        this.registerOrOverride(name, entry);
+
+    const globalEntries = loadSubagentStore(this.globalStorePath);
+    for (const [name, entry] of Object.entries(globalEntries)) {
+      this.mergeProfile(name, entry, "global");
+    }
+
+    const projectEntries = loadSubagentStore(this.projectStorePath);
+    for (const [name, entry] of Object.entries(projectEntries)) {
+      this.mergeProfile(name, entry, "project");
+    }
+
+    if (this.options.customProfiles) {
+      for (const [name, entry] of Object.entries(this.options.customProfiles)) {
+        this.mergeProfile(name, entry, "config");
       }
     }
   }
 
-  registerOrOverride(name: string, entry: SubagentConfigEntry): SubagentProfile {
+  private mergeProfile(
+    name: string,
+    entry: SubagentConfigEntry,
+    source: SubagentSource,
+  ): SubagentProfile {
     const existing = this.profiles.get(name);
     const inferredBackend =
       entry.backend ??
@@ -154,16 +200,92 @@ export class SubagentManager {
             ? `外部 CLI 子代理 (${entry.command ?? name})`
             : `自定义内置子代理 (${name})`,
         backend: inferredBackend,
-        source: "config" as const,
+        source,
       }),
       ...entry,
       name,
       backend: inferredBackend,
-      source: "config",
+      source,
     };
 
     this.profiles.set(name, merged);
     return merged;
+  }
+
+  /**
+   * 新增或更新子代理并持久化到项目或全局 subagents.yml（立刻热生效，无需重启）
+   */
+  upsertProfile(
+    name: string,
+    entry: SubagentConfigEntry,
+    scope: SubagentStoreScope = "project",
+  ): { profile: SubagentProfile; storePath: string } {
+    const normalized = name.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+    if (!normalized) {
+      throw new Error("子代理名称不能为空（仅支持字母、数字、- 和 _）");
+    }
+
+    const storePath =
+      scope === "global" ? this.globalStorePath : this.projectStorePath;
+    const store = loadSubagentStore(storePath);
+    store[normalized] = { ...(store[normalized] ?? {}), ...entry };
+    saveSubagentStore(storePath, store);
+
+    this.reloadProfiles();
+    return {
+      profile: this.profiles.get(normalized)!,
+      storePath,
+    };
+  }
+
+  /**
+   * 删除托管存储中的自定义/覆盖子代理（若存在同名内置预设，则自动恢复为内置默认）
+   */
+  removeProfile(
+    name: string,
+    scope?: SubagentStoreScope,
+  ): { removedFrom: string[]; restoredBuiltin: boolean } {
+    const targets: string[] =
+      scope === "global"
+        ? [this.globalStorePath]
+        : scope === "project"
+          ? [this.projectStorePath]
+          : [this.projectStorePath, this.globalStorePath];
+
+    const removedFrom: string[] = [];
+    for (const filePath of targets) {
+      const store = loadSubagentStore(filePath);
+      if (name in store) {
+        delete store[name];
+        saveSubagentStore(filePath, store);
+        removedFrom.push(filePath);
+      }
+    }
+
+    this.reloadProfiles();
+    return {
+      removedFrom,
+      restoredBuiltin: this.profiles.has(name),
+    };
+  }
+
+  /**
+   * 启用或禁用指定子代理（持久化保存）
+   */
+  setEnabled(
+    name: string,
+    enabled: boolean,
+    scope: SubagentStoreScope = "project",
+  ): SubagentProfile {
+    if (!this.profiles.has(name)) {
+      throw new Error(`未知子代理 "${name}"`);
+    }
+    const { profile } = this.upsertProfile(
+      name,
+      { disabled: !enabled },
+      scope,
+    );
+    return profile;
   }
 
   get(name: string): SubagentProfile | undefined {
@@ -172,6 +294,13 @@ export class SubagentManager {
 
   listStatuses(): SubagentStatus[] {
     return [...this.profiles.values()].map((profile) => {
+      if (profile.disabled) {
+        return {
+          profile,
+          available: false,
+          unavailableReason: "已禁用（/subagent enable 恢复）",
+        };
+      }
       if (profile.backend === "native") {
         return { profile, available: true };
       }
@@ -187,28 +316,130 @@ export class SubagentManager {
   }
 
   /**
-   * 列出当前仓库中保留的 subagent worktree
+   * 列出所有运行中与历史子代理任务记录（按最新优先排序）
    */
+  listJobs(): SubagentJobRecord[] {
+    return [...this.jobs.values()].sort((a, b) => b.startedAt - a.startedAt);
+  }
+
+  getJob(runId: string): SubagentJobRecord | undefined {
+    return this.jobs.get(runId);
+  }
+
+  /**
+   * 立即中止指定正在运行的子代理任务
+   */
+  stopJob(runId: string): boolean {
+    const controller = this.activeControllers.get(runId);
+    const job = this.jobs.get(runId);
+    if (!controller || !job || job.status !== "running") {
+      return false;
+    }
+    job.status = "aborted";
+    controller.abort();
+    return true;
+  }
+
+  /**
+   * 退出或卸载插件时中止全部活跃子代理，防止残留子进程
+   */
+  disposeAll(): void {
+    for (const [runId, controller] of this.activeControllers.entries()) {
+      const job = this.jobs.get(runId);
+      if (job && job.status === "running") {
+        job.status = "aborted";
+      }
+      controller.abort();
+    }
+    this.activeControllers.clear();
+  }
+
   listWorktrees() {
     return listSubagentWorktrees(this.options.cwd);
   }
 
-  /**
-   * 清理当前仓库中所有残留的 subagent worktree 及临时分支
-   */
   cleanWorktrees() {
     return cleanSubagentWorktrees(this.options.cwd);
   }
 
   /**
-   * 执行单个子代理任务（自动处理 worktree 隔离、超时与结果汇总）
+   * 后台异步启动子代理任务，立刻返回 runId（可用 /subagent jobs / logs / stop 管理）
+   */
+  startBackground(
+    req: SubagentRunRequest,
+    onDone?: (record: SubagentJobRecord) => void,
+  ): SubagentJobRecord {
+    const runId = `r${this.nextRunSeq++}`;
+    const profile = this.profiles.get(req.agent);
+    const record: SubagentJobRecord = {
+      runId,
+      agent: req.agent,
+      backend: profile?.backend ?? "native",
+      task: req.task,
+      status: "running",
+      background: true,
+      startedAt: Date.now(),
+    };
+    this.jobs.set(runId, record);
+
+    const controller = new AbortController();
+    this.activeControllers.set(runId, controller);
+
+    const onOuterAbort = () => controller.abort();
+    req.signal?.addEventListener("abort", onOuterAbort, { once: true });
+
+    void this.executeInternal({ ...req, signal: controller.signal }, record)
+      .finally(() => {
+        this.activeControllers.delete(runId);
+        req.signal?.removeEventListener("abort", onOuterAbort);
+        onDone?.(record);
+      });
+
+    return record;
+  }
+
+  /**
+   * 前台执行单个子代理任务（自动记录到 jobs 台账，支持 worktree 隔离、超时与结果汇总）
    */
   async run(req: SubagentRunRequest): Promise<SubagentRunResult> {
-    const start = Date.now();
+    const runId = `r${this.nextRunSeq++}`;
+    const profile = this.profiles.get(req.agent);
+    const record: SubagentJobRecord = {
+      runId,
+      agent: req.agent,
+      backend: profile?.backend ?? "native",
+      task: req.task,
+      status: "running",
+      background: false,
+      startedAt: Date.now(),
+    };
+    this.jobs.set(runId, record);
+
+    const controller = new AbortController();
+    this.activeControllers.set(runId, controller);
+    const onOuterAbort = () => controller.abort();
+    req.signal?.addEventListener("abort", onOuterAbort, { once: true });
+
+    try {
+      return await this.executeInternal(
+        { ...req, signal: controller.signal },
+        record,
+      );
+    } finally {
+      this.activeControllers.delete(runId);
+      req.signal?.removeEventListener("abort", onOuterAbort);
+    }
+  }
+
+  private async executeInternal(
+    req: SubagentRunRequest,
+    record: SubagentJobRecord,
+  ): Promise<SubagentRunResult> {
+    const start = record.startedAt;
     const profile = this.profiles.get(req.agent);
     if (!profile) {
       const availableNames = [...this.profiles.keys()].join(", ");
-      return {
+      const res: SubagentRunResult = {
         agent: req.agent,
         backend: "native",
         ok: false,
@@ -216,6 +447,21 @@ export class SubagentManager {
         error: `未知子代理 "${req.agent}"。可用角色: ${availableNames}`,
         durationMs: Date.now() - start,
       };
+      this.finalizeJob(record, res);
+      return res;
+    }
+
+    if (profile.disabled) {
+      const res: SubagentRunResult = {
+        agent: profile.name,
+        backend: profile.backend,
+        ok: false,
+        output: "",
+        error: `子代理 "${profile.name}" 当前已禁用（请先 /subagent enable ${profile.name}）`,
+        durationMs: Date.now() - start,
+      };
+      this.finalizeJob(record, res);
+      return res;
     }
 
     const baseCwd = req.cwd || this.options.cwd;
@@ -226,7 +472,7 @@ export class SubagentManager {
       try {
         worktreeHandle = await createSubagentWorktree(baseCwd, profile.name);
       } catch (err) {
-        return {
+        const res: SubagentRunResult = {
           agent: profile.name,
           backend: profile.backend,
           ok: false,
@@ -234,6 +480,8 @@ export class SubagentManager {
           error: err instanceof Error ? err.message : String(err),
           durationMs: Date.now() - start,
         };
+        this.finalizeJob(record, res);
+        return res;
       }
     }
 
@@ -282,7 +530,6 @@ export class SubagentManager {
       };
     }
 
-    // 处理 worktree 变更检测与自动清理
     if (worktreeHandle) {
       try {
         const changes = await inspectWorktreeChanges(worktreeHandle.path);
@@ -303,7 +550,19 @@ export class SubagentManager {
       }
     }
 
+    this.finalizeJob(record, result);
     return result;
+  }
+
+  private finalizeJob(
+    record: SubagentJobRecord,
+    result: SubagentRunResult,
+  ): void {
+    record.endedAt = Date.now();
+    record.result = result;
+    if (record.status !== "aborted") {
+      record.status = result.ok ? "done" : "failed";
+    }
   }
 
   /**
