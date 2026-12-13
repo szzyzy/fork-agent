@@ -667,7 +667,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         );
         userInputForTurn =
           `[Plan 只读规划指令] 当前处于只读 Plan 模式，禁止修改任何文件或执行写命令。` +
-          `请先使用只读工具（read / grep / glob / 只读 bash）充分调研代码现状，然后输出一份结构清晰的实施计划（包含：现状分析、具体优化/改造方案、涉及文件与步骤、验证方式），末尾等待用户确认后再动手。\n\n` +
+          `调研纪律：最多用 3~5 步并行只读工具（glob / grep / read）快速摸清核心结构，不要陷入逐文件精读，尽快收束并输出结构清晰的实施计划（包含：现状诊断、按优先级排列的改造方案、涉及文件与步骤、验证方式），末尾等待用户确认后再动手。\n\n` +
           `用户需求：${planTask}`;
       } else {
         const shouldExit = await handleSlashCommand(trimmed, {

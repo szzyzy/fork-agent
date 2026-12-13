@@ -171,5 +171,14 @@ describe("builtin tools (read / write / edit / bash)", () => {
     );
     expect(grepRes.output).toContain("src/app.ts:1:");
     expect(grepRes.output).not.toContain("node_modules");
+
+    // 传入单个文件路径给 grep 不报 ENOTDIR
+    const singleFileGrep = await registry.execute(
+      "grep",
+      JSON.stringify({ pattern: "MAGIC_KEY", path: "src/app.ts" }),
+      { cwd: workDir },
+    );
+    expect(singleFileGrep.isError).toBeUndefined();
+    expect(singleFileGrep.output).toContain("src/app.ts:1:");
   });
 });

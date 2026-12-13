@@ -36,8 +36,8 @@ const READONLY_BASH_PREFIXES = [
 export function isReadOnlyBashCommand(command: string): boolean {
   const trimmed = command.trim();
   if (!trimmed) return false;
-  // 禁止输出重定向、命令替换写入、分号/&& 链式拼接写命令
-  if (/[><`]|\$\(|;|\|\||&&/.test(trimmed)) return false;
+  // 禁止输出重定向、管道（防 | tee / | xargs rm）、命令替换、分号/&& 链式拼接
+  if (/[><`|]|\$\(|;|&&/.test(trimmed)) return false;
   return READONLY_BASH_PREFIXES.some(
     (prefix) => trimmed === prefix || trimmed.startsWith(`${prefix} `),
   );

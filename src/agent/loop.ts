@@ -318,7 +318,40 @@ export async function* runAgentLoop(
     }
   }
 
-  // 触发 maxSteps 保护，防止模型陷入死循环无限调用工具
+  // 触发 maxSteps 保护：不再直接空手退出，追加 1 次无工具收尾收敛，强制模型基于已有信息输出完整结论/计划
+  if (!options.signal?.aborted) {
+    yield { type: "step_start", step: maxSteps + 1 };
+    let finalText = "";
+    const wrapUpMessages: Message[] = [
+      ...options.messages,
+      {
+        role: "user",
+        content:
+          "[系统提示] 已达到本轮工具调用步数上限，请立即停止调研，直接基于上述已获取的信息输出完整、清晰的最终总结或实施计划。",
+      },
+    ];
+    for await (const event of options.client.streamChat({
+      model: options.model,
+      messages: wrapUpMessages,
+      tools: [],
+      signal: options.signal,
+    })) {
+      if (event.type === "reasoning_delta") {
+        yield event;
+      } else if (event.type === "text_delta") {
+        finalText += event.text;
+        yield event;
+      } else if (event.type === "usage") {
+        yield event;
+      } else if (event.type === "done") {
+        lastFinishReason = event.finishReason;
+      }
+    }
+    if (finalText.trim()) {
+      options.messages.push({ role: "assistant", content: finalText });
+    }
+  }
+
   yield {
     type: "done",
     steps: maxSteps,

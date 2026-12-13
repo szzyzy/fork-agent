@@ -83,6 +83,10 @@
 - 优化 `/debug` 单步调试按键与回显：放行本轮由易与 step 混淆的 `s` 改为标准调试键 `c`（Continue），所有按键即时回显动作（`→ 下一步` / `→ 放行本轮剩余断点`），并在 `beforeTool` 前重置 ANSI 避免 `[思考]` 暗色残留；移除 `package.json` 中会触发联网下载的 `bunx tsc` 脚本（`src/cli/debugger.ts`、`src/cli/repl.ts`、`package.json`）
 
 ### 修复
+- 修复 `/plan` 与 `maxSteps` 实战暴露的 4 项问题（`src/agent/loop.ts`、`src/tools/builtin.ts`、`src/agent/permission.ts`、`src/cli/repl.ts`）：
+  - `runAgentLoop` 触达 `maxSteps` 上限时不再直接空手退出，而是自动追加 1 步无工具收敛总结，确保始终输出完整结论或实施计划
+  - 修复 `grep` 传入单个文件路径时抛出 `ENOTDIR` 错误，现同时支持单文件与目录搜索；`bash` 工具新增 `AbortSignal` 监听支持 `Ctrl+C` 即时强杀子进程
+  - 收紧 `isReadOnlyBashCommand` 禁止单管道 `|`（防范 `ls | tee` 绕过 Plan 只读限制），并在 `/plan <任务>` 中加入 3~5 步快速调研收敛纪律
 - 修复 `/plan <任务>` 只切换了模式而吞掉后续任务文本的问题：现在支持 `/plan <任务>` 一步直达（自动开启只读 Plan 模式并立即将 `<任务>` 发给 AI 执行只读调研规划），`/plan` / `/plan on|off` 仍作为纯开关使用（`src/cli/repl.ts`、`src/cli/commands.ts`）
 - 修复 `/subagent` 插件命令字段名误写为 `handler`/`description` 导致执行报错 `pluginCmd.execute is not a function`，统一对齐 `PluginCommandSpec`（`desc` / `takesArgs: true` / `execute`）并补齐执行回归测试（`src/plugin/subagent-plugin.ts`、`tests/subagent.test.ts`）
 

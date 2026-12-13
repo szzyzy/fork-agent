@@ -280,10 +280,21 @@ export const bashTool: Tool = {
     });
 
     let timedOut = false;
+    let aborted = false;
     const timer = setTimeout(() => {
       timedOut = true;
       proc.kill();
     }, timeoutMs);
+
+    const onAbort = () => {
+      aborted = true;
+      try {
+        proc.kill();
+      } catch {
+        // 忽略
+      }
+    };
+    ctx.signal?.addEventListener("abort", onAbort, { once: true });
 
     try {
       const [stdout, stderr, exitCode] = await Promise.all([
@@ -298,6 +309,8 @@ export const bashTool: Tool = {
 
       if (timedOut) {
         parts.push(`[超时] 命令超过 ${timeoutMs}ms 已被终止`);
+      } else if (aborted) {
+        parts.push("[已中止] 命令已被用户中断");
       }
 
       const body = parts.length > 0 ? parts.join("\n\n") : "(无输出)";
@@ -311,10 +324,11 @@ export const bashTool: Tool = {
 
       return {
         output: resultText,
-        isError: timedOut || exitCode !== 0,
+        isError: timedOut || aborted || exitCode !== 0,
       };
     } finally {
       clearTimeout(timer);
+      ctx.signal?.removeEventListener("abort", onAbort);
     }
   },
 };
@@ -430,36 +444,52 @@ export const grepTool: Tool = {
         (caseSensitive ? line : line.toLowerCase()).includes(needle);
     }
 
-    const glob = new Bun.Glob(fileGlob);
     const hits: string[] = [];
 
-    for await (const rel of glob.scan({ cwd: baseDir, onlyFiles: true })) {
-      if (shouldSkipRelPath(rel)) continue;
-      if (/\.(png|jpe?g|gif|webp|ico|pdf|zip|gz|wasm|sqlite|db|lock)$/i.test(rel)) {
-        continue;
-      }
-      const abs = join(baseDir, rel);
-      const file = Bun.file(abs);
-      if (file.size > 1_500_000) continue;
+    // 兼容 path 直接指向单个文件（避免传给 Bun.Glob.scan 报 ENOTDIR）
+    let targetIsFile = false;
+    try {
+      const st = await import("node:fs/promises").then((fs) => fs.stat(baseDir));
+      targetIsFile = st.isFile();
+    } catch {
+      return { output: `Error: 路径不存在: ${baseDir}`, isError: true };
+    }
 
+    const searchOneFile = async (abs: string, displayPath: string) => {
+      const file = Bun.file(abs);
+      if (file.size > 1_500_000) return;
       let text: string;
       try {
         text = await file.text();
       } catch {
-        continue;
+        return;
       }
-      if (text.includes("\x00")) continue; // 跳过二进制文件
-
+      if (text.includes("\x00")) return;
       const lines = text.split(/\r?\n/);
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i]!;
         if (matcher(line)) {
           const clipped = line.length > 220 ? `${line.slice(0, 220)}…` : line;
-          hits.push(`${rel}:${i + 1}: ${clipped}`);
-          if (hits.length >= maxResults) break;
+          hits.push(`${displayPath}:${i + 1}: ${clipped}`);
+          if (hits.length >= maxResults) return;
         }
       }
-      if (hits.length >= maxResults) break;
+    };
+
+    if (targetIsFile) {
+      await searchOneFile(baseDir, String(args.path ?? baseDir));
+    } else {
+      const glob = new Bun.Glob(fileGlob);
+      for await (const rel of glob.scan({ cwd: baseDir, onlyFiles: true })) {
+        if (shouldSkipRelPath(rel)) continue;
+        if (
+          /\.(png|jpe?g|gif|webp|ico|pdf|zip|gz|wasm|sqlite|db|lock)$/i.test(rel)
+        ) {
+          continue;
+        }
+        await searchOneFile(join(baseDir, rel), rel);
+        if (hits.length >= maxResults) break;
+      }
     }
 
     if (hits.length === 0) {

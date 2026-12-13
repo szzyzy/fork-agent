@@ -181,6 +181,7 @@ describe("上下文 Hook 管道 (HookManager + 内置护栏 + 自定义扩展)",
     expect(isReadOnlyBashCommand("git status")).toBe(true);
     expect(isReadOnlyBashCommand("ls -la src")).toBe(true);
     expect(isReadOnlyBashCommand("echo hi > a.txt")).toBe(false);
+    expect(isReadOnlyBashCommand("ls | tee evil.txt")).toBe(false);
     expect(isReadOnlyBashCommand("rm -rf tmp")).toBe(false);
 
     let mode: PermissionMode = "plan";
