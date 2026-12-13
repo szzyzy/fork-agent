@@ -2,6 +2,10 @@
 
 ## [2026-12-13]
 ### 新增
+- 完善远期 MCP 支持（`src/mcp/types.ts`、`src/mcp/http-client.ts`、`src/plugin/mcp-plugin.ts`、`docs/MCP_GUIDE.md`）：
+  - 新增零依赖 **Streamable HTTP 远程 MCP 客户端**，同时兼容 `2025-03-26` 有状态（自动维护 `Mcp-Session-Id`）与 `2026-07-28` 无状态（`stateless: true`），复用手写 `parseSSEStream` 支持 `application/json` 与 `text/event-stream` 双响应
+  - 统一支持 `structuredContent` 解析、MCP `resources/list` + `resources/read`（自动注册 `mcp_<server>_read_resource` 工具）及 `headers`/`env` 的 `${ENV_VAR}` 安全环境变量展开
+  - 编写完整接入与底层协议指南 `docs/MCP_GUIDE.md`，新增真实 `Bun.serve()` Streamable HTTP 端到端测试（`tests/mcp.test.ts`）
 - Stage 5：以标准 Mini-Cordis 插件形态实现 **L3 跨会话长期记忆系统** 与 **零依赖手写 MCP Client（stdio JSON-RPC 2.0）**：
   - 新增 `MemoryStore`（`src/memory/store.ts`，基于 Bun 原生 `bun:sqlite`，项目/全局双库物理隔离、去重写入、关键词检索与置顶优先）与 `memory-store` 插件（`src/plugin/memory-plugin.ts`，提供 `memory` 服务 DI、`memory_write`/`memory_search`/`memory_forget` 工具、保 Prompt Cache 的首步自动注入 Hook 与 `/memory` 命令）
   - 从零手写 `StdioMcpClient`（`src/mcp/client.ts`，完整实现 `initialize` → `notifications/initialized` → `tools/list` → `tools/call` 与行缓冲拆包解析）与 `mcp-client` 插件（`src/plugin/mcp-plugin.ts`，读取 `forkagent.yml` 的 `mcp.servers`，自动以 `mcp_<server>_<tool>` 注册外部工具、提供 `/mcp` 命令并在卸载/退出时回收子进程）

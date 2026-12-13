@@ -21,7 +21,7 @@ import {
 import { DEFAULT_THEME_NAME, loadTheme } from "./cli/theme.ts";
 import { loadUserPreferences } from "./config/preferences.ts";
 import { parseYaml, type YamlValue } from "./config/yaml.ts";
-import type { McpServerConfig } from "./mcp/client.ts";
+import type { McpServerConfig } from "./mcp/types.ts";
 
 export interface AppConfig {
   apiKey: string;
@@ -162,6 +162,19 @@ function asNumber(val: YamlValue | undefined): number | undefined {
   return typeof val === "number" && Number.isFinite(val) ? val : undefined;
 }
 
+function asStringRecord(
+  val: YamlValue | undefined,
+): Record<string, string> | undefined {
+  if (typeof val !== "object" || val === null || Array.isArray(val)) {
+    return undefined;
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(val)) {
+    if (typeof v === "string") out[k] = v;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function asStringArray(val: YamlValue | undefined): string[] | undefined {
   if (!Array.isArray(val)) return undefined;
   return val
@@ -200,10 +213,22 @@ function readYamlFile(filePath: string): YamlConfigShape {
   for (const [srvName, srvVal] of Object.entries(rawMcpServers)) {
     const obj = asObject(srvVal);
     const command = asString(obj.command);
-    if (!command) continue;
+    const url = asString(obj.url);
+    if (!command && !url) continue;
+    const rawTransport = asString(obj.transport);
     mcpServers[srvName] = {
+      transport:
+        rawTransport === "http" || rawTransport === "stdio"
+          ? rawTransport
+          : url
+            ? "http"
+            : "stdio",
       command,
       args: asStringArray(obj.args) ?? [],
+      env: asStringRecord(obj.env),
+      url,
+      headers: asStringRecord(obj.headers),
+      stateless: typeof obj.stateless === "boolean" ? obj.stateless : undefined,
       timeoutMs: asNumber(obj.timeout_ms),
     };
   }

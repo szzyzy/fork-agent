@@ -10,19 +10,17 @@
  *   6. close() 优雅关闭子进程，清理所有未决请求
  */
 
-export interface McpServerConfig {
-  command: string;
-  args?: string[];
-  env?: Record<string, string>;
-  cwd?: string;
-  timeoutMs?: number;
-}
+import {
+  expandEnvRecord,
+  formatMcpCallResult,
+  type McpCallResult,
+  type McpClient,
+  type McpResourceSchema,
+  type McpServerConfig,
+  type McpToolSchema,
+} from "./types.ts";
 
-export interface McpToolSchema {
-  name: string;
-  description?: string;
-  inputSchema?: Record<string, unknown>;
-}
+export type { McpServerConfig, McpToolSchema } from "./types.ts";
 
 interface JsonRpcResponse {
   jsonrpc?: string;
@@ -41,11 +39,13 @@ interface PendingRequest {
   timer: ReturnType<typeof setTimeout>;
 }
 
-export class StdioMcpClient {
+export class StdioMcpClient implements McpClient {
+  public readonly transport = "stdio" as const;
   private proc: ReturnType<typeof Bun.spawn> | null = null;
   private nextId = 1;
   private readonly pending = new Map<number, PendingRequest>();
   private closed = false;
+  private supportsResources = false;
   public serverInfo: { name?: string; version?: string } = {};
 
   constructor(
@@ -58,11 +58,14 @@ export class StdioMcpClient {
    */
   async connect(): Promise<void> {
     if (this.proc) return;
+    if (!this.config.command) {
+      throw new Error(`Stdio MCP Server "${this.serverName}" 缺少 command 配置`);
+    }
     this.closed = false;
 
     const proc = Bun.spawn([this.config.command, ...(this.config.args ?? [])], {
       cwd: this.config.cwd,
-      env: { ...process.env, ...(this.config.env ?? {}) },
+      env: { ...process.env, ...expandEnvRecord(this.config.env) },
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -86,11 +89,17 @@ export class StdioMcpClient {
       protocolVersion: "2024-11-05",
       capabilities: {},
       clientInfo: { name: "ForkAgent", version: "0.5.0" },
-    })) as { serverInfo?: { name?: string; version?: string } } | undefined;
+    })) as
+      | {
+          serverInfo?: { name?: string; version?: string };
+          capabilities?: { resources?: unknown };
+        }
+      | undefined;
 
     if (initResult?.serverInfo) {
       this.serverInfo = initResult.serverInfo;
     }
+    this.supportsResources = Boolean(initResult?.capabilities?.resources);
 
     // 握手第二步：发送 notifications/initialized 单向通知（按 JSON-RPC 2.0 规范不带 id）
     this.notify("notifications/initialized", {});
@@ -112,29 +121,38 @@ export class StdioMcpClient {
   async callTool(
     name: string,
     args: Record<string, unknown>,
-  ): Promise<{ output: string; isError: boolean }> {
-    const res = (await this.request("tools/call", {
+  ): Promise<McpCallResult> {
+    const res = await this.request("tools/call", {
       name,
       arguments: args,
-    })) as
-      | {
-          content?: Array<{ type?: string; text?: string; [k: string]: unknown }>;
-          isError?: boolean;
-        }
-      | undefined;
-
-    const contentList = Array.isArray(res?.content) ? res.content : [];
-    const textParts = contentList.map((item) => {
-      if (item.type === "text" && typeof item.text === "string") {
-        return item.text;
-      }
-      return JSON.stringify(item);
     });
+    return formatMcpCallResult(res);
+  }
 
-    return {
-      output: textParts.join("\n").trim() || "(无输出)",
-      isError: Boolean(res?.isError),
-    };
+  async listResources(): Promise<McpResourceSchema[]> {
+    // 严格遵循 MCP 能力协商：服务端未在 initialize 中声明 resources 能力时直接跳过，避免挂死
+    if (!this.supportsResources) return [];
+    try {
+      const res = (await this.request("resources/list", {})) as
+        | { resources?: McpResourceSchema[] }
+        | undefined;
+      return Array.isArray(res?.resources) ? res.resources : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async readResource(uri: string): Promise<string> {
+    const res = (await this.request("resources/read", { uri })) as
+      | { contents?: Array<{ text?: string; blob?: string; uri?: string }> }
+      | undefined;
+    const list = Array.isArray(res?.contents) ? res.contents : [];
+    return (
+      list
+        .map((c) => c.text ?? (c.blob ? `[binary:${c.blob.length}b]` : ""))
+        .filter(Boolean)
+        .join("\n") || "(空资源)"
+    );
   }
 
   /**

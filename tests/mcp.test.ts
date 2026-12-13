@@ -55,6 +55,12 @@ rl.on("line", (line) => {
         content: [{ type: "text", text: String(Number(a) + Number(b)) }]
       }
     }) + "\\n");
+  } else if (req.id !== undefined) {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: req.id,
+      error: { code: -32601, message: "Method not found" }
+    }) + "\\n");
   }
 });
 `;
@@ -107,5 +113,150 @@ describe("Stage 5: 零依赖手写 stdio MCP Client 与 mcp-client 插件", () =
     await kernel.unmount("mcp-client");
     expect(tools.get("mcp_math_add")).toBeUndefined();
     expect(kernel.getCommand("/mcp")).toBeUndefined();
+  });
+
+  test("远程 Streamable HTTP MCP：支持 2025 Mcp-Session-Id、SSE 流式响应、structuredContent 与 Resources", async () => {
+    process.env.TEST_MCP_TOKEN = "secret-token-xyz";
+    let sawAuthHeader = "";
+    let sawSessionOnCall = "";
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        if (req.method === "DELETE") {
+          return new Response(null, { status: 204 });
+        }
+        sawAuthHeader = req.headers.get("authorization") ?? "";
+        const body = (await req.json()) as {
+          id?: number;
+          method: string;
+          params?: Record<string, unknown>;
+        };
+
+        if (body.method === "initialize") {
+          return Response.json(
+            {
+              jsonrpc: "2.0",
+              id: body.id,
+              result: {
+                protocolVersion: "2025-03-26",
+                capabilities: { tools: {}, resources: {} },
+                serverInfo: { name: "mock-http-mcp", version: "2.0.0" },
+              },
+            },
+            { headers: { "Mcp-Session-Id": "sess-abc-123" } },
+          );
+        }
+
+        if (body.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+
+        if (body.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              tools: [
+                {
+                  name: "weather",
+                  description: "查询天气（走 SSE 流返回 structuredContent）",
+                  inputSchema: {
+                    type: "object",
+                    properties: { city: { type: "string" } },
+                  },
+                },
+              ],
+            },
+          });
+        }
+
+        if (body.method === "resources/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              resources: [
+                { uri: "doc://guide", name: "使用指南", mimeType: "text/markdown" },
+              ],
+            },
+          });
+        }
+
+        if (body.method === "resources/read") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              contents: [{ uri: "doc://guide", text: "# MCP 指南正文" }],
+            },
+          });
+        }
+
+        if (body.method === "tools/call") {
+          sawSessionOnCall = req.headers.get("mcp-session-id") ?? "";
+          // 模拟 Streamable HTTP 返回 text/event-stream SSE 响应 + structuredContent
+          const ssePayload = [
+            'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":50}}',
+            "",
+            `data: ${JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: {
+                structuredContent: { city: "Shanghai", tempC: 22 },
+              },
+            })}`,
+            "",
+          ].join("\n");
+          return new Response(ssePayload, {
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }
+
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: {} });
+      },
+    });
+
+    try {
+      const tools = new ToolRegistry();
+      const hooks = new HookManager();
+      const kernel = new PluginKernel({ cwd: workDir, tools, hooks });
+
+      await kernel.register(
+        createMcpPlugin({
+          cloud: {
+            url: `http://127.0.0.1:${server.port}/mcp`,
+            headers: { Authorization: "Bearer ${TEST_MCP_TOKEN}" },
+          },
+        }),
+      );
+
+      expect(tools.get("mcp_cloud_weather")).toBeDefined();
+      expect(tools.get("mcp_cloud_read_resource")).toBeDefined();
+
+      const res = await tools.execute(
+        "mcp_cloud_weather",
+        JSON.stringify({ city: "Shanghai" }),
+        { cwd: workDir },
+      );
+      expect(res.isError).toBe(false);
+      expect(res.output).toContain('"tempC": 22');
+      expect(sawAuthHeader).toBe("Bearer secret-token-xyz");
+      expect(sawSessionOnCall).toBe("sess-abc-123");
+
+      const docRes = await tools.execute(
+        "mcp_cloud_read_resource",
+        JSON.stringify({ uri: "doc://guide" }),
+        { cwd: workDir },
+      );
+      expect(docRes.output).toBe("# MCP 指南正文");
+
+      await kernel.unmount("mcp-client");
+      expect(tools.get("mcp_cloud_weather")).toBeUndefined();
+      expect(tools.get("mcp_cloud_read_resource")).toBeUndefined();
+    } finally {
+      server.stop(true);
+      delete process.env.TEST_MCP_TOKEN;
+    }
   });
 });

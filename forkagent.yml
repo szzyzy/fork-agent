@@ -69,11 +69,17 @@ plugins:
   # disabled: [core-guardrails]
 
 mcp:
-  # 零依赖手写 stdio MCP 客户端（JSON-RPC 2.0），按需取消注释即可接入外部 MCP Server：
+  # 零依赖手写 MCP 客户端，同时支持本地 stdio 与远程 Streamable HTTP（2025 有状态 / 2026 无状态）
+  # 完整接入与协议说明见 docs/MCP_GUIDE.md；headers/env 支持 ${ENV_VAR} 占位符防密钥入库：
   # servers:
   #   filesystem:
   #     command: npx
   #     args: ["-y", "@modelcontextprotocol/server-filesystem", "."]
+  #   remote-docs:
+  #     url: https://mcp.example.com/mcp
+  #     headers:
+  #       Authorization: "Bearer ${MCP_API_TOKEN}"
+  #     stateless: false
 
 ui:
   # 终端配色与图标主题（自动发现 themes/<name>.yml，内置 tokyo-night / catppuccin / dracula / minimal）
