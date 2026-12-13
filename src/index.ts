@@ -31,6 +31,7 @@ import {
   SnapshotManager,
 } from "./snapshot/manager.ts";
 import { createBuiltinRegistry } from "./tools/builtin.ts";
+import { startDocsServer } from "./cli/doc-server.ts";
 import { runAgentTurn, startRepl } from "./cli/repl.ts";
 import {
   formatRelativeTime,
@@ -62,6 +63,9 @@ interface CliArgs {
   serveMode: boolean;
   servePort?: number;
   serveToken?: string;
+  docMode: boolean;
+  docPort?: number;
+  noOpen: boolean;
   help: boolean;
 }
 
@@ -78,6 +82,8 @@ function parseArgs(argv: string[]): CliArgs {
     debugMode: false,
     rpcMode: false,
     serveMode: false,
+    docMode: false,
+    noOpen: false,
     help: false,
   };
 
@@ -94,6 +100,15 @@ function parseArgs(argv: string[]): CliArgs {
         result.servePort = Number(next);
         i++;
       }
+    } else if (arg === "--doc" || arg === "--docs") {
+      result.docMode = true;
+      const next = argv[i + 1];
+      if (next && /^\d+$/.test(next)) {
+        result.docPort = Number(next);
+        i++;
+      }
+    } else if (arg === "--no-open") {
+      result.noOpen = true;
     } else if (arg === "--port") {
       const next = argv[i + 1];
       if (next && /^\d+$/.test(next)) {
@@ -189,6 +204,7 @@ function printUsage(): void {
   bun run src/index.ts --debug           启动单步上下文调试模式（简写 -d，每步按 Enter 继续）
   bun run src/index.ts --rpc             启动无头 stdio JSON-RPC 2.0 服务（供 IDE / 桌面端 / 脚本接入）
   bun run src/index.ts --serve [port]    启动 HTTP/SSE + JSON-RPC + 内嵌 Web UI（默认 127.0.0.1:4321，可选 --token）
+  bun run src/index.ts --doc [port]      在浏览器打开本地文档中心（默认 127.0.0.1:4322，别名 --docs，可加 --no-open）
   bun run src/index.ts -c <path>         指定自定义 YAML 配置文件路径
   bun run src/index.ts -m <model>        临时覆盖大脑模型（如 auto/glm-5.4）
   bun run src/index.ts --fast-model <m>  临时覆盖小脑模型（如 auto/deepseek-v4.1-flash）
@@ -222,6 +238,25 @@ async function main(): Promise<void> {
     console.warn(
       `[主题警告] ${err instanceof Error ? err.message : String(err)}，已回退默认主题。`,
     );
+  }
+
+  if (args.docMode) {
+    const handle = startDocsServer({
+      cwd: process.cwd(),
+      port: args.docPort ?? args.servePort ?? 4322,
+      autoOpen: !args.noOpen,
+    });
+    console.log(`📚 ForkAgent 文档中心已启动: ${handle.url}`);
+    console.log("   实时直读本地 README.md / docs/*.md / skills / workflows（按 Ctrl+C 退出）");
+    await new Promise<void>((resolve) => {
+      const stop = () => {
+        handle.stop();
+        resolve();
+      };
+      process.once("SIGINT", stop);
+      process.once("SIGTERM", stop);
+    });
+    return;
   }
 
   if (args.listPatterns) {

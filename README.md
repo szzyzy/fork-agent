@@ -55,6 +55,9 @@ bun start -- -s
 bun start -- -p "总结 src/agent/loop.ts 的核心机制"
 bun start -- --pattern workflow -p "repo-check"
 
+# 在浏览器打开本地文档中心（默认 http://127.0.0.1:4322，支持 npm run start -- --doc）
+bun start -- --doc
+
 # 启动 HTTP/SSE + 内嵌 Web UI（默认 http://127.0.0.1:4321）
 bun start -- --serve
 
@@ -96,6 +99,7 @@ cli/ & rpc/  表现层（主题化 REPL、语法高亮、多模态输入预览�
 | `--prompt <name>` / `--theme <name>` | 指定 Prompt 预设或终端主题 |
 | `-d` / `--debug` | 开启单步上下文调试模式 |
 | `--rpc` / `--serve [port]` | 启动 stdio JSON-RPC 2.0 或 HTTP/SSE + Web UI |
+| `--doc [port]`（`--docs`） | 在浏览器打开本地零依赖文档中心（默认 `127.0.0.1:4322`，可加 `--no-open`） |
 
 ---
 

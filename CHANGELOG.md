@@ -2,6 +2,7 @@
 
 ## [2026-12-13]
 ### 新增
+- 新增 **本地文档中心 Web 服务（`--doc` / `--docs`）**（`src/cli/doc-server.ts`、`src/index.ts`）：支持 `npm run start -- --doc` / `bun start -- --doc [port]` 一键启动零依赖本地文档浏览器（默认 `http://127.0.0.1:4322` 并自动打开系统浏览器，可加 `--no-open`），实时直读 `README.md`、`docs/*.md`、`ROADMAP.md`、`CHANGELOG.md`、`skills/*/SKILL.md` 与 `workflows/*.yml`，支持侧栏即时搜索、Markdown 表格/代码块一键复制与文内 `.md` 相对链接跳转
 - 新增 **项目总览与完整使用文档**（`README.md`、`docs/USER_GUIDE.md`）：补齐根目录总入口（产品定位、核心特性、5 分钟上手、无环分层架构、CLI 速查与文档导航）与全功能使用手册（串联 `/pattern`、`/goal`、`/plan`+`/grill-me`、`/undo`+`/diff`、语义索引、树形会话、Skills 与已有 4 篇专项文档）
 - 新增 **零依赖代码语义索引工具集**（`src/tools/code-index.ts`、`src/tools/builtin.ts`、`prompts/coding.md`）：
   - 内置 3 个只读并发工具：`code_outline`（AST-lite 符号大纲与精确起止行号，支持 TS/JS/Python/Go/Rust/Java）、`find_symbol`（跨仓库定义精准定位与精确优先排序）、`find_references`（跨文件区分定义/导入/调用引用，自动跳过注释与字符串并标注所在外层函数/类），带 `mtime+size` 增量缓存
