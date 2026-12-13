@@ -7,6 +7,7 @@ import {
   listPromptProfiles,
   resolvePromptTemplatePath,
 } from "../agent/prompt.ts";
+import { learnSkillFromSession } from "../agent/skill-learner.ts";
 import {
   extractInlineSkillMentions,
   formatAssembledSkillsForTurn,
@@ -64,12 +65,14 @@ export async function runAgentTurn(options: {
   cwd: string;
   maxSteps: number;
   showMeta?: boolean;
-}): Promise<void> {
+}): Promise<{ steps: number; hadToolError: boolean }> {
   let inReasoning = false;
   let wroteTextInStep = false;
   let totalPrompt = 0;
   let totalCompletion = 0;
   let hasUsage = false;
+  let steps = 0;
+  let hadToolError = false;
 
   for await (const event of runAgentLoop(options)) {
     switch (event.type) {
@@ -112,6 +115,7 @@ export async function runAgentTurn(options: {
         break;
 
       case "tool_call_end": {
+        if (event.result.isError) hadToolError = true;
         const badge = event.result.isError
           ? `${ANSI.red}✗${ANSI.reset}`
           : `${ANSI.green}✓${ANSI.reset}`;
@@ -129,6 +133,7 @@ export async function runAgentTurn(options: {
         break;
 
       case "done":
+        steps = event.steps;
         if (inReasoning) {
           output.write(ANSI.reset);
         }
@@ -151,6 +156,8 @@ export async function runAgentTurn(options: {
         break;
     }
   }
+
+  return { steps, hadToolError };
 }
 
 export interface StartReplOptions {
@@ -314,6 +321,19 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
             activeSkills = activeSkills.filter((s) => s.name !== name);
             return before - activeSkills.length;
           },
+          refreshConfigNow: () => {
+            const next = loadConfig({
+              cwd: config.cwd,
+              configPath: opts.reloadOverrides?.configPath,
+              prompt: opts.reloadOverrides?.prompt,
+            });
+            config = next;
+            configFingerprint = getConfigFingerprint(
+              next.cwd,
+              opts.reloadOverrides?.configPath,
+              next.promptTemplateFile,
+            );
+          },
           switchPrompt: (spec: string) => {
             const resolved = resolvePromptTemplatePath(config.cwd, spec);
             if (!existsSync(resolved.filePath)) {
@@ -410,7 +430,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       activeMessages.push({ role: "user", content: llmUserContent });
 
       try {
-        await runAgentTurn({
+        const turnSummary = await runAgentTurn({
           client,
           model: currentModel,
           messages: activeMessages,
@@ -427,6 +447,16 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         }
         for (const msg of newMessages) {
           session.appendMessage(msg);
+        }
+
+        // 复杂多步排查或纠错后轻量提醒（只提醒不擅自落盘，防止 Skill 库被噪音污染）
+        if (
+          turnSummary.steps >= 4 ||
+          (turnSummary.hadToolError && turnSummary.steps >= 3)
+        ) {
+          console.log(
+            `${ANSI.dim}💡 本轮包含多步排查/纠错，如需沉淀为可复用技能，可输入 /learn [主题]${ANSI.reset}`,
+          );
         }
 
         // 首轮对话后，后台异步调用小脑模型为会话生成短标题（绝不阻塞主输入）
@@ -471,6 +501,7 @@ async function handleSlashCommand(
     getActiveSkills: () => SkillMeta[];
     activateSkill: (name: string) => SkillMeta;
     deactivateSkill: (name?: string) => number;
+    refreshConfigNow: () => void;
     switchPrompt: (spec: string) => { name: string; filePath: string };
   },
 ): Promise<boolean> {
@@ -716,6 +747,45 @@ async function handleSlashCommand(
       return false;
     }
 
+    case "/learn": {
+      const cfg = ctx.getConfig();
+      const isGlobal = rest.includes("--global") || rest.includes("-g");
+      const topic = rest
+        .filter((t) => t !== "--global" && t !== "-g")
+        .join(" ")
+        .trim();
+
+      const msgs = session.getActiveMessages(cfg.systemPrompt);
+      console.log(
+        `${ANSI.dim}🧠 [小脑提炼中] 正在从当前对话分支总结可复用 Skill (${isGlobal ? "全局" : "项目级"})...${ANSI.reset}`,
+      );
+      try {
+        const res = await learnSkillFromSession({
+          client: ctx.getClient(),
+          fastModel: ctx.getFastModel(),
+          messages: msgs,
+          cwd: cfg.cwd,
+          scope: isGlobal ? "global" : "project",
+          topic: topic || undefined,
+          existingSkills: cfg.skills,
+        });
+        ctx.refreshConfigNow();
+        const verb = res.updated ? "已增量更新" : "已学会新技能";
+        console.log(
+          `${ANSI.green}${verb} [${res.name}]${ANSI.reset} ${ANSI.dim}(${res.durationMs}ms)${ANSI.reset}`,
+        );
+        console.log(`  描述: ${res.description}`);
+        console.log(`  文件: ${res.filePath}`);
+        console.log(
+          `${ANSI.dim}  已自动热加载，下次对话可直接自动命中或用 $${res.name} 立即调用。${ANSI.reset}\n`,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`${ANSI.red}[学习失败] ${msg}${ANSI.reset}\n`);
+      }
+      return false;
+    }
+
     case "/skill": {
       if (!arg) {
         const current = ctx.getActiveSkills();
@@ -860,6 +930,7 @@ async function handleSlashCommand(
           "  /prompt [名称|序号]    热切换当前会话的 System Prompt 预设",
           "  /skills                列出已自动发现的 Skills（渐进式披露索引）",
           "  /skill [name|off]      查看/激活/卸载多轮粘性技能（也支持对话内直接写 $技能名）",
+          "  /learn [-g] [主题]     由小脑从当前对话提炼并沉淀新 Skill（-g 写入全局）",
           "  /config                查看当前生效配置（修改 forkagent.yml 或 prompts/*.md 保存即自动生效）",
           "  /models                从 Magpie/网关动态拉取可用模型列表",
           "  /model [id|序号]       查看或切换大脑模型",
