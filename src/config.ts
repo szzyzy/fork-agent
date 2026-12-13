@@ -48,6 +48,8 @@ export interface AppConfig {
   skillRouterThreshold: number;
   /** 每轮最多装配的技能数 */
   skillMaxSelected: number;
+  /** 被禁用的技能名列表 */
+  disabledSkills: string[];
   /** 附加自定义指令（热切换 Prompt 预设时继续保留） */
   extraInstructions?: string;
   /** 实际加载到的 YAML 配置文件路径（方便 /config 排查） */
@@ -88,6 +90,7 @@ interface YamlConfigShape {
     router?: SkillRouterMode;
     router_threshold?: number;
     max_selected?: number;
+    disabled?: string[];
   };
 }
 
@@ -104,6 +107,13 @@ function asString(val: YamlValue | undefined): string | undefined {
 
 function asNumber(val: YamlValue | undefined): number | undefined {
   return typeof val === "number" && Number.isFinite(val) ? val : undefined;
+}
+
+function asStringArray(val: YamlValue | undefined): string[] | undefined {
+  if (!Array.isArray(val)) return undefined;
+  return val
+    .filter((x): x is string => typeof x === "string" && x.trim() !== "")
+    .map((x) => x.trim());
 }
 
 function asRouterMode(val: YamlValue | undefined): SkillRouterMode | undefined {
@@ -136,6 +146,7 @@ function readYamlFile(filePath: string): YamlConfigShape {
       router: asRouterMode(skillsObj.router),
       router_threshold: asNumber(skillsObj.router_threshold),
       max_selected: asNumber(skillsObj.max_selected),
+      disabled: asStringArray(skillsObj.disabled),
     },
   };
 }
@@ -165,6 +176,7 @@ function mergeYamlConfigs(
       router_threshold:
         override.skills?.router_threshold ?? base.skills?.router_threshold,
       max_selected: override.skills?.max_selected ?? base.skills?.max_selected,
+      disabled: override.skills?.disabled ?? base.skills?.disabled,
     },
   };
 }
@@ -279,7 +291,8 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
   const agentsMdFiles = discoveredAgents.map((f) => f.path);
   const agentsMdContent = formatAgentsMdBlock(discoveredAgents);
 
-  const skills = discoverSkills(cwd);
+  const disabledSkills = yamlCfg.skills?.disabled ?? [];
+  const skills = discoverSkills(cwd, { disabled: disabledSkills });
   const skillRouterMode = yamlCfg.skills?.router ?? DEFAULT_SKILL_ROUTER_MODE;
   const skillRouterThreshold =
     yamlCfg.skills?.router_threshold ?? DEFAULT_SKILL_ROUTER_THRESHOLD;
@@ -322,6 +335,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     skillRouterMode,
     skillRouterThreshold,
     skillMaxSelected,
+    disabledSkills,
     extraInstructions,
     configFiles,
   };

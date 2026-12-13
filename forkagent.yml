@@ -40,3 +40,5 @@ skills:
   router: auto
   router_threshold: 15
   max_selected: 3
+  # 临时屏蔽指定技能（支持行内数组或块级列表，保存即热生效）
+  # disabled: [some-noisy-skill]

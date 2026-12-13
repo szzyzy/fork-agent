@@ -34,14 +34,18 @@ description: 发布前检查清单
     expect(parsed.body).toContain("# 详细步骤");
   });
 
-  test("discoverSkills 自动扫描项目 skills/ 且渐进式索引不含正文", async () => {
+  test("discoverSkills 扫描附带资源目录、解析 allowed_tools 并支持 disabled 屏蔽", async () => {
     const skillDir = join(workDir, "skills", "deploy-app");
-    await mkdir(skillDir, { recursive: true });
+    await mkdir(join(skillDir, "scripts"), { recursive: true });
+    await mkdir(join(skillDir, "references"), { recursive: true });
+    await writeFile(join(skillDir, "scripts", "deploy.sh"), "echo ok");
+    await writeFile(join(skillDir, "references", "checklist.md"), "# check");
     await writeFile(
       join(skillDir, "SKILL.md"),
       `---
 name: deploy-app
 description: 部署应用到测试环境
+allowed_tools: [read, bash]
 ---
 
 SECRET_LONG_BODY_ONLY_ON_DEMAND`,
@@ -52,9 +56,21 @@ SECRET_LONG_BODY_ONLY_ON_DEMAND`,
       includeBuiltin: true,
     });
 
-    const names = skills.map((s) => s.name);
-    expect(names).toContain("git-commit-review");
-    expect(names).toContain("deploy-app");
+    const deploy = skills.find((s) => s.name === "deploy-app")!;
+    expect(deploy).toBeDefined();
+    expect(deploy.allowedTools).toEqual(["read", "bash"]);
+    expect(deploy.resources).toEqual([
+      "scripts/deploy.sh",
+      "references/checklist.md",
+    ]);
+
+    // 验证 disabled 列表生效
+    const filtered = discoverSkills(workDir, {
+      includeGlobal: false,
+      includeBuiltin: true,
+      disabled: ["deploy-app"],
+    });
+    expect(filtered.some((s) => s.name === "deploy-app")).toBe(false);
 
     const index = formatSkillsIndex(skills)!;
     expect(index).toContain("deploy-app");

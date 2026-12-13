@@ -1,5 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
+  extractInlineSkillMentions,
+  formatAssembledSkillsForTurn,
   prefilterSkills,
   routeSkillsWithFastModel,
   shouldUseSkillRouter,
@@ -14,6 +19,8 @@ function makeMockSkills(count: number): SkillMeta[] {
       name: `skill-${i}`,
       description: `无关技能编号 ${i}，用于测试大规模技能池`,
       filePath: `/tmp/skills/skill-${i}/SKILL.md`,
+      dirPath: `/tmp/skills/skill-${i}`,
+      resources: [],
       source: "project",
     });
   }
@@ -45,12 +52,16 @@ describe("Skill Router (本地粗筛 + 小脑精准装配)", () => {
         name: "git-commit-review",
         description: "检查 git diff、测试与中文 commit 提交前自检",
         filePath: "/tmp/skills/git-commit-review/SKILL.md",
+        dirPath: "/tmp/skills/git-commit-review",
+        resources: [],
         source: "builtin" as const,
       },
       {
         name: "docker-deploy",
         description: "构建 Docker 镜像并发布到生产集群",
         filePath: "/tmp/skills/docker-deploy/SKILL.md",
+        dirPath: "/tmp/skills/docker-deploy",
+        resources: [],
         source: "project" as const,
       },
     ];
@@ -66,12 +77,16 @@ describe("Skill Router (本地粗筛 + 小脑精准装配)", () => {
         name: "git-commit-review",
         description: "提交前自检",
         filePath: "/tmp/a/SKILL.md",
+        dirPath: "/tmp/a",
+        resources: [],
         source: "builtin",
       },
       {
         name: "sql-tuning",
         description: "慢 SQL 优化",
         filePath: "/tmp/b/SKILL.md",
+        dirPath: "/tmp/b",
+        resources: [],
         source: "project",
       },
     ];
@@ -88,5 +103,57 @@ describe("Skill Router (本地粗筛 + 小脑精准装配)", () => {
 
     expect(res.selected.map((s) => s.name)).toEqual(["git-commit-review"]);
     expect(res.usedFastModel).toBe(true);
+  });
+
+  test("extractInlineSkillMentions 识别对话中的 $skill-name 快捷触发", () => {
+    const skills: SkillMeta[] = [
+      {
+        name: "git-commit-review",
+        description: "提交前自检",
+        filePath: "/tmp/a/SKILL.md",
+        dirPath: "/tmp/a",
+        resources: [],
+        source: "builtin",
+      },
+    ];
+    const hit = extractInlineSkillMentions(
+      "请用 $git-commit-review 帮我查一下，另外 $not-exist 忽略",
+      skills,
+    );
+    expect(hit.map((s) => s.name)).toEqual(["git-commit-review"]);
+  });
+
+  test("formatAssembledSkillsForTurn 注入 skill_dir、附带资源、allowed_tools 并截断超长正文", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "forkagent-assemble-"));
+    try {
+      const skillFile = join(dir, "SKILL.md");
+      await writeFile(
+        skillFile,
+        `---\nname: big-skill\ndescription: demo\n---\n\n${"A".repeat(300)}`,
+      );
+      const assembled = formatAssembledSkillsForTurn(
+        [
+          {
+            name: "big-skill",
+            description: "demo",
+            filePath: skillFile,
+            dirPath: dir,
+            resources: ["scripts/run.sh"],
+            allowedTools: ["read", "bash"],
+            source: "project",
+          },
+        ],
+        "执行任务",
+        { maxBodyCharsPerSkill: 100 },
+      );
+
+      expect(assembled).toContain(`skill_dir: ${dir}`);
+      expect(assembled).toContain("scripts/run.sh");
+      expect(assembled).toContain("allowed_tools");
+      expect(assembled).toContain("正文超过 100 字符已截断");
+      expect(assembled.endsWith("执行任务")).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

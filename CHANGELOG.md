@@ -2,6 +2,7 @@
 
 ## [2026-12-13]
 ### 新增
+- 补齐生产级 Skills 5 项能力：多轮粘性技能（`/skill off` 卸载 + 小脑路由附带最近对话摘要）、附带资源目录（`scripts/`、`references/`、`assets/`）与 `skill_dir` 注入、对话内 `$skill-name` 行内 0ms 快捷挂载、单技能正文超长截断与 `allowed_tools` 约束提示、`forkagent.yml` 的 `skills.disabled` 屏蔽列表（`src/agent/skills.ts`、`src/agent/skill-router.ts`、`src/config.ts`、`src/cli/repl.ts`、`src/index.ts`）
 - 实现 **小脑两阶段技能路由器（Skill Router）**（`src/agent/skill-router.ts`）：支持本地中英文关键词粗筛 Top-K + 小脑 `fastModel` 精准挑出 0~3 个匹配技能，并在当前轮次 `user` 消息前动态装配正文（不改 `messages[0]`，100% 保护 Prompt Cache）；`forkagent.yml` 新增 `skills.router`（`auto`/`always`/`off`）、`router_threshold`、`max_selected`，REPL 新增 `/skill <name>` 手动挂载命令（`tests/skill-router.test.ts`）
 - 实现 **Skills 渐进式披露系统**（`src/agent/skills.ts`）：复用手写 YAML 解析器解析 `SKILL.md` Frontmatter，三层自动发现（内置 / `~/.forkagent/skills/` / 项目 `skills/`），仅将轻量索引注入 System Prompt、任务命中时由模型按需 `read` 正文；内置示例技能 `skills/git-commit-review/SKILL.md`，新增 `--skills` / `/skills` 命令与热更新支持（`tests/skills.test.ts`）
 - 支持 `AGENTS.md` / `AGENTS.MD` 分层自动发现与注入（全局 `~/.forkagent/AGENTS.md` → 仓库根 → 当前子目录，遇到 `.git` 边界停止），并纳入文件指纹实现保存即自动热更新，同时为本项目新增根目录 `AGENTS.md`（`src/agent/agents-md.ts`、`src/config.ts`、`prompts/*.md`）

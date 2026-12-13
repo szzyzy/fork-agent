@@ -10,6 +10,8 @@ export interface RouteSkillsOptions {
   fastModel: string;
   skills: SkillMeta[];
   userQuery: string;
+  /** 最近 1~2 轮简短对话摘要，避免追问“好的继续”时丢失意图 */
+  recentContext?: string;
   maxCandidates?: number;
   maxSelected?: number;
   timeoutMs?: number;
@@ -22,11 +24,10 @@ export interface RouteSkillsResult {
   usedFastModel: boolean;
 }
 
+const DEFAULT_MAX_SKILL_BODY_CHARS = 6_000;
+
 /**
- * 判断当前是否应启用「小脑技能路由」：
- * - always: 始终由小脑动态装配（不在 System Prompt 注入全量索引）
- * - off:    始终静态全量注入索引
- * - auto:   当技能总数 > threshold 时自动切换为小脑路由
+ * 判断当前是否应启用「小脑技能路由」
  */
 export function shouldUseSkillRouter(
   skillCount: number,
@@ -40,18 +41,42 @@ export function shouldUseSkillRouter(
 }
 
 /**
- * 零依赖中英文混合分词（英文按词、中文按二元切片 bigram + 单字），用于毫秒级本地粗筛
+ * 行内快捷点名（$skill-name）：
+ * 识别用户输入中的 `$技能名`（如 "$git-commit-review 帮我查一下"），0ms 精准匹配跳过小脑。
+ */
+export function extractInlineSkillMentions(
+  userMessage: string,
+  skills: SkillMeta[],
+): SkillMeta[] {
+  if (skills.length === 0 || !userMessage.includes("$")) return [];
+
+  const byLower = new Map(skills.map((s) => [s.name.toLowerCase(), s]));
+  const matched: SkillMeta[] = [];
+  const seen = new Set<string>();
+
+  for (const m of userMessage.matchAll(/\$([a-zA-Z0-9][a-zA-Z0-9_-]*)/g)) {
+    const token = m[1]!.toLowerCase();
+    const hit = byLower.get(token);
+    if (hit && !seen.has(hit.name)) {
+      seen.add(hit.name);
+      matched.push(hit);
+    }
+  }
+
+  return matched;
+}
+
+/**
+ * 零依赖中英文混合分词（英文按词、中文按二元切片 bigram），用于毫秒级本地粗筛
  */
 function tokenize(text: string): string[] {
   const lower = text.toLowerCase();
   const tokens = new Set<string>();
 
-  // 英文/数字/连字符词项
   for (const m of lower.matchAll(/[a-z0-9][a-z0-9_-]{1,}/g)) {
     tokens.add(m[0]);
   }
 
-  // 中文连续片段切 bigram（如 "提交前自检" -> "提交", "交前", "前自", "自检"）
   for (const m of lower.matchAll(/[\u4e00-\u9fff]{2,}/g)) {
     const seg = m[0];
     for (let i = 0; i < seg.length - 1; i++) {
@@ -80,7 +105,6 @@ export function prefilterSkills(
     const descLower = skill.description.toLowerCase();
     let score = 0;
 
-    // 显式点名技能名直接给最高分
     if (lowerQuery.includes(nameLower)) {
       score += 100;
     }
@@ -120,16 +144,18 @@ function parseSelectedNames(raw: string): string[] {
 
 /**
  * 第二阶段：调用小脑模型（fastModel）从 Top-K 候选中精准挑选 0~N 个最匹配当前任务的技能。
- * 带超时与容错：任何异常或超时均降级返回空数组，绝不阻塞主 AgentLoop。
  */
 export async function routeSkillsWithFastModel(
   options: RouteSkillsOptions,
 ): Promise<RouteSkillsResult> {
   const start = performance.now();
   const maxSelected = options.maxSelected ?? 3;
+  const searchBasis = options.recentContext
+    ? `${options.recentContext}\n${options.userQuery}`
+    : options.userQuery;
   const candidates = prefilterSkills(
     options.skills,
-    options.userQuery,
+    searchBasis,
     options.maxCandidates ?? 15,
   );
 
@@ -149,17 +175,25 @@ export async function routeSkillsWithFastModel(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 4500);
 
+  const promptParts = [
+    options.recentContext
+      ? `最近对话摘要：\n${options.recentContext.slice(0, 400)}\n`
+      : "",
+    `用户当前输入：\n${options.userQuery.slice(0, 600)}`,
+    `\n候选技能：\n${catalogText}`,
+  ].filter(Boolean);
+
   try {
     const { text } = await completeText({
       client: options.client,
       model: options.fastModel,
       systemPrompt: [
         "你是一个精准的 Skill 路由分类器。",
-        `根据用户的任务，从候选技能清单中选出最直接相关的 0 到 ${maxSelected} 个技能名。`,
-        "严格只返回一个 JSON 字符串数组（例如 [\"git-commit-review\"] 或 []），不要输出任何解释或多余文字。",
+        `根据用户的当前任务（及最近对话摘要），从候选技能清单中选出最直接相关的 0 到 ${maxSelected} 个技能名。`,
+        '严格只返回一个 JSON 字符串数组（例如 ["git-commit-review"] 或 []），不要输出任何解释或多余文字。',
         "如果用户只是闲聊或没有任何候选技能明显匹配，必须返回 []。",
       ].join("\n"),
-      prompt: `用户任务：\n${options.userQuery.slice(0, 600)}\n\n候选技能：\n${catalogText}`,
+      prompt: promptParts.join("\n"),
       temperature: 0,
       signal: controller.signal,
     });
@@ -198,31 +232,57 @@ export async function routeSkillsWithFastModel(
 
 /**
  * 保 Prompt Cache 的动态装配块：
- * 不去修改 messages[0]（System Prompt 前缀缓存保持 100% 命中），
- * 而是将小脑选出的 1~3 个技能正文直接拼装在当前轮次的 user 消息前。
+ * 1. 不修改 messages[0]（保 Prompt Cache）
+ * 2. 附带 skill_dir 与同目录 scripts/、references/、assets/ 资源清单
+ * 3. 单技能正文施加字符上限保护，防止超大 SKILL.md 撑爆上下文
+ * 4. 若技能声明了 allowed_tools，显式注入工具白名单约束提示
  */
 export function formatAssembledSkillsForTurn(
   selectedSkills: SkillMeta[],
   userMessage: string,
+  options?: { maxBodyCharsPerSkill?: number },
 ): string {
   if (selectedSkills.length === 0) return userMessage;
 
+  const maxChars = options?.maxBodyCharsPerSkill ?? DEFAULT_MAX_SKILL_BODY_CHARS;
   const blocks: string[] = [];
+
   for (const skill of selectedSkills) {
+    let bodyText: string;
     try {
       const raw = readFileSync(skill.filePath, "utf-8");
       const { body } = parseSkillFrontmatter(raw);
-      blocks.push(
-        `### Skill: ${skill.name} (${skill.filePath})\n${body || skill.description}`,
-      );
+      bodyText = body || skill.description;
     } catch {
-      blocks.push(`### Skill: ${skill.name}\n${skill.description}`);
+      bodyText = skill.description;
     }
+
+    if (bodyText.length > maxChars) {
+      bodyText = `${bodyText.slice(0, maxChars)}\n\n... [正文超过 ${maxChars} 字符已截断，如需后续步骤请用 read 读取 ${skill.filePath}]`;
+    }
+
+    const metaLines = [
+      `### Skill: ${skill.name}`,
+      `- skill_dir: ${skill.dirPath}`,
+      `- skill_file: ${skill.filePath}`,
+    ];
+    if (skill.resources.length > 0) {
+      metaLines.push(
+        `- 附带资源（相对 skill_dir）: ${skill.resources.join(", ")}`,
+      );
+    }
+    if (skill.allowedTools && skill.allowedTools.length > 0) {
+      metaLines.push(
+        `- 工具约束（allowed_tools）: 执行本技能时请仅使用 [${skill.allowedTools.join(", ")}]`,
+      );
+    }
+
+    blocks.push(`${metaLines.join("\n")}\n\n${bodyText}`);
   }
 
   return [
     "<assembled_skills>",
-    "以下技能已由前置路由器根据本轮任务自动装配，请严格遵循其步骤：",
+    "以下技能已为当前任务激活装配，请严格遵循其步骤与路径/工具约束：",
     "",
     blocks.join("\n\n---\n\n"),
     "</assembled_skills>",

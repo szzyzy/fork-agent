@@ -1,27 +1,37 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { parseYaml } from "../config/yaml.ts";
 
 export interface SkillMeta {
   name: string;
   description: string;
   filePath: string;
+  /** Skill 根目录，便于模型引用 scripts/、references/、assets/ 等附带资源 */
+  dirPath: string;
+  /** 技能目录下附带的资源相对路径（scripts/、references/、assets/） */
+  resources: string[];
+  /** 可选：Frontmatter 中声明的允许工具白名单（软约束提示） */
+  allowedTools?: string[];
   source: "builtin" | "global" | "project";
 }
 
 const BUILTIN_SKILLS_DIR = resolve(import.meta.dir, "../../skills");
+const RESOURCE_SUBDIRS = ["scripts", "references", "assets"];
+const MAX_LISTED_RESOURCES = 20;
 
 /**
  * 解析 SKILL.md 顶部的 YAML Frontmatter（复用手写零依赖 parseYaml）：
  * ---
  * name: my-skill
  * description: 什么时候触发这个技能
+ * allowed_tools: [read, bash]
  * ---
  */
 export function parseSkillFrontmatter(raw: string): {
   name?: string;
   description?: string;
+  allowedTools?: string[];
   body: string;
 } {
   const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
@@ -36,23 +46,85 @@ export function parseSkillFrontmatter(raw: string): {
       typeof meta.description === "string"
         ? meta.description.trim()
         : undefined;
-    return { name, description, body: (match[2] ?? "").trim() };
+
+    const rawAllowed = meta.allowed_tools ?? meta["allowed-tools"];
+    const allowedTools = Array.isArray(rawAllowed)
+      ? rawAllowed
+          .filter((x): x is string => typeof x === "string" && x.trim() !== "")
+          .map((x) => x.trim())
+      : undefined;
+
+    return {
+      name,
+      description,
+      allowedTools:
+        allowedTools && allowedTools.length > 0 ? allowedTools : undefined,
+      body: (match[2] ?? "").trim(),
+    };
   } catch {
     return { body: (match[2] ?? raw).trim() };
   }
 }
 
 /**
- * 自动发现可用 Skills（三层合并，同名时后者覆盖前者）：
+ * 扫描技能目录下的附带资源（scripts/、references/、assets/，最多 2 层、20 个文件）
+ */
+function listSkillResources(skillDir: string): string[] {
+  const found: string[] = [];
+
+  const walk = (dir: string, depth: number) => {
+    if (depth > 2 || found.length >= MAX_LISTED_RESOURCES) return;
+    let entries: string[];
+    try {
+      entries = readdirSync(dir).sort();
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (found.length >= MAX_LISTED_RESOURCES) break;
+      if (entry.startsWith(".")) continue;
+      const full = join(dir, entry);
+      try {
+        const st = statSync(full);
+        if (st.isDirectory()) {
+          walk(full, depth + 1);
+        } else if (st.isFile()) {
+          found.push(relative(skillDir, full));
+        }
+      } catch {
+        // 忽略不可读项
+      }
+    }
+  };
+
+  for (const sub of RESOURCE_SUBDIRS) {
+    const subDir = join(skillDir, sub);
+    if (existsSync(subDir)) {
+      walk(subDir, 1);
+    }
+  }
+
+  return found;
+}
+
+/**
+ * 自动发现可用 Skills（三层合并，同名时后者覆盖前者，并支持 disabled 列表屏蔽）：
  * 1. ForkAgent 内置 skills/<name>/SKILL.md
  * 2. 全局用户 ~/.forkagent/skills/<name>/SKILL.md
  * 3. 当前项目 <cwd>/skills/<name>/SKILL.md
  */
 export function discoverSkills(
   cwd: string,
-  options?: { includeGlobal?: boolean; includeBuiltin?: boolean },
+  options?: {
+    includeGlobal?: boolean;
+    includeBuiltin?: boolean;
+    disabled?: string[];
+  },
 ): SkillMeta[] {
   const map = new Map<string, SkillMeta>();
+  const disabledSet = new Set(
+    (options?.disabled ?? []).map((n) => n.trim().toLowerCase()),
+  );
 
   const scanRoot = (rootDir: string, source: SkillMeta["source"]) => {
     if (!existsSync(rootDir)) return;
@@ -71,18 +143,22 @@ export function discoverSkills(
         continue;
       }
 
-      const skillFile =
-        existsSync(join(skillDir, "SKILL.md"))
-          ? join(skillDir, "SKILL.md")
-          : existsSync(join(skillDir, "skill.md"))
-            ? join(skillDir, "skill.md")
-            : null;
+      const skillFile = existsSync(join(skillDir, "SKILL.md"))
+        ? join(skillDir, "SKILL.md")
+        : existsSync(join(skillDir, "skill.md"))
+          ? join(skillDir, "skill.md")
+          : null;
       if (!skillFile) continue;
 
       try {
         const raw = readFileSync(skillFile, "utf-8");
         const parsed = parseSkillFrontmatter(raw);
         const name = parsed.name || entry;
+        if (disabledSet.has(name.toLowerCase())) {
+          map.delete(name);
+          continue;
+        }
+
         const description =
           parsed.description ||
           parsed.body
@@ -92,10 +168,16 @@ export function discoverSkills(
             .trim() ||
           "(无描述)";
 
+        const absFile = resolve(skillFile);
+        const absDir = dirname(absFile);
+
         map.set(name, {
           name,
           description,
-          filePath: resolve(skillFile),
+          filePath: absFile,
+          dirPath: absDir,
+          resources: listSkillResources(absDir),
+          allowedTools: parsed.allowedTools,
           source,
         });
       } catch {

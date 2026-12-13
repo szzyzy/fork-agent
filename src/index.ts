@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { listPromptProfiles } from "./agent/prompt.ts";
 import {
+  extractInlineSkillMentions,
   formatAssembledSkillsForTurn,
   routeSkillsWithFastModel,
   shouldUseSkillRouter,
@@ -173,7 +174,19 @@ async function main(): Promise<void> {
     }
 
     let userContent = args.printPrompt;
-    if (
+    const inlineMentions = extractInlineSkillMentions(
+      args.printPrompt,
+      config.skills,
+    );
+    if (inlineMentions.length > 0) {
+      console.log(
+        `\x1b[2m⚡ [行内挂载技能] ${inlineMentions.map((s) => s.name).join(", ")}\x1b[0m`,
+      );
+      userContent = formatAssembledSkillsForTurn(
+        inlineMentions,
+        args.printPrompt,
+      );
+    } else if (
       shouldUseSkillRouter(
         config.skills.length,
         config.skillRouterMode,

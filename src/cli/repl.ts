@@ -8,6 +8,7 @@ import {
   resolvePromptTemplatePath,
 } from "../agent/prompt.ts";
 import {
+  extractInlineSkillMentions,
   formatAssembledSkillsForTurn,
   routeSkillsWithFastModel,
   shouldUseSkillRouter,
@@ -190,7 +191,8 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   );
 
   let cachedModels: ModelInfo[] = [];
-  let pinnedSkills: SkillMeta[] = [];
+  /** 当前会话分支激活的粘性技能（多轮保持，避免第 2 轮追问“继续”丢失 SOP；可用 /skill off 卸载） */
+  let activeSkills: SkillMeta[] = [];
 
   /** 检测 YAML 配置文件是否变更，若变更则无感热更新（保留当前对话树） */
   function autoReloadIfChanged(): void {
@@ -289,17 +291,28 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           setCachedModels: (list) => {
             cachedModels = list;
           },
-          pinSkill: (name: string) => {
+          getActiveSkills: () => activeSkills,
+          activateSkill: (name: string) => {
             const hit = config.skills.find((s) => s.name === name);
             if (!hit) {
               throw new Error(
                 `未找到技能 "${name}"，输入 /skills 查看可用列表。`,
               );
             }
-            if (!pinnedSkills.some((s) => s.name === hit.name)) {
-              pinnedSkills.push(hit);
+            if (!activeSkills.some((s) => s.name === hit.name)) {
+              activeSkills.push(hit);
             }
             return hit;
+          },
+          deactivateSkill: (name?: string) => {
+            if (!name) {
+              const count = activeSkills.length;
+              activeSkills = [];
+              return count;
+            }
+            const before = activeSkills.length;
+            activeSkills = activeSkills.filter((s) => s.name !== name);
+            return before - activeSkills.length;
           },
           switchPrompt: (spec: string) => {
             const resolved = resolvePromptTemplatePath(config.cwd, spec);
@@ -337,37 +350,61 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       const activeMessages = session.getActiveMessages(config.systemPrompt);
       const checkpointLen = activeMessages.length;
 
-      // 小脑技能路由装配（或手动 /skill 挂载）：保 Prompt Cache，装配在当前 user 消息前
-      const assembledSkills: SkillMeta[] = [...pinnedSkills];
-      pinnedSkills = [];
+      // 1. 过滤掉配置热更新后可能被禁用/删除的旧粘性技能
+      activeSkills = activeSkills
+        .map((s) => config.skills.find((latest) => latest.name === s.name))
+        .filter((s): s is SkillMeta => Boolean(s));
 
+      // 2. 行内快捷点名（$skill-name）：0ms 精准激活，跳过小脑猜测
+      const inlineMentions = extractInlineSkillMentions(trimmed, config.skills);
+      for (const s of inlineMentions) {
+        if (!activeSkills.some((x) => x.name === s.name)) {
+          activeSkills.push(s);
+        }
+      }
+      if (inlineMentions.length > 0) {
+        console.log(
+          `${ANSI.dim}⚡ [行内挂载技能] ${inlineMentions.map((s) => s.name).join(", ")}${ANSI.reset}`,
+        );
+      }
+
+      // 3. 小脑技能路由装配（附带最近 1~2 轮摘要，防止追问丢意图；命中后加入多轮粘性）
       const useRouter = shouldUseSkillRouter(
         config.skills.length,
         config.skillRouterMode,
         config.skillRouterThreshold,
       );
-      if (useRouter) {
+      if (useRouter && inlineMentions.length === 0) {
+        const recentContext = activeMessages
+          .filter((m) => m.role === "user" || m.role === "assistant")
+          .slice(-4)
+          .map((m) => `${m.role}: ${m.content.replace(/\s+/g, " ").slice(0, 80)}`)
+          .join("\n");
+
         const routed = await routeSkillsWithFastModel({
           client,
           fastModel: currentFastModel,
           skills: config.skills,
           userQuery: trimmed,
+          recentContext: recentContext || undefined,
           maxSelected: config.skillMaxSelected,
         });
+        const newlyAdded: SkillMeta[] = [];
         for (const s of routed.selected) {
-          if (!assembledSkills.some((x) => x.name === s.name)) {
-            assembledSkills.push(s);
+          if (!activeSkills.some((x) => x.name === s.name)) {
+            activeSkills.push(s);
+            newlyAdded.push(s);
           }
         }
-        if (routed.selected.length > 0) {
+        if (newlyAdded.length > 0) {
           console.log(
-            `${ANSI.dim}🧠 [小脑装配技能] ${routed.selected.map((s) => s.name).join(", ")} (候选=${routed.candidateCount}, ${routed.durationMs}ms)${ANSI.reset}`,
+            `${ANSI.dim}🧠 [小脑装配技能] ${newlyAdded.map((s) => s.name).join(", ")} (候选=${routed.candidateCount}, ${routed.durationMs}ms)${ANSI.reset}`,
           );
         }
       }
 
       const llmUserContent = formatAssembledSkillsForTurn(
-        assembledSkills,
+        activeSkills,
         trimmed,
       );
       activeMessages.push({ role: "user", content: llmUserContent });
@@ -431,7 +468,9 @@ async function handleSlashCommand(
     setFastModel: (m: string) => void;
     getCachedModels: () => ModelInfo[];
     setCachedModels: (list: ModelInfo[]) => void;
-    pinSkill: (name: string) => SkillMeta;
+    getActiveSkills: () => SkillMeta[];
+    activateSkill: (name: string) => SkillMeta;
+    deactivateSkill: (name?: string) => number;
     switchPrompt: (spec: string) => { name: string; filePath: string };
   },
 ): Promise<boolean> {
@@ -450,8 +489,9 @@ async function handleSlashCommand(
 
     case "/clear":
       session.checkout("root");
+      ctx.deactivateSkill();
       console.log(
-        `${ANSI.yellow}HEAD 已回到 root（新分支从空上下文开始，原分支仍保留在 /tree 中）。${ANSI.reset}\n`,
+        `${ANSI.yellow}HEAD 已回到 root（新分支从空上下文开始，已卸载当前粘性技能，原分支仍保留在 /tree 中）。${ANSI.reset}\n`,
       );
       return false;
 
@@ -556,6 +596,7 @@ async function handleSlashCommand(
       }
       const loaded = SessionTree.load(found.filePath);
       ctx.setSession(loaded);
+      ctx.deactivateSkill();
       console.log(
         `${ANSI.green}已切换到会话 ${loaded.sessionId}${loaded.title ? ` (${loaded.title})` : ""}${ANSI.reset} ${ANSI.dim}(nodes=${loaded.getNodeCount()}, HEAD=${loaded.headId ?? "root"})${ANSI.reset}\n`,
       );
@@ -677,15 +718,32 @@ async function handleSlashCommand(
 
     case "/skill": {
       if (!arg) {
+        const current = ctx.getActiveSkills();
+        if (current.length === 0) {
+          console.log(
+            `${ANSI.dim}当前未挂载粘性技能。用法: /skill <技能名> | /skill off [技能名]，也可在对话中直接写 $技能名。${ANSI.reset}\n`,
+          );
+        } else {
+          console.log(
+            `${ANSI.dim}当前已激活粘性技能 (${current.length}): ${current.map((s) => s.name).join(", ")}（输入 /skill off 卸载）${ANSI.reset}\n`,
+          );
+        }
+        return false;
+      }
+      if (rest[0] === "off" || rest[0] === "clear") {
+        const target = rest[1]?.trim();
+        const removed = ctx.deactivateSkill(target);
         console.log(
-          `${ANSI.yellow}用法: /skill <技能名>（为下一轮对话强制装配指定技能正文，先用 /skills 查看列表）${ANSI.reset}\n`,
+          removed > 0
+            ? `${ANSI.yellow}已卸载 ${removed} 个粘性技能${target ? ` (${target})` : ""}。${ANSI.reset}\n`
+            : `${ANSI.dim}没有匹配的可卸载技能。${ANSI.reset}\n`,
         );
         return false;
       }
       try {
-        const hit = ctx.pinSkill(arg);
+        const hit = ctx.activateSkill(arg);
         console.log(
-          `${ANSI.green}已为下一轮对话挂载技能 [${hit.name}]${ANSI.reset} ${ANSI.dim}(${hit.filePath})${ANSI.reset}\n`,
+          `${ANSI.green}已激活粘性技能 [${hit.name}]${ANSI.reset} ${ANSI.dim}(${hit.filePath}，多轮保持，/skill off 可卸载)${ANSI.reset}\n`,
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -801,7 +859,7 @@ async function handleSlashCommand(
           "  /prompts               列出 prompts/*.md 全部可用角色预设",
           "  /prompt [名称|序号]    热切换当前会话的 System Prompt 预设",
           "  /skills                列出已自动发现的 Skills（渐进式披露索引）",
-          "  /skill <name>          为下一轮对话手动强制挂载指定技能",
+          "  /skill [name|off]      查看/激活/卸载多轮粘性技能（也支持对话内直接写 $技能名）",
           "  /config                查看当前生效配置（修改 forkagent.yml 或 prompts/*.md 保存即自动生效）",
           "  /models                从 Magpie/网关动态拉取可用模型列表",
           "  /model [id|序号]       查看或切换大脑模型",
