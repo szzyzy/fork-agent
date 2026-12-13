@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { highlightCodeLine } from "../src/cli/highlight.ts";
 import {
   CopyBuffer,
   renderMarkdownText,
@@ -36,7 +37,7 @@ describe("流式 Markdown 渲染与代码块/表格复制缓冲", () => {
 
     expect(out).toContain("📋 [Code #1 · ts]");
     expect(out).toContain("/copy 1");
-    expect(out).toContain("const x = 1;");
+    expect(out.replace(/\x1b\[[0-9;]*m/g, "")).toContain("const x = 1;");
 
     const saved = copyBuf.get(1)!;
     expect(saved.kind).toBe("code");
@@ -82,5 +83,34 @@ describe("流式 Markdown 渲染与代码块/表格复制缓冲", () => {
     expect(full).toContain("你好，我是 ");
     expect(full).toContain("ForkAgent");
     expect(full).not.toContain("**");
+  });
+
+  test("代码块零依赖语法高亮：支持 TS/JSON/Diff/跨行注释且剥离 ANSI 后与原文 100% 一致", () => {
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+
+    const tsLine = 'export async function run(n: number = 42) { return "ok"; // note';
+    const hlTs = highlightCodeLine(tsLine, "ts");
+    expect(hlTs).toContain("\x1b[");
+    expect(stripAnsi(hlTs)).toBe(tsLine);
+
+    // 跨行块注释状态传递
+    const state = { inBlockComment: false };
+    const c1 = highlightCodeLine("/* start comment", "ts", state);
+    expect(state.inBlockComment).toBe(true);
+    const c2 = highlightCodeLine("still comment */ const x = 1;", "ts", state);
+    expect(state.inBlockComment).toBe(false);
+    expect(stripAnsi(c1)).toBe("/* start comment");
+    expect(stripAnsi(c2)).toBe("still comment */ const x = 1;");
+
+    // Diff 高亮
+    const diffAdd = highlightCodeLine("+ const added = true;", "diff");
+    const diffDel = highlightCodeLine("- const removed = false;", "diff");
+    expect(diffAdd).not.toBe(diffDel);
+    expect(stripAnsi(diffAdd)).toBe("+ const added = true;");
+    expect(stripAnsi(diffDel)).toBe("- const removed = false;");
+
+    // JSON 键名高亮
+    const jsonLine = '  "model": "auto/deepseek-v4.1-flash",';
+    expect(stripAnsi(highlightCodeLine(jsonLine, "json"))).toBe(jsonLine);
   });
 });

@@ -1,3 +1,4 @@
+import { highlightCodeLine, type HighlightState } from "./highlight.ts";
 import { terminalWidth } from "./prompt-input.ts";
 import { getActiveTheme } from "./theme.ts";
 
@@ -274,6 +275,7 @@ export class StreamingMarkdownRenderer {
   private mode: "normal" | "code" | "table" = "normal";
   private codeLang = "";
   private codeLines: string[] = [];
+  private codeHighlightState: HighlightState = { inBlockComment: false };
   private currentCodeBlockId = 0;
   private tableLines: string[] = [];
 
@@ -366,8 +368,13 @@ export class StreamingMarkdownRenderer {
       }
       this.codeLines.push(line);
       const lineNo = String(this.codeLines.length).padStart(3);
+      const highlighted = highlightCodeLine(
+        line,
+        this.codeLang,
+        this.codeHighlightState,
+      );
       this.writeOut(
-        `${c.muted}│ ${lineNo} │${c.reset} ${c.code}${line}${c.reset}\n`,
+        `${c.muted}│ ${lineNo} │${c.reset} ${highlighted}${c.reset}\n`,
       );
       return;
     }
@@ -388,6 +395,7 @@ export class StreamingMarkdownRenderer {
       this.mode = "code";
       this.codeLang = fenceMatch[1] || "text";
       this.codeLines = [];
+      this.codeHighlightState = { inBlockComment: false };
       this.currentCodeBlockId = this.copyBuffer
         ? this.copyBuffer.peekNextId()
         : 0;
@@ -428,6 +436,7 @@ export class StreamingMarkdownRenderer {
     this.mode = "normal";
     this.codeLang = "";
     this.codeLines = [];
+    this.codeHighlightState = { inBlockComment: false };
     this.currentCodeBlockId = 0;
   }
 
