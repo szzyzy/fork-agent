@@ -5,6 +5,7 @@ import { basename, extname, join, resolve } from "node:path";
 export interface SystemPromptContext {
   cwd: string;
   os?: string;
+  agentsMd?: string;
   extraInstructions?: string;
   /** 预设名称（如 "coding" / "research" / "review"）或自定义 .md 路径 */
   prompt?: string;
@@ -135,6 +136,7 @@ export function buildSystemPrompt(ctx: SystemPromptContext): string {
   return renderTemplate(template, {
     cwd: ctx.cwd,
     os: ctx.os ?? `${platform()} (${arch()})`,
+    agents_md: ctx.agentsMd?.trim() || undefined,
     extra_instructions: ctx.extraInstructions?.trim() || undefined,
   });
 }

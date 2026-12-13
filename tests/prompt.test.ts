@@ -1,4 +1,11 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  discoverAgentsMdFiles,
+  formatAgentsMdBlock,
+} from "../src/agent/agents-md.ts";
 import {
   buildSystemPrompt,
   listPromptProfiles,
@@ -63,5 +70,44 @@ describe("多套 Markdown Prompt 模板系统", () => {
     });
     expect(p).toContain("# 附加指令");
     expect(p).toContain("- 所有注释使用中文");
+  });
+});
+
+describe("AGENTS.md 自动发现与注入", () => {
+  let rootDir: string;
+
+  beforeEach(async () => {
+    rootDir = await mkdtemp(join(tmpdir(), "forkagent-agents-md-"));
+  });
+
+  afterEach(async () => {
+    await rm(rootDir, { recursive: true, force: true });
+  });
+
+  test("按 仓库根 -> 子目录 顺序发现 AGENTS.md 与 AGENTS.MD，并在 .git 边界停止", async () => {
+    const repoDir = join(rootDir, "repo");
+    const subDir = join(repoDir, "packages", "core");
+    await mkdir(join(repoDir, ".git"), { recursive: true });
+    await mkdir(subDir, { recursive: true });
+
+    // 仓库外层的 AGENTS.md 不应被越界扫描
+    await writeFile(join(rootDir, "AGENTS.md"), "外层无关规范");
+    await writeFile(join(repoDir, "AGENTS.md"), "仓库根规范");
+    await writeFile(join(subDir, "AGENTS.MD"), "子目录局部规范");
+
+    const found = discoverAgentsMdFiles(subDir, { includeGlobal: false });
+    expect(found.map((f) => f.content)).toEqual([
+      "仓库根规范",
+      "子目录局部规范",
+    ]);
+
+    const prompt = buildSystemPrompt({
+      cwd: subDir,
+      agentsMd: formatAgentsMdBlock(found),
+    });
+    expect(prompt).toContain("# 项目规范（AGENTS.md）");
+    expect(prompt).toContain("仓库根规范");
+    expect(prompt).toContain("子目录局部规范");
+    expect(prompt).not.toContain("外层无关规范");
   });
 });

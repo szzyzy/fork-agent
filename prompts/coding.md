@@ -18,6 +18,12 @@
 
 - 工作目录 (cwd): {{cwd}}
 - 操作系统: {{os}}
+{{#if agents_md}}
+
+# 项目规范（AGENTS.md）
+
+{{agents_md}}
+{{/if}}
 {{#if extra_instructions}}
 
 # 附加指令

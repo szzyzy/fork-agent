@@ -1,6 +1,10 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import {
+  discoverAgentsMdFiles,
+  formatAgentsMdBlock,
+} from "./agent/agents-md.ts";
+import {
   buildSystemPrompt,
   DEFAULT_PROMPT_PROFILE,
   resolvePromptTemplatePath,
@@ -21,6 +25,10 @@ export interface AppConfig {
   promptName: string;
   /** 当前使用的 Markdown System Prompt 模板路径 */
   promptTemplateFile: string;
+  /** 自动发现并加载到的 AGENTS.md 文件列表 */
+  agentsMdFiles: string[];
+  /** 合并后的 AGENTS.md 文本块（热切换 Prompt 预设时继续保留） */
+  agentsMdContent?: string;
   /** 附加自定义指令（热切换 Prompt 预设时继续保留） */
   extraInstructions?: string;
   /** 实际加载到的 YAML 配置文件路径（方便 /config 排查） */
@@ -135,6 +143,11 @@ export function getConfigFingerprint(
     : resolvePromptTemplatePath(cwd, DEFAULT_PROMPT_PROFILE).filePath;
   candidates.push(resolvedPrompt);
 
+  // 把自动发现的 AGENTS.md 也纳入指纹，改完保存即自动热更新
+  for (const f of discoverAgentsMdFiles(cwd)) {
+    candidates.push(f.path);
+  }
+
   return candidates
     .map((p) => {
       try {
@@ -215,6 +228,9 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
 
   const resolvedPrompt = resolvePromptTemplatePath(cwd, promptSpec);
   const extraInstructions = yamlCfg.agent?.extra_instructions;
+  const discoveredAgents = discoverAgentsMdFiles(cwd);
+  const agentsMdFiles = discoveredAgents.map((f) => f.path);
+  const agentsMdContent = formatAgentsMdBlock(discoveredAgents);
 
   const systemPrompt =
     process.env.LLM_SYSTEM_PROMPT ||
@@ -222,6 +238,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     buildSystemPrompt({
       cwd,
       prompt: promptSpec,
+      agentsMd: agentsMdContent,
       extraInstructions,
     });
 
@@ -235,6 +252,8 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     systemPrompt,
     promptName: resolvedPrompt.name,
     promptTemplateFile: resolvedPrompt.filePath,
+    agentsMdFiles,
+    agentsMdContent,
     extraInstructions,
     configFiles,
   };

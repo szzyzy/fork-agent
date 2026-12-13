@@ -292,6 +292,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
             const nextSystemPrompt = buildSystemPrompt({
               cwd: config.cwd,
               prompt: spec,
+              agentsMd: config.agentsMdContent,
               extraInstructions: config.extraInstructions,
             });
             config = {
@@ -622,11 +623,16 @@ async function handleSlashCommand(
         cfg.configFiles.length > 0
           ? cfg.configFiles.join(", ")
           : "(未加载 YAML 文件，使用内置默认/环境变量)";
+      const agentsText =
+        cfg.agentsMdFiles.length > 0
+          ? cfg.agentsMdFiles.join(", ")
+          : "(未发现)";
       console.log(
         [
           `${ANSI.dim}当前生效配置:${ANSI.reset}`,
           `  配置文件:   ${files}`,
           `  Prompt预设: ${cfg.promptName} (${cfg.promptTemplateFile})`,
+          `  AGENTS.md:  ${agentsText}`,
           `  Endpoint:   ${cfg.baseUrl}`,
           `  大脑模型:   ${ctx.getModel()}`,
           `  小脑模型:   ${ctx.getFastModel()}`,
