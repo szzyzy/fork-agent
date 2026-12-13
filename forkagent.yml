@@ -8,6 +8,8 @@ llm:
   # 默认直连本地 Magpie 网关（可用 `bun start -- --models` 查看全部可用模型）
   base_url: http://127.0.0.1:3425/v1
   api_key: magpie
+  # 上报给网关（如 Magpie / OpenRouter）的客户端名称（User-Agent 与 X-Title），默认 ForkAgent
+  client_name: ForkAgent
 
   # 大脑模型：负责主 AgentLoop 推理、工具编排与写代码（可换 auto/glm-5.4、auto/deepseek-v4-pro 等）
   model: auto/deepseek-v4.1-flash

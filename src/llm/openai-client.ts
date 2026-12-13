@@ -105,8 +105,8 @@ export class OpenAICompatClient implements LLMClient {
   constructor(config: OpenAIClientConfig) {
     this.apiKey = config.apiKey;
     this.baseUrl = config.baseUrl;
-    this.userAgent = config.userAgent ?? "ForkAgent/0.3";
     this.clientName = config.clientName ?? "ForkAgent";
+    this.userAgent = config.userAgent ?? `${this.clientName}/0.3`;
   }
 
   /**

@@ -351,6 +351,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       client = new OpenAICompatClient({
         apiKey: next.apiKey,
         baseUrl: next.baseUrl,
+        clientName: next.clientName,
       });
       cachedModels = [];
       try {

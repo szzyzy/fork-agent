@@ -229,6 +229,7 @@ async function main(): Promise<void> {
   const client = new OpenAICompatClient({
     apiKey: config.apiKey,
     baseUrl: config.baseUrl,
+    clientName: config.clientName,
   });
 
   if (args.listModels) {

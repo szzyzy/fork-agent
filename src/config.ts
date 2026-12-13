@@ -25,6 +25,8 @@ import { parseYaml, type YamlValue } from "./config/yaml.ts";
 export interface AppConfig {
   apiKey: string;
   baseUrl: string;
+  /** 上报给网关（Magpie / OpenRouter）的客户端名（User-Agent / X-Title），默认 ForkAgent */
+  clientName: string;
   /** 大脑模型：负责主 AgentLoop 推理、工具调用与代码修改 */
   model: string;
   /** 小脑模型：负责后台轻量任务（起标题、上下文压缩、记忆提炼、预检等） */
@@ -80,6 +82,7 @@ export interface LoadConfigOverrides {
 }
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:3425/v1";
+const DEFAULT_CLIENT_NAME = "ForkAgent";
 const DEFAULT_MODEL = "auto/deepseek-v4.1-flash";
 const DEFAULT_FAST_MODEL = "auto/deepseek-v4.1-flash";
 const DEFAULT_MAX_STEPS = 15;
@@ -95,6 +98,7 @@ interface YamlConfigShape {
   llm?: {
     base_url?: string;
     api_key?: string;
+    client_name?: string;
     model?: string;
     fast_model?: string;
   };
@@ -165,6 +169,7 @@ function readYamlFile(filePath: string): YamlConfigShape {
     llm: {
       base_url: asString(llmObj.base_url),
       api_key: asString(llmObj.api_key),
+      client_name: asString(llmObj.client_name),
       model: asString(llmObj.model),
       fast_model: asString(llmObj.fast_model),
     },
@@ -203,6 +208,7 @@ function mergeYamlConfigs(
     llm: {
       base_url: override.llm?.base_url ?? base.llm?.base_url,
       api_key: override.llm?.api_key ?? base.llm?.api_key,
+      client_name: override.llm?.client_name ?? base.llm?.client_name,
       model: override.llm?.model ?? base.llm?.model,
       fast_model: override.llm?.fast_model ?? base.llm?.fast_model,
     },
@@ -328,6 +334,11 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     yamlCfg.llm?.api_key ||
     (isLocalGateway ? "magpie" : "");
 
+  const clientName =
+    process.env.LLM_CLIENT_NAME ||
+    yamlCfg.llm?.client_name ||
+    DEFAULT_CLIENT_NAME;
+
   const model =
     overrides?.model ||
     process.env.LLM_MODEL ||
@@ -415,6 +426,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
   return {
     apiKey,
     baseUrl,
+    clientName,
     model,
     fastModel,
     cwd,
