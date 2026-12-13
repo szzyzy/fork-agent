@@ -56,10 +56,12 @@ import { formatHelpText, resolveSlashCommandHelp } from "./commands.ts";
 import { createStepDebuggerHook } from "./debugger.ts";
 import {
   getGlobalProviderConfigPath,
+  persistModelSelection,
   removeProviderFromConfigFile,
   runInitWizard,
   setDefaultProviderInConfigFile,
   upsertProviderInConfigFile,
+  type ModelSaveScope,
 } from "./init-wizard.ts";
 import { appendInputHistory, loadInputHistory } from "./input-history.ts";
 import { readGitBranchFast, renderStatusBar } from "./status-bar.ts";
@@ -626,6 +628,15 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       .catch(() => {});
   };
 
+  const syncSubagentRuntime = () => {
+    const mgr = opts.plugins.getService<SubagentManager>("subagent");
+    mgr?.updateRuntimeLLM({
+      client,
+      model: currentModel,
+      fastModel: currentFastModel,
+    });
+  };
+
   const applyFreshConfig = () => {
     const next = loadConfig({
       cwd: config.cwd,
@@ -637,6 +648,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     currentModel = next.model;
     currentFastModel = next.fastModel;
     client = createLLMClientFromConfig(next);
+    syncSubagentRuntime();
     configFingerprint = getConfigFingerprint(
       next.cwd,
       opts.reloadOverrides?.configPath,
@@ -748,6 +760,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       currentModel = next.model;
       currentFastModel = next.fastModel;
       client = createLLMClientFromConfig(next);
+      syncSubagentRuntime();
       const disabledHookSet = new Set(
         next.disabledHooks.map((n) => n.toLowerCase()),
       );
@@ -1460,10 +1473,20 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           getModel: () => currentModel,
           setModel: (m) => {
             currentModel = m;
+            syncSubagentRuntime();
           },
           getFastModel: () => currentFastModel,
           setFastModel: (m) => {
             currentFastModel = m;
+            syncSubagentRuntime();
+          },
+          refreshFingerprint: () => {
+            configFingerprint = getConfigFingerprint(
+              config.cwd,
+              opts.reloadOverrides?.configPath,
+              config.promptTemplateFile,
+              config.themeFile,
+            );
           },
           getCachedModels: () => getEffectiveModelsList(),
           setCachedModels: (list) => {
@@ -1936,6 +1959,7 @@ async function handleSlashCommand(
     setModel: (m: string) => void;
     getFastModel: () => string;
     setFastModel: (m: string) => void;
+    refreshFingerprint: () => void;
     getCachedModels: () => ModelInfo[];
     setCachedModels: (list: ModelInfo[]) => void;
     getDebugMode: () => boolean;
@@ -2226,9 +2250,25 @@ async function handleSlashCommand(
       const roleLabel = isFast ? "小脑模型" : "大脑模型";
       const currentVal = isFast ? ctx.getFastModel() : ctx.getModel();
 
+      // 解析作用域标志：默认 global（全局记住），-s/--session 仅本会话，-l/--local 仅当前项目
+      let scope: ModelSaveScope = "global";
+      const rawTokens = arg ? arg.split(/\s+/).filter(Boolean) : [];
+      const modelArgTokens: string[] = [];
+      for (const tok of rawTokens) {
+        const lower = tok.toLowerCase();
+        if (lower === "-s" || lower === "--session") {
+          scope = "session";
+        } else if (lower === "-l" || lower === "--local") {
+          scope = "local";
+        } else {
+          modelArgTokens.push(tok);
+        }
+      }
+      const cleanArg = modelArgTokens.join(" ").trim();
+
       // 无参或 /models 时主动拉取最新网关模型清单（有参直接走本地缓存 + 透传）
       let models: ModelInfo[] = ctx.getCachedModels();
-      if (!arg || cmd === "/models") {
+      if (!cleanArg || cmd === "/models") {
         const client = ctx.getClient();
         if (client.listModels) {
           try {
@@ -2247,10 +2287,13 @@ async function handleSlashCommand(
         }
       }
 
+      const scopeTitle =
+        scope === "session" ? "仅本会话" : scope === "local" ? "当前项目" : "全局记住";
+
       await runCommandSelector({
-        title: `选择${roleLabel}（当前: ${currentVal}）`,
-        arg: cmd === "/models" ? "" : arg,
-        usageHint: `${cmd} <ID|序号>`,
+        title: `选择${roleLabel}（当前: ${currentVal} · ${scopeTitle}）`,
+        arg: cmd === "/models" ? "" : cleanArg,
+        usageHint: `${cmd} [-s|-l] <ID|序号>`,
         emptyMessage: `当前${roleLabel}: ${currentVal}（网关未返回可用模型列表，可直接输入 \`${cmd} <模型ID>\` 切换）。`,
         allowCustom: true,
         searchable: true,
@@ -2269,8 +2312,28 @@ async function handleSlashCommand(
         onSelect: ({ id }) => {
           if (isFast) ctx.setFastModel(id);
           else ctx.setModel(id);
+
+          const cfg = ctx.getConfig();
+          const saved = persistModelSelection(
+            cfg.cwd,
+            isFast ? { fastModel: id } : { model: id },
+            scope,
+          );
+          if (saved.savedPaths.length > 0) {
+            ctx.refreshFingerprint();
+          }
+
+          const scopeNote =
+            scope === "session"
+              ? "仅本会话临时生效（子代理已同步）"
+              : scope === "local"
+                ? "仅当前项目生效，已写入 forkagent.local.yml（新会话与子代理已同步）"
+                : saved.syncedLocal
+                  ? "已全局记住 ~/.forkagent/provider.yml 并同步当前项目 forkagent.local.yml（新会话与子代理已同步）"
+                  : "已全局记住 ~/.forkagent/provider.yml（新会话与子代理已同步）";
+
           console.log(
-            `${ANSI.yellow}已切换${roleLabel}为: ${id}${ANSI.reset} ${ANSI.dim}（仅本会话生效）${ANSI.reset}\n`,
+            `${ANSI.yellow}已切换${roleLabel}为: ${id}${ANSI.reset} ${ANSI.dim}（${scopeNote}）${ANSI.reset}\n`,
           );
         },
       });

@@ -430,6 +430,146 @@ export function removeProviderFromConfigFile(
   return true;
 }
 
+/**
+ * 持久化大脑/小脑模型选择到指定配置文件（保留全部已有提供商，并同步记忆对应提供商的默认模型）
+ */
+export function persistModelInConfigFile(
+  targetPath: string,
+  patch: { model?: string; fastModel?: string },
+): string {
+  const state = readExistingMultiConfig(targetPath);
+
+  const syncProviderDefault = (spec: string, field: "model" | "fast_model") => {
+    const slash = spec.indexOf("/");
+    if (slash > 0) {
+      const provKey = spec.slice(0, slash).toLowerCase();
+      if (state.providers[provKey]) {
+        state.providers[provKey]![field] = spec.slice(slash + 1);
+        if (field === "model") state.defaultProvider = provKey;
+        return;
+      }
+    }
+    if (state.defaultProvider && state.providers[state.defaultProvider]) {
+      state.providers[state.defaultProvider]![field] = spec;
+    }
+  };
+
+  if (patch.model?.trim()) {
+    const m = patch.model.trim();
+    state.model = m;
+    syncProviderDefault(m, "model");
+  }
+  if (patch.fastModel?.trim()) {
+    const fm = patch.fastModel.trim();
+    state.fastModel = fm;
+    syncProviderDefault(fm, "fast_model");
+  }
+  return writeMultiConfigFile(targetPath, state);
+}
+
+/**
+ * 手术式更新已有 forkagent.local.yml 中的 llm.model / llm.fast_model（不破坏注释与其他配置块）
+ */
+function syncModelInExistingLocalYaml(
+  localPath: string,
+  patch: { model?: string; fastModel?: string },
+  forceCreate = false,
+): boolean {
+  if (!existsSync(localPath)) {
+    if (!forceCreate) return false;
+    persistModelInConfigFile(localPath, patch);
+    return true;
+  }
+
+  const raw = readFileSync(localPath, "utf-8");
+  const parsed = parseYaml(raw);
+  const llmObj =
+    parsed.llm && typeof parsed.llm === "object" && !Array.isArray(parsed.llm)
+      ? (parsed.llm as Record<string, YamlValue>)
+      : {};
+
+  // 仅当 forceCreate（--local）或该文件已显式锁定了对应字段时才写入，避免污染无关项目
+  const shouldUpdateModel =
+    Boolean(patch.model?.trim()) && (forceCreate || typeof llmObj.model === "string");
+  const shouldUpdateFast =
+    Boolean(patch.fastModel?.trim()) &&
+    (forceCreate || typeof llmObj.fast_model === "string");
+  if (!shouldUpdateModel && !shouldUpdateFast) return false;
+
+  const lines = raw.split(/\r?\n/);
+  const llmIdx = lines.findIndex((l) => /^llm:\s*(#.*)?$/.test(l));
+  if (llmIdx < 0) {
+    const extra: string[] = ["", "llm:"];
+    if (shouldUpdateModel) extra.push(`  model: ${JSON.stringify(patch.model!.trim())}`);
+    if (shouldUpdateFast) extra.push(`  fast_model: ${JSON.stringify(patch.fastModel!.trim())}`);
+    writeFileSync(localPath, `${raw.trimEnd()}\n${extra.join("\n")}\n`, {
+      encoding: "utf-8",
+      mode: 0o600,
+    });
+    return true;
+  }
+
+  let llmEnd = lines.length;
+  for (let i = llmIdx + 1; i < lines.length; i++) {
+    if (/^\S/.test(lines[i]!) && !lines[i]!.trim().startsWith("#")) {
+      llmEnd = i;
+      break;
+    }
+  }
+
+  const upsertField = (key: "model" | "fast_model", val: string) => {
+    const re = new RegExp(`^(\\s{2})${key}:\\s*.*$`);
+    for (let i = llmIdx + 1; i < llmEnd; i++) {
+      if (re.test(lines[i]!)) {
+        lines[i] = `  ${key}: ${JSON.stringify(val)}`;
+        return;
+      }
+    }
+    lines.splice(llmEnd, 0, `  ${key}: ${JSON.stringify(val)}`);
+    llmEnd++;
+  };
+
+  if (shouldUpdateModel) upsertField("model", patch.model!.trim());
+  if (shouldUpdateFast) upsertField("fast_model", patch.fastModel!.trim());
+
+  writeFileSync(localPath, `${lines.join("\n").replace(/\n*$/, "\n")}`, {
+    encoding: "utf-8",
+    mode: 0o600,
+  });
+  return true;
+}
+
+export type ModelSaveScope = "global" | "local" | "session";
+
+/**
+ * 统一持久化模型切换结果：
+ * - global（默认）：写入 ~/.forkagent/provider.yml；若当前项目 forkagent.local.yml 锁死了旧模型则同步更新
+ * - local（-l/--local）：仅写入当前项目 forkagent.local.yml
+ * - session（-s/--session）：仅本会话临时生效，不写盘
+ */
+export function persistModelSelection(
+  cwd: string,
+  patch: { model?: string; fastModel?: string },
+  scope: ModelSaveScope = "global",
+): { savedPaths: string[]; syncedLocal: boolean } {
+  if (scope === "session") {
+    return { savedPaths: [], syncedLocal: false };
+  }
+  const localPath = join(cwd, "forkagent.local.yml");
+  if (scope === "local") {
+    syncModelInExistingLocalYaml(localPath, patch, true);
+    return { savedPaths: [localPath], syncedLocal: true };
+  }
+
+  const globalProviderPath = getGlobalProviderConfigPath();
+  persistModelInConfigFile(globalProviderPath, patch);
+  const syncedLocal = syncModelInExistingLocalYaml(localPath, patch, false);
+  return {
+    savedPaths: syncedLocal ? [globalProviderPath, localPath] : [globalProviderPath],
+    syncedLocal,
+  };
+}
+
 async function pickOrInputModel(params: {
   title: string;
   defaultModel: string;

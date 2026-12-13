@@ -368,11 +368,15 @@ const SKILL_COMMANDS: CommandNode[] = [
 const MODEL_COMMANDS: CommandNode[] = [
   {
     name: "/model",
-    usage: "/model [id|序号]",
-    desc: "查看或切换大脑模型（别名 /models 拉取网关模型列表）",
+    usage: "/model [-s|-l] [id|序号]",
+    desc: "查看或切换大脑模型（默认全局记住，-s 仅本会话 / -l 仅当前项目，别名 /models）",
     group: "model",
     takesArgs: true,
     aliases: ["/models"],
+    options: [
+      { flag: "--session", aliases: ["-s"], desc: "仅本次会话临时切换，不持久化" },
+      { flag: "--local", aliases: ["-l"], desc: "仅当前项目生效（写入 forkagent.local.yml）" },
+    ],
     args: [
       {
         name: "模型ID",
@@ -389,10 +393,14 @@ const MODEL_COMMANDS: CommandNode[] = [
   },
   {
     name: "/fast-model",
-    usage: "/fast-model [id|序号]",
-    desc: "查看或切换小脑模型（命名/技能路由/提炼/压缩，仅本会话生效）",
+    usage: "/fast-model [-s|-l] [id|序号]",
+    desc: "查看或切换小脑模型（默认全局记住，-s 仅本会话 / -l 仅当前项目）",
     group: "model",
     takesArgs: true,
+    options: [
+      { flag: "--session", aliases: ["-s"], desc: "仅本次会话临时切换，不持久化" },
+      { flag: "--local", aliases: ["-l"], desc: "仅当前项目生效（写入 forkagent.local.yml）" },
+    ],
     args: [
       {
         name: "模型ID",

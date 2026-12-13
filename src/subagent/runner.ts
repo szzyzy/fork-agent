@@ -155,6 +155,19 @@ export class SubagentManager {
   }
 
   /**
+   * 运行期热同步主会话切换后的模型与 LLMClient（确保 /model、/fast-model、/provider use 立即作用于所有原生 Subagent）
+   */
+  updateRuntimeLLM(patch: {
+    client?: LLMClient;
+    model?: string;
+    fastModel?: string;
+  }): void {
+    if (patch.client) this.options.client = patch.client;
+    if (patch.model) this.options.model = patch.model;
+    if (patch.fastModel) this.options.fastModel = patch.fastModel;
+  }
+
+  /**
    * 按优先级重新加载全部子代理配置：
    * builtin < global (~/.forkagent/subagents.yml) < project (.forkagent/subagents.yml) < forkagent.yml
    */

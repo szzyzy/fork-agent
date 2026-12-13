@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { computeSlashCompletions } from "../src/cli/commands.ts";
 import {
   getGlobalProviderConfigPath,
+  persistModelSelection,
   removeProviderFromConfigFile,
   setDefaultProviderInConfigFile,
   upsertProviderInConfigFile,
@@ -315,5 +316,65 @@ describe("多模型提供商与按需协议架构 (provider.yml + MultiProviderL
 
     const useComp = computeSlashCompletions("/provider use c", ctx);
     expect(useComp.completions).toEqual(["claude"]);
+  });
+
+  test("模型全局持久化 (global/local/session)、forkagent.local.yml 同步与 CLI -m 优先级", () => {
+    const fakeHome = makeTmpDir();
+    const projectDir = makeTmpDir();
+    process.env.FORKAGENT_HOME = fakeHome;
+
+    // 1. 先写入全局 provider.yml 与项目私有 forkagent.local.yml（带注释与其他块）
+    const providerFile = getGlobalProviderConfigPath();
+    upsertProviderInConfigFile(providerFile, {
+      name: "deepseek",
+      api: "openai",
+      baseUrl: "https://api.deepseek.com/v1",
+      apiKey: "sk-ds-123",
+      model: "deepseek-chat",
+      setAsDefault: true,
+    });
+    const localFile = join(projectDir, "forkagent.local.yml");
+    writeFileSync(
+      localFile,
+      [
+        "# 项目私有注释",
+        "llm:",
+        '  base_url: "http://127.0.0.1:3425/v1"',
+        '  api_key: "magpie"',
+        '  model: "auto/old-model"',
+        "ui:",
+        "  theme: dracula",
+        "",
+      ].join("\n"),
+    );
+
+    // 2. session 作用域不写盘
+    const sessRes = persistModelSelection(projectDir, { model: "temp-model" }, "session");
+    expect(sessRes.savedPaths).toEqual([]);
+
+    // 3. global 作用域写 ~/.forkagent/provider.yml 且同步项目内已锁定的 forkagent.local.yml（保留注释与 ui 块）
+    const globRes = persistModelSelection(projectDir, { model: "auto/glm-5.4" }, "global");
+    expect(globRes.syncedLocal).toBe(true);
+    expect(globRes.savedPaths).toContain(providerFile);
+    expect(globRes.savedPaths).toContain(localFile);
+
+    const localRaw = readFileSync(localFile, "utf-8");
+    expect(localRaw).toContain("# 项目私有注释");
+    expect(localRaw).toContain("theme: dracula");
+    expect(localRaw).toContain('model: "auto/glm-5.4"');
+
+    // 新会话重启后自动生效
+    const reloaded = loadConfig({ cwd: projectDir });
+    expect(reloaded.model).toBe("auto/glm-5.4");
+
+    // 4. 启动参数 CLI -m 依然优先级最高，不被全局持久化覆盖
+    const cliOverride = loadConfig({ cwd: projectDir, model: "cli-forced-model" });
+    expect(cliOverride.model).toBe("cli-forced-model");
+
+    // 5. local 作用域只改当前项目 forkagent.local.yml，不动全局 provider.yml
+    const anotherDir = makeTmpDir();
+    persistModelSelection(projectDir, { model: "project-only-model" }, "local");
+    expect(loadConfig({ cwd: projectDir }).model).toBe("project-only-model");
+    expect(loadConfig({ cwd: anotherDir }).model).toBe("auto/glm-5.4");
   });
 });
