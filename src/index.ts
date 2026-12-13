@@ -275,16 +275,25 @@ async function main(): Promise<void> {
   }
 
   if (args.upgradeAction) {
+    const githubRepo = config.updateGithubRepo;
     if (args.upgradeAction === "check") {
-      const res = await checkForUpdates();
+      const res = await checkForUpdates({ githubRepo });
       if (res.error) {
         console.error(`检查更新失败: ${res.error}`);
         process.exit(1);
       }
       if (!res.hasUpdate) {
         console.log(
-          `✓ 当前已是最新版本 (v${res.currentVersion} @ ${res.currentCommit ?? "HEAD"}${res.aheadCount > 0 ? `，本地领先远端 ${res.aheadCount} 个提交` : ""})`,
+          `✓ 当前已是最新版本 (v${res.currentVersion}${res.currentCommit ? ` @ ${res.currentCommit}` : ""}${res.aheadCount > 0 ? `，本地领先远端 ${res.aheadCount} 个提交` : ""})`,
         );
+      } else if (res.mode === "github" || res.mode === "release") {
+        console.log(
+          `⬆ GitHub 发现新版本: ${res.latestVersion}（当前 v${res.currentVersion}）`,
+        );
+        if (res.releaseUrl) console.log(`  Release: ${res.releaseUrl}`);
+        if (res.assetName) console.log(`  本机产物: ${res.assetName}`);
+        for (const c of res.commits) console.log(`  - ${c}`);
+        console.log("\n运行 `bun start -- --upgrade` 立即升级。");
       } else {
         console.log(
           `⬆ 发现更新：落后远端 ${res.behindCount} 个提交 (${res.currentCommit ?? "?"} → ${res.latestCommit ?? "latest"})`,
@@ -303,7 +312,7 @@ async function main(): Promise<void> {
       console.log(`✓ ${res.message}`);
       return;
     }
-    const res = await applyUpgrade({ autoStash: args.upgradeStash });
+    const res = await applyUpgrade({ autoStash: args.upgradeStash, githubRepo });
     if (!res.ok) {
       console.error(`升级失败: ${res.message}`);
       process.exit(1);

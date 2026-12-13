@@ -2,6 +2,9 @@
 
 ## [2026-12-13]
 ### 新增
+- 完善 **GitHub 开源发布与 GitHub Releases 自动升级闭环**（`src/cli/updater.ts`、`src/config.ts`、`.github/workflows/ci.yml`、`.github/workflows/release.yml`、`LICENSE`、`package.json`）：
+  - `updater.ts` 自动识别 `github.com` 远端（或 `forkagent.yml` `update.github_repo` / `FORKAGENT_GITHUB_REPO`），对接 GitHub Releases API 检查 SemVer 新版并匹配本机平台产物（`forkagent-darwin-arm64/x64`、`linux-x64`、`windows-x64.exe`），独立二进制支持下载原子替换与一键 `rollback` 恢复备份
+  - 新增 MIT `LICENSE`、`bun run build` 单文件编译脚本，以及 GitHub Actions CI（`ci.yml`）与打 `v*` 标签自动跨平台编译发布 Release（`release.yml`）
 - 新增 **双模式自升级与回滚系统（`--upgrade` / `/upgrade` / `-v`）**（`src/cli/updater.ts`、`src/index.ts`、`src/cli/repl.ts`、`src/cli/commands.ts`）：
   - 支持 Git 源码快进升级（`--ff-only`）与 Release API SemVer 预留模式，自动拦截脏工作区并提供 `--stash` 自动暂存恢复
   - 每次升级自动持久化上一版本指针至 `~/.forkagent/upgrade-state.json`，支持 `--upgrade rollback` / `/upgrade rollback` 一键退回旧版

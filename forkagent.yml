@@ -105,3 +105,8 @@ ui:
   # 终端配色与图标主题（自动发现 themes/<name>.yml，内置 tokyo-night / catppuccin / dracula / minimal）
   # 也可在 ~/.forkagent/themes/ 或当前项目 themes/ 下放自定义 .yml 主题，修改保存自动热更新
   theme: tokyo-night
+
+# update:
+#   # 开源后配置 GitHub 仓库（如 owner/fork-agent），或直接把 git remote origin 指向 github.com 即可自动识别
+#   # 也可通过环境变量 FORKAGENT_GITHUB_REPO=owner/fork-agent 指定
+#   github_repo: owner/fork-agent

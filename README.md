@@ -115,3 +115,12 @@ cli/ & rpc/  表现层（主题化 REPL、语法高亮、多模态输入预览�
 | [**Subagent 多代理指南 (`docs/SUBAGENT_GUIDE.md`)**](./docs/SUBAGENT_GUIDE.md) | 原生子代理、外部 CLI（Claude/Codex/Gemini）接入、`git worktree` 隔离与后台作业管理 |
 | [**Headless RPC & Web UI (`docs/RPC_GUIDE.md`)**](./docs/RPC_GUIDE.md) | stdio JSON-RPC 2.0、HTTP/SSE 接口规范与外部前端/IDE 接入 |
 | [**路线图 (`ROADMAP.md`)**](./ROADMAP.md) · [**变更日志 (`CHANGELOG.md`)**](./CHANGELOG.md) | 演进路线与按日期倒序的详细改动记录 |
+
+---
+
+## 开源发布与 GitHub 自动升级
+
+- **协议**：[MIT License](./LICENSE)
+- **构建独立单文件二进制**：`bun run build`（产出 `dist/forkagent`）
+- **GitHub Actions 自动发布**：推送 `v*` 标签（如 `git tag v0.2.0 && git push origin v0.2.0`），[`.github/workflows/release.yml`](./.github/workflows/release.yml) 自动运行全量 `bun test` 并构建发布 macOS（arm64/x64）、Linux（x64）、Windows（x64）单文件产物。
+- **自动升级**：将 `git remote origin` 指向 GitHub 仓库（或在 `forkagent.yml` 设置 `update.github_repo: owner/fork-agent`）后，客户端可直接通过 `--upgrade` / `/upgrade` 从 GitHub Releases 检查更新、原子替换二进制并支持一键 `rollback`。

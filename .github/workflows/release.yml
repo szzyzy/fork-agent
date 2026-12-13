@@ -1,0 +1,50 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: bun-darwin-arm64
+            asset: forkagent-darwin-arm64
+          - os: macos-13
+            target: bun-darwin-x64
+            asset: forkagent-darwin-x64
+          - os: ubuntu-latest
+            target: bun-linux-x64
+            asset: forkagent-linux-x64
+          - os: windows-latest
+            target: bun-windows-x64
+            asset: forkagent-windows-x64.exe
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Run unit tests
+        run: bun test
+
+      - name: Compile standalone binary
+        run: bun build src/index.ts --compile --target=${{ matrix.target }} --outfile dist/${{ matrix.asset }}
+
+      - name: Upload Release Asset
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/${{ matrix.asset }}

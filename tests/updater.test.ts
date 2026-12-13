@@ -8,6 +8,8 @@ import {
   checkForUpdates,
   compareSemver,
   getCurrentVersionInfo,
+  getPlatformAssetName,
+  parseGitHubRepoFromRemote,
   rollbackUpgrade,
 } from "../src/cli/updater.ts";
 
@@ -114,5 +116,80 @@ describe("自升级系统 (--upgrade / /upgrade)", () => {
     };
     expect(computeSlashCompletions("/up", ctx).completions).toEqual(["/upgrade "]);
     expect(computeSlashCompletions("/upgrade r", ctx).completions).toEqual(["rollback"]);
+  });
+
+  test("GitHub Releases 开源升级闭环：解析仓库/产物名 -> 模拟 Release API -> 原子替换二进制 -> rollback 恢复旧版", async () => {
+    expect(
+      parseGitHubRepoFromRemote("https://github.com/myorg/fork-agent.git"),
+    ).toBe("myorg/fork-agent");
+    expect(
+      parseGitHubRepoFromRemote("git@github.com:myorg/fork-agent.git"),
+    ).toBe("myorg/fork-agent");
+    expect(
+      parseGitHubRepoFromRemote("https://gitee.com/myorg/fork-agent.git"),
+    ).toBeNull();
+    expect(getPlatformAssetName("darwin", "arm64")).toBe("forkagent-darwin-arm64");
+    expect(getPlatformAssetName("win32", "x64")).toBe("forkagent-windows-x64.exe");
+
+    const dir = mkdtempSync(join(tmpdir(), "forkagent-gh-release-"));
+    const assetName = getPlatformAssetName();
+    const fakeBin = join(dir, "forkagent");
+    const statePath = join(dir, "upgrade-state.json");
+    const cachePath = join(dir, "update-check.json");
+    writeFileSync(fakeBin, "OLD-BINARY-v0.1.0");
+    writeFileSync(join(dir, "package.json"), '{"version":"0.1.0"}\n');
+
+    const srv = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/releases/latest") {
+          return Response.json({
+            tag_name: "v0.5.0",
+            html_url: "https://github.com/myorg/fork-agent/releases/tag/v0.5.0",
+            body: "- 新增 GitHub 自动升级\n- 性能优化",
+            assets: [
+              {
+                name: assetName,
+                browser_download_url: `http://127.0.0.1:${srv.port}/download/${assetName}`,
+              },
+            ],
+          });
+        }
+        if (url.pathname === `/download/${assetName}`) {
+          return new Response("NEW-BINARY-v0.5.0");
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    try {
+      const apiUrl = `http://127.0.0.1:${srv.port}/releases/latest`;
+      const chk = await checkForUpdates({
+        repoRoot: dir,
+        releaseApiUrl: apiUrl,
+        cachePath,
+      });
+      expect(chk.hasUpdate).toBe(true);
+      expect(chk.latestVersion).toBe("v0.5.0");
+      expect(chk.assetName).toBe(assetName);
+
+      const up = await applyUpgrade({
+        repoRoot: dir,
+        releaseApiUrl: apiUrl,
+        binaryTargetPath: fakeBin,
+        statePath,
+        cachePath,
+      });
+      expect(up.ok).toBe(true);
+      expect(readFileSync(fakeBin, "utf-8")).toBe("NEW-BINARY-v0.5.0");
+
+      const rb = await rollbackUpgrade({ statePath });
+      expect(rb.ok).toBe(true);
+      expect(readFileSync(fakeBin, "utf-8")).toBe("OLD-BINARY-v0.1.0");
+    } finally {
+      srv.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

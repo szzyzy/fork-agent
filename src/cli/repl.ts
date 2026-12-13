@@ -2583,6 +2583,7 @@ async function handleSlashCommand(
     case "/update": {
       const sub = (rest[0] ?? "check").toLowerCase();
       const autoStash = rest.includes("--stash");
+      const githubRepo = ctx.getConfig().updateGithubRepo;
       if (sub === "rollback") {
         const res = await rollbackUpgrade();
         console.log(
@@ -2594,7 +2595,7 @@ async function handleSlashCommand(
       }
       if (sub === "apply") {
         console.log(`${ANSI.dim}⬆ 正在拉取远端更新并执行安全升级...${ANSI.reset}`);
-        const res = await applyUpgrade({ autoStash });
+        const res = await applyUpgrade({ autoStash, githubRepo });
         if (!res.ok) {
           console.log(`${ANSI.red}[升级失败] ${res.message}${ANSI.reset}\n`);
           return false;
@@ -2607,15 +2608,22 @@ async function handleSlashCommand(
         return false;
       }
       console.log(`${ANSI.dim}🔍 正在检查 ForkAgent 更新...${ANSI.reset}`);
-      const res = await checkForUpdates();
+      const res = await checkForUpdates({ githubRepo });
       if (res.error) {
         console.log(`${ANSI.yellow}[检查更新失败] ${res.error}${ANSI.reset}\n`);
         return false;
       }
       if (!res.hasUpdate) {
         console.log(
-          `${ANSI.green}✓ 当前已是最新版本${ANSI.reset} ${ANSI.dim}(v${res.currentVersion} @ ${res.currentCommit ?? "HEAD"}${res.aheadCount > 0 ? `，本地领先 ${res.aheadCount} 个提交` : ""})${ANSI.reset}\n`,
+          `${ANSI.green}✓ 当前已是最新版本${ANSI.reset} ${ANSI.dim}(v${res.currentVersion}${res.currentCommit ? ` @ ${res.currentCommit}` : ""}${res.aheadCount > 0 ? `，本地领先 ${res.aheadCount} 个提交` : ""})${ANSI.reset}\n`,
         );
+      } else if (res.mode === "github" || res.mode === "release") {
+        console.log(
+          `${ANSI.yellow}⬆ GitHub 发现新版本: ${res.latestVersion}（当前 v${res.currentVersion}）${ANSI.reset}`,
+        );
+        if (res.releaseUrl) console.log(`  ${ANSI.dim}Release: ${res.releaseUrl}${ANSI.reset}`);
+        for (const c of res.commits) console.log(`  - ${c}`);
+        console.log(`${ANSI.dim}输入 /upgrade apply 立即升级${ANSI.reset}\n`);
       } else {
         console.log(
           `${ANSI.yellow}⬆ 发现更新：落后远端 ${res.behindCount} 个提交 (${res.currentCommit ?? "?"} → ${res.latestCommit ?? "latest"})${ANSI.reset}`,

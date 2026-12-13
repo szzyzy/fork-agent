@@ -82,6 +82,8 @@ export interface AppConfig {
   themeFile?: string;
   /** 附加自定义指令（热切换 Prompt 预设时继续保留） */
   extraInstructions?: string;
+  /** 可选：GitHub 开源仓库名（如 owner/fork-agent），用于 GitHub Releases 自动升级 */
+  updateGithubRepo?: string;
   /** 实际加载到的 YAML 配置文件路径（方便 /config 排查） */
   configFiles: string[];
 }
@@ -153,6 +155,9 @@ interface YamlConfigShape {
   ui?: {
     theme?: string;
   };
+  update?: {
+    github_repo?: string;
+  };
 }
 
 function asObject(val: YamlValue | undefined): Record<string, YamlValue> {
@@ -208,6 +213,7 @@ function readYamlFile(filePath: string): YamlConfigShape {
   const mcpObj = asObject(parsed.mcp);
   const subagentsObj = asObject(parsed.subagents);
   const uiObj = asObject(parsed.ui);
+  const updateObj = asObject(parsed.update);
 
   const pluginConfigs: Record<string, Record<string, YamlValue>> = {};
   for (const [k, v] of Object.entries(pluginsObj)) {
@@ -330,6 +336,9 @@ function readYamlFile(filePath: string): YamlConfigShape {
     ui: {
       theme: asString(uiObj.theme),
     },
+    update: {
+      github_repo: asString(updateObj.github_repo),
+    },
   };
 }
 
@@ -407,6 +416,9 @@ function mergeYamlConfigs(
     })(),
     ui: {
       theme: override.ui?.theme ?? base.ui?.theme,
+    },
+    update: {
+      github_repo: override.update?.github_repo ?? base.update?.github_repo,
     },
   };
 }
@@ -627,6 +639,10 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     themeName,
     themeFile,
     extraInstructions,
+    updateGithubRepo:
+      process.env.FORKAGENT_GITHUB_REPO?.trim() ||
+      yamlCfg.update?.github_repo?.trim() ||
+      undefined,
     configFiles,
   };
 }

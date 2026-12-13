@@ -1,6 +1,15 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 export const DEFAULT_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
@@ -14,7 +23,7 @@ export interface VersionInfo {
 }
 
 export interface UpdateCheckResult {
-  mode: "git" | "release";
+  mode: "git" | "github" | "release";
   checkedAt: number;
   hasUpdate: boolean;
   currentVersion: string;
@@ -25,15 +34,23 @@ export interface UpdateCheckResult {
   aheadCount: number;
   branch?: string | null;
   commits: string[];
+  githubRepo?: string;
   releaseUrl?: string;
+  assetName?: string;
+  assetUrl?: string;
   error?: string;
 }
 
 export interface UpgradeState {
+  mode?: "git" | "binary";
   repoRoot: string;
-  prevCommit: string;
-  newCommit: string;
-  branch: string;
+  prevCommit?: string;
+  newCommit?: string;
+  branch?: string;
+  binaryPath?: string;
+  backupPath?: string;
+  prevVersion?: string;
+  newVersion?: string;
   upgradedAt: string;
 }
 
@@ -53,6 +70,53 @@ export function getUpdateCachePath(): string {
 
 export function getUpgradeStatePath(): string {
   return join(homedir(), ".forkagent", "upgrade-state.json");
+}
+
+/**
+ * 从 git remote URL 解析 GitHub `owner/repo`（兼容 HTTPS 与 SSH 格式）
+ */
+export function parseGitHubRepoFromRemote(remoteUrl: string): string | null {
+  const trimmed = remoteUrl.trim();
+  const httpsMatch = trimmed.match(
+    /^https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i,
+  );
+  if (httpsMatch) return httpsMatch[1]!;
+  const sshMatch = trimmed.match(
+    /^git@github\.com:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?$/i,
+  );
+  if (sshMatch) return sshMatch[1]!;
+  return null;
+}
+
+/**
+ * 返回当前操作系统与架构对应的 GitHub Release 预编译二进制产物名
+ */
+export function getPlatformAssetName(
+  platform: string = process.platform,
+  arch: string = process.arch,
+): string {
+  const os =
+    platform === "darwin"
+      ? "darwin"
+      : platform === "win32"
+        ? "windows"
+        : "linux";
+  const cpu = arch === "arm64" ? "arm64" : "x64";
+  return os === "windows"
+    ? `forkagent-${os}-${cpu}.exe`
+    : `forkagent-${os}-${cpu}`;
+}
+
+export function getGitHubLatestReleaseUrl(githubRepo: string): string {
+  return `https://api.github.com/repos/${githubRepo.replace(/^\/+|\/+$/g, "")}/releases/latest`;
+}
+
+/**
+ * 判断当前是否以 `bun build --compile` 产出的独立可执行二进制运行
+ */
+export function isCompiledBinary(): boolean {
+  const execName = basename(process.execPath).toLowerCase();
+  return !execName.startsWith("bun") && !execName.startsWith("node");
 }
 
 /**
@@ -187,6 +251,7 @@ export function loadCachedUpdateCheck(
 export async function checkForUpdates(options?: {
   repoRoot?: string;
   remote?: string;
+  githubRepo?: string;
   releaseApiUrl?: string;
   cachePath?: string;
   skipFetch?: boolean;
@@ -195,39 +260,70 @@ export async function checkForUpdates(options?: {
   const cachePath = options?.cachePath ?? getUpdateCachePath();
   const info = await getCurrentVersionInfo(repoRoot);
   const now = Date.now();
+  const remote = options?.remote ?? "origin";
 
-  // 模式 B：显式配置了 Release API URL（兼容 Gitee / GitHub Releases JSON）
-  if (options?.releaseApiUrl) {
+  // 优先解析 GitHub 仓库（显式参数 > 环境变量 > git remote 自动识别 github.com）
+  let githubRepo =
+    options?.githubRepo?.trim() ||
+    process.env.FORKAGENT_GITHUB_REPO?.trim() ||
+    undefined;
+  if (!githubRepo && !options?.releaseApiUrl && info.isGitRepo) {
+    const remoteUrl = await runGit(repoRoot, ["remote", "get-url", remote], 3000);
+    if (remoteUrl.ok) {
+      githubRepo = parseGitHubRepoFromRemote(remoteUrl.stdout) ?? undefined;
+    }
+  }
+
+  const releaseUrlTarget =
+    options?.releaseApiUrl ??
+    (githubRepo ? getGitHubLatestReleaseUrl(githubRepo) : undefined);
+
+  // 模式 A（开源推荐）：GitHub Releases API 检查
+  if (releaseUrlTarget) {
     try {
-      const res = await fetch(options.releaseApiUrl, {
-        headers: { "User-Agent": "ForkAgent-Updater" },
-      });
+      const headers: Record<string, string> = {
+        "User-Agent": "ForkAgent-Updater",
+        Accept: "application/vnd.github+json",
+      };
+      if (process.env.GITHUB_TOKEN) {
+        headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+      }
+      const res = await fetch(releaseUrlTarget, { headers });
       if (!res.ok) {
         return {
-          mode: "release",
+          mode: githubRepo ? "github" : "release",
           checkedAt: now,
           hasUpdate: false,
           currentVersion: info.version,
+          currentCommit: info.commit,
+          githubRepo,
           behindCount: 0,
           aheadCount: 0,
           commits: [],
-          error: `Release API 请求失败 (HTTP ${res.status})`,
+          error: `GitHub Releases 请求失败 (HTTP ${res.status})`,
         };
       }
       const data = (await res.json()) as {
         tag_name?: string;
         html_url?: string;
         body?: string;
+        assets?: Array<{ name?: string; browser_download_url?: string }>;
       };
       const latestVersion = (data.tag_name ?? "").trim() || info.version;
       const hasUpdate = compareSemver(latestVersion, info.version) > 0;
+      const expectedAsset = getPlatformAssetName();
+      const matchedAsset = Array.isArray(data.assets)
+        ? data.assets.find((a) => a.name === expectedAsset)
+        : undefined;
+
       const result: UpdateCheckResult = {
-        mode: "release",
+        mode: githubRepo ? "github" : "release",
         checkedAt: now,
         hasUpdate,
         currentVersion: info.version,
         currentCommit: info.commit,
         latestVersion,
+        githubRepo,
         behindCount: hasUpdate ? 1 : 0,
         aheadCount: 0,
         commits: data.body
@@ -235,18 +331,22 @@ export async function checkForUpdates(options?: {
               .split(/\r?\n/)
               .map((l) => l.trim())
               .filter(Boolean)
-              .slice(0, 6)
+              .slice(0, 8)
           : [],
         releaseUrl: data.html_url,
+        assetName: matchedAsset?.name,
+        assetUrl: matchedAsset?.browser_download_url,
       };
       saveUpdateCache(result, cachePath);
       return result;
     } catch (err) {
       return {
-        mode: "release",
+        mode: githubRepo ? "github" : "release",
         checkedAt: now,
         hasUpdate: false,
         currentVersion: info.version,
+        currentCommit: info.commit,
+        githubRepo,
         behindCount: 0,
         aheadCount: 0,
         commits: [],
@@ -255,7 +355,7 @@ export async function checkForUpdates(options?: {
     }
   }
 
-  // 模式 A：Git 源码仓检查
+  // 模式 B：非 GitHub 源时回退标准 Git 远端分支检查
   if (!info.isGitRepo) {
     return {
       mode: "git",
@@ -265,11 +365,10 @@ export async function checkForUpdates(options?: {
       behindCount: 0,
       aheadCount: 0,
       commits: [],
-      error: "当前安装目录不是 Git 仓库，且未配置 Release 更新源。",
+      error: "当前目录既非 Git 仓库，也未配置 FORKAGENT_GITHUB_REPO / update.github_repo。",
     };
   }
 
-  const remote = options?.remote ?? "origin";
   const branch = info.branch && info.branch !== "HEAD" ? info.branch : "main";
 
   if (!options?.skipFetch) {
@@ -359,8 +458,11 @@ export function getUpdateNoticeAndScheduleCheck(options?: {
   }
 
   if (cached?.hasUpdate && !cached.error) {
-    if (cached.mode === "release" && cached.latestVersion) {
-      return `⬆ 发现新版本 ${cached.latestVersion}（当前 ${cached.currentVersion}），运行 /upgrade 或 bun start -- --upgrade 升级`;
+    if (
+      (cached.mode === "github" || cached.mode === "release") &&
+      cached.latestVersion
+    ) {
+      return `⬆ GitHub 发现新版本 ${cached.latestVersion}（当前 v${cached.currentVersion}），运行 /upgrade 或 bun start -- --upgrade 升级`;
     }
     if (cached.behindCount > 0) {
       return `⬆ 远端有 ${cached.behindCount} 个新提交待更新（${cached.currentCommit ?? "?"} → ${cached.latestCommit ?? "latest"}），运行 /upgrade 查看与升级`;
@@ -370,12 +472,81 @@ export function getUpdateNoticeAndScheduleCheck(options?: {
 }
 
 /**
- * 执行安全升级（脏工作区保护 + 自动记录回滚点 + --ff-only 快进拉取）
+ * 执行独立二进制原子替换升级（供 GitHub Releases 分发产物使用，失败自动保留旧版）
+ */
+export async function applyBinaryUpgrade(params: {
+  assetUrl: string;
+  targetBinaryPath: string;
+  prevVersion: string;
+  newVersion: string;
+  statePath?: string;
+}): Promise<UpgradeApplyResult> {
+  const statePath = params.statePath ?? getUpgradeStatePath();
+  const tmpPath = `${params.targetBinaryPath}.new`;
+  const backupPath = `${params.targetBinaryPath}.bak`;
+
+  try {
+    const res = await fetch(params.assetUrl, {
+      headers: { "User-Agent": "ForkAgent-Updater" },
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        message: `下载 GitHub Release 二进制失败 (HTTP ${res.status}): ${params.assetUrl}`,
+      };
+    }
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    writeFileSync(tmpPath, bytes);
+    if (process.platform !== "win32") {
+      chmodSync(tmpPath, 0o755);
+    }
+
+    if (existsSync(params.targetBinaryPath)) {
+      copyFileSync(params.targetBinaryPath, backupPath);
+    }
+    renameSync(tmpPath, params.targetBinaryPath);
+
+    const state: UpgradeState = {
+      mode: "binary",
+      repoRoot: dirname(params.targetBinaryPath),
+      binaryPath: params.targetBinaryPath,
+      backupPath,
+      prevVersion: params.prevVersion,
+      newVersion: params.newVersion,
+      upgradedAt: new Date().toISOString(),
+    };
+    mkdirSync(dirname(statePath), { recursive: true });
+    writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`, "utf-8");
+
+    return {
+      ok: true,
+      message: `已从 GitHub Release 升级至 ${params.newVersion}（原版本已备份，随时可用 --upgrade rollback 回退）`,
+      fromCommit: params.prevVersion,
+      toCommit: params.newVersion,
+    };
+  } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore
+    }
+    return {
+      ok: false,
+      message: `二进制升级失败: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+/**
+ * 执行安全升级（GitHub Release 二进制原子替换 或 Git 源码 --ff-only 升级，均支持回滚）
  */
 export async function applyUpgrade(options?: {
   repoRoot?: string;
   remote?: string;
+  githubRepo?: string;
+  releaseApiUrl?: string;
   autoStash?: boolean;
+  binaryTargetPath?: string;
   statePath?: string;
   cachePath?: string;
 }): Promise<UpgradeApplyResult> {
@@ -384,17 +555,46 @@ export async function applyUpgrade(options?: {
   const statePath = options?.statePath ?? getUpgradeStatePath();
   const cachePath = options?.cachePath ?? getUpdateCachePath();
 
-  const check = await checkForUpdates({ repoRoot, remote, cachePath });
+  const check = await checkForUpdates({
+    repoRoot,
+    remote,
+    githubRepo: options?.githubRepo,
+    releaseApiUrl: options?.releaseApiUrl,
+    cachePath,
+  });
   if (check.error) {
     return { ok: false, message: check.error };
   }
   if (!check.hasUpdate) {
     return {
       ok: true,
-      message: `当前已是最新版本 (${check.currentVersion} @ ${check.currentCommit ?? "HEAD"})，无需升级。`,
+      message: `当前已是最新版本 (v${check.currentVersion}${check.currentCommit ? ` @ ${check.currentCommit}` : ""})，无需升级。`,
       fromCommit: check.currentCommit ?? undefined,
       toCommit: check.currentCommit ?? undefined,
       behindCount: 0,
+    };
+  }
+
+  // 若以编译后的独立二进制运行且 GitHub Release 存在对应平台产物，直接原子替换二进制
+  const binaryTarget =
+    options?.binaryTargetPath ?? (isCompiledBinary() ? process.execPath : undefined);
+  if (binaryTarget && check.assetUrl && check.latestVersion) {
+    return applyBinaryUpgrade({
+      assetUrl: check.assetUrl,
+      targetBinaryPath: binaryTarget,
+      prevVersion: check.currentVersion,
+      newVersion: check.latestVersion,
+      statePath,
+    });
+  }
+
+  // 若当前并非 Git 仓库（例如源码压缩包），直接给出 GitHub Release 链接
+  if (!existsSync(join(repoRoot, ".git"))) {
+    return {
+      ok: false,
+      message: check.releaseUrl
+        ? `发现 GitHub 新版本 ${check.latestVersion ?? ""}，请前往下载更新: ${check.releaseUrl}`
+        : "当前目录不是 Git 仓库且未匹配到本机预编译二进制资产。",
     };
   }
 
@@ -446,6 +646,7 @@ export async function applyUpgrade(options?: {
   // 记录回滚状态，支持 /upgrade rollback 一键退回
   try {
     const state: UpgradeState = {
+      mode: "git",
       repoRoot,
       prevCommit,
       newCommit,
@@ -495,6 +696,32 @@ export async function rollbackUpgrade(options?: {
     state = JSON.parse(readFileSync(statePath, "utf-8")) as UpgradeState;
   } catch {
     return { ok: false, message: "升级状态文件已损坏，无法回退。" };
+  }
+
+  if (state.mode === "binary" && state.binaryPath && state.backupPath) {
+    if (!existsSync(state.backupPath)) {
+      return { ok: false, message: `找不到备份文件 ${state.backupPath}，无法回退。` };
+    }
+    try {
+      copyFileSync(state.backupPath, state.binaryPath);
+      if (process.platform !== "win32") {
+        chmodSync(state.binaryPath, 0o755);
+      }
+      return {
+        ok: true,
+        message: `已安全回退二进制到上一版本 v${state.prevVersion ?? "previous"}（原升级时间: ${state.upgradedAt}）`,
+        restoredCommit: state.prevVersion,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        message: `二进制回退失败: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  if (!state.prevCommit) {
+    return { ok: false, message: "升级记录缺少上一版本 commit，无法回退。" };
   }
 
   const repoRoot = options?.repoRoot ?? state.repoRoot;
