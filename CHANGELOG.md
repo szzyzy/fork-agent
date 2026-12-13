@@ -2,6 +2,7 @@
 
 ## [2026-12-13]
 ### 新增
+- 新增 **交互式选择题卡片与 `ask_user` 工具**（`src/cli/choice-picker.ts`、`src/tools/ask-user.ts`、`src/cli/repl.ts`）：`/grill-me` 与 `/plan /grill-me` 逐题拷问时自动弹出主题化交互卡片，支持 **SGR 鼠标左键精准点击（DSR 光标行标定）**、**`↑`/`↓` 方向键 + `Enter`**、`A-Z`/`1-9` 快选，以及选中「✏️ 自定义输入」原地自由打字填写
 - 新增 **`/grill-me` 与 `/plan /grill-me <需求>` 交互式逐题设计拷问模式**（`src/cli/repl.ts`、`src/cli/commands.ts`）：自动进入只读 Plan 模式，严格遵循「一次只问一题」纪律，根据用户每步选择动态裁剪/调整下一题与选项，全部对齐后再输出最终 Plan（无缝衔接 `/proceed` / `/plando` 一键执行）
 - 新增 **Plan 完整生命周期与自动清理引擎**（`src/agent/plan-store.ts`、`src/cli/repl.ts`、`src/index.ts`、`forkagent.yml`）：
   - `/plan <任务>` 生成的方案带 YAML frontmatter 状态（`pending`/`running`/`rejected`）按 `plan-<sessionId>-<nodeId>.md` 隔离落盘

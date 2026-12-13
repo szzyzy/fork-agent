@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { basename } from "node:path";
-import process, { stdout as output } from "node:process";
+import process, { stdin as input, stdout as output } from "node:process";
 import { compactHistoryWithFastModel } from "../agent/compactor.ts";
 import {
   analyzeContextBudget,
@@ -85,7 +85,9 @@ import { OpenAICompatClient } from "../llm/openai-client.ts";
 import type { ImageAttachment, LLMClient, Message, ModelInfo } from "../llm/types.ts";
 import { generateShortTitle } from "../session/namer.ts";
 import { SessionTree } from "../session/tree.ts";
+import { createAskUserTool } from "../tools/ask-user.ts";
 import type { ToolRegistry } from "../tools/types.ts";
+import { promptInteractiveChoice } from "./choice-picker.ts";
 
 const T = () => getActiveTheme();
 
@@ -422,6 +424,15 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     askApproval: askToolApproval,
   });
   hookManager.use(permissionHook);
+
+  // 注册交互式 ask_user 工具（readOnly: true，在 Plan 模式下天然放行，支持鼠标左键点击 + ↑/↓ + 自定义填写）
+  opts.tools.register(
+    createAskUserTool(
+      input.isTTY && output.isTTY
+        ? (req) => promptInteractiveChoice(req)
+        : undefined,
+    ),
+  );
   let configFingerprint = getConfigFingerprint(
     config.cwd,
     opts.reloadOverrides?.configPath,
@@ -687,9 +698,9 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           `[Grill-Me 逐题交互式设计拷问指令] 当前处于只读 Plan 模式，严禁修改任何文件或执行写命令。\n` +
           `严格遵守「一次只问一题（One Question at a Time）」访谈纪律：\n` +
           `1. 如需了解代码现状，最多用 1~3 步并行只读工具（glob / grep / read）快速摸底，不要过度调研；\n` +
-          `2. **每轮只抛出 1 个当前最核心、决定后续走向的关键问题**（严禁一次列出 Q1/Q2/Q3 多道题！），给出 2~4 个简洁选项（标注「(推荐)」），方便用户只需回一个字母（如 A）或简短补充即可推进；\n` +
-          `3. 收到用户回答后，根据该决定**动态调整下一个问题和选项**（剪掉无关分支，深入已选方向的关键取舍）；\n` +
-          `4. 通常 2~4 轮把核心决策对齐后，自动收尾输出完整、可直接 /proceed 执行的结构化最终 Plan。\n\n` +
+          `2. **每次提问请优先直接调用 ask_user 工具**（终端会自动弹出支持鼠标点击、↑/↓ 方向键和自定义填写的交互卡片！），每次只抛 1 个最核心的问题（2~4 个简洁选项，推荐项排第 1 并标「(推荐)」），严禁一次塞多道题；\n` +
+          `3. 拿到 ask_user 返回的用户决定后，根据该决定**动态调整下一个 ask_user 问题和选项**（剪掉无关分支，深入已选方向的关键取舍）；\n` +
+          `4. 通常 2~4 轮把核心决策对齐后，停止调用 ask_user，输出完整、可直接 /proceed 执行的结构化最终 Plan。\n\n` +
           `待拷问主题：${topicText}`;
       } else if (
         firstTok!.toLowerCase() === "/plan" &&
