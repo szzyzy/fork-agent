@@ -135,6 +135,7 @@ import {
 import { createAskUserTool } from "../tools/ask-user.ts";
 import type { ToolRegistry } from "../tools/types.ts";
 import { promptInteractiveChoice } from "./choice-picker.ts";
+import { runCommandSelector } from "./selector-engine.ts";
 
 const T = () => getActiveTheme();
 
@@ -2225,106 +2226,54 @@ async function handleSlashCommand(
       const roleLabel = isFast ? "小脑模型" : "大脑模型";
       const currentVal = isFast ? ctx.getFastModel() : ctx.getModel();
 
-      if (arg && cmd !== "/models") {
-        const idx = /^\d+$/.test(arg) ? Number(arg) - 1 : -1;
-        const cached = ctx.getCachedModels();
-        const resolved =
-          idx >= 0 && idx < cached.length ? cached[idx]!.id : arg;
-        if (isFast) ctx.setFastModel(resolved);
-        else ctx.setModel(resolved);
-        console.log(
-          `${ANSI.yellow}已切换${roleLabel}为: ${resolved}${ANSI.reset} ${ANSI.dim}（仅本会话生效）${ANSI.reset}\n`,
-        );
-        return false;
-      }
-
-      // 无参或 /models：拉取最新网关模型列表，在 TTY 中弹出支持 ↑/↓ 方向键与鼠标点击的交互选择卡片
-      const client = ctx.getClient();
+      // 无参或 /models 时主动拉取最新网关模型清单（有参直接走本地缓存 + 透传）
       let models: ModelInfo[] = ctx.getCachedModels();
-      if (client.listModels) {
-        try {
-          const fresh = await client.listModels();
-          if (fresh.length > 0) {
-            ctx.setCachedModels(fresh);
-            models = fresh;
-          }
-        } catch (err) {
-          if (models.length === 0) {
-            const msg = err instanceof Error ? err.message : String(err);
-            console.error(`${ANSI.red}[错误] ${msg}${ANSI.reset}\n`);
-            return false;
-          }
-        }
-      }
-
-      if (models.length === 0) {
-        console.log(
-          `${ANSI.yellow}当前${roleLabel}: ${currentVal}（网关未返回可用模型列表，可直接输入 \`${cmd} <模型ID>\` 切换）。${ANSI.reset}\n`,
-        );
-        return false;
-      }
-
-      if (input.isTTY && output.isTTY) {
-        const curIdx = Math.max(
-          0,
-          models.findIndex((m) => m.id === currentVal),
-        );
-        const pick = await promptInteractiveChoice({
-          question: `选择${roleLabel}（当前: ${currentVal} · 共 ${models.length} 个可用）：`,
-          options: models.map((m) => {
-            const isCur = m.id === currentVal;
-            const flags = [
-              isCur ? "✓ 当前" : "",
-              m.label ?? "",
-              m.contextWindow ? `${Math.round(m.contextWindow / 1000)}k` : "",
-              m.supportsTools ? "tools" : "",
-              m.supportsReasoning ? "reasoning" : "",
-            ]
-              .filter(Boolean)
-              .join(" · ");
-            return {
-              label: m.id,
-              description: flags || undefined,
-            };
-          }),
-          initialIndex: curIdx,
-          maxVisible: 12,
-          allowCustom: true,
-        });
-        if (!pick.cancelled) {
-          const chosen = pick.isCustom
-            ? pick.answer.trim()
-            : models[pick.selectedIndex ?? 0]?.id;
-          if (chosen) {
-            if (isFast) ctx.setFastModel(chosen);
-            else ctx.setModel(chosen);
-            console.log(
-              `${ANSI.yellow}已切换${roleLabel}为: ${chosen}${ANSI.reset} ${ANSI.dim}（仅本会话生效）${ANSI.reset}\n`,
-            );
+      if (!arg || cmd === "/models") {
+        const client = ctx.getClient();
+        if (client.listModels) {
+          try {
+            const fresh = await client.listModels();
+            if (fresh.length > 0) {
+              ctx.setCachedModels(fresh);
+              models = fresh;
+            }
+          } catch (err) {
+            if (models.length === 0) {
+              const msg = err instanceof Error ? err.message : String(err);
+              console.error(`${ANSI.red}[错误] ${msg}${ANSI.reset}\n`);
+              return false;
+            }
           }
         }
-        return false;
       }
 
-      console.log(
-        `${ANSI.dim}可用模型 (${models.length})，当前${roleLabel}: ${currentVal}，可用 ${cmd} <序号|id> 切换:${ANSI.reset}`,
-      );
-      for (const [i, m] of models.entries()) {
-        const currentMark =
-          m.id === currentVal ? `${ANSI.green}*${ANSI.reset}` : " ";
-        const flags = [
-          m.supportsTools ? "tools" : "",
-          m.supportsReasoning ? "reasoning" : "",
-        ]
-          .filter(Boolean)
-          .join(",");
-        const extra = m.label ? ` (${m.label})` : "";
-        const flagText = flags ? ` [${flags}]` : "";
-        console.log(
-          ` ${currentMark} [${i + 1}] ${ANSI.cyan}${m.id}${ANSI.reset}${ANSI.dim}${extra}${flagText}${ANSI.reset}`,
-        );
-      }
-      console.log();
+      await runCommandSelector({
+        title: `选择${roleLabel}（当前: ${currentVal}）`,
+        arg: cmd === "/models" ? "" : arg,
+        usageHint: `${cmd} <ID|序号>`,
+        emptyMessage: `当前${roleLabel}: ${currentVal}（网关未返回可用模型列表，可直接输入 \`${cmd} <模型ID>\` 切换）。`,
+        allowCustom: true,
+        searchable: true,
+        items: models.map((m) => ({
+          id: m.id,
+          isCurrent: m.id === currentVal,
+          description: [
+            m.label ?? "",
+            m.contextWindow ? `${Math.round(m.contextWindow / 1000)}k` : "",
+            m.supportsTools ? "tools" : "",
+            m.supportsReasoning ? "reasoning" : "",
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        })),
+        onSelect: ({ id }) => {
+          if (isFast) ctx.setFastModel(id);
+          else ctx.setModel(id);
+          console.log(
+            `${ANSI.yellow}已切换${roleLabel}为: ${id}${ANSI.reset} ${ANSI.dim}（仅本会话生效）${ANSI.reset}\n`,
+          );
+        },
+      });
       return false;
     }
 
@@ -2332,62 +2281,28 @@ async function handleSlashCommand(
     case "/prompt": {
       const cfg = ctx.getConfig();
       const profiles = listPromptProfiles(cfg.cwd);
-      if (!arg || cmd === "/prompts") {
-        if (profiles.length === 0) {
-          console.log(`${ANSI.yellow}未找到任何 prompts/*.md 预设。${ANSI.reset}\n`);
-          return false;
-        }
-        if (input.isTTY && output.isTTY) {
-          const curIdx = Math.max(
-            0,
-            profiles.findIndex((p) => p.name === cfg.promptName),
-          );
-          const pick = await promptInteractiveChoice({
-            question: `选择 System Prompt 预设（当前: ${cfg.promptName}）：`,
-            options: profiles.map((p) => ({
-              label: p.name,
-              description: `${p.name === cfg.promptName ? "✓ 当前 · " : ""}${p.summary}${p.source === "project" ? " [project]" : ""}`,
-            })),
-            initialIndex: curIdx,
-            allowCustom: false,
-          });
-          if (!pick.cancelled && pick.selectedIndex !== undefined) {
-            const chosen = profiles[pick.selectedIndex];
-            if (chosen) {
-              const resolved = ctx.switchPrompt(chosen.name);
-              console.log(
-                `${ANSI.green}已切换 System Prompt 预设为 [${resolved.name}]${ANSI.reset} ${ANSI.dim}(${resolved.filePath}，仅本会话生效)${ANSI.reset}\n`,
-              );
-            }
+      await runCommandSelector({
+        title: `选择 System Prompt 预设（当前: ${cfg.promptName}）`,
+        arg: cmd === "/prompts" ? "" : arg,
+        usageHint: "/prompt <名称|序号>",
+        emptyMessage: "未找到任何 prompts/*.md 预设。",
+        items: profiles.map((p) => ({
+          id: p.name,
+          isCurrent: p.name === cfg.promptName,
+          description: `${p.summary}${p.source === "project" ? " [project]" : ""}`,
+        })),
+        onSelect: ({ id }) => {
+          try {
+            const resolved = ctx.switchPrompt(id);
+            console.log(
+              `${ANSI.green}已切换 System Prompt 预设为 [${resolved.name}]${ANSI.reset} ${ANSI.dim}(${resolved.filePath}，仅本会话生效)${ANSI.reset}\n`,
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            console.error(`${ANSI.red}[错误] ${msg}${ANSI.reset}\n`);
           }
-          return false;
-        }
-        console.log(
-          `${ANSI.dim}可用 Prompt 预设 (${profiles.length})，当前: ${cfg.promptName}，用 /prompt <名称|序号> 切换:${ANSI.reset}`,
-        );
-        for (const [i, p] of profiles.entries()) {
-          const mark =
-            p.name === cfg.promptName ? `${ANSI.green}*${ANSI.reset}` : " ";
-          const src = p.source === "project" ? " [project]" : "";
-          console.log(
-            ` ${mark} [${i + 1}] ${ANSI.cyan}${p.name}${ANSI.reset}${ANSI.dim} — ${p.summary}${src}${ANSI.reset}`,
-          );
-        }
-        console.log();
-        return false;
-      }
-      try {
-        const idx = /^\d+$/.test(arg) ? Number(arg) - 1 : -1;
-        const target =
-          idx >= 0 && idx < profiles.length ? profiles[idx]!.name : arg;
-        const resolved = ctx.switchPrompt(target);
-        console.log(
-          `${ANSI.green}已切换 System Prompt 预设为 [${resolved.name}]${ANSI.reset} ${ANSI.dim}(${resolved.filePath}，仅本会话生效)${ANSI.reset}\n`,
-        );
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.error(`${ANSI.red}[错误] ${msg}${ANSI.reset}\n`);
-      }
+        },
+      });
       return false;
     }
 
@@ -2506,57 +2421,28 @@ async function handleSlashCommand(
     case "/theme": {
       const cfg = ctx.getConfig();
       const themes = listThemes(cfg.cwd);
-      if (!arg || cmd === "/themes") {
-        if (input.isTTY && output.isTTY && themes.length > 0) {
-          const curIdx = Math.max(
-            0,
-            themes.findIndex((t) => t.name === cfg.themeName),
-          );
-          const pick = await promptInteractiveChoice({
-            question: `选择终端配色主题（当前: ${cfg.themeName}，全局自动记忆）：`,
-            options: themes.map((t) => ({
-              label: `${t.swatches} ${t.name}`,
-              description: `${t.name === cfg.themeName ? "✓ 当前 · " : ""}[${t.source}] ${t.description}`,
-            })),
-            initialIndex: curIdx,
-            allowCustom: false,
-          });
-          if (!pick.cancelled && pick.selectedIndex !== undefined) {
-            const chosen = themes[pick.selectedIndex];
-            if (chosen) {
-              const nextTheme = ctx.switchTheme(chosen.name);
-              console.log(
-                `${ANSI.green}已切换并全局记住主题 [${nextTheme.name}]${ANSI.reset} ${ANSI.dim}— ${nextTheme.description} (已写入 ${getDefaultPreferencesPath()})${ANSI.reset}\n`,
-              );
-            }
+      await runCommandSelector({
+        title: `选择终端配色主题（当前: ${cfg.themeName}，全局自动记忆）`,
+        arg: cmd === "/themes" ? "" : arg,
+        usageHint: "/theme <名称|序号>",
+        items: themes.map((t) => ({
+          id: t.name,
+          label: `${t.swatches} ${t.name}`,
+          isCurrent: t.name === cfg.themeName,
+          description: `[${t.source}] ${t.description}`,
+        })),
+        onSelect: ({ id }) => {
+          try {
+            const nextTheme = ctx.switchTheme(id);
+            console.log(
+              `${ANSI.green}已切换并全局记住主题 [${nextTheme.name}]${ANSI.reset} ${ANSI.dim}— ${nextTheme.description} (已写入 ${getDefaultPreferencesPath()})${ANSI.reset}\n`,
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            console.error(`${ANSI.red}[错误] ${msg}${ANSI.reset}\n`);
           }
-          return false;
-        }
-        console.log(
-          `${ANSI.dim}可用配色主题 (${themes.length})，用 /theme <名称|序号> 热切换并全局记住:${ANSI.reset}`,
-        );
-        for (const [i, t] of themes.entries()) {
-          const mark =
-            t.name === cfg.themeName ? `${ANSI.green}*${ANSI.reset}` : " ";
-          console.log(
-            ` ${mark} [${i + 1}] ${t.swatches} ${ANSI.cyan}${t.name}${ANSI.reset} ${ANSI.dim}[${t.source}] — ${t.description}${ANSI.reset}`,
-          );
-        }
-        console.log();
-        return false;
-      }
-      try {
-        const idx = /^\d+$/.test(arg) ? Number(arg) - 1 : -1;
-        const target =
-          idx >= 0 && idx < themes.length ? themes[idx]!.name : arg;
-        const nextTheme = ctx.switchTheme(target);
-        console.log(
-          `${ANSI.green}已切换并全局记住主题 [${nextTheme.name}]${ANSI.reset} ${ANSI.dim}— ${nextTheme.description} (已写入 ${getDefaultPreferencesPath()})${ANSI.reset}\n`,
-        );
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.error(`${ANSI.red}[错误] ${msg}${ANSI.reset}\n`);
-      }
+        },
+      });
       return false;
     }
 
@@ -2672,30 +2558,35 @@ async function handleSlashCommand(
       }
 
       if (sub === "use") {
-        const target = (parts[1] ?? "").toLowerCase();
-        if (!target) {
-          console.log(`${ANSI.yellow}用法: /provider use <提供商名称>${ANSI.reset}\n`);
-          return false;
-        }
-        if (setDefaultProviderInConfigFile(providerFile, target)) {
-          ctx.reloadConfig();
-          console.log(
-            `${ANSI.green}✓ 已切换默认提供商为 [${target}]（当前大脑: ${ctx.getModel()} · 小脑: ${ctx.getFastModel()}）${ANSI.reset}\n`,
-          );
-          return false;
-        }
-        if (cfg.providers[target]) {
-          const p = cfg.providers[target]!;
-          if (p.defaultModel) ctx.setModel(`${target}/${p.defaultModel}`);
-          if (p.fastModel) ctx.setFastModel(`${target}/${p.fastModel}`);
-          console.log(
-            `${ANSI.green}✓ 已在当前会话切换至 [${target}]（来源非 provider.yml，仅本会话生效）${ANSI.reset}\n`,
-          );
-          return false;
-        }
-        console.log(
-          `${ANSI.yellow}未找到提供商 "${target}"，可用 /provider list 查看或 /provider add 新增。${ANSI.reset}\n`,
-        );
+        const provList = Object.values(cfg.providers);
+        await runCommandSelector({
+          title: `选择默认模型提供商（当前: ${cfg.defaultProvider}）`,
+          arg: parts[1] ?? "",
+          usageHint: "/provider use <提供商名称>",
+          emptyMessage: "暂无已配置提供商，可用 /provider add 新增。",
+          items: provList.map((p) => ({
+            id: p.name,
+            isCurrent: p.name === cfg.defaultProvider,
+            description: `[${p.api}] ${p.baseUrl}`,
+          })),
+          onSelect: ({ id }) => {
+            if (setDefaultProviderInConfigFile(providerFile, id)) {
+              ctx.reloadConfig();
+              console.log(
+                `${ANSI.green}✓ 已切换默认提供商为 [${id}]（当前大脑: ${ctx.getModel()} · 小脑: ${ctx.getFastModel()}）${ANSI.reset}\n`,
+              );
+              return;
+            }
+            const p = cfg.providers[id];
+            if (p) {
+              if (p.defaultModel) ctx.setModel(`${id}/${p.defaultModel}`);
+              if (p.fastModel) ctx.setFastModel(`${id}/${p.fastModel}`);
+              console.log(
+                `${ANSI.green}✓ 已在当前会话切换至 [${id}]（来源非 provider.yml，仅本会话生效）${ANSI.reset}\n`,
+              );
+            }
+          },
+        });
         return false;
       }
 
@@ -3144,30 +3035,35 @@ async function handleSlashCommand(
     }
 
     case "/mode": {
-      const target = arg.trim().toLowerCase();
-      if (!target) {
-        const cur = ctx.getPermissionMode();
-        console.log(
-          `${ANSI.dim}当前权限模式: ${ANSI.bold}${cur}${ANSI.reset}${ANSI.dim}（可选: /mode auto | /mode plan | /mode ask）${ANSI.reset}\n`,
-        );
-        return false;
-      }
-      if (target !== "auto" && target !== "plan" && target !== "ask") {
-        console.log(
-          `${ANSI.yellow}未知权限模式 "${target}"，可选: auto / plan / ask${ANSI.reset}\n`,
-        );
-        return false;
-      }
-      ctx.setPermissionMode(target);
-      const desc =
-        target === "plan"
-          ? "只读规划模式（拦截 write/edit 与写操作 bash）"
-          : target === "ask"
-            ? "交互审批模式（写文件与写命令执行前询问 [y/a/n]）"
-            : "自动执行模式（默认）";
-      console.log(
-        `${ANSI.green}已切换权限模式为 [${target}]${ANSI.reset} ${ANSI.dim}— ${desc}${ANSI.reset}\n`,
-      );
+      const cur = ctx.getPermissionMode();
+      await runCommandSelector({
+        title: `选择权限模式（当前: ${cur}）`,
+        arg,
+        usageHint: "/mode <auto|plan|ask>",
+        items: [
+          {
+            id: "auto",
+            isCurrent: cur === "auto",
+            description: "自动执行模式（默认，仍受 bash-guard 高危黑名单保护）",
+          },
+          {
+            id: "plan",
+            isCurrent: cur === "plan",
+            description: "只读规划模式（拦截 write/edit 与写操作 bash）",
+          },
+          {
+            id: "ask",
+            isCurrent: cur === "ask",
+            description: "交互审批模式（写文件与写命令执行前询问 [y/a/n]）",
+          },
+        ],
+        onSelect: ({ id, item }) => {
+          ctx.setPermissionMode(id as PermissionMode);
+          console.log(
+            `${ANSI.green}已切换权限模式为 [${id}]${ANSI.reset} ${ANSI.dim}— ${item?.description ?? ""}${ANSI.reset}\n`,
+          );
+        },
+      });
       return false;
     }
 

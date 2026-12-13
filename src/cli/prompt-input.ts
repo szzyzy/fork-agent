@@ -69,6 +69,46 @@ export function shouldAutoOpenMenuOnInsert(
 }
 
 /**
+ * 纯函数：按终端显示列宽精确截断字符串（兼容中英文宽字符，避免自动换行破坏光标定位）
+ */
+export function clipByTerminalWidth(text: string, maxCols: number): string {
+  if (maxCols <= 1) return "";
+  if (terminalWidth(text) <= maxCols) return text;
+  let out = "";
+  let used = 0;
+  for (const ch of text) {
+    const w = terminalWidth(ch);
+    if (used + w > maxCols - 1) break;
+    out += ch;
+    used += w;
+  }
+  return `${out}…`;
+}
+
+/**
+ * 纯函数：统一解析主流终端方向键序列（兼容普通 CSI \x1b[A、SS3 应用模式 \x1bOA、
+ * Kitty Keyboard Protocol \x1b[1;1A / \x1b[1;1:2A，并自动忽略 key release :3 事件）
+ */
+export function parseArrowKey(
+  seq: string,
+): "up" | "down" | "left" | "right" | null {
+  const m = seq.match(/^\x1b(?:\[(?:1;\d+(?::(\d+))?)?|O)([ABCD])$/);
+  if (!m) return null;
+  if (m[1] === "3") return null; // 忽略 Kitty key-release
+  switch (m[2]) {
+    case "A":
+      return "up";
+    case "B":
+      return "down";
+    case "C":
+      return "right";
+    case "D":
+      return "left";
+  }
+  return null;
+}
+
+/**
  * 估算字符串在终端里的显示列宽（处理中英文宽字符，剥离 ANSI 转义序列）
  */
 export function terminalWidth(text: string): number {
@@ -1000,8 +1040,9 @@ export async function readInteractiveInput(
         return;
       }
 
-      // 方向键 ↑
-      if (s === "\x1b[A") {
+      // 方向键 ↑（兼容 CSI / SS3 / Kitty 协议）
+      const arrowDir = parseArrowKey(s);
+      if (arrowDir === "up") {
         if (menuOpen && menuCandidates.length > 0) {
           menuIndex = moveMenuSelection(menuIndex, -1, menuCandidates.length);
           render();
@@ -1025,8 +1066,8 @@ export async function readInteractiveInput(
         return;
       }
 
-      // 方向键 ↓
-      if (s === "\x1b[B") {
+      // 方向键 ↓（兼容 CSI / SS3 / Kitty 协议）
+      if (arrowDir === "down") {
         if (menuOpen && menuCandidates.length > 0) {
           menuIndex = moveMenuSelection(menuIndex, 1, menuCandidates.length);
           render();

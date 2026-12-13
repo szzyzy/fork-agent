@@ -23,6 +23,24 @@ export interface PluginCommandSpec extends CommandNode {
   execute: (args: string) => Promise<void> | void;
 }
 
+export interface PluginSelectRequest {
+  title: string;
+  items: Array<{
+    id: string;
+    label?: string;
+    description?: string;
+    isCurrent?: boolean;
+  }>;
+  allowCustom?: boolean;
+  searchable?: boolean;
+}
+
+export interface PluginSelectResult {
+  cancelled: boolean;
+  id?: string;
+  isCustom?: boolean;
+}
+
 export interface PluginContext {
   readonly cwd: string;
   /** 来自 forkagent.yml 中 plugins.<name> 的专属配置对象 */
@@ -35,6 +53,8 @@ export interface PluginContext {
   registerCommand(cmd: PluginCommandSpec): Disposer;
   /** 注册自定义 Agent 执行范式（如 ToT / Debate / Custom Loop，卸载时自动移除） */
   registerPattern?(pattern: AgentPattern): Disposer;
+  /** 弹出统一交互式选择器（支持 ↑/↓、鼠标点击/滚轮与实时搜索，供插件命令直接调用） */
+  select?(req: PluginSelectRequest): Promise<PluginSelectResult>;
   /** 向内核服务表提供跨插件共享服务（DI / Seam），卸载时自动撤销 */
   provide<T>(serviceName: string, impl: T): Disposer;
   /** 获取其他插件提供的服务实例 */
@@ -112,6 +132,7 @@ export class PluginKernel {
       hooks: HookManager;
       patterns?: PatternRegistry;
       pluginConfigs?: Record<string, Record<string, YamlValue>>;
+      select?: (req: PluginSelectRequest) => Promise<PluginSelectResult>;
     },
   ) {
     this.pluginConfigs = deps.pluginConfigs ?? {};
@@ -322,6 +343,7 @@ export class PluginKernel {
         return dispose;
       },
       getService: <T>(serviceName: string) => this.getService<T>(serviceName),
+      select: this.deps.select,
       onDispose: (fn) => {
         rec.disposers.push(fn);
       },

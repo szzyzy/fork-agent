@@ -6,7 +6,12 @@ import {
   computeSlashCompletions,
   resolveSlashCommandHelp,
 } from "../src/cli/commands.ts";
-import { shouldAutoOpenMenuOnInsert } from "../src/cli/prompt-input.ts";
+import {
+  clipByTerminalWidth,
+  parseArrowKey,
+  shouldAutoOpenMenuOnInsert,
+} from "../src/cli/prompt-input.ts";
+import { resolveSelectorArg } from "../src/cli/selector-engine.ts";
 import {
   computeFrecencyScore,
   fuzzyMatchCommandScore,
@@ -290,5 +295,36 @@ describe("去中心化命令注册中心与无限级递归补全/子帮助 (Comm
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("统一 SelectorEngine 参数解析 + 全协议方向键识别 + 宽字符列宽截断", () => {
+    // 1. 兼容普通 CSI、SS3 应用模式、Kitty 协议方向键，并忽略 key-release (:3)
+    expect(parseArrowKey("\x1b[A")).toBe("up");
+    expect(parseArrowKey("\x1b[B")).toBe("down");
+    expect(parseArrowKey("\x1bOA")).toBe("up");
+    expect(parseArrowKey("\x1bOB")).toBe("down");
+    expect(parseArrowKey("\x1b[1;1A")).toBe("up");
+    expect(parseArrowKey("\x1b[1;1:2B")).toBe("down");
+    expect(parseArrowKey("\x1b[1;1:3A")).toBeNull();
+
+    // 2. 按显示列宽精确截断中文宽字符
+    expect(clipByTerminalWidth("你好世界测试", 7)).toBe("你好世…");
+    expect(clipByTerminalWidth("short", 10)).toBe("short");
+
+    // 3. SelectorEngine 统一参数解析：序号 / 精确 / 子串模糊 / 自定义透传
+    const items = [
+      { id: "auto/deepseek-v4.1-flash", description: "DeepSeek" },
+      { id: "auto/glm-5.4", description: "GLM" },
+      { id: "claude/claude-sonnet-4", description: "Claude" },
+    ];
+    expect(resolveSelectorArg("2", items).id).toBe("auto/glm-5.4");
+    expect(resolveSelectorArg("glm-5.4", items).id).toBe("auto/glm-5.4");
+    expect(resolveSelectorArg("sonnet", items).id).toBe("claude/claude-sonnet-4");
+    expect(resolveSelectorArg("custom/my-model", items, true)).toEqual({
+      matched: true,
+      id: "custom/my-model",
+      isCustom: true,
+    });
+    expect(resolveSelectorArg("nonexistent", items, false).matched).toBe(false);
   });
 });

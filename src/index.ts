@@ -33,6 +33,7 @@ import {
 import { createBuiltinRegistry } from "./tools/builtin.ts";
 import { startDocsServer } from "./cli/doc-server.ts";
 import { runInitWizard } from "./cli/init-wizard.ts";
+import { runCommandSelector } from "./cli/selector-engine.ts";
 import {
   applyUpgrade,
   checkForUpdates,
@@ -477,6 +478,23 @@ async function main(): Promise<void> {
     hooks,
     patterns,
     pluginConfigs: config.pluginConfigs,
+    select: async (req) => {
+      let chosenId: string | undefined;
+      let isCustom = false;
+      const status = await runCommandSelector({
+        title: req.title,
+        items: req.items,
+        allowCustom: req.allowCustom,
+        searchable: req.searchable,
+        onSelect: (sel) => {
+          chosenId = sel.id;
+          isCustom = sel.isCustom;
+        },
+      });
+      return status === "selected" && chosenId
+        ? { cancelled: false, id: chosenId, isCustom }
+        : { cancelled: true };
+    },
   });
   const allPlugins = [
     createCoreGuardrailsPlugin(config.disabledHooks),

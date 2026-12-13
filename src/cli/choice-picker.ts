@@ -1,5 +1,7 @@
 import { stdin as input, stdout as output } from "node:process";
 import {
+  clipByTerminalWidth,
+  parseArrowKey,
   parseSgrMouseEvent,
   parseTerminalKey,
   terminalWidth,
@@ -24,6 +26,8 @@ export interface InteractiveChoiceOptions {
   initialIndex?: number;
   /** 可视区最多展示条数（超出自动滚动，默认 12，防止长模型列表撑爆终端） */
   maxVisible?: number;
+  /** 开启实时打字过滤（长列表如 /model 可边打字边筛选，↑/↓ 选完回车确认） */
+  searchable?: boolean;
 }
 
 export interface InteractiveChoiceResult {
@@ -73,14 +77,16 @@ export async function promptInteractiveChoice(
   }
 
   const allowCustom = opts.allowCustom !== false;
-  const allItems: Array<ChoiceOption & { isCustom?: boolean }> = [
-    ...opts.options,
+  const searchable = Boolean(opts.searchable);
+  const allItems: Array<ChoiceOption & { isCustom?: boolean; origIndex: number }> = [
+    ...opts.options.map((o, idx) => ({ ...o, origIndex: idx })),
     ...(allowCustom
       ? [
           {
             label: "✏️  自定义输入（其他/补充说明）",
             description: "选择后直接打字填写",
             isCustom: true,
+            origIndex: -1,
           },
         ]
       : []),
@@ -88,6 +94,18 @@ export async function promptInteractiveChoice(
 
   return new Promise<InteractiveChoiceResult>((resolve) => {
     const maxVisible = Math.max(4, opts.maxVisible ?? 12);
+    let searchQuery = "";
+    const getFilteredItems = () => {
+      if (!searchable || !searchQuery.trim()) return allItems;
+      const q = searchQuery.trim().toLowerCase();
+      return allItems.filter(
+        (item) =>
+          item.isCustom ||
+          item.label.toLowerCase().includes(q) ||
+          (item.description?.toLowerCase().includes(q) ?? false),
+      );
+    };
+
     let selected =
       typeof opts.initialIndex === "number" &&
       opts.initialIndex >= 0 &&
@@ -107,13 +125,20 @@ export async function promptInteractiveChoice(
       const c = theme.colors;
       const ic = theme.icons;
       const maxCols = Math.max(44, (output.columns || 100) - 4);
+      const activeItems = getFilteredItems();
 
-      visibleCount = Math.min(allItems.length, maxVisible);
+      if (activeItems.length === 0) {
+        selected = 0;
+      } else if (selected >= activeItems.length) {
+        selected = activeItems.length - 1;
+      }
+
+      visibleCount = Math.min(activeItems.length, maxVisible);
       if (selected < windowStart) windowStart = selected;
       if (selected >= windowStart + visibleCount) {
         windowStart = selected - visibleCount + 1;
       }
-      windowStart = Math.max(0, Math.min(windowStart, allItems.length - visibleCount));
+      windowStart = Math.max(0, Math.min(windowStart, Math.max(0, activeItems.length - visibleCount)));
 
       let buf = "";
       if (renderedLines > 0) {
@@ -123,28 +148,30 @@ export async function promptInteractiveChoice(
 
       const lines: string[] = [];
       const pageHint =
-        allItems.length > visibleCount
-          ? ` ${c.muted}(${selected + 1}/${allItems.length})${c.reset}`
+        activeItems.length > visibleCount
+          ? ` ${c.muted}(${selected + 1}/${activeItems.length})${c.reset}`
           : "";
+      const searchHint = searchable
+        ? searchQuery
+          ? ` ${c.warning}[筛选: ${searchQuery}]${c.reset}`
+          : ` ${c.muted}[可直接打字筛选]${c.reset}`
+        : "";
       lines.push(
-        `${c.primary}╭─ ❓ ${c.bold}${opts.question}${c.reset}${pageHint}`,
+        `${c.primary}╭─ ❓ ${c.bold}${opts.question}${c.reset}${pageHint}${searchHint}`,
       );
 
       for (let offset = 0; offset < visibleCount; offset++) {
         const i = windowStart + offset;
-        const item = allItems[i]!;
+        const item = activeItems[i]!;
         const isSel = i === selected && !inCustomInput;
         const prefixNum = item.isCustom
           ? ""
-          : allItems.length <= 26
+          : !searchable && activeItems.length <= 26
             ? `${String.fromCharCode(65 + i)}. `
             : `${i + 1}. `;
         const descPart = item.description ? ` — ${item.description}` : "";
         const rawText = `${prefixNum}${item.label}${descPart}`;
-        const clipped =
-          terminalWidth(rawText) > maxCols - 8
-            ? `${rawText.slice(0, Math.max(16, Math.floor((maxCols - 10) * 0.7)))}…`
-            : rawText;
+        const clipped = clipByTerminalWidth(rawText, Math.max(20, maxCols - 8));
 
         if (isSel) {
           lines.push(
@@ -166,9 +193,10 @@ export async function promptInteractiveChoice(
           `${c.primary}╰─${c.reset} ${c.muted}Enter 提交自定义内容 · Esc 返回选项列表${c.reset}`,
         );
       } else {
-        lines.push(
-          `${c.primary}╰─${c.reset} ${c.muted}↑/↓ 或 鼠标左键点击选择 · Enter 确认 · A-Z/1-9 快选 · Esc 跳过${c.reset}`,
-        );
+        const navHint = searchable
+          ? "↑/↓ 或 滚轮/点击选择 · 直接打字筛选 · Enter 确认 · Esc 退出"
+          : "↑/↓ 或 鼠标左键点击选择 · Enter 确认 · A-Z/1-9 快选 · Esc 跳过";
+        lines.push(`${c.primary}╰─${c.reset} ${c.muted}${navHint}${c.reset}`);
       }
 
       buf += lines.join("\n");
@@ -217,7 +245,8 @@ export async function promptInteractiveChoice(
     };
 
     const confirmIndex = (idx: number) => {
-      const item = allItems[idx];
+      const activeItems = getFilteredItems();
+      const item = activeItems[idx];
       if (!item) return;
       if (item.isCustom) {
         inCustomInput = true;
@@ -226,39 +255,56 @@ export async function promptInteractiveChoice(
         render(false);
         return;
       }
-      const letter = String.fromCharCode(65 + idx);
+      const origIdx = item.origIndex >= 0 ? item.origIndex : idx;
+      const prefix =
+        opts.options.length <= 26 ? `${String.fromCharCode(65 + origIdx)}. ` : "";
       cleanupAndResolve({
         cancelled: false,
         isCustom: false,
-        selectedIndex: idx,
-        answer: `${letter}. ${item.label}`,
+        selectedIndex: origIdx,
+        answer: `${prefix}${item.label}`,
       });
     };
 
     const onData = (chunk: Buffer | string) => {
-      const s = typeof chunk === "string" ? chunk : chunk.toString("utf-8");
+      let s = typeof chunk === "string" ? chunk : chunk.toString("utf-8");
 
-      // 1. 接收 DSR 光标位置报告：此时光标位于最后一行（footer），首选项位于 footerRow - visibleCount
+      // 1. 接收 DSR 光标位置报告并剥离（避免与紧随按键粘包导致按键被吞）
       const posReport = parseCursorPositionReport(s);
       if (posReport) {
         firstOptionRow = posReport.row - visibleCount;
-        return;
+        s = s.replace(/\x1b\[\d+;\d+R/g, "");
+        if (!s) return;
       }
 
-      // 2. SGR 鼠标事件：左键点击直接选中并确认对应选项！
+      const activeItems = getFilteredItems();
+
+      // 2. SGR 鼠标事件：支持左键点击确认 + 滚轮上下滚动！
       const mouse = parseSgrMouseEvent(s);
       if (mouse) {
-        if (mouse.pressed && mouse.button === 0 && !inCustomInput) {
-          const hitOffset = resolveChoiceIndexFromClick(
-            mouse.row,
-            firstOptionRow,
-            visibleCount,
-          );
-          if (hitOffset !== null) {
-            const actualIdx = windowStart + hitOffset;
-            if (actualIdx >= 0 && actualIdx < allItems.length) {
-              selected = actualIdx;
-              confirmIndex(actualIdx);
+        if (!inCustomInput && activeItems.length > 0) {
+          if (mouse.pressed && mouse.button === 64) {
+            selected = (selected - 1 + activeItems.length) % activeItems.length;
+            render(false);
+            return;
+          }
+          if (mouse.pressed && mouse.button === 65) {
+            selected = (selected + 1) % activeItems.length;
+            render(false);
+            return;
+          }
+          if (mouse.pressed && mouse.button === 0) {
+            const hitOffset = resolveChoiceIndexFromClick(
+              mouse.row,
+              firstOptionRow,
+              visibleCount,
+            );
+            if (hitOffset !== null) {
+              const actualIdx = windowStart + hitOffset;
+              if (actualIdx >= 0 && actualIdx < activeItems.length) {
+                selected = actualIdx;
+                confirmIndex(actualIdx);
+              }
             }
           }
         }
@@ -267,6 +313,7 @@ export async function promptInteractiveChoice(
 
       const parsedKey = parseTerminalKey(s);
       if (parsedKey?.isRelease) return;
+      const arrow = parseArrowKey(s);
 
       // Ctrl+C -> 取消
       if (s === "\x03" || (parsedKey?.ctrl && parsedKey.codepoint === 99)) {
@@ -303,14 +350,14 @@ export async function promptInteractiveChoice(
           }
           return;
         }
-        if (s === "\x1b[D") {
+        if (arrow === "left") {
           if (customCursor > 0) {
             customCursor--;
             render(false);
           }
           return;
         }
-        if (s === "\x1b[C") {
+        if (arrow === "right") {
           if (customCursor < customChars.length) {
             customCursor++;
             render(false);
@@ -327,21 +374,45 @@ export async function promptInteractiveChoice(
 
       // 选项列表态键盘处理
       if (s === "\x1b" || parsedKey?.codepoint === 27) {
+        if (searchable && searchQuery) {
+          searchQuery = "";
+          selected = 0;
+          render(false);
+          return;
+        }
         cleanupAndResolve({ cancelled: true, isCustom: false, answer: "" });
         return;
       }
 
-      // ↑
-      if (s === "\x1b[A") {
-        selected = (selected - 1 + allItems.length) % allItems.length;
-        render(false);
+      // ↑ / Ctrl+P / PageUp
+      if (arrow === "up" || s === "\x10") {
+        if (activeItems.length > 0) {
+          selected = (selected - 1 + activeItems.length) % activeItems.length;
+          render(false);
+        }
+        return;
+      }
+      if (s === "\x1b[5~") {
+        if (activeItems.length > 0) {
+          selected = Math.max(0, selected - 5);
+          render(false);
+        }
         return;
       }
 
-      // ↓
-      if (s === "\x1b[B") {
-        selected = (selected + 1) % allItems.length;
-        render(false);
+      // ↓ / Ctrl+N / PageDown
+      if (arrow === "down" || s === "\x0e") {
+        if (activeItems.length > 0) {
+          selected = (selected + 1) % activeItems.length;
+          render(false);
+        }
+        return;
+      }
+      if (s === "\x1b[6~") {
+        if (activeItems.length > 0) {
+          selected = Math.min(activeItems.length - 1, selected + 5);
+          render(false);
+        }
         return;
       }
 
@@ -351,17 +422,36 @@ export async function promptInteractiveChoice(
         return;
       }
 
-      // 快捷键：1-9 或 a-z 快速选择
+      // 可搜索模式：支持边打字边实时过滤与 Backspace 删除
+      if (searchable) {
+        if (s === "\x7f" || s === "\x08" || parsedKey?.codepoint === 127) {
+          if (searchQuery.length > 0) {
+            searchQuery = searchQuery.slice(0, -1);
+            selected = 0;
+            render(false);
+          }
+          return;
+        }
+        if (s.length === 1 && s.charCodeAt(0) >= 0x20 && !s.startsWith("\x1b")) {
+          searchQuery += s;
+          selected = 0;
+          render(false);
+          return;
+        }
+        return;
+      }
+
+      // 非搜索模式快捷键：1-9 或 a-z 快速选择
       if (s.length === 1) {
         const lower = s.toLowerCase();
         if (lower >= "1" && lower <= "9") {
           const idx = Number(lower) - 1;
-          if (idx < allItems.length) {
+          if (idx < activeItems.length) {
             confirmIndex(idx);
             return;
           }
         }
-        if (lower >= "a" && lower <= "z") {
+        if (lower >= "a" && lower <= "z" && opts.options.length <= 26) {
           const idx = lower.charCodeAt(0) - 97;
           if (idx < opts.options.length) {
             confirmIndex(idx);
@@ -371,10 +461,11 @@ export async function promptInteractiveChoice(
       }
     };
 
+    // 先挂监听器再开 rawMode 与 resume，避免 Bun stdin 丢首包或未引用
+    input.on("data", onData);
     input.setRawMode(true);
     input.resume();
     output.write(ENABLE_SGR_MOUSE);
-    input.on("data", onData);
     render(true);
   });
 }
