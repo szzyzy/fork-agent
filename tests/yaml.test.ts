@@ -63,11 +63,11 @@ prompt_folded: >
     expect(() => parseYaml("llm:\n\tmodel: test")).toThrow("第 2 行");
   });
 
-  test("loadConfig 能正确解析项目根目录的 forkagent.yml", () => {
+  test("loadConfig 能正确解析项目根目录的 forkagent.yml 公共策略配置", () => {
     const cfg = loadConfig({ cwd: process.cwd() });
     expect(cfg.configFiles.some((p) => p.endsWith("forkagent.yml"))).toBe(true);
-    expect(cfg.baseUrl).toBe("http://127.0.0.1:3425/v1");
     expect(cfg.maxSteps).toBe(15);
+    expect(cfg.promptName).toBe("coding");
     expect(getConfigFingerprint(process.cwd())).toContain("forkagent.yml:");
   });
 });

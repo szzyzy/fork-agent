@@ -1,8 +1,9 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { stdin as input, stdout as output } from "node:process";
 import * as readline from "node:readline/promises";
 import { getForkAgentHome } from "../embedded-assets.ts";
+import { OpenAICompatClient } from "../llm/openai-client.ts";
 import { promptInteractiveChoice } from "./choice-picker.ts";
 
 export interface ProviderPreset {
@@ -85,12 +86,12 @@ export function getGlobalConfigPath(): string {
 }
 
 /**
- * 纯函数：生成整洁带注释的 ForkAgent YAML 配置文件内容
+ * 纯函数：生成整洁带注释的 ForkAgent 私有配置 YAML（绝不混入仓库公共 forkagent.yml）
  */
 export function generateInitConfigYaml(cfg: InitConfigInput): string {
   const lines = [
-    "# ForkAgent 配置文件（由 --init / /init 向导生成，修改保存即自动热生效）",
-    "# 优先级：CLI 参数 > 环境变量 (LLM_*) > 项目 forkagent.local.yml > 项目 forkagent.yml > 全局 ~/.forkagent/config.yml",
+    "# ForkAgent 个人大模型与凭据配置（由 --init / /init 向导生成，权限 600 严格隔离）",
+    "# 配置分层：项目私有 forkagent.local.yml (git忽略) > 项目公共 forkagent.yml > 用户全局 ~/.forkagent/config.yml",
     "",
     "llm:",
     `  base_url: ${JSON.stringify(cfg.baseUrl.trim())}`,
@@ -105,31 +106,101 @@ export function generateInitConfigYaml(cfg: InitConfigInput): string {
   return `${lines.join("\n")}\n`;
 }
 
+/**
+ * 写入私有配置文件并在类 Unix 系统自动收敛文件权限为 0600（仅当前用户可读写，保护 API Key）
+ */
 export function writeInitConfigFile(
   targetPath: string,
   cfg: InitConfigInput,
 ): string {
   const abs = resolve(targetPath);
   mkdirSync(dirname(abs), { recursive: true });
-  writeFileSync(abs, generateInitConfigYaml(cfg), "utf-8");
+  writeFileSync(abs, generateInitConfigYaml(cfg), {
+    encoding: "utf-8",
+    mode: 0o600,
+  });
+  if (process.platform !== "win32") {
+    try {
+      chmodSync(abs, 0o600);
+    } catch {
+      // 忽略特殊文件系统权限错误
+    }
+  }
   return abs;
 }
 
 async function askLineWithDefault(
-  rl: readline.Interface,
   label: string,
   defaultValue: string,
 ): Promise<string> {
-  const hint = defaultValue ? ` \x1b[2m(默认: ${defaultValue})\x1b[0m` : "";
-  const ans = (await rl.question(`  ${label}${hint}: `)).trim();
-  return ans || defaultValue;
+  const rl = readline.createInterface({ input, output });
+  try {
+    const hint = defaultValue ? ` \x1b[2m(默认: ${defaultValue})\x1b[0m` : "";
+    const ans = (await rl.question(`  ${label}${hint}: `)).trim();
+    return ans || defaultValue;
+  } finally {
+    rl.close();
+  }
+}
+
+async function probeGatewayModels(
+  baseUrl: string,
+  apiKey: string,
+  timeoutMs = 3500,
+): Promise<string[]> {
+  try {
+    const client = new OpenAICompatClient({
+      baseUrl,
+      apiKey: apiKey || "local",
+      clientName: "ForkAgent",
+    });
+    const list = await Promise.race([
+      client.listModels(),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("timeout")), timeoutMs),
+      ),
+    ]);
+    return list.map((m) => m.id).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+async function pickOrInputModel(params: {
+  title: string;
+  defaultModel: string;
+  liveModels: string[];
+}): Promise<string | null> {
+  if (params.liveModels.length === 0) {
+    return askLineWithDefault(params.title, params.defaultModel);
+  }
+
+  const ordered = [
+    ...(params.defaultModel ? [params.defaultModel] : []),
+    ...params.liveModels.filter((id) => id !== params.defaultModel),
+  ].slice(0, 10);
+
+  const pick = await promptInteractiveChoice({
+    question: `${params.title}（已从网关自动拉取候选，可上下选或自定义输入）：`,
+    options: ordered.map((id, idx) => ({
+      label: id,
+      description:
+        idx === 0 && id === params.defaultModel ? "推荐默认模型" : "网关可用模型",
+    })),
+    allowCustom: true,
+  });
+  if (pick.cancelled) return null;
+  if (pick.isCustom && pick.answer.trim()) return pick.answer.trim();
+  const chosen = ordered[pick.selectedIndex ?? 0];
+  return chosen || params.defaultModel;
 }
 
 /**
- * 运行交互式开箱配置向导（支持 --init 与 REPL 内 /init；非 TTY 环境自动生成默认全局模板）
+ * 运行交互式开箱配置向导（支持首次启动自动引导、--init 与 REPL 内 /init）
  */
 export async function runInitWizard(options?: {
   cwd?: string;
+  autoTriggered?: boolean;
 }): Promise<{ saved: boolean; filePath?: string }> {
   const cwd = options?.cwd ?? process.cwd();
   const globalPath = getGlobalConfigPath();
@@ -143,7 +214,7 @@ export async function runInitWizard(options?: {
         model: process.env.LLM_MODEL || "deepseek-chat",
         fastModel: process.env.LLM_FAST_MODEL || "deepseek-chat",
       });
-      console.log(`✓ 已初始化全局默认配置文件: ${globalPath}`);
+      console.log(`✓ 已初始化全局默认配置文件: ${globalPath} (权限 600)`);
       console.log("  请编辑填入你的 api_key 后直接运行 forkagent。");
       return { saved: true, filePath: globalPath };
     }
@@ -151,25 +222,30 @@ export async function runInitWizard(options?: {
     return { saved: false, filePath: globalPath };
   }
 
-  console.log("\n\x1b[36m╭─ ✦ ForkAgent 首次配置向导 (--init)\x1b[0m");
-  console.log("\x1b[36m╰─\x1b[0m \x1b[2m支持任意 OpenAI 兼容网关，随时可再次运行 /init 修改\x1b[0m\n");
+  const bannerTitle = options?.autoTriggered
+    ? "👋 欢迎使用 ForkAgent！快速配置大模型"
+    : "✦ ForkAgent 模型与网关配置向导 (--init)";
+  console.log(`\n\x1b[36m╭─ ${bannerTitle}\x1b[0m`);
+  console.log(
+    "\x1b[36m╰─\x1b[0m \x1b[2m个人密钥严格物理隔离（权限 600，不写入项目公共 forkagent.yml），随时可用 /init 修改\x1b[0m\n",
+  );
 
   const scopePick = await promptInteractiveChoice({
-    question: "配置文件保存到哪里？",
+    question: "配置隔离存储位置：",
     options: [
       {
-        label: `全局配置 (${globalPath})`,
-        description: "推荐：跨所有项目目录生效，一次配置到处可用",
+        label: `全局个人配置 (${globalPath})`,
+        description: "推荐：跨电脑所有项目通用，与代码仓库彻底物理隔离",
       },
       {
-        label: `当前项目私有配置 (${localPath})`,
-        description: "仅当前目录生效，且已被 .gitignore 忽略不会误提交密钥",
+        label: `当前项目私有覆盖 (${localPath})`,
+        description: "仅当前项目生效（已被 .gitignore 忽略，不会误提交到 Git）",
       },
     ],
     allowCustom: false,
   });
   if (scopePick.cancelled) {
-    console.log("\x1b[2m已取消配置向导。\x1b[0m\n");
+    console.log("\x1b[2m已跳过配置向导（随时可输入 /init 重新打开）。\x1b[0m\n");
     return { saved: false };
   }
   const targetPath = scopePick.selectedIndex === 1 ? localPath : globalPath;
@@ -189,36 +265,54 @@ export async function runInitWizard(options?: {
   const preset =
     PROVIDER_PRESETS[providerPick.selectedIndex ?? 0] ?? PROVIDER_PRESETS[0]!;
 
-  const rl = readline.createInterface({ input, output });
-  try {
-    const baseUrl = await askLineWithDefault(rl, "API Base URL", preset.baseUrl);
-    const apiKey = await askLineWithDefault(
-      rl,
-      "API Key",
-      preset.defaultApiKey || process.env.LLM_API_KEY || "",
-    );
-    const model = await askLineWithDefault(rl, "大脑模型 (主力推理/写码)", preset.model);
-    const fastModel = await askLineWithDefault(
-      rl,
-      "小脑模型 (命名/路由/压缩/评审)",
-      preset.fastModel,
-    );
+  const baseUrl = await askLineWithDefault("API Base URL", preset.baseUrl);
+  const apiKey = await askLineWithDefault(
+    "API Key",
+    preset.defaultApiKey || process.env.LLM_API_KEY || "",
+  );
 
-    const written = writeInitConfigFile(targetPath, {
-      baseUrl,
-      apiKey: apiKey || "YOUR_API_KEY",
-      model,
-      fastModel,
-    });
-    console.log(`\n\x1b[32m✓ 配置已写入:\x1b[0m \x1b[36m${written}\x1b[0m`);
-    if (!apiKey && preset.needsKey) {
-      console.log(
-        "\x1b[33m提示: 你尚未填写 API Key，稍后可编辑该文件或设置环境变量 LLM_API_KEY。\x1b[0m",
-      );
+  let liveModels: string[] = [];
+  if (apiKey || !preset.needsKey) {
+    output.write("  \x1b[2m正在探测网关可用模型清单...\x1b[0m\r");
+    liveModels = await probeGatewayModels(baseUrl, apiKey);
+    output.write("\x1b[2K");
+    if (liveModels.length > 0) {
+      console.log(`  \x1b[32m✓ 已从网关拉取到 ${liveModels.length} 个可用模型\x1b[0m\n`);
     }
-    console.log();
-    return { saved: true, filePath: written };
-  } finally {
-    rl.close();
   }
+
+  const model = await pickOrInputModel({
+    title: "大脑模型 (主力推理/写码)",
+    defaultModel: preset.model,
+    liveModels,
+  });
+  if (!model) {
+    console.log("\x1b[2m已取消配置向导。\x1b[0m\n");
+    return { saved: false };
+  }
+
+  const fastModel = await pickOrInputModel({
+    title: "小脑模型 (命名/路由/压缩/评审)",
+    defaultModel: liveModels.includes(preset.fastModel) ? preset.fastModel : model,
+    liveModels,
+  });
+  if (!fastModel) {
+    console.log("\x1b[2m已取消配置向导。\x1b[0m\n");
+    return { saved: false };
+  }
+
+  const written = writeInitConfigFile(targetPath, {
+    baseUrl,
+    apiKey: apiKey || (preset.needsKey ? "YOUR_API_KEY" : "local"),
+    model,
+    fastModel,
+  });
+  console.log(`\n\x1b[32m✓ 配置已安全写入 (权限 600):\x1b[0m \x1b[36m${written}\x1b[0m`);
+  if (!apiKey && preset.needsKey) {
+    console.log(
+      "\x1b[33m⚠ 你尚未填写有效 API Key，对话前请再次运行 /init 或编辑该文件填入密钥。\x1b[0m",
+    );
+  }
+  console.log();
+  return { saved: true, filePath: written };
 }

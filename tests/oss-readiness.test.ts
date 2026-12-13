@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HookManager } from "../src/agent/hooks.ts";
@@ -7,7 +7,7 @@ import {
   generateInitConfigYaml,
   writeInitConfigFile,
 } from "../src/cli/init-wizard.ts";
-import { loadConfig } from "../src/config.ts";
+import { isPlaceholderApiKey, loadConfig, maskApiKey } from "../src/config.ts";
 import {
   EMBEDDED_VERSION,
   materializeEmbeddedAssets,
@@ -43,10 +43,36 @@ describe("开源就绪套件：内嵌资源、全局配置、--init、web_fetch 
     const fakeHome = mkdtempSync(join(tmpdir(), "forkagent-home-"));
     const emptyProject = mkdtempSync(join(tmpdir(), "forkagent-emptyproj-"));
     const prevHome = process.env.FORKAGENT_HOME;
+    const prevEnvKey = process.env.LLM_API_KEY;
+    const prevEnvModel = process.env.LLM_MODEL;
     process.env.FORKAGENT_HOME = fakeHome;
+    delete process.env.LLM_API_KEY;
+    delete process.env.LLM_MODEL;
 
     try {
+      // 1. 全新安装（无全局配置、无项目配置、无环境变量）：必须精准识别为 llmConfigured=false
+      const freshCfg = loadConfig({ cwd: emptyProject });
+      expect(freshCfg.llmConfigured).toBe(false);
+      expect(freshCfg.llmMissingReason).toContain("尚未配置");
+      expect(isPlaceholderApiKey("YOUR_API_KEY")).toBe(true);
+      expect(maskApiKey("sk-1234567890abcdef")).toBe("sk-1****def");
+
+      // 2. 写入占位符 Key 仍应识别为未就绪，提示补填 API Key
       const globalCfgPath = join(fakeHome, "config.yml");
+      writeInitConfigFile(globalCfgPath, {
+        baseUrl: "https://api.deepseek.com/v1",
+        apiKey: "YOUR_API_KEY",
+        model: "deepseek-chat",
+        fastModel: "deepseek-chat",
+      });
+      if (process.platform !== "win32") {
+        expect(statSync(globalCfgPath).mode & 0o777).toBe(0o600);
+      }
+      const placeholderCfg = loadConfig({ cwd: emptyProject });
+      expect(placeholderCfg.llmConfigured).toBe(false);
+      expect(placeholderCfg.llmMissingReason).toContain("API Key");
+
+      // 3. 写入真实 Key 后立即识别为 llmConfigured=true，且记录隔离来源路径
       writeInitConfigFile(globalCfgPath, {
         baseUrl: "https://api.deepseek.com/v1",
         apiKey: "sk-global-test",
@@ -63,15 +89,26 @@ describe("开源就绪套件：内嵌资源、全局配置、--init、web_fetch 
       });
       expect(yaml).toContain("https://api.openai.com/v1");
 
-      // 在完全没有任何 forkagent.yml 的空项目目录加载，自动继承全局配置
       const cfg1 = loadConfig({ cwd: emptyProject });
+      expect(cfg1.llmConfigured).toBe(true);
+      expect(cfg1.llmSource).toBe(globalCfgPath);
       expect(cfg1.baseUrl).toBe("https://api.deepseek.com/v1");
       expect(cfg1.apiKey).toBe("sk-global-test");
       expect(cfg1.model).toBe("deepseek-chat");
 
-      // 项目目录放入 forkagent.yml 后自动覆盖全局配置
+      // 4. 项目目录公共 forkagent.yml 只改策略时不污染/覆盖用户全局模型；显式指定时优先级更高
       writeFileSync(
         join(emptyProject, "forkagent.yml"),
+        'agent:\n  max_steps: 20\n',
+        "utf-8",
+      );
+      const cfgPolicyOnly = loadConfig({ cwd: emptyProject });
+      expect(cfgPolicyOnly.llmConfigured).toBe(true);
+      expect(cfgPolicyOnly.model).toBe("deepseek-chat");
+      expect(cfgPolicyOnly.maxSteps).toBe(20);
+
+      writeFileSync(
+        join(emptyProject, "forkagent.local.yml"),
         'llm:\n  model: "project-override-model"\n',
         "utf-8",
       );
@@ -81,6 +118,8 @@ describe("开源就绪套件：内嵌资源、全局配置、--init、web_fetch 
     } finally {
       if (prevHome === undefined) delete process.env.FORKAGENT_HOME;
       else process.env.FORKAGENT_HOME = prevHome;
+      if (prevEnvKey !== undefined) process.env.LLM_API_KEY = prevEnvKey;
+      if (prevEnvModel !== undefined) process.env.LLM_MODEL = prevEnvModel;
       rmSync(fakeHome, { recursive: true, force: true });
       rmSync(emptyProject, { recursive: true, force: true });
     }

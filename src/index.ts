@@ -574,6 +574,15 @@ async function main(): Promise<void> {
       console.error("错误: -p / --print 需要提供提示词内容。");
       process.exit(1);
     }
+    if (!config.llmConfigured && args.pattern !== "workflow") {
+      console.error(
+        `⚠ 尚未配置大模型（${config.llmMissingReason ?? "未配置"}）。\n` +
+          `  方式 1（推荐）：运行 \`forkagent --init\` 快速生成隔离的全局配置 (~/.forkagent/config.yml)\n` +
+          `  方式 2（环境变量）：设置 LLM_BASE_URL、LLM_API_KEY、LLM_MODEL（或使用 -m <model>）`,
+      );
+      await plugins.disposeAll();
+      process.exit(1);
+    }
 
     let userContent = args.printPrompt;
     const inlineMentions = extractInlineSkillMentions(

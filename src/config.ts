@@ -34,6 +34,12 @@ export interface AppConfig {
   model: string;
   /** 小脑模型：负责后台轻量任务（起标题、上下文压缩、记忆提炼、预检等） */
   fastModel: string;
+  /** 是否已完成有效的大模型与凭据配置（false 时在启动与发消息前触发快速引导） */
+  llmConfigured: boolean;
+  /** 未完成配置时的具体提示原因 */
+  llmMissingReason?: string;
+  /** 当前生效的大模型配置来源（如 "~/.forkagent/config.yml" / "forkagent.local.yml" / "环境变量"） */
+  llmSource: string;
   cwd: string;
   maxSteps: number;
   systemPrompt: string;
@@ -96,12 +102,34 @@ export interface LoadConfigOverrides {
   theme?: string;
   cwd?: string;
   configPath?: string;
+  includeGlobal?: boolean;
 }
 
-const DEFAULT_BASE_URL = "http://127.0.0.1:3425/v1";
+const DEFAULT_BASE_URL = "https://api.deepseek.com/v1";
 const DEFAULT_CLIENT_NAME = "ForkAgent";
-const DEFAULT_MODEL = "auto/deepseek-v4.1-flash";
-const DEFAULT_FAST_MODEL = "auto/deepseek-v4.1-flash";
+const DEFAULT_MODEL = "deepseek-chat";
+const DEFAULT_FAST_MODEL = "deepseek-chat";
+
+const PLACEHOLDER_API_KEYS = new Set([
+  "",
+  "your_api_key",
+  "sk-your-key",
+  "<your-api-key>",
+  "changeme",
+  "replace_me",
+]);
+
+export function isPlaceholderApiKey(key: string | undefined): boolean {
+  if (!key) return true;
+  return PLACEHOLDER_API_KEYS.has(key.trim().toLowerCase());
+}
+
+export function maskApiKey(key: string | undefined): string {
+  const trimmed = (key ?? "").trim();
+  if (!trimmed || isPlaceholderApiKey(trimmed)) return "(未设置)";
+  if (trimmed.length <= 8) return `${trimmed.slice(0, 2)}****`;
+  return `${trimmed.slice(0, 4)}****${trimmed.slice(-3)}`;
+}
 const DEFAULT_MAX_STEPS = 15;
 const DEFAULT_SKILL_ROUTER_MODE: SkillRouterMode = "auto";
 const DEFAULT_SKILL_ROUTER_THRESHOLD = 15;
@@ -479,6 +507,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
   const configFiles: string[] = [];
   let yamlCfg: YamlConfigShape = {};
   let localThemeOverride: string | undefined;
+  let yamlModelSource: string | undefined;
 
   if (overrides?.configPath) {
     const absPath = resolve(cwd, overrides.configPath);
@@ -486,11 +515,14 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
       throw new Error(`指定的配置文件不存在: ${absPath}`);
     }
     yamlCfg = readYamlFile(absPath);
+    if (yamlCfg.llm?.model || yamlCfg.llm?.base_url) {
+      yamlModelSource = absPath;
+    }
     configFiles.push(absPath);
   } else {
     const globalCfgPath = join(getForkAgentHome(), "config.yml");
     const layeredCandidates: Array<{ path: string; isLocalOverride?: boolean }> = [
-      { path: globalCfgPath },
+      ...(overrides?.includeGlobal === false ? [] : [{ path: globalCfgPath }]),
       { path: resolve(cwd, "forkagent.yml") },
       { path: resolve(cwd, "forkagent.local.yml"), isLocalOverride: true },
     ];
@@ -500,45 +532,59 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
         if (item.isLocalOverride && parsedFile.ui?.theme) {
           localThemeOverride = parsedFile.ui.theme;
         }
+        if (parsedFile.llm?.model || parsedFile.llm?.base_url || parsedFile.llm?.api_key) {
+          yamlModelSource = item.path;
+        }
         yamlCfg = mergeYamlConfigs(yamlCfg, parsedFile);
         configFiles.push(item.path);
       }
     }
   }
 
-  const rawBaseUrl =
-    process.env.LLM_BASE_URL ||
-    process.env.OPENAI_BASE_URL ||
-    yamlCfg.llm?.base_url ||
-    DEFAULT_BASE_URL;
+  const envBaseUrl = process.env.LLM_BASE_URL || process.env.OPENAI_BASE_URL;
+  const rawBaseUrl = envBaseUrl || yamlCfg.llm?.base_url || DEFAULT_BASE_URL;
   // 去掉末尾斜杠，避免拼出 .../v1//chat/completions
   const baseUrl = rawBaseUrl.replace(/\/+$/, "");
 
   const isLocalGateway =
     /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(baseUrl);
-  const apiKey =
-    process.env.LLM_API_KEY ||
-    process.env.OPENAI_API_KEY ||
-    yamlCfg.llm?.api_key ||
-    (isLocalGateway ? "magpie" : "");
+  const envApiKey = process.env.LLM_API_KEY || process.env.OPENAI_API_KEY;
+  const rawApiKey = envApiKey || yamlCfg.llm?.api_key || "";
+  const apiKey = rawApiKey || (isLocalGateway ? "local" : "");
 
   const clientName =
     process.env.LLM_CLIENT_NAME ||
     yamlCfg.llm?.client_name ||
     DEFAULT_CLIENT_NAME;
 
-  const model =
-    overrides?.model ||
-    process.env.LLM_MODEL ||
-    process.env.OPENAI_MODEL ||
-    yamlCfg.llm?.model ||
-    DEFAULT_MODEL;
+  const envModel = process.env.LLM_MODEL || process.env.OPENAI_MODEL;
+  const explicitModel =
+    overrides?.model?.trim() ||
+    envModel?.trim() ||
+    yamlCfg.llm?.model?.trim() ||
+    "";
+  const model = explicitModel || DEFAULT_MODEL;
 
   const fastModel =
-    overrides?.fastModel ||
-    process.env.LLM_FAST_MODEL ||
-    yamlCfg.llm?.fast_model ||
+    overrides?.fastModel?.trim() ||
+    process.env.LLM_FAST_MODEL?.trim() ||
+    yamlCfg.llm?.fast_model?.trim() ||
+    explicitModel ||
     DEFAULT_FAST_MODEL;
+
+  const llmSource = overrides?.model
+    ? "CLI 参数 (-m)"
+    : envModel || envApiKey || envBaseUrl
+      ? "环境变量 (LLM_*/OPENAI_*)"
+      : yamlModelSource ?? "未配置";
+
+  const hasValidCredentials = isLocalGateway || !isPlaceholderApiKey(rawApiKey);
+  const llmConfigured = Boolean(explicitModel) && hasValidCredentials;
+  const llmMissingReason = !explicitModel
+    ? "尚未配置大模型服务商与模型"
+    : !hasValidCredentials
+      ? `尚未为网关 ${baseUrl} 配置有效的 API Key`
+      : undefined;
 
   const maxSteps =
     Number(process.env.LLM_MAX_STEPS) ||
@@ -624,6 +670,9 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     clientName,
     model,
     fastModel,
+    llmConfigured,
+    llmMissingReason,
+    llmSource,
     cwd,
     maxSteps,
     systemPrompt,

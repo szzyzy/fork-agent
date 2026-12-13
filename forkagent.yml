@@ -1,21 +1,12 @@
-# ForkAgent 主配置文件（由 src/config/yaml.ts 零依赖手写解析器读取）
-# 如需放私人云端 API Key 或本机临时覆盖，可新建 forkagent.local.yml（已被 .gitignore 忽略）
+# ForkAgent 项目公共策略配置（随 Git 共享，请勿在此填写个人 API Key 或私有网关地址！）
 #
-# 配置优先级（高 -> 低）：
-#   CLI 参数 (-m / --fast-model) > 环境变量 (LLM_*) > forkagent.local.yml > forkagent.yml > 内置默认值
-
-llm:
-  # 默认直连本地 Magpie 网关（可用 `bun start -- --models` 查看全部可用模型）
-  base_url: http://127.0.0.1:3425/v1
-  api_key: magpie
-  # 上报给网关（如 Magpie / OpenRouter）的客户端名称（User-Agent 与 X-Title），默认 ForkAgent
-  client_name: ForkAgent
-
-  # 大脑模型：负责主 AgentLoop 推理、工具编排与写代码（可换 auto/glm-5.4、auto/deepseek-v4-pro 等）
-  model: auto/deepseek-v4.1-flash
-
-  # 小脑模型：负责后台轻量任务（起标题、上下文压缩、记忆提炼，建议用快且便宜的 flash 模型）
-  fast_model: auto/deepseek-v4.1-flash
+# 配置三层物理隔离规范（优先级从高到低）：
+#   1. CLI 参数 / 环境变量 (LLM_*)          — 单次运行或 CI 临时注入
+#   2. 项目私有 forkagent.local.yml (git忽略) — 当前项目的个人网关/模型/密钥覆盖（权限 600）
+#   3. 项目公共 forkagent.yml (本文件)        — 团队共享的工程规范、Prompt、工作流与插件策略
+#   4. 用户全局 ~/.forkagent/config.yml     — 个人跨项目通用大模型与 API Key（权限 600，首次启动或运行 --init 自动引导生成）
+#
+# 提示：新用户首次安装后无需手改本文件，直接运行 `forkagent`（或 `bun start`）会自动弹出快速配置引导。
 
 agent:
   # 单轮对话最大工具循环步数，防止死循环烧 token

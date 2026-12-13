@@ -100,6 +100,7 @@ import { parseSkillFrontmatter, type SkillMeta } from "../agent/skills.ts";
 import {
   getConfigFingerprint,
   loadConfig,
+  maskApiKey,
   type AppConfig,
   type LoadConfigOverrides,
 } from "../config.ts";
@@ -547,12 +548,13 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   );
 
   const { colors: bc, icons: bi, name: activeThemeName } = T();
+  const modelStatusLine = config.llmConfigured
+    ? `Brain: ${currentModel} | Fast: ${currentFastModel}`
+    : `${bc.warning}⚠ 尚未配置模型（${config.llmMissingReason ?? "请运行 /init"}）${bc.reset}`;
   console.log(
     `${bc.primary}╭─ ${bc.bold}${bi.assistant} ForkAgent v0.3${bc.reset} ${bc.muted}· Theme: ${activeThemeName} · Prompt: ${config.promptName}${bc.reset}`,
   );
-  console.log(
-    `${bc.primary}│${bc.reset} ${bc.muted}Brain: ${currentModel} | Fast: ${currentFastModel}${bc.reset}`,
-  );
+  console.log(`${bc.primary}│${bc.reset} ${bc.muted}${modelStatusLine}${bc.reset}`);
   console.log(
     `${bc.primary}│${bc.reset} ${bc.muted}Session: ${session.sessionId}${session.title ? ` (${session.title})` : ""} | Nodes: ${session.getNodeCount()} | HEAD: ${session.headId ?? "root"}${bc.reset}`,
   );
@@ -566,15 +568,80 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   console.log();
 
   let cachedModels: ModelInfo[] = [];
-
-  // 后台零阻塞预拉取网关模型元数据，自动适配各模型真实 contextWindow 与 /model Tab 补全
-  if (client.listModels) {
+  const prefetchGatewayModels = () => {
+    if (!config.llmConfigured || !client.listModels) return;
     void client
       .listModels()
       .then((list) => {
         if (list.length > 0) cachedModels = list;
       })
       .catch(() => {});
+  };
+
+  const applyFreshConfig = () => {
+    const next = loadConfig({
+      cwd: config.cwd,
+      configPath: opts.reloadOverrides?.configPath,
+      prompt: opts.reloadOverrides?.prompt,
+      theme: opts.reloadOverrides?.theme,
+    });
+    config = next;
+    currentModel = next.model;
+    currentFastModel = next.fastModel;
+    client = new OpenAICompatClient({
+      apiKey: next.apiKey,
+      baseUrl: next.baseUrl,
+      clientName: next.clientName,
+    });
+    configFingerprint = getConfigFingerprint(
+      next.cwd,
+      opts.reloadOverrides?.configPath,
+      next.promptTemplateFile,
+      next.themeFile,
+    );
+    prefetchGatewayModels();
+  };
+
+  // 新用户首次启动未配置模型时：立即给出醒目提示，并在交互式终端一键引导快速配好
+  if (!config.llmConfigured) {
+    if (input.isTTY && output.isTTY) {
+      const startPick = await promptInteractiveChoice({
+        question: `检测到${config.llmMissingReason ?? "尚未配置大模型"}，是否现在快速配置？`,
+        options: [
+          {
+            label: "立即快速配置（推荐 · 30 秒搞定）",
+            description: "选择服务商、填入 API Key 并自动拉取可选模型（隔离保存在 ~/.forkagent/config.yml）",
+          },
+          {
+            label: "稍后再配（先进入命令行浏览功能）",
+            description: "进入后随时输入 /init 即可打开配置向导",
+          },
+        ],
+        allowCustom: false,
+      });
+      if (!startPick.cancelled && startPick.selectedIndex === 0) {
+        const wiz = await runInitWizard({ cwd: config.cwd, autoTriggered: true });
+        if (wiz.saved) {
+          applyFreshConfig();
+          if (config.llmConfigured) {
+            console.log(
+              `${ANSI.green}✓ 模型已就绪: ${currentModel} (${config.baseUrl})，现在可以直接输入问题开始对话！${ANSI.reset}\n`,
+            );
+          }
+        }
+      } else {
+        console.log(
+          `${ANSI.yellow}💡 提示: 当前尚未配置大模型，发送对话前请先输入 /init 完成配置。${ANSI.reset}\n`,
+        );
+      }
+    } else {
+      console.log(
+        `${ANSI.yellow}💡 [首次使用提示] ${config.llmMissingReason ?? "尚未配置大模型"} — 请运行 \`forkagent --init\` 或在对话中输入 \`/init\` 快速配置（个人配置隔离保存在 ~/.forkagent/config.yml）。${ANSI.reset}\n`,
+      );
+    }
+  } else {
+    // 后台零阻塞预拉取网关模型元数据，自动适配各模型真实 contextWindow 与 /model Tab 补全
+    prefetchGatewayModels();
   }
 
   const getEffectiveContextMaxTokens = (): number => {
@@ -964,6 +1031,12 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         if (!parsedGoal.goal) {
           console.log(
             `${ANSI.yellow}用法: /goal [--verify "bun test"] [--max-rounds 10] <总目标>${ANSI.reset}\n`,
+          );
+          continue;
+        }
+        if (!config.llmConfigured) {
+          console.log(
+            `${ANSI.yellow}⚠ 尚未配置大模型（${config.llmMissingReason ?? "未配置"}），请先输入 /init 完成配置后再启动 /goal。${ANSI.reset}\n`,
           );
           continue;
         }
@@ -1382,26 +1455,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
             return before - activeSkills.length;
           },
           refreshConfigNow: () => {
-            const next = loadConfig({
-              cwd: config.cwd,
-              configPath: opts.reloadOverrides?.configPath,
-              prompt: opts.reloadOverrides?.prompt,
-              theme: opts.reloadOverrides?.theme,
-            });
-            config = next;
-            currentModel = next.model;
-            currentFastModel = next.fastModel;
-            client = new OpenAICompatClient({
-              apiKey: next.apiKey,
-              baseUrl: next.baseUrl,
-              clientName: next.clientName,
-            });
-            configFingerprint = getConfigFingerprint(
-              next.cwd,
-              opts.reloadOverrides?.configPath,
-              next.promptTemplateFile,
-              next.themeFile,
-            );
+            applyFreshConfig();
           },
           switchTheme: (spec: string) => {
             const nextTheme = loadTheme(config.cwd, spec);
@@ -1457,6 +1511,30 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     }
 
     const effectivePrompt = userInputForTurn;
+    const isDeterministicWorkflowTurn =
+      (oneShotPattern?.name ?? activePatternName) === "workflow";
+    if (!config.llmConfigured && !isDeterministicWorkflowTurn) {
+      if (input.isTTY && output.isTTY) {
+        console.log(
+          `${ANSI.yellow}⚠ 尚未完成大模型配置（${config.llmMissingReason ?? "未配置"}），现在打开快速配置向导（配完将自动继续发送刚才的消息）...${ANSI.reset}`,
+        );
+        const wiz = await runInitWizard({ cwd: config.cwd, autoTriggered: true });
+        if (wiz.saved) {
+          applyFreshConfig();
+        }
+        if (!config.llmConfigured) {
+          console.log(
+            `${ANSI.yellow}仍未完成有效模型配置，消息未发送（随时输入 /init 重试）。${ANSI.reset}\n`,
+          );
+          continue;
+        }
+      } else {
+        console.log(
+          `${ANSI.yellow}⚠ 尚未配置大模型（${config.llmMissingReason ?? "未配置"}）。请先运行 \`forkagent --init\`，或通过环境变量 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL 配置。${ANSI.reset}\n`,
+        );
+        continue;
+      }
+    }
 
     // 从当前 HEAD 回溯组装活跃分支上下文
     let activeMessages = session.getActiveMessages(config.systemPrompt);
@@ -2372,10 +2450,14 @@ async function handleSlashCommand(
       const routerState = `${cfg.skillRouterMode} (阈值=${cfg.skillRouterThreshold}, 当前=${routerActive ? "小脑动态装配" : "静态全量索引"})`;
       const wfs = discoverWorkflows(cfg.cwd);
       const wfText = wfs.length > 0 ? wfs.map((w) => w.name).join(", ") : "(无)";
+      const llmStatus = cfg.llmConfigured
+        ? `${ANSI.green}✓ 已就绪${ANSI.reset} (来源: ${cfg.llmSource}, Key: ${maskApiKey(cfg.apiKey)})`
+        : `${ANSI.yellow}⚠ 未配置 (${cfg.llmMissingReason ?? "输入 /init 快速配置"})${ANSI.reset}`;
       console.log(
         [
           `${ANSI.dim}当前生效配置与运行态:${ANSI.reset}`,
           `  配置文件:   ${files}`,
+          `  模型状态:   ${llmStatus}`,
           `  配色主题:   ${cfg.themeName}${cfg.themeFile ? ` (${cfg.themeFile})` : ""}`,
           `  Prompt预设: ${cfg.promptName} (${cfg.promptTemplateFile})`,
           `  权限模式:   ${ctx.getPermissionMode()}`,

@@ -2,6 +2,9 @@
 
 ## [2026-12-13]
 ### 新增
+- 完善 **配置三层物理隔离与新用户首次启动自动引导**（`forkagent.yml`、`src/config.ts`、`src/cli/init-wizard.ts`、`src/cli/repl.ts`、`src/index.ts`）：
+  - **配置物理隔离**：从仓库公共 `forkagent.yml` 移除私有网关/模型硬编码（仓库仅保留团队共享工程策略），个人模型与 API Key 严格隔离至全局 `~/.forkagent/config.yml` 或项目私有 `forkagent.local.yml`（写入自动收敛 `0600` 权限，`/config` 支持脱敏展示来源与 Key 状态）
+  - **首次启动即时引导**：精准检测未配置模型或占位符 Key（`llmConfigured`），新用户启动 REPL 自动提示并一键唤起配置向导（填完网关与 Key 自动实时探测网关 `/models` 弹出上下键/鼠标模型选择卡片，保存即热生效，发消息前未配置也会自动拦截引导）
 - 完成 **开源全链路就绪与功能增强包（P0 + P1）**：
   - **单文件二进制资源内嵌**（`src/embedded-assets.ts`、`src/agent/prompt.ts`、`src/cli/theme.ts`、`src/agent/skills.ts`、`src/agent/patterns/workflow.ts`、`src/cli/doc-server.ts`）：通过 Bun 原生文本内嵌打包全部内置 Prompts / Themes / Skills / Workflows / Docs，单文件二进制在任意空目录运行均可自动解包至 `~/.forkagent/runtime-assets/v<version>/` 零崩溃启动
   - **全局配置与首次向导**（`src/config.ts`、`src/cli/init-wizard.ts`、`src/index.ts`、`src/cli/repl.ts`）：补齐全局 `~/.forkagent/config.yml` 配置层，新增 `--init` 与 REPL `/init` 交互式配置向导（内置 DeepSeek / OpenRouter / OpenAI / Ollama / Magpie / 自定义网关预设，保存即热生效）
