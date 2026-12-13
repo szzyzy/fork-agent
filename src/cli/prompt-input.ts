@@ -167,38 +167,102 @@ export function expandTokensForSubmit(
   return { text, images };
 }
 
+export interface ParsedTerminalKey {
+  codepoint: number;
+  shift: boolean;
+  alt: boolean;
+  ctrl: boolean;
+  super: boolean;
+  isRelease: boolean;
+}
+
 /**
- * 纯函数：识别主流终端的「换行不发送」按键序列
+ * 借鉴 pi-tui 的完整终端扩展按键解析器：
+ * - Kitty Keyboard Protocol (CSI-u): \x1b[<codepoint>[:<shifted>[:<base>]];<modifiers>[:<event>]u
+ * - xterm modifyOtherKeys:           \x1b[27;<modifiers>;<codepoint>~
+ * 自动剥离 CapsLock(64) / NumLock(128) 干扰位，并识别 key release (:3) 事件以便安全忽略。
+ */
+export function parseTerminalKey(seq: string): ParsedTerminalKey | null {
+  const csiU = seq.match(
+    /^\x1b\[(\d+)(?::\d*)?(?::(\d+))?(?:;(\d+)(?::(\d+))?)?u$/,
+  );
+  if (csiU) {
+    const codepoint = Number(csiU[2] || csiU[1]);
+    const rawMod = Number(csiU[3] || 1);
+    const eventType = Number(csiU[4] || 1);
+    const modMask = Math.max(0, rawMod - 1) & ~(64 | 128);
+    return {
+      codepoint,
+      shift: Boolean(modMask & 1),
+      alt: Boolean(modMask & 2),
+      ctrl: Boolean(modMask & 4),
+      super: Boolean(modMask & 8),
+      isRelease: eventType === 3,
+    };
+  }
+
+  const modOther = seq.match(/^\x1b\[27;(\d+);(\d+)~$/);
+  if (modOther) {
+    const rawMod = Number(modOther[1]);
+    const codepoint = Number(modOther[2]);
+    const modMask = Math.max(0, rawMod - 1) & ~(64 | 128);
+    return {
+      codepoint,
+      shift: Boolean(modMask & 1),
+      alt: Boolean(modMask & 2),
+      ctrl: Boolean(modMask & 4),
+      super: Boolean(modMask & 8),
+      isRelease: false,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * 纯函数：识别主流终端的「换行不发送」按键序列（Shift+Enter / Alt+Enter / Ctrl+J）
  */
 export function isNewlineKeySequence(seq: string): boolean {
-  return (
-    seq === "\x1b[13;2u" ||
-    seq === "\x1b[27;2;13~" ||
-    seq === "\x1b\r" ||
-    seq === "\x1b\n" ||
-    seq === "\n" ||
-    seq === "\x1b[106;5u"
-  );
+  if (seq === "\x1b\r" || seq === "\x1b\n" || seq === "\n") return true;
+  const parsed = parseTerminalKey(seq);
+  if (!parsed || parsed.isRelease) return false;
+  if (parsed.codepoint === 13 && (parsed.shift || parsed.alt)) return true;
+  if (
+    (parsed.codepoint === 106 || parsed.codepoint === 74) &&
+    parsed.ctrl &&
+    !parsed.alt &&
+    !parsed.super
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**
- * 纯函数：识别纯 Enter 提交键（含开启 Kitty 键盘协议后的 \x1b[13u）
+ * 纯函数：识别纯 Enter 提交键（含 Kitty CSI-u 无修饰 Enter，自动屏蔽 CapsLock/NumLock）
  */
 export function isSubmitKeySequence(seq: string): boolean {
-  return seq === "\r" || seq === "\x1b[13u";
+  if (seq === "\r") return true;
+  const parsed = parseTerminalKey(seq);
+  if (!parsed || parsed.isRelease) return false;
+  return (
+    parsed.codepoint === 13 &&
+    !parsed.shift &&
+    !parsed.alt &&
+    !parsed.ctrl &&
+    !parsed.super
+  );
 }
 
 /**
- * 纯函数：识别 Ctrl+V / Cmd+V 粘贴快捷键（兼容传统终端与 Kitty CSI-u 协议）
+ * 纯函数：识别 Ctrl+V / Cmd+V 粘贴快捷键（兼容传统终端、Kitty CSI-u 位掩码与 xterm modifyOtherKeys）
  */
 export function isPasteShortcutSequence(seq: string): boolean {
-  return (
-    seq === "\x16" ||
-    seq === "\x1b[118;5u" ||
-    seq === "\x1b[86;5u" ||
-    seq === "\x1b[118;9u" ||
-    seq === "\x1b[86;9u"
-  );
+  if (seq === "\x16") return true;
+  const parsed = parseTerminalKey(seq);
+  if (!parsed || parsed.isRelease) return false;
+  const isV = parsed.codepoint === 118 || parsed.codepoint === 86;
+  return isV && (parsed.ctrl || parsed.super);
 }
 
 export interface MultilineCursorInfo {
@@ -598,8 +662,23 @@ export async function readInteractiveInput(
         return;
       }
 
-      // Ctrl+C（兼容传统 \x03 与 Kitty CSI-u \x1b[99;5u）
-      if (s === "\x03" || s === "\x1b[99;5u") {
+      const parsedKey = parseTerminalKey(s);
+      if (parsedKey?.isRelease) {
+        return;
+      }
+
+      const isCtrlLetter = (lowerCode: number) =>
+        Boolean(
+          parsedKey &&
+            (parsedKey.codepoint === lowerCode ||
+              parsedKey.codepoint === lowerCode - 32) &&
+            parsedKey.ctrl &&
+            !parsedKey.alt &&
+            !parsedKey.super,
+        );
+
+      // Ctrl+C（兼容传统 \x03 与 Kitty CSI-u）
+      if (s === "\x03" || isCtrlLetter(99)) {
         if (chars.length > 0 || menuOpen || tokens.length > 0) {
           setText("");
           tokens = [];
@@ -611,8 +690,8 @@ export async function readInteractiveInput(
         return;
       }
 
-      // Ctrl+D（兼容 \x04 与 Kitty \x1b[100;5u）
-      if (s === "\x04" || s === "\x1b[100;5u") {
+      // Ctrl+D
+      if (s === "\x04" || isCtrlLetter(100)) {
         if (chars.length === 0) {
           cleanupAndResolve(null);
         }
@@ -620,7 +699,7 @@ export async function readInteractiveInput(
       }
 
       // Esc -> 关闭菜单
-      if (s === "\x1b" || s === "\x1b[27u") {
+      if (s === "\x1b" || (parsedKey && parsedKey.codepoint === 27)) {
         if (menuOpen) {
           menuOpen = false;
           render();
@@ -629,7 +708,7 @@ export async function readInteractiveInput(
       }
 
       // Tab -> 展开菜单 / 补全
-      if (s === "\t" || s === "\x1b[9u") {
+      if (s === "\t" || (parsedKey && parsedKey.codepoint === 9)) {
         if (!menuOpen) {
           refreshMenu(true);
           if (menuCandidates.length === 1) {
@@ -742,7 +821,7 @@ export async function readInteractiveInput(
       }
 
       // Home / Ctrl+A -> 当前逻辑行首
-      if (s === "\x1b[H" || s === "\x01" || s === "\x1b[97;5u") {
+      if (s === "\x1b[H" || s === "\x01" || isCtrlLetter(97)) {
         const info = getMultilineCursorInfo(chars, cursor);
         cursor = info.lineStarts[info.row]!;
         render();
@@ -750,7 +829,7 @@ export async function readInteractiveInput(
       }
 
       // End / Ctrl+E -> 当前逻辑行尾
-      if (s === "\x1b[F" || s === "\x05" || s === "\x1b[101;5u") {
+      if (s === "\x1b[F" || s === "\x05" || isCtrlLetter(101)) {
         const info = getMultilineCursorInfo(chars, cursor);
         cursor =
           info.lineStarts[info.row]! + [...info.lines[info.row]!].length;
@@ -759,7 +838,7 @@ export async function readInteractiveInput(
       }
 
       // Ctrl+U -> 清空当前整段输入及全部令牌
-      if (s === "\x15" || s === "\x1b[117;5u") {
+      if (s === "\x15" || isCtrlLetter(117)) {
         setText("");
         tokens = [];
         menuOpen = false;
@@ -767,8 +846,12 @@ export async function readInteractiveInput(
         return;
       }
 
-      // Backspace（兼容 \x7f / \x08 / Kitty \x1b[127u）-> 支持原子整块删除令牌！
-      if (s === "\x7f" || s === "\x08" || s === "\x1b[127u") {
+      // Backspace（兼容 \x7f / \x08 / Kitty 127u）-> 支持原子整块删除令牌！
+      if (
+        s === "\x7f" ||
+        s === "\x08" ||
+        (parsedKey && parsedKey.codepoint === 127)
+      ) {
         if (cursor > 0) {
           // 若紧挨着令牌后有一个自动补的空格，先看光标前是不是 "[...] "
           const span =

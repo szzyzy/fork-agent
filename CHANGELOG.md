@@ -69,6 +69,7 @@
 - 优化首字响应体感与工具 Schema 体积（`src/cli/repl.ts`、`src/plugin/subagent-plugin.ts`）：
   - TTY 模式下等待模型响应时新增实时动态 Spinner（`⠋ 思考中... 0.4s`），首字节到达瞬间无缝擦除；底部元信息新增 `ttft` 与 `total` 耗时统计
   - 精简 `delegate_subagent` / `parallel_subagents` / `manage_subagent` 工具 JSON Schema 描述，显著降低每轮常驻输入 Token 开销
+  - 升级终端按键解析为完整 Kitty CSI-u / xterm modifyOtherKeys 位掩码解析器（`parseTerminalKey`，自动剥离 CapsLock/NumLock 锁定位、忽略 key release `:3` 事件），全面兼容 `Cmd+V` / `Ctrl+V` / `Shift+Enter` 各类变体，底部状态栏同步提示 `Ctrl+V 贴图`
 - 升级 Mini-Cordis 插件内核 4 项生产级能力（`src/plugin/kernel.ts`、`src/config.ts`、`src/cli/repl.ts`、`docs/PLUGIN_DEV.md`、`tests/plugin-kernel.test.ts`）：
   - 插件间服务共享（`ctx.provide` / `ctx.getService`）+ `requires` 拓扑排序挂载与级联卸载
   - 插件专属配置透传（`forkagent.yml` 中 `plugins.<name>:` 自动注入 `ctx.config`）

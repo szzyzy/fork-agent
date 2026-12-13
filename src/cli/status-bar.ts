@@ -137,7 +137,7 @@ export function renderStatusBar(info: StatusBarInfo, maxCols = 100): string {
   }
 
   // 6. 宽屏快捷键微提示
-  segments.push(`${bg}${c.muted}Shift+Enter 换行${fg}`);
+  segments.push(`${bg}${c.muted}Shift+Enter 换行 · Ctrl+V 贴图${fg}`);
 
   // 按终端列宽逐段拼接，确保绝对不超过 1 行（防止折行破坏终端光标定位）
   const budget = Math.max(24, maxCols - 2);

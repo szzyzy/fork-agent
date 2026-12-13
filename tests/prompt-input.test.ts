@@ -219,11 +219,17 @@ describe("交互式补全菜单辅助函数 (↑/↓ + Enter)", () => {
   });
 
   test("粘贴快捷键（含 Kitty Ctrl+V/Cmd+V）、长文本折叠令牌与一键原子删除/展开", () => {
-    // 兼容传统 Ctrl+V 与 Kitty CSI-u Ctrl+V / Cmd+V
+    // 兼容传统 Ctrl+V、Kitty CSI-u（含 CapsLock/NumLock 干扰位与 :1 press / :3 release）与 xterm modifyOtherKeys
     expect(isPasteShortcutSequence("\x16")).toBe(true);
     expect(isPasteShortcutSequence("\x1b[118;5u")).toBe(true);
     expect(isPasteShortcutSequence("\x1b[118;9u")).toBe(true);
+    expect(isPasteShortcutSequence("\x1b[118;9:1u")).toBe(true); // Cmd+V press
+    expect(isPasteShortcutSequence("\x1b[118;9:3u")).toBe(false); // key release 忽略
+    expect(isPasteShortcutSequence("\x1b[118;137u")).toBe(true); // Cmd+V + NumLock(128)
+    expect(isPasteShortcutSequence("\x1b[118::118;9u")).toBe(true); // 带 base layout key
+    expect(isPasteShortcutSequence("\x1b[27;9;118~")).toBe(true); // xterm modifyOtherKeys Cmd+V
     expect(isPasteShortcutSequence("v")).toBe(false);
+    expect(isNewlineKeySequence("\x1b[13;130u")).toBe(true); // Shift+Enter + NumLock(128)
 
     // 短文本不折叠；超过 6 行或超过 400 字自动折叠
     expect(shouldCollapsePastedText("短文本\n第二行")).toBe(false);
