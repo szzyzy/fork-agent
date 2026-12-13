@@ -1,0 +1,91 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { SessionTree } from "../src/session/tree.ts";
+
+describe("SessionTree (树形 JSONL 会话与 /fork 分叉)", () => {
+  let sessionsDir: string;
+
+  beforeEach(async () => {
+    sessionsDir = await mkdtemp(join(tmpdir(), "forkagent-sessions-"));
+  });
+
+  afterEach(async () => {
+    await rm(sessionsDir, { recursive: true, force: true });
+  });
+
+  test("追加落盘与重新加载完整还原对话树、分叉与标签", () => {
+    const tree = SessionTree.create(sessionsDir, "/tmp/demo");
+    const u1 = tree.appendMessage({ role: "user", content: "我想做一个 CLI" });
+    const a1 = tree.appendMessage({ role: "assistant", content: "用 Rust 还是 Bun？" });
+
+    // 分支 A：沿着 a1 继续聊 Bun
+    tree.appendMessage({ role: "user", content: "选 Bun" });
+    const a2Bun = tree.appendMessage({ role: "assistant", content: "Bun 迭代很快！" });
+    tree.addLabel(a2Bun.id, "bun-plan");
+
+    // 核心分叉：回到 a1（使用短 ID 前缀），贴标签并长出分支 B（聊 Rust）
+    tree.fork(a1.id.slice(0, 4), "choice-point");
+    tree.appendMessage({ role: "user", content: "换 Rust 试试" });
+    const a2Rust = tree.appendMessage({ role: "assistant", content: "Rust 单文件很强！" });
+    tree.addLabel(a2Rust.id, "rust-plan");
+
+    tree.setTitle("技术栈选型讨论");
+
+    // 验证当前在 Rust 分支，不包含 Bun 分支的任何消息
+    const rustMsgs = tree.getActiveMessages("SYS");
+    expect(rustMsgs.map((m) => m.content)).toEqual([
+      "SYS",
+      "我想做一个 CLI",
+      "用 Rust 还是 Bun？",
+      "换 Rust 试试",
+      "Rust 单文件很强！",
+    ]);
+
+    // 从磁盘 JSONL 重新加载整棵树，验证持久化完全无损
+    const reloaded = SessionTree.load(tree.filePath);
+    expect(reloaded.title).toBe("技术栈选型讨论");
+    expect(reloaded.getNodeCount()).toBe(6);
+    expect(reloaded.countLeaves()).toBe(2);
+
+    // 通过分支标签切换回 Bun 分支
+    reloaded.checkout("bun-plan");
+    const bunMsgs = reloaded.getActiveMessages("SYS");
+    expect(bunMsgs.map((m) => m.content)).toEqual([
+      "SYS",
+      "我想做一个 CLI",
+      "用 Rust 还是 Bun？",
+      "选 Bun",
+      "Bun 迭代很快！",
+    ]);
+
+    // 验证树形渲染包含两个分支与 HEAD 标记
+    const rendered = reloaded.renderTree();
+    expect(rendered).toContain(`[${u1.id}]`);
+    expect(rendered).toContain("*HEAD*");
+    expect(rendered).toContain("[bun-plan]");
+    expect(rendered).toContain("[rust-plan]");
+    expect(rendered).toContain("[choice-point]");
+  });
+
+  test("checkout root 开启干净新根分支且不删除已有历史", () => {
+    const tree = SessionTree.create(sessionsDir, "/tmp/demo");
+    tree.appendMessage({ role: "user", content: "旧话题" });
+    const oldHead = tree.headId!;
+
+    tree.checkout("root");
+    expect(tree.headId).toBeNull();
+    expect(tree.getActiveMessages("SYS")).toEqual([
+      { role: "system", content: "SYS" },
+    ]);
+
+    tree.appendMessage({ role: "user", content: "全新话题" });
+    expect(tree.getNodeCount()).toBe(2);
+    expect(tree.countLeaves()).toBe(2);
+
+    // 仍能切回旧话题
+    tree.checkout(oldHead);
+    expect(tree.getActiveMessages("SYS")[1]?.content).toBe("旧话题");
+  });
+});

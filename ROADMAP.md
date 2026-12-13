@@ -10,7 +10,7 @@
   - 抽象 `AgentLoop` 与生命周期事件流，核心与 UI 解耦
   - 手写 Tool Registry + JSON Schema + 流式 `tool_calls` 分片拼接
   - 实现 Pi 经典 4 工具：`read`、`write`、`edit`、`bash`（带截断与安全边界）
-- [ ] **Stage 3：树形 JSONL 会话与 Fork 分叉机制**
+- [x] **Stage 3：树形 JSONL 会话与 Fork 分叉机制**
   - 线性对话升级为 `id + parentId` 树形结构并持久化为 JSONL
   - 实现 `/fork`、`/tree`、`/checkout`、历史恢复与分支对比
 - [ ] **Stage 4：上下文工程（Context Engineering）与自动压缩**

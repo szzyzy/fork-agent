@@ -1,5 +1,7 @@
+import { join } from "node:path";
 import { loadConfig } from "./config.ts";
 import { OpenAICompatClient } from "./llm/openai-client.ts";
+import { SessionTree } from "./session/tree.ts";
 import { createBuiltinRegistry } from "./tools/builtin.ts";
 import { runAgentTurn, startRepl } from "./cli/repl.ts";
 
@@ -9,11 +11,18 @@ interface CliArgs {
   fastModel?: string;
   configPath?: string;
   listModels: boolean;
+  listSessions: boolean;
+  resumeTarget?: string | true;
   help: boolean;
 }
 
 function parseArgs(argv: string[]): CliArgs {
-  const result: CliArgs = { printPrompt: null, listModels: false, help: false };
+  const result: CliArgs = {
+    printPrompt: null,
+    listModels: false,
+    listSessions: false,
+    help: false,
+  };
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -21,6 +30,16 @@ function parseArgs(argv: string[]): CliArgs {
       result.help = true;
     } else if (arg === "--models") {
       result.listModels = true;
+    } else if (arg === "--sessions") {
+      result.listSessions = true;
+    } else if (arg === "--resume" || arg === "-r") {
+      const next = argv[i + 1];
+      if (next && !next.startsWith("-")) {
+        result.resumeTarget = next;
+        i++;
+      } else {
+        result.resumeTarget = true;
+      }
     } else if (arg === "-p" || arg === "--print") {
       result.printPrompt = argv[i + 1] ?? "";
       i++;
@@ -43,7 +62,9 @@ function printUsage(): void {
   console.log(`ForkAgent - 从零实现的 CLI Agent (Bun + TypeScript)
 
 用法:
-  bun run src/index.ts                   启动交互式 Agent REPL（读取 forkagent.yml）
+  bun run src/index.ts                   启动交互式 Agent REPL（自动创建树形 JSONL 会话）
+  bun run src/index.ts --resume [id]     恢复最近一次或指定 ID 前缀的历史会话（简写 -r）
+  bun run src/index.ts --sessions        列出 .forkagent/sessions/ 下所有历史会话
   bun run src/index.ts -p "你的任务"      单次执行模式（Print Mode，完整支持工具调用）
   bun run src/index.ts -c <path>         指定自定义 YAML 配置文件路径
   bun run src/index.ts -m <model>        临时覆盖大脑模型（如 auto/glm-5.4）
@@ -52,7 +73,7 @@ function printUsage(): void {
   bun run src/index.ts --help            显示帮助
 
 配置文件（零依赖手写 YAML 解析器，优先级：CLI > 环境变量 > forkagent.local.yml > forkagent.yml）:
-  forkagent.yml                          项目主配置（默认直连本地 Magpie :3425）
+  forkagent.yml                          项目主配置（修改保存后自动热更新）
   forkagent.local.yml                    本机私人覆盖配置（已被 .gitignore 忽略）`);
 }
 
@@ -68,6 +89,24 @@ async function main(): Promise<void> {
     fastModel: args.fastModel,
     configPath: args.configPath,
   });
+
+  const sessionsDir = join(config.cwd, ".forkagent", "sessions");
+
+  if (args.listSessions) {
+    const list = SessionTree.listSessions(sessionsDir);
+    if (list.length === 0) {
+      console.log("暂无历史会话。");
+      return;
+    }
+    console.log(`历史会话 (${list.length}) — 目录: ${sessionsDir}\n`);
+    for (const s of list) {
+      console.log(
+        `  ${s.sessionId}  ${s.title}  (nodes=${s.nodeCount}, branches=${s.branchCount})`,
+      );
+    }
+    return;
+  }
+
   const client = new OpenAICompatClient({
     apiKey: config.apiKey,
     baseUrl: config.baseUrl,
@@ -105,7 +144,30 @@ async function main(): Promise<void> {
     return;
   }
 
-  await startRepl(client, config, tools, { configPath: args.configPath });
+  let session: SessionTree;
+  if (args.resumeTarget) {
+    const query =
+      typeof args.resumeTarget === "string" ? args.resumeTarget : undefined;
+    const found = SessionTree.findSession(sessionsDir, query);
+    if (!found) {
+      console.error(
+        `未找到可恢复的会话${query ? `: ${query}` : ""}（用 --sessions 查看列表）。`,
+      );
+      process.exit(1);
+    }
+    session = SessionTree.load(found.filePath);
+  } else {
+    session = SessionTree.create(sessionsDir, config.cwd);
+  }
+
+  await startRepl({
+    client,
+    config,
+    tools,
+    session,
+    sessionsDir,
+    reloadOverrides: { configPath: args.configPath },
+  });
 }
 
 main().catch((err) => {

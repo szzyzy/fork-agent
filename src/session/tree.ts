@@ -1,0 +1,415 @@
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+} from "node:fs";
+import { randomBytes } from "node:crypto";
+import { join } from "node:path";
+import type { Message } from "../llm/types.ts";
+
+/**
+ * 树形 JSONL 会话存储（借鉴 Pi 的 append-only 对话树设计，真正实现 ForkAgent 的分叉与回滚）
+ *
+ * 每行是一条独立 JSON 记录（只追加不覆写，崩溃安全）：
+ *   1. session_meta  — 会话元信息（创建时写入，也用于更新标题）
+ *   2. message       — 对话树节点（id + parentId + Message）
+ *   3. branch_label  — 给任意节点贴分支/分叉标签
+ *
+ * 当前活跃上下文 = 从 headId 沿 parentId 一路回溯到根节点，再反序得到的线性 Message[]。
+ */
+
+export interface SessionMetaRecord {
+  type: "session_meta";
+  sessionId: string;
+  createdAt: string;
+  cwd: string;
+  title?: string;
+}
+
+export interface SessionMessageNode {
+  type: "message";
+  id: string;
+  parentId: string | null;
+  createdAt: string;
+  message: Message;
+}
+
+export interface SessionBranchLabelRecord {
+  type: "branch_label";
+  nodeId: string;
+  label: string;
+  createdAt: string;
+}
+
+export type SessionRecord =
+  | SessionMetaRecord
+  | SessionMessageNode
+  | SessionBranchLabelRecord;
+
+export interface SessionSummary {
+  sessionId: string;
+  filePath: string;
+  createdAt: string;
+  title: string;
+  nodeCount: number;
+  branchCount: number;
+}
+
+function shortId(): string {
+  return randomBytes(4).toString("hex");
+}
+
+function makeSessionId(): string {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  return `${stamp}-${randomBytes(2).toString("hex")}`;
+}
+
+export class SessionTree {
+  public readonly sessionId: string;
+  public readonly filePath: string;
+  public readonly createdAt: string;
+  public readonly cwd: string;
+  public title: string;
+
+  /** 当前指针（类似 Git 的 HEAD）：新消息会挂在这个节点下面 */
+  public headId: string | null = null;
+
+  private readonly nodes = new Map<string, SessionMessageNode>();
+  private readonly children = new Map<string | null, string[]>();
+  private readonly labels = new Map<string, string[]>();
+
+  private constructor(meta: SessionMetaRecord, filePath: string) {
+    this.sessionId = meta.sessionId;
+    this.filePath = filePath;
+    this.createdAt = meta.createdAt;
+    this.cwd = meta.cwd;
+    this.title = meta.title ?? "";
+  }
+
+  /**
+   * 创建新会话并立即落盘第一行 session_meta
+   */
+  static create(sessionsDir: string, cwd: string, title = ""): SessionTree {
+    mkdirSync(sessionsDir, { recursive: true });
+    const sessionId = makeSessionId();
+    const filePath = join(sessionsDir, `${sessionId}.jsonl`);
+    const meta: SessionMetaRecord = {
+      type: "session_meta",
+      sessionId,
+      createdAt: new Date().toISOString(),
+      cwd,
+      ...(title ? { title } : {}),
+    };
+    const tree = new SessionTree(meta, filePath);
+    tree.writeRecord(meta);
+    return tree;
+  }
+
+  /**
+   * 从磁盘 JSONL 重放整棵对话树
+   */
+  static load(filePath: string): SessionTree {
+    if (!existsSync(filePath)) {
+      throw new Error(`会话文件不存在: ${filePath}`);
+    }
+    const raw = readFileSync(filePath, "utf-8");
+    const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+
+    let meta: SessionMetaRecord | null = null;
+    const records: SessionRecord[] = [];
+    for (const line of lines) {
+      const rec = JSON.parse(line) as SessionRecord;
+      records.push(rec);
+      if (rec.type === "session_meta") {
+        meta = meta ? { ...meta, ...rec } : rec;
+      }
+    }
+
+    if (!meta) {
+      throw new Error(`会话文件缺少 session_meta 头: ${filePath}`);
+    }
+
+    const tree = new SessionTree(meta, filePath);
+    for (const rec of records) {
+      if (rec.type === "session_meta") {
+        if (rec.title) tree.title = rec.title;
+      } else if (rec.type === "message") {
+        tree.indexNode(rec);
+        tree.headId = rec.id;
+      } else if (rec.type === "branch_label") {
+        tree.indexLabel(rec.nodeId, rec.label);
+      }
+    }
+
+    return tree;
+  }
+
+  /**
+   * 列出目录下全部历史会话（按时间倒序）
+   */
+  static listSessions(sessionsDir: string): SessionSummary[] {
+    if (!existsSync(sessionsDir)) return [];
+    const files = readdirSync(sessionsDir)
+      .filter((f) => f.endsWith(".jsonl"))
+      .sort()
+      .reverse();
+
+    const summaries: SessionSummary[] = [];
+    for (const file of files) {
+      const filePath = join(sessionsDir, file);
+      try {
+        const tree = SessionTree.load(filePath);
+        summaries.push({
+          sessionId: tree.sessionId,
+          filePath,
+          createdAt: tree.createdAt,
+          title: tree.title || "(未命名会话)",
+          nodeCount: tree.nodes.size,
+          branchCount: tree.countLeaves(),
+        });
+      } catch {
+        // 忽略损坏文件
+      }
+    }
+    return summaries;
+  }
+
+  /**
+   * 按 ID 或前缀查找会话文件；不传 query 时返回最新一条
+   */
+  static findSession(
+    sessionsDir: string,
+    query?: string,
+  ): SessionSummary | null {
+    const all = SessionTree.listSessions(sessionsDir);
+    if (all.length === 0) return null;
+    if (!query) return all[0]!;
+
+    const exact = all.find((s) => s.sessionId === query);
+    if (exact) return exact;
+
+    const matches = all.filter((s) => s.sessionId.includes(query));
+    return matches.length === 1 ? matches[0]! : null;
+  }
+
+  private writeRecord(record: SessionRecord): void {
+    appendFileSync(this.filePath, `${JSON.stringify(record)}\n`, "utf-8");
+  }
+
+  private indexNode(node: SessionMessageNode): void {
+    this.nodes.set(node.id, node);
+    const siblings = this.children.get(node.parentId) ?? [];
+    siblings.push(node.id);
+    this.children.set(node.parentId, siblings);
+  }
+
+  private indexLabel(nodeId: string, label: string): void {
+    const existing = this.labels.get(nodeId) ?? [];
+    if (!existing.includes(label)) {
+      existing.push(label);
+      this.labels.set(nodeId, existing);
+    }
+  }
+
+  /**
+   * 在当前 headId 下追加一条消息节点并持久化到 JSONL
+   */
+  appendMessage(message: Message): SessionMessageNode {
+    const node: SessionMessageNode = {
+      type: "message",
+      id: shortId(),
+      parentId: this.headId,
+      createdAt: new Date().toISOString(),
+      message,
+    };
+    this.indexNode(node);
+    this.headId = node.id;
+    this.writeRecord(node);
+    return node;
+  }
+
+  /**
+   * 更新会话标题（append-only 追加一条 session_meta 记录）
+   */
+  setTitle(title: string): void {
+    const clean = title.trim();
+    if (!clean) return;
+    this.title = clean;
+    this.writeRecord({
+      type: "session_meta",
+      sessionId: this.sessionId,
+      createdAt: this.createdAt,
+      cwd: this.cwd,
+      title: clean,
+    });
+  }
+
+  /**
+   * 给某个节点贴分叉/书签标签
+   */
+  addLabel(nodeId: string, label: string): void {
+    const clean = label.trim();
+    if (!clean || !this.nodes.has(nodeId)) return;
+    this.indexLabel(nodeId, clean);
+    this.writeRecord({
+      type: "branch_label",
+      nodeId,
+      label: clean,
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  /**
+   * 核心分叉操作：将 HEAD 切到目标分叉点（默认当前 HEAD），并可选打上分支标签。
+   * 之后继续对话就会从该节点长出一条全新分支，原分支完整保留！
+   */
+  fork(target?: string, label?: string): { node: SessionMessageNode | null; label?: string } {
+    let baseNode: SessionMessageNode | null = null;
+    if (target) {
+      baseNode = this.resolveNode(target);
+      this.headId = baseNode.id;
+    } else if (this.headId) {
+      baseNode = this.nodes.get(this.headId) ?? null;
+    }
+
+    if (baseNode && label?.trim()) {
+      this.addLabel(baseNode.id, label.trim());
+    }
+    return { node: baseNode, label: label?.trim() || undefined };
+  }
+
+  /**
+   * 切换到任意历史节点（支持短 ID 前缀、标签名，或 "root" 回到空根）
+   */
+  checkout(target: string): SessionMessageNode | null {
+    if (target === "root" || target === "/") {
+      this.headId = null;
+      return null;
+    }
+    const node = this.resolveNode(target);
+    this.headId = node.id;
+    return node;
+  }
+
+  /**
+   * 按 ID 精确匹配 / ID 前缀 / 标签名定位节点
+   */
+  resolveNode(target: string): SessionMessageNode {
+    const exact = this.nodes.get(target);
+    if (exact) return exact;
+
+    // 匹配标签名
+    for (const [nodeId, tagList] of this.labels.entries()) {
+      if (tagList.includes(target)) {
+        const found = this.nodes.get(nodeId);
+        if (found) return found;
+      }
+    }
+
+    // 类似 Git 的短哈希前缀匹配
+    const prefixMatches = [...this.nodes.values()].filter((n) =>
+      n.id.startsWith(target),
+    );
+    if (prefixMatches.length === 1) return prefixMatches[0]!;
+    if (prefixMatches.length > 1) {
+      throw new Error(
+        `节点前缀 "${target}" 匹配到 ${prefixMatches.length} 个节点，请多输入几位 ID`,
+      );
+    }
+
+    throw new Error(`找不到节点或分支标签: "${target}"`);
+  }
+
+  /**
+   * 从当前 HEAD 沿 parentId 回溯到根，组装发给 LLM 的线性 Message[]。
+   * systemPrompt 始终动态拼在最前，这样热更新 forkagent.yml 后立即生效。
+   */
+  getActiveMessages(systemPrompt: string): Message[] {
+    const chain: Message[] = [];
+    let cursor = this.headId;
+    while (cursor) {
+      const node = this.nodes.get(cursor);
+      if (!node) break;
+      chain.push(node.message);
+      cursor = node.parentId;
+    }
+    chain.reverse();
+    return [{ role: "system", content: systemPrompt }, ...chain];
+  }
+
+  getNodeCount(): number {
+    return this.nodes.size;
+  }
+
+  getLabels(nodeId: string): string[] {
+    return this.labels.get(nodeId) ?? [];
+  }
+
+  countLeaves(): number {
+    if (this.nodes.size === 0) return 0;
+    let leaves = 0;
+    for (const id of this.nodes.keys()) {
+      const kids = this.children.get(id);
+      if (!kids || kids.length === 0) leaves++;
+    }
+    return leaves;
+  }
+
+  /**
+   * 可视化打印当前会话的完整树形结构（类似 git log --graph --oneline）
+   */
+  renderTree(): string {
+    const roots = this.children.get(null) ?? [];
+    if (roots.length === 0) {
+      return "(当前会话暂无消息节点)";
+    }
+
+    const lines: string[] = [];
+
+    const visit = (nodeId: string, prefix: string, isLast: boolean, isRoot: boolean) => {
+      const node = this.nodes.get(nodeId);
+      if (!node) return;
+
+      const connector = isRoot ? "" : isLast ? "└─ " : "├─ ";
+      const headMark = node.id === this.headId ? " *HEAD*" : "";
+      const tagList = this.labels.get(node.id);
+      const tagText =
+        tagList && tagList.length > 0 ? ` [${tagList.join(", ")}]` : "";
+      const summary = summarizeMessage(node.message);
+
+      lines.push(
+        `${prefix}${connector}[${node.id}]${headMark}${tagText} ${summary}`,
+      );
+
+      const kids = this.children.get(node.id) ?? [];
+      const childPrefix = isRoot ? "" : prefix + (isLast ? "   " : "│  ");
+      kids.forEach((kidId, idx) => {
+        visit(kidId, childPrefix, idx === kids.length - 1, false);
+      });
+    };
+
+    roots.forEach((rootId, idx) => {
+      visit(rootId, "", idx === roots.length - 1, true);
+    });
+
+    return lines.join("\n");
+  }
+}
+
+function summarizeMessage(msg: Message): string {
+  if (msg.role === "assistant" && msg.toolCalls && msg.toolCalls.length > 0) {
+    const calls = msg.toolCalls.map((c) => c.name).join(",");
+    const text = msg.content.replace(/\s+/g, " ").trim().slice(0, 30);
+    return `assistant(calls:${calls})${text ? `: ${text}` : ""}`;
+  }
+  if (msg.role === "tool") {
+    const preview = msg.content.replace(/\s+/g, " ").trim().slice(0, 42);
+    return `tool(${msg.name}): ${preview}`;
+  }
+  const preview = msg.content.replace(/\s+/g, " ").trim().slice(0, 50);
+  return `${msg.role}: ${preview}`;
+}

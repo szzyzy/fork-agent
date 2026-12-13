@@ -1,6 +1,12 @@
 # Changelog
 
 ## [2026-12-13]
+### 新增
+- Stage 3：实现树形 JSONL 会话持久化引擎 `SessionTree`（`src/session/tree.ts`），支持 append-only 落盘、`id + parentId` 分支树、短 ID 前缀/标签定位、`fork` 分叉、`checkout` 切分支与 ASCII 树形可视化
+- Stage 3：小脑模型正式上岗，实现 `generateShortTitle`（`src/session/namer.ts`），首轮对话后后台异步为会话生成简短中文标题
+- Stage 3：CLI/REPL 全面接入树形会话，新增 `--sessions`、`--resume [id]` 及 `/tree`、`/fork`、`/checkout`、`/label`、`/sessions`、`/resume` 命令（`src/cli/repl.ts`、`src/index.ts`）
+- 新增树形会话分叉与持久化单元测试（`tests/session-tree.test.ts`）
+
 ### 优化
 - 移除手动 `/refresh` 命令，改为基于文件指纹（`mtimeMs + size`）的无感自动热更新：改完 `forkagent.yml` 保存后下一次对话自动生效，不打断终端输入且兼容编辑器原子保存（`src/config.ts`、`src/cli/repl.ts`）
 

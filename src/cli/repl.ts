@@ -9,6 +9,8 @@ import {
 } from "../config.ts";
 import { OpenAICompatClient } from "../llm/openai-client.ts";
 import type { LLMClient, Message, ModelInfo } from "../llm/types.ts";
+import { generateShortTitle } from "../session/namer.ts";
+import { SessionTree } from "../session/tree.ts";
 import type { ToolRegistry } from "../tools/types.ts";
 
 const ANSI = {
@@ -33,7 +35,8 @@ function formatToolArgsPreview(rawArgs: string): string {
 function formatToolOutputPreview(text: string): string {
   const lines = text.split(/\r?\n/);
   const preview = lines.slice(0, 2).join(" | ");
-  const clipped = preview.length > 120 ? `${preview.slice(0, 120)}...` : preview;
+  const clipped =
+    preview.length > 120 ? `${preview.slice(0, 120)}...` : preview;
   return lines.length > 2 ? `${clipped} (共 ${lines.length} 行)` : clipped;
 }
 
@@ -137,47 +140,49 @@ export async function runAgentTurn(options: {
   }
 }
 
+export interface StartReplOptions {
+  client: LLMClient;
+  config: AppConfig;
+  tools: ToolRegistry;
+  session: SessionTree;
+  sessionsDir: string;
+  reloadOverrides?: LoadConfigOverrides;
+}
+
 /**
- * 交互式终端 REPL（Stage 2：接入事件驱动 AgentLoop + 核心 4 工具）
+ * 交互式终端 REPL（Stage 3：接入树形 JSONL 会话持久化 + /fork 分叉 + 小脑自动命名）
  */
-export async function startRepl(
-  initialClient: LLMClient,
-  initialConfig: AppConfig,
-  tools: ToolRegistry,
-  reloadOverrides?: LoadConfigOverrides,
-): Promise<void> {
-  let client = initialClient;
-  let config = initialConfig;
+export async function startRepl(opts: StartReplOptions): Promise<void> {
+  let client = opts.client;
+  let config = opts.config;
+  let session = opts.session;
   let currentModel = config.model;
   let currentFastModel = config.fastModel;
   let configFingerprint = getConfigFingerprint(
     config.cwd,
-    reloadOverrides?.configPath,
+    opts.reloadOverrides?.configPath,
   );
-  const messages: Message[] = [
-    { role: "system", content: config.systemPrompt },
-  ];
 
   console.log(
-    `${ANSI.cyan}ForkAgent v0.2 (Stage 2: Agent Loop + 4 Core Tools)${ANSI.reset}`,
+    `${ANSI.cyan}ForkAgent v0.3 (Stage 3: Tree JSONL Session + /fork)${ANSI.reset}`,
   );
   console.log(
     `${ANSI.dim}Brain: ${currentModel} | Fast: ${currentFastModel} | Endpoint: ${config.baseUrl}${ANSI.reset}`,
   );
   console.log(
-    `${ANSI.dim}CWD: ${config.cwd} | Tools: ${tools.list().map((t) => t.definition.name).join(", ")}${ANSI.reset}`,
+    `${ANSI.dim}Session: ${session.sessionId}${session.title ? ` (${session.title})` : ""} | Nodes: ${session.getNodeCount()} | HEAD: ${session.headId ?? "root"}${ANSI.reset}`,
   );
   console.log(
-    `${ANSI.dim}提示: 修改 forkagent.yml 后保存即自动生效，无需重启；命令: /help /config /models /model /fast-model /tools /clear /history /exit${ANSI.reset}\n`,
+    `${ANSI.dim}提示: 修改 forkagent.yml 保存即自动生效；命令: /help /tree /fork /checkout /sessions /resume /config /models /exit${ANSI.reset}\n`,
   );
 
   let cachedModels: ModelInfo[] = [];
 
-  /** 检测 YAML 配置文件是否变更，若变更则无感热更新（保留当前对话历史） */
+  /** 检测 YAML 配置文件是否变更，若变更则无感热更新（保留当前对话树） */
   function autoReloadIfChanged(): void {
     const latest = getConfigFingerprint(
       config.cwd,
-      reloadOverrides?.configPath,
+      opts.reloadOverrides?.configPath,
     );
     if (latest === configFingerprint) return;
 
@@ -192,7 +197,7 @@ export async function startRepl(
     try {
       const next = loadConfig({
         cwd: config.cwd,
-        configPath: reloadOverrides?.configPath,
+        configPath: opts.reloadOverrides?.configPath,
       });
       configFingerprint = latest;
       config = next;
@@ -203,26 +208,13 @@ export async function startRepl(
         baseUrl: next.baseUrl,
       });
       cachedModels = [];
-      if (messages[0]?.role === "system") {
-        messages[0] = { role: "system", content: next.systemPrompt };
-      }
 
       const changes: string[] = [];
-      if (prev.baseUrl !== next.baseUrl) {
-        changes.push(`base_url=${next.baseUrl}`);
-      }
-      if (prev.model !== next.model) {
-        changes.push(`model=${next.model}`);
-      }
-      if (prev.fastModel !== next.fastModel) {
-        changes.push(`fast_model=${next.fastModel}`);
-      }
-      if (prev.maxSteps !== next.maxSteps) {
-        changes.push(`max_steps=${next.maxSteps}`);
-      }
-      if (prev.systemPrompt !== next.systemPrompt) {
-        changes.push("system_prompt=已更新");
-      }
+      if (prev.baseUrl !== next.baseUrl) changes.push(`base_url=${next.baseUrl}`);
+      if (prev.model !== next.model) changes.push(`model=${next.model}`);
+      if (prev.fastModel !== next.fastModel) changes.push(`fast_model=${next.fastModel}`);
+      if (prev.maxSteps !== next.maxSteps) changes.push(`max_steps=${next.maxSteps}`);
+      if (prev.systemPrompt !== next.systemPrompt) changes.push("system_prompt=已更新");
 
       if (changes.length > 0) {
         console.log(
@@ -230,7 +222,6 @@ export async function startRepl(
         );
       }
     } catch (err) {
-      // 防止坏语法反复刷屏：记录当前指纹，等下次文件再保存时重新尝试
       configFingerprint = latest;
       const msg = err instanceof Error ? err.message : String(err);
       console.error(
@@ -243,9 +234,10 @@ export async function startRepl(
 
   try {
     while (true) {
+      const headTag = session.headId ? `${ANSI.dim}@${session.headId}${ANSI.reset}` : "";
       let line: string;
       try {
-        line = await rl.question(`${ANSI.green}you>${ANSI.reset} `);
+        line = await rl.question(`${ANSI.green}you${headTag}>${ANSI.reset} `);
       } catch {
         break;
       }
@@ -253,15 +245,18 @@ export async function startRepl(
       const trimmed = line.trim();
       if (!trimmed) continue;
 
-      // 每次输入前自动检测 forkagent.yml 是否已保存修改
       autoReloadIfChanged();
 
       if (trimmed.startsWith("/")) {
         const shouldExit = await handleSlashCommand(trimmed, {
           getClient: () => client,
           getConfig: () => config,
-          messages,
-          tools,
+          getSession: () => session,
+          setSession: (next) => {
+            session = next;
+          },
+          sessionsDir: opts.sessionsDir,
+          tools: opts.tools,
           getModel: () => currentModel,
           setModel: (m) => {
             currentModel = m;
@@ -279,22 +274,42 @@ export async function startRepl(
         continue;
       }
 
-      const checkpointLen = messages.length;
-      messages.push({ role: "user", content: trimmed });
+      // 从当前 HEAD 回溯组装活跃分支上下文，执行本轮 AgentLoop
+      const activeMessages = session.getActiveMessages(config.systemPrompt);
+      const checkpointLen = activeMessages.length;
+      activeMessages.push({ role: "user", content: trimmed });
 
       try {
         await runAgentTurn({
           client,
           model: currentModel,
-          messages,
-          tools,
+          messages: activeMessages,
+          tools: opts.tools,
           cwd: config.cwd,
           maxSteps: config.maxSteps,
           showMeta: true,
         });
+
+        // 将本轮新产生的 user / assistant / tool 节点按序持久化到树形 JSONL
+        const newMessages = activeMessages.slice(checkpointLen);
+        for (const msg of newMessages) {
+          session.appendMessage(msg);
+        }
+
+        // 首轮对话后，后台异步调用小脑模型为会话生成短标题（绝不阻塞主输入）
+        if (!session.title) {
+          const targetSession = session;
+          void generateShortTitle({
+            client,
+            fastModel: currentFastModel,
+            text: trimmed,
+          }).then((title) => {
+            if (!targetSession.title) {
+              targetSession.setTitle(title);
+            }
+          });
+        }
       } catch (err) {
-        // 请求异常时回滚到本轮开始前的消息快照，避免上下文残留半截 tool_calls
-        messages.length = checkpointLen;
         const msg = err instanceof Error ? err.message : String(err);
         console.error(`\n${ANSI.red}[错误] ${msg}${ANSI.reset}`);
       }
@@ -310,7 +325,9 @@ async function handleSlashCommand(
   ctx: {
     getClient: () => LLMClient;
     getConfig: () => AppConfig;
-    messages: Message[];
+    getSession: () => SessionTree;
+    setSession: (s: SessionTree) => void;
+    sessionsDir: string;
     tools: ToolRegistry;
     getModel: () => string;
     setModel: (m: string) => void;
@@ -322,21 +339,130 @@ async function handleSlashCommand(
 ): Promise<boolean> {
   const [cmd, ...rest] = inputText.split(/\s+/);
   const arg = rest.join(" ").trim();
+  const session = ctx.getSession();
 
   switch (cmd) {
     case "/exit":
     case "/quit":
+      console.log(
+        `${ANSI.dim}会话已保存: ${session.sessionId}（下次可用 bun start -- --resume 恢复）${ANSI.reset}`,
+      );
       console.log("Bye!");
       return true;
 
     case "/clear":
-      ctx.messages.length = 0;
-      ctx.messages.push({
-        role: "system",
-        content: ctx.getConfig().systemPrompt,
-      });
-      console.log(`${ANSI.yellow}已清空当前对话上下文。${ANSI.reset}\n`);
+      session.checkout("root");
+      console.log(
+        `${ANSI.yellow}HEAD 已回到 root（新分支从空上下文开始，原分支仍保留在 /tree 中）。${ANSI.reset}\n`,
+      );
       return false;
+
+    case "/tree":
+      console.log(
+        `${ANSI.dim}Session: ${session.sessionId}${session.title ? ` (${session.title})` : ""} | Nodes: ${session.getNodeCount()} | Branches: ${session.countLeaves()}${ANSI.reset}`,
+      );
+      console.log(session.renderTree());
+      console.log();
+      return false;
+
+    case "/fork": {
+      // 用法：
+      //   /fork                   -> 在当前 HEAD 打分叉点（继续发消息或切走后再回来分叉）
+      //   /fork <nodeId> [label]  -> 回到指定历史节点并可选贴标签，下一条消息从此长出新分支
+      const [target, ...labelParts] = rest;
+      const label = labelParts.join(" ").trim() || undefined;
+      try {
+        const res = session.fork(target, label);
+        if (!res.node) {
+          console.log(`${ANSI.yellow}当前会话还没有消息节点，无法分叉。${ANSI.reset}\n`);
+          return false;
+        }
+        const tagInfo = res.label ? `，已贴标签 [${res.label}]` : "";
+        console.log(
+          `${ANSI.green}已将 HEAD 定位到分叉点 [${res.node.id}]${tagInfo}${ANSI.reset}`,
+        );
+        console.log(
+          `${ANSI.dim}现在发送的下一条消息将从该节点长出一条全新分支，原分支完整保留。${ANSI.reset}\n`,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`${ANSI.red}[错误] ${msg}${ANSI.reset}\n`);
+      }
+      return false;
+    }
+
+    case "/checkout":
+    case "/co": {
+      if (!arg) {
+        console.log(
+          `${ANSI.yellow}用法: /checkout <节点ID前缀|分支标签|root>（先用 /tree 查看节点）${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      try {
+        const node = session.checkout(arg);
+        if (!node) {
+          console.log(`${ANSI.yellow}HEAD 已切换到 root（空上下文）。${ANSI.reset}\n`);
+        } else {
+          console.log(
+            `${ANSI.green}HEAD 已切换到节点 [${node.id}] (${node.message.role})${ANSI.reset}\n`,
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`${ANSI.red}[错误] ${msg}${ANSI.reset}\n`);
+      }
+      return false;
+    }
+
+    case "/label": {
+      if (!arg) {
+        console.log(`${ANSI.yellow}用法: /label <标签名>（给当前 HEAD 贴书签）${ANSI.reset}\n`);
+        return false;
+      }
+      if (!session.headId) {
+        console.log(`${ANSI.yellow}当前 HEAD 为空，请先对话再贴标签。${ANSI.reset}\n`);
+        return false;
+      }
+      session.addLabel(session.headId, arg);
+      console.log(
+        `${ANSI.green}已给节点 [${session.headId}] 贴上标签 [${arg}]${ANSI.reset}\n`,
+      );
+      return false;
+    }
+
+    case "/sessions": {
+      const list = SessionTree.listSessions(ctx.sessionsDir);
+      if (list.length === 0) {
+        console.log(`${ANSI.dim}暂无历史会话。${ANSI.reset}\n`);
+        return false;
+      }
+      console.log(`${ANSI.dim}历史会话 (${list.length})，可用 /resume <id前缀> 切换:${ANSI.reset}`);
+      for (const s of list.slice(0, 15)) {
+        const mark = s.sessionId === session.sessionId ? `${ANSI.green}*${ANSI.reset}` : " ";
+        console.log(
+          ` ${mark} ${ANSI.cyan}${s.sessionId}${ANSI.reset}  ${s.title} ${ANSI.dim}(nodes=${s.nodeCount}, branches=${s.branchCount})${ANSI.reset}`,
+        );
+      }
+      console.log();
+      return false;
+    }
+
+    case "/resume": {
+      const found = SessionTree.findSession(ctx.sessionsDir, arg || undefined);
+      if (!found) {
+        console.log(
+          `${ANSI.yellow}未找到匹配的会话${arg ? `: ${arg}` : ""}（用 /sessions 查看列表）。${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      const loaded = SessionTree.load(found.filePath);
+      ctx.setSession(loaded);
+      console.log(
+        `${ANSI.green}已切换到会话 ${loaded.sessionId}${loaded.title ? ` (${loaded.title})` : ""}${ANSI.reset} ${ANSI.dim}(nodes=${loaded.getNodeCount()}, HEAD=${loaded.headId ?? "root"})${ANSI.reset}\n`,
+      );
+      return false;
+    }
 
     case "/models": {
       const client = ctx.getClient();
@@ -351,9 +477,12 @@ async function handleSlashCommand(
           console.log(`${ANSI.yellow}网关未返回可用模型。${ANSI.reset}\n`);
           return false;
         }
-        console.log(`${ANSI.dim}可用模型 (${models.length})，可用 /model <序号|id> 切换:${ANSI.reset}`);
+        console.log(
+          `${ANSI.dim}可用模型 (${models.length})，可用 /model <序号|id> 切换:${ANSI.reset}`,
+        );
         for (const [i, m] of models.entries()) {
-          const currentMark = m.id === ctx.getModel() ? `${ANSI.green}*${ANSI.reset}` : " ";
+          const currentMark =
+            m.id === ctx.getModel() ? `${ANSI.green}*${ANSI.reset}` : " ";
           const flags = [
             m.supportsTools ? "tools" : "",
             m.supportsReasoning ? "reasoning" : "",
@@ -389,7 +518,9 @@ async function handleSlashCommand(
 
     case "/fast-model":
       if (!arg) {
-        console.log(`${ANSI.dim}当前小脑模型: ${ctx.getFastModel()}${ANSI.reset}\n`);
+        console.log(
+          `${ANSI.dim}当前小脑模型: ${ctx.getFastModel()}${ANSI.reset}\n`,
+        );
       } else {
         const idx = /^\d+$/.test(arg) ? Number(arg) - 1 : -1;
         const cached = ctx.getCachedModels();
@@ -415,6 +546,7 @@ async function handleSlashCommand(
           `  小脑模型:   ${ctx.getFastModel()}`,
           `  最大步数:   ${cfg.maxSteps}`,
           `  工作目录:   ${cfg.cwd}`,
+          `  会话文件:   ${session.filePath}`,
           "",
         ].join("\n"),
       );
@@ -422,7 +554,9 @@ async function handleSlashCommand(
     }
 
     case "/tools":
-      console.log(`${ANSI.dim}已注册工具 (${ctx.tools.list().length}):${ANSI.reset}`);
+      console.log(
+        `${ANSI.dim}已注册工具 (${ctx.tools.list().length}):${ANSI.reset}`,
+      );
       for (const tool of ctx.tools.list()) {
         console.log(
           `  - ${ANSI.magenta}${tool.definition.name}${ANSI.reset}: ${tool.definition.description}`,
@@ -431,11 +565,12 @@ async function handleSlashCommand(
       console.log();
       return false;
 
-    case "/history":
+    case "/history": {
+      const msgs = session.getActiveMessages(ctx.getConfig().systemPrompt);
       console.log(
-        `${ANSI.dim}当前消息数: ${ctx.messages.length}（含 system）${ANSI.reset}`,
+        `${ANSI.dim}当前活跃分支消息数: ${msgs.length}（含 system，HEAD=${session.headId ?? "root"}）${ANSI.reset}`,
       );
-      for (const [i, m] of ctx.messages.entries()) {
+      for (const [i, m] of msgs.entries()) {
         if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
           const names = m.toolCalls.map((c) => c.name).join(", ");
           const textPart = m.content ? ` ${m.content.slice(0, 40)}` : "";
@@ -450,20 +585,28 @@ async function handleSlashCommand(
       }
       console.log();
       return false;
+    }
 
     case "/help":
       console.log(
         [
-          "内置命令：",
-          "  /help                 查看帮助",
-          "  /config               查看当前生效的配置（修改 forkagent.yml 保存即自动生效）",
-          "  /models               从 Magpie/网关动态拉取可用模型列表",
-          "  /model [id|序号]     查看或切换大脑模型（主循环推理/工具编排）",
-          "  /fast-model [id|序号] 查看或切换小脑模型（后台命名/压缩/记忆提炼）",
-          "  /tools            查看已注册工具列表",
-          "  /clear            清空对话上下文",
-          "  /history          查看当前发送给 LLM 的完整 messages（含 tool 调用）",
-          "  /exit             退出 ForkAgent",
+          "树形会话与分叉命令（Stage 3）：",
+          "  /tree                  可视化查看当前会话树与所有分叉",
+          "  /fork [id] [label]     定位到指定节点分叉（下一条消息长出新分支）",
+          "  /checkout <id|label>   切换到历史节点、分支标签或 root（简写 /co）",
+          "  /label <name>          给当前 HEAD 节点贴书签标签",
+          "  /sessions              列出历史会话",
+          "  /resume [id前缀]       切换到指定或最近一条历史会话",
+          "",
+          "通用命令：",
+          "  /config                查看当前生效配置（修改 forkagent.yml 保存即自动生效）",
+          "  /models                从 Magpie/网关动态拉取可用模型列表",
+          "  /model [id|序号]       查看或切换大脑模型",
+          "  /fast-model [id|序号]  查看或切换小脑模型",
+          "  /tools                 查看已注册工具列表",
+          "  /history               查看当前活跃分支发给 LLM 的完整 messages",
+          "  /clear                 将 HEAD 切回 root 开启干净分支（不删历史）",
+          "  /exit                  退出 ForkAgent",
           "",
         ].join("\n"),
       );
