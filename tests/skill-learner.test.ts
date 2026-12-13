@@ -100,5 +100,32 @@ describe("Skill 实战学习引擎 (/learn)", () => {
     const content = await Bun.file(second.filePath).text();
     expect(content).toContain("检查临时目录清理");
     expect(content).toContain("先运行 bun test");
+
+    // 第三次：显式 --update (-u) 定向原位更新旧技能并返回变更摘要
+    const mockDirectUpdate = new SequenceMockLLM([
+      JSON.stringify({
+        name: "bun-debug-flow",
+        description: "排查 Bun 测试、临时文件泄漏与超时问题时触发",
+        allowed_tools: ["read", "bash"],
+        body: "# 步骤\n1. 先运行 bun test 定位失败用例。\n2. 检查临时目录清理。\n3. 超时测试加 --timeout 参数。",
+        change_summary: "新增第 3 步超时测试排查指引",
+      }),
+    ]);
+
+    const third = await learnSkillFromSession({
+      client: mockDirectUpdate,
+      fastModel: "mock-fast",
+      cwd: workDir,
+      scope: "project",
+      targetSkill: "bun-debug-flow",
+      topic: "补充超时测试怎么排查",
+      messages: [],
+      existingSkills: discovered,
+    });
+
+    expect(third.updated).toBe(true);
+    expect(third.filePath).toBe(first.filePath);
+    expect(third.changeSummary).toBe("新增第 3 步超时测试排查指引");
+    expect(await Bun.file(third.filePath).text()).toContain("--timeout");
   });
 });

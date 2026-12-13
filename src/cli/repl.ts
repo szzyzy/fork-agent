@@ -749,16 +749,29 @@ async function handleSlashCommand(
 
     case "/learn": {
       const cfg = ctx.getConfig();
-      const isGlobal = rest.includes("--global") || rest.includes("-g");
-      const topic = rest
-        .filter((t) => t !== "--global" && t !== "-g")
-        .join(" ")
-        .trim();
+      let isGlobal = false;
+      let targetSkill: string | undefined;
+      const topicParts: string[] = [];
+
+      for (let i = 0; i < rest.length; i++) {
+        const tok = rest[i]!;
+        if (tok === "--global" || tok === "-g") {
+          isGlobal = true;
+        } else if (tok === "--update" || tok === "-u") {
+          targetSkill = rest[i + 1];
+          i++;
+        } else {
+          topicParts.push(tok);
+        }
+      }
+      const topic = topicParts.join(" ").trim();
+      const activeNames = ctx.getActiveSkills().map((s) => s.name);
 
       const msgs = session.getActiveMessages(cfg.systemPrompt);
-      console.log(
-        `${ANSI.dim}🧠 [小脑提炼中] 正在从当前对话分支总结可复用 Skill (${isGlobal ? "全局" : "项目级"})...${ANSI.reset}`,
-      );
+      const modeHint = targetSkill
+        ? `定向更新旧技能 [${targetSkill}]`
+        : `总结可复用 Skill (${isGlobal ? "全局" : "项目级"})`;
+      console.log(`${ANSI.dim}🧠 [小脑提炼中] 正在${modeHint}...${ANSI.reset}`);
       try {
         const res = await learnSkillFromSession({
           client: ctx.getClient(),
@@ -766,15 +779,20 @@ async function handleSlashCommand(
           messages: msgs,
           cwd: cfg.cwd,
           scope: isGlobal ? "global" : "project",
+          targetSkill,
+          activeSkillNames: activeNames,
           topic: topic || undefined,
           existingSkills: cfg.skills,
         });
         ctx.refreshConfigNow();
-        const verb = res.updated ? "已增量更新" : "已学会新技能";
+        const verb = res.updated ? "已增量更新旧技能" : "已学会新技能";
         console.log(
           `${ANSI.green}${verb} [${res.name}]${ANSI.reset} ${ANSI.dim}(${res.durationMs}ms)${ANSI.reset}`,
         );
         console.log(`  描述: ${res.description}`);
+        if (res.changeSummary) {
+          console.log(`  变更: ${res.changeSummary}`);
+        }
         console.log(`  文件: ${res.filePath}`);
         console.log(
           `${ANSI.dim}  已自动热加载，下次对话可直接自动命中或用 $${res.name} 立即调用。${ANSI.reset}\n`,
@@ -930,7 +948,8 @@ async function handleSlashCommand(
           "  /prompt [名称|序号]    热切换当前会话的 System Prompt 预设",
           "  /skills                列出已自动发现的 Skills（渐进式披露索引）",
           "  /skill [name|off]      查看/激活/卸载多轮粘性技能（也支持对话内直接写 $技能名）",
-          "  /learn [-g] [主题]     由小脑从当前对话提炼并沉淀新 Skill（-g 写入全局）",
+          "  /learn [-g] [主题]     由小脑从当前对话提炼新 Skill（-g 写入全局）",
+          "  /learn -u <名> [说明]  定向增量更新指定旧 Skill（保留旧步骤并汇报变更）",
           "  /config                查看当前生效配置（修改 forkagent.yml 或 prompts/*.md 保存即自动生效）",
           "  /models                从 Magpie/网关动态拉取可用模型列表",
           "  /model [id|序号]       查看或切换大脑模型",
