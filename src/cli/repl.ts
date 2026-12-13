@@ -257,13 +257,19 @@ export async function runAgentTurn(options: {
   patternArgs?: string;
   /** 可选：将 AI 实时过程状态同步到底部融合状态栏（传入时自动接管原行内 Spinner） */
   onActivityChange?: (activity: AiActivityInfo | null) => void;
-  /** 可选：每步 usage 事件后回传最新累计 Token（供底栏执行期间实时刷新上下文进度条，不再冻结在轮开始值） */
-  onUsageUpdate?: (promptTokens: number, completionTokens: number) => void;
+  /**
+   * 可选：每步 usage 事件后回传**最近一步**的真实窗口占用 Token（供底栏执行期间实时刷新上下文进度条）。
+   * 注意 2025-09 起 ForkAgent 语义已从「跨步累加」改为「当前步真实占用」：
+   * 每步的 prompt_tokens 本身已包含 system+全部历史+工具 schema，跨步累加会虚高数倍。
+   */
+  onUsageUpdate?: (windowTokens: number) => void;
 }): Promise<{
   steps: number;
   toolCalls: number;
   promptTokens: number;
   completionTokens: number;
+  /** 本轮最近一步 API 真实回传的窗口占用（prompt+completion），无 usage 事件时为 0 */
+  lastWindowTokens: number;
   durationMs: number;
   hadToolError: boolean;
 }> {
@@ -272,6 +278,7 @@ export async function runAgentTurn(options: {
   let totalPrompt = 0;
   let totalCompletion = 0;
   let hasUsage = false;
+  let lastWindowTokens = 0;
   let steps = 0;
   let toolCalls = 0;
   let hadToolError = false;
@@ -432,7 +439,10 @@ export async function runAgentTurn(options: {
           hasUsage = true;
           totalPrompt += event.usage.promptTokens;
           totalCompletion += event.usage.completionTokens;
-          options.onUsageUpdate?.(totalPrompt, totalCompletion);
+          // 底栏实时窗口占用 = 最近一步 prompt+completion（不跨步累加，否则多步 Tool Loop 会虚高数倍）
+          lastWindowTokens =
+            event.usage.promptTokens + event.usage.completionTokens;
+          options.onUsageUpdate?.(lastWindowTokens);
           break;
 
         case "done":
@@ -482,6 +492,7 @@ export async function runAgentTurn(options: {
     toolCalls,
     promptTokens: totalPrompt,
     completionTokens: totalCompletion,
+    lastWindowTokens,
     durationMs: Math.round(performance.now() - turnStart),
     hadToolError,
   };
@@ -861,10 +872,30 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   let cachedGitBranch: string | null = readGitBranchFast(config.cwd);
   let cachedRunningSubagents = 0;
 
-  const refreshStatusMetrics = () => {
-    cachedContextUsedTokens = analyzeContextBudget(
+  /** 记录最近一次 API 真实回传的窗口占用（prompt+completion），启动/恢复会话时优先从 HEAD 节点还原 */
+  let lastReportedWindowTokens = session.getHeadWindowTokens();
+
+  const syncWindowTokensFromSession = () => {
+    lastReportedWindowTokens = session.getHeadWindowTokens();
+  };
+
+  const getContextWindowInfo = (): {
+    tokens: number;
+    source: "api" | "estimate";
+  } => {
+    if (lastReportedWindowTokens > 0) {
+      return { tokens: lastReportedWindowTokens, source: "api" };
+    }
+    const estimated = analyzeContextBudget(
       session.getActiveMessages(config.systemPrompt),
+      opts.tools.list().map((t) => t.definition),
     ).totalTokens;
+    return { tokens: estimated, source: "estimate" };
+  };
+
+  const refreshStatusMetrics = () => {
+    // 优先采用 API 真实 usage（执行中每步回传，或从 SessionTree HEAD 节点还原）；无真实值时回退本地启发式估算
+    cachedContextUsedTokens = getContextWindowInfo().tokens;
     cachedGitBranch = readGitBranchFast(config.cwd);
     cachedRunningSubagents =
       opts.plugins
@@ -923,13 +954,13 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     };
   };
 
-  // 执行期间实时回传累计 Token 给底栏：usage.promptTokens 是本步请求的真实窗口占用（含 system+history+tools），
-  // 比本地 analyzeContextBudget 估算更准；100ms 自动刷新定时器会自然将新值带出，轮末仍由 refreshStatusMetrics 校正
+  // 执行期间实时回传窗口占用给底栏（非 TTY 同样记录，供 /usage /context 与会话持久化复用）
   const bindTurnUsageUpdates = () => {
-    if (!bottomDock?.isActive()) return undefined;
-    return (_promptTokens: number, _completionTokens: number) => {
-      // 底栏上下文占用以最近一次 usage 的 promptTokens 为准（completion 已合入下一步请求窗口）
-      cachedContextUsedTokens = _promptTokens + _completionTokens;
+    return (windowTokens: number) => {
+      if (windowTokens > 0) {
+        lastReportedWindowTokens = windowTokens;
+        cachedContextUsedTokens = windowTokens;
+      }
     };
   };
 
@@ -1345,7 +1376,18 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
 
             session.appendMessage({ role: "user", content: roundPrompt });
             const added = goalMessages.slice(prevLen);
-            for (const m of added) session.appendMessage(m);
+            added.forEach((m, idx) => {
+              const isFinalAssistant =
+                idx === added.length - 1 &&
+                m.role === "assistant" &&
+                turnRes.lastWindowTokens > 0;
+              session.appendMessage(
+                m,
+                isFinalAssistant
+                  ? { windowTokens: turnRes.lastWindowTokens }
+                  : undefined,
+              );
+            });
 
             const lastAssistant = [...added]
               .reverse()
@@ -1619,6 +1661,8 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
             sessionUsage.completionTokens = 0;
             sessionUsage.durationMs = 0;
           },
+          syncWindowTokensFromSession,
+          getContextWindowInfo,
           snapshots: snapshotManager,
           getHooks: () => hookManager,
           plugins: opts.plugins,
@@ -1772,6 +1816,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           compactedCount: compacted.compactedCount,
           keptMessages: compacted.keptMessages,
         });
+        syncWindowTokensFromSession();
         activeMessages = session.getActiveMessages(config.systemPrompt);
         console.log(
           `${ANSI.green}✓ 压缩完成${ANSI.reset} ${ANSI.dim}(已浓缩 ${compacted.compactedCount} 条早期消息，~${compacted.tokensBefore} -> ~${compacted.tokensAfter} tokens，原历史保留在 /tree)${ANSI.reset}`,
@@ -2051,9 +2096,18 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       if (newMessages[0]?.role === "user") {
         newMessages[0] = { role: "user", content: trimmed };
       }
-      for (const msg of newMessages) {
-        session.appendMessage(msg);
-      }
+      newMessages.forEach((msg, idx) => {
+        const isFinalAssistant =
+          idx === newMessages.length - 1 &&
+          msg.role === "assistant" &&
+          turnSummary.lastWindowTokens > 0;
+        session.appendMessage(
+          msg,
+          isFinalAssistant
+            ? { windowTokens: turnSummary.lastWindowTokens }
+            : undefined,
+        );
+      });
 
       // 触发 afterTurn Hook（为 Stage 5 自动记记忆等后台能力预留统一扩展点）
       await hookManager.runAfterTurn({
@@ -2196,6 +2250,8 @@ async function handleSlashCommand(
       durationMs: number;
     };
     resetSessionUsage: () => void;
+    syncWindowTokensFromSession: () => void;
+    getContextWindowInfo: () => { tokens: number; source: "api" | "estimate" };
     snapshots: SnapshotManager;
     getHooks: () => HookManager;
     plugins: PluginKernel;
@@ -2231,6 +2287,7 @@ async function handleSlashCommand(
 
     case "/clear":
       session.checkout("root");
+      ctx.syncWindowTokensFromSession();
       ctx.deactivateSkill();
       await ctx.plugins.getService<McpService>("mcp")?.resetToDefaults();
       ctx.clearCurrentPlanFile();
@@ -2255,6 +2312,7 @@ async function handleSlashCommand(
       await ctx.plugins.getService<McpService>("mcp")?.resetToDefaults();
       ctx.clearCurrentPlanFile();
       ctx.resetSessionUsage();
+      ctx.syncWindowTokensFromSession();
       ctx.recentImages.length = 0;
       ctx.copyBuffer.clear();
       const prevHint = wasEmpty
@@ -2318,6 +2376,8 @@ async function handleSlashCommand(
       const label = labelParts.join(" ").trim() || undefined;
       try {
         const res = session.fork(target, label);
+        // HEAD 切换后同步新分支的窗口占用（有持久化的真实值则直接还原，否则回退本地估算）
+        ctx.syncWindowTokensFromSession();
         if (!res.node) {
           console.log(`${ANSI.yellow}当前会话还没有消息节点，无法分叉。${ANSI.reset}\n`);
           return false;
@@ -2346,6 +2406,8 @@ async function handleSlashCommand(
       }
       try {
         const node = session.checkout(arg);
+        // HEAD 切换后同步目标节点的窗口占用（有持久化的真实值则直接还原，否则回退本地估算）
+        ctx.syncWindowTokensFromSession();
         if (!node) {
           console.log(`${ANSI.yellow}HEAD 已切换到 root（空上下文）。${ANSI.reset}\n`);
         } else {
@@ -2447,6 +2509,7 @@ async function handleSlashCommand(
       await ctx.plugins.getService<McpService>("mcp")?.resetToDefaults();
       ctx.clearCurrentPlanFile();
       ctx.resetSessionUsage();
+      ctx.syncWindowTokensFromSession();
       ctx.recentImages.length = 0;
       ctx.copyBuffer.clear();
       console.log(
@@ -3550,9 +3613,10 @@ async function handleSlashCommand(
       const u = ctx.getSessionUsage();
       const totalTok = u.promptTokens + u.completionTokens;
       const totalSec = (u.durationMs / 1000).toFixed(1);
-      const cfg = ctx.getConfig();
-      const b = analyzeContextBudget(session.getActiveMessages(cfg.systemPrompt));
+      const win = ctx.getContextWindowInfo();
       const effMax = ctx.getEffectiveContextMaxTokens();
+      const winPrefix = win.source === "api" ? "" : "~";
+      const winTag = win.source === "api" ? "API 实测" : "本地估算";
       console.log(
         [
           `${ANSI.cyan}当前会话累计用量 (/usage)${ANSI.reset} ${ANSI.dim}(Session: ${session.sessionId})${ANSI.reset}`,
@@ -3562,7 +3626,7 @@ async function handleSlashCommand(
           `  累计输出 Token: ${u.completionTokens.toLocaleString()}`,
           `  累计总计 Token: ${totalTok.toLocaleString()}`,
           `  累计活跃耗时:   ${totalSec}s`,
-          `  当前窗口占用:   ~${b.totalTokens.toLocaleString()} / ${effMax.toLocaleString()} tokens (${Math.round((b.totalTokens / Math.max(1, effMax)) * 100)}%)`,
+          `  当前窗口占用:   ${winPrefix}${win.tokens.toLocaleString()} / ${effMax.toLocaleString()} tokens (${Math.round((win.tokens / Math.max(1, effMax)) * 100)}% · ${winTag})`,
           `${ANSI.dim}  提示: 输入 /usage reset 可清零计数器${ANSI.reset}`,
           "",
         ].join("\n"),
@@ -3611,8 +3675,14 @@ async function handleSlashCommand(
       );
 
       const totalEstimated = b.totalTokens + mountedSkillsTokens;
-      const bar = renderBudgetBar(totalEstimated, effMax);
+      const win = ctx.getContextWindowInfo();
+      const displayTokens = win.source === "api" ? win.tokens : totalEstimated;
+      const bar = renderBudgetBar(displayTokens, effMax);
       const autoAt = Math.floor(effMax * cfg.contextCompactThreshold);
+      const headerMetric =
+        win.source === "api"
+          ? `${displayTokens.toLocaleString()} / ${effMax.toLocaleString()} tokens · API 实测，本地明细估算 ~${totalEstimated.toLocaleString()}`
+          : `~${totalEstimated.toLocaleString()} / ${effMax.toLocaleString()} tokens`;
 
       const agentsLabel = cfg.agentsMdContent
         ? `AGENTS.md 已注入 (~${estimateTokens(cfg.agentsMdContent)} tok)`
@@ -3623,7 +3693,7 @@ async function handleSlashCommand(
           : "无 Skills 索引";
 
       const lines: string[] = [
-        `${ANSI.cyan}当前会话上下文总览${ANSI.reset}  ${bar}  ${ANSI.dim}(~${totalEstimated} / ${effMax} tokens)${ANSI.reset}`,
+        `${ANSI.cyan}当前会话上下文总览${ANSI.reset}  ${bar}  ${ANSI.dim}(${headerMetric})${ANSI.reset}`,
         `  System Prompt:   ~${b.systemTokens} tokens ${ANSI.dim}(/prompt: ${cfg.promptName} · ${agentsLabel} · ${skillsIndexHint})${ANSI.reset}`,
         `  工具定义 Schema: ~${toolBreakdown.totalTokens} tokens ${ANSI.dim}(共 ${toolBreakdown.totalCount} 个：内置/插件 ${toolBreakdown.builtinCount} · MCP ${toolBreakdown.mcpCount})${ANSI.reset}`,
         `  对话消息:        ~${b.conversationTokens} tokens`,
@@ -3753,6 +3823,7 @@ async function handleSlashCommand(
           compactedCount: res.compactedCount,
           keptMessages: res.keptMessages,
         });
+        ctx.syncWindowTokensFromSession();
         console.log(
           `${ANSI.green}✓ 无损压缩完成 [${node.id}]${ANSI.reset} ${ANSI.dim}(${res.durationMs}ms，浓缩 ${res.compactedCount} 条，保留 ${res.keptMessages.length} 条，~${res.tokensBefore} -> ~${res.tokensAfter} tokens)${ANSI.reset}`,
         );

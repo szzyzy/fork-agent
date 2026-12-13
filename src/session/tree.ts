@@ -37,6 +37,8 @@ export interface SessionMessageNode {
   parentId: string | null;
   createdAt: string;
   message: Message;
+  /** 可选：该节点落盘时最近一步 API 真实回传的窗口占用 Token（prompt+completion），供 /resume /checkout 精准还原 */
+  windowTokens?: number;
 }
 
 export interface SessionBranchLabelRecord {
@@ -286,18 +288,36 @@ export class SessionTree {
   /**
    * 在当前 headId 下追加一条消息节点并持久化到 JSONL
    */
-  appendMessage(message: Message): SessionMessageNode {
+  appendMessage(
+    message: Message,
+    meta?: { windowTokens?: number },
+  ): SessionMessageNode {
     const node: SessionMessageNode = {
       type: "message",
       id: shortId(),
       parentId: this.headId,
       createdAt: new Date().toISOString(),
       message,
+      ...(meta?.windowTokens && meta.windowTokens > 0
+        ? { windowTokens: Math.round(meta.windowTokens) }
+        : {}),
     };
     this.indexNode(node);
     this.headId = node.id;
     this.writeRecord(node);
     return node;
+  }
+
+  /**
+   * 读取当前 HEAD 节点记录的真实 API 窗口占用 Token（未记录或位于 root/compaction 节点时返回 0，调用方回退本地估算）
+   */
+  getHeadWindowTokens(): number {
+    if (!this.headId) return 0;
+    const node = this.nodes.get(this.headId);
+    if (!node || node.type !== "message") return 0;
+    return typeof node.windowTokens === "number" && node.windowTokens > 0
+      ? node.windowTokens
+      : 0;
   }
 
   /**
