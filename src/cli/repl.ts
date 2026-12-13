@@ -57,6 +57,45 @@ function formatToolOutputPreview(text: string): string {
 }
 
 /**
+ * 恢复历史会话或切换分支时，在终端回放当前活跃分支的对话内容，让用户一眼接上上次进度
+ */
+function printSessionReplay(
+  messages: Message[],
+  maxMessages = 20,
+): void {
+  const history = messages.filter((m) => m.role !== "system");
+  if (history.length === 0) return;
+
+  const omitted = Math.max(0, history.length - maxMessages);
+  const shown = history.slice(-maxMessages);
+  const headerExtra =
+    omitted > 0 ? `（共 ${history.length} 条，省略更早 ${omitted} 条）` : `（共 ${history.length} 条）`;
+
+  console.log(`${ANSI.dim}──── 历史对话回放 ${headerExtra} ────${ANSI.reset}`);
+  for (const m of shown) {
+    if (m.role === "user") {
+      console.log(`${ANSI.green}you>${ANSI.reset} ${m.content}`);
+    } else if (m.role === "assistant") {
+      if (m.content.trim()) {
+        console.log(`${ANSI.cyan}bot>${ANSI.reset} ${m.content}`);
+      }
+      if (m.toolCalls && m.toolCalls.length > 0) {
+        for (const call of m.toolCalls) {
+          console.log(
+            `${ANSI.magenta}⚙ [${call.name}]${ANSI.reset} ${ANSI.dim}${formatToolArgsPreview(call.arguments)}${ANSI.reset}`,
+          );
+        }
+      }
+    } else if (m.role === "tool") {
+      console.log(
+        `  ${ANSI.dim}↳ [${m.name}] ${formatToolOutputPreview(m.content)}${ANSI.reset}`,
+      );
+    }
+  }
+  console.log(`${ANSI.dim}──── 以上为历史内容，可继续对话 ────${ANSI.reset}\n`);
+}
+
+/**
  * 订阅 AgentLoop 事件流并渲染到终端（同时服务于 REPL 和 -p 单次执行模式）
  */
 export async function runAgentTurn(options: {
@@ -199,6 +238,11 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   console.log(
     `${ANSI.dim}提示: 修改 forkagent.yml 或 prompts/*.md 保存即自动生效；命令: /help /prompts /prompt /tree /fork /checkout /sessions /config /exit${ANSI.reset}\n`,
   );
+
+  // 如果是恢复的历史会话，自动在终端回放之前的对话内容
+  if (session.getNodeCount() > 0) {
+    printSessionReplay(session.getActiveMessages(config.systemPrompt));
+  }
 
   let cachedModels: ModelInfo[] = [];
   /** 当前会话分支激活的粘性技能（多轮保持，避免第 2 轮追问“继续”丢失 SOP；可用 /skill off 卸载） */
@@ -703,6 +747,11 @@ async function handleSlashCommand(
       console.log(
         `${ANSI.green}已切换到会话 ${loaded.sessionId}${loaded.title ? ` (${loaded.title})` : ""}${ANSI.reset} ${ANSI.dim}(nodes=${loaded.getNodeCount()}, HEAD=${loaded.headId ?? "root"})${ANSI.reset}\n`,
       );
+      if (loaded.getNodeCount() > 0) {
+        printSessionReplay(
+          loaded.getActiveMessages(ctx.getConfig().systemPrompt),
+        );
+      }
       return false;
     }
 
