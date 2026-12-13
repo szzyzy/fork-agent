@@ -172,10 +172,13 @@ describe("Stage 7: Headless RPC（stdio JSON-RPC 2.0 + HTTP/SSE + Web UI）", ()
       const health = await fetch(`${handle.url}/health`);
       expect(health.status).toBe(200);
 
-      // 2. GET / 返回内嵌 Web UI
+      // 2. GET / 返回内嵌 Web UI（含 Markdown 渲染与图片粘贴上传）
       const ui = await fetch(`${handle.url}/`);
       expect(ui.status).toBe(200);
-      expect(await ui.text()).toContain("ForkAgent Headless Web UI");
+      const html = await ui.text();
+      expect(html).toContain("ForkAgent Web UI");
+      expect(html).toContain("renderMarkdown");
+      expect(html).toContain("addImageFile");
 
       // 3. 未带 Token 访问 /api/info -> 401
       const unauth = await fetch(`${handle.url}/api/info`);
