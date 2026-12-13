@@ -100,6 +100,8 @@ cli/ & rpc/  表现层（主题化 REPL、语法高亮、多模态输入预览�
 | `-d` / `--debug` | 开启单步上下文调试模式 |
 | `--rpc` / `--serve [port]` | 启动 stdio JSON-RPC 2.0 或 HTTP/SSE + Web UI |
 | `--doc [port]`（`--docs`） | 在浏览器打开本地零依赖文档中心（默认 `127.0.0.1:4322`，可加 `--no-open`） |
+| `--upgrade [check\|apply\|rollback]` | 检查更新、一键安全升级（可加 `--stash`）或回退到升级前版本 |
+| `-v` / `--version` | 查看当前版本号、Git 提交与 Bun 运行时信息 |
 
 ---
 

@@ -2,6 +2,10 @@
 
 ## [2026-12-13]
 ### 新增
+- 新增 **双模式自升级与回滚系统（`--upgrade` / `/upgrade` / `-v`）**（`src/cli/updater.ts`、`src/index.ts`、`src/cli/repl.ts`、`src/cli/commands.ts`）：
+  - 支持 Git 源码快进升级（`--ff-only`）与 Release API SemVer 预留模式，自动拦截脏工作区并提供 `--stash` 自动暂存恢复
+  - 每次升级自动持久化上一版本指针至 `~/.forkagent/upgrade-state.json`，支持 `--upgrade rollback` / `/upgrade rollback` 一键退回旧版
+  - REPL 启动按 24h 节流在后台零阻塞静默检查更新并展示横幅提示；新增 `-v` / `--version` 查看版本、Git 提交与 Bun 运行时信息
 - 新增 **本地文档中心 Web 服务（`--doc` / `--docs`）**（`src/cli/doc-server.ts`、`src/index.ts`）：支持 `npm run start -- --doc` / `bun start -- --doc [port]` 一键启动零依赖本地文档浏览器（默认 `http://127.0.0.1:4322` 并自动打开系统浏览器，可加 `--no-open`），实时直读 `README.md`、`docs/*.md`、`ROADMAP.md`、`CHANGELOG.md`、`skills/*/SKILL.md` 与 `workflows/*.yml`，支持侧栏即时搜索、Markdown 表格/代码块一键复制与文内 `.md` 相对链接跳转
 - 新增 **项目总览与完整使用文档**（`README.md`、`docs/USER_GUIDE.md`）：补齐根目录总入口（产品定位、核心特性、5 分钟上手、无环分层架构、CLI 速查与文档导航）与全功能使用手册（串联 `/pattern`、`/goal`、`/plan`+`/grill-me`、`/undo`+`/diff`、语义索引、树形会话、Skills 与已有 4 篇专项文档）
 - 新增 **零依赖代码语义索引工具集**（`src/tools/code-index.ts`、`src/tools/builtin.ts`、`prompts/coding.md`）：

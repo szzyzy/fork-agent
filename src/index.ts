@@ -32,6 +32,12 @@ import {
 } from "./snapshot/manager.ts";
 import { createBuiltinRegistry } from "./tools/builtin.ts";
 import { startDocsServer } from "./cli/doc-server.ts";
+import {
+  applyUpgrade,
+  checkForUpdates,
+  getCurrentVersionInfo,
+  rollbackUpgrade,
+} from "./cli/updater.ts";
 import { runAgentTurn, startRepl } from "./cli/repl.ts";
 import {
   formatRelativeTime,
@@ -66,6 +72,9 @@ interface CliArgs {
   docMode: boolean;
   docPort?: number;
   noOpen: boolean;
+  showVersion: boolean;
+  upgradeAction?: "check" | "apply" | "rollback";
+  upgradeStash: boolean;
   help: boolean;
 }
 
@@ -84,6 +93,8 @@ function parseArgs(argv: string[]): CliArgs {
     serveMode: false,
     docMode: false,
     noOpen: false,
+    showVersion: false,
+    upgradeStash: false,
     help: false,
   };
 
@@ -109,6 +120,18 @@ function parseArgs(argv: string[]): CliArgs {
       }
     } else if (arg === "--no-open") {
       result.noOpen = true;
+    } else if (arg === "-v" || arg === "--version") {
+      result.showVersion = true;
+    } else if (arg === "--upgrade" || arg === "--update") {
+      const next = argv[i + 1]?.toLowerCase();
+      if (next === "check" || next === "apply" || next === "rollback") {
+        result.upgradeAction = next;
+        i++;
+      } else {
+        result.upgradeAction = "apply";
+      }
+    } else if (arg === "--stash") {
+      result.upgradeStash = true;
     } else if (arg === "--port") {
       const next = argv[i + 1];
       if (next && /^\d+$/.test(next)) {
@@ -205,6 +228,8 @@ function printUsage(): void {
   bun run src/index.ts --rpc             启动无头 stdio JSON-RPC 2.0 服务（供 IDE / 桌面端 / 脚本接入）
   bun run src/index.ts --serve [port]    启动 HTTP/SSE + JSON-RPC + 内嵌 Web UI（默认 127.0.0.1:4321，可选 --token）
   bun run src/index.ts --doc [port]      在浏览器打开本地文档中心（默认 127.0.0.1:4322，别名 --docs，可加 --no-open）
+  bun run src/index.ts --upgrade [cmd]   检查或升级 ForkAgent（check / apply / rollback，脏工作区可加 --stash）
+  bun run src/index.ts -v / --version    查看当前版本号、Git 提交与 Bun 运行时信息
   bun run src/index.ts -c <path>         指定自定义 YAML 配置文件路径
   bun run src/index.ts -m <model>        临时覆盖大脑模型（如 auto/glm-5.4）
   bun run src/index.ts --fast-model <m>  临时覆盖小脑模型（如 auto/deepseek-v4.1-flash）
@@ -238,6 +263,56 @@ async function main(): Promise<void> {
     console.warn(
       `[主题警告] ${err instanceof Error ? err.message : String(err)}，已回退默认主题。`,
     );
+  }
+
+  if (args.showVersion) {
+    const info = await getCurrentVersionInfo();
+    const gitPart = info.isGitRepo
+      ? ` (${info.commit ?? "unknown"} @ ${info.branch ?? "detached"}${info.latestTag ? ` · ${info.latestTag}` : ""})`
+      : "";
+    console.log(`ForkAgent v${info.version}${gitPart} | Bun ${Bun.version}`);
+    return;
+  }
+
+  if (args.upgradeAction) {
+    if (args.upgradeAction === "check") {
+      const res = await checkForUpdates();
+      if (res.error) {
+        console.error(`检查更新失败: ${res.error}`);
+        process.exit(1);
+      }
+      if (!res.hasUpdate) {
+        console.log(
+          `✓ 当前已是最新版本 (v${res.currentVersion} @ ${res.currentCommit ?? "HEAD"}${res.aheadCount > 0 ? `，本地领先远端 ${res.aheadCount} 个提交` : ""})`,
+        );
+      } else {
+        console.log(
+          `⬆ 发现更新：落后远端 ${res.behindCount} 个提交 (${res.currentCommit ?? "?"} → ${res.latestCommit ?? "latest"})`,
+        );
+        for (const c of res.commits) console.log(`  - ${c}`);
+        console.log("\n运行 `bun start -- --upgrade` 立即升级（本地有未提交改动可加 `--stash`）。");
+      }
+      return;
+    }
+    if (args.upgradeAction === "rollback") {
+      const res = await rollbackUpgrade();
+      if (!res.ok) {
+        console.error(`回退失败: ${res.message}`);
+        process.exit(1);
+      }
+      console.log(`✓ ${res.message}`);
+      return;
+    }
+    const res = await applyUpgrade({ autoStash: args.upgradeStash });
+    if (!res.ok) {
+      console.error(`升级失败: ${res.message}`);
+      process.exit(1);
+    }
+    console.log(`✓ ${res.message}`);
+    if (res.commits && res.commits.length > 0) {
+      for (const c of res.commits) console.log(`  - ${c}`);
+    }
+    return;
   }
 
   if (args.docMode) {

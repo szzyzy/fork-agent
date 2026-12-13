@@ -273,6 +273,14 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     takesArgs: true,
   },
   {
+    name: "/upgrade",
+    usage: "/upgrade [check|apply|rollback]",
+    desc: "检查更新、一键升级 ForkAgent 或回退到上一版本（别名 /update）",
+    group: "general",
+    takesArgs: true,
+    aliases: ["/update"],
+  },
+  {
     name: "/copy",
     usage: "/copy [编号]",
     desc: "复制最近或指定编号的代码块/表格到系统剪贴板",
@@ -616,6 +624,15 @@ export function computeSlashCompletions(
         submitOnEnter: cmd === "/restore",
       })),
     );
+  }
+
+  if (cmd === "/upgrade" || cmd === "/update") {
+    return matchArg([
+      { value: "check", label: "check", desc: "检查远端是否有新版本或新提交", submitOnEnter: true },
+      { value: "apply", label: "apply", desc: "执行安全快进升级（自动记录回滚点）", submitOnEnter: true },
+      { value: "apply --stash", label: "apply --stash", desc: "自动暂存本地未提交改动后升级并恢复", submitOnEnter: true },
+      { value: "rollback", label: "rollback", desc: "一键回退到上一次升级前的版本", submitOnEnter: true },
+    ]);
   }
 
   if (cmd === "/snapshots") {

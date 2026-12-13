@@ -71,6 +71,12 @@ import {
 import { readInteractiveInput } from "./prompt-input.ts";
 import { formatRelativeTime } from "./session-picker.ts";
 import {
+  applyUpgrade,
+  checkForUpdates,
+  getUpdateNoticeAndScheduleCheck,
+  rollbackUpgrade,
+} from "./updater.ts";
+import {
   getActiveTheme,
   listThemes,
   loadTheme,
@@ -512,8 +518,13 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     `${bc.primary}│${bc.reset} ${bc.muted}Session: ${session.sessionId}${session.title ? ` (${session.title})` : ""} | Nodes: ${session.getNodeCount()} | HEAD: ${session.headId ?? "root"}${bc.reset}`,
   );
   console.log(
-    `${bc.primary}╰─${bc.reset} ${bc.muted}输入 / 或 $ 按 Tab 上下选命令与技能 · /theme 换主题 · Ctrl+C 保存退出${bc.reset}\n`,
+    `${bc.primary}╰─${bc.reset} ${bc.muted}输入 / 或 $ 按 Tab 上下选命令与技能 · /theme 换主题 · Ctrl+C 保存退出${bc.reset}`,
   );
+  const updateNotice = getUpdateNoticeAndScheduleCheck();
+  if (updateNotice) {
+    console.log(`${bc.warning}${updateNotice}${bc.reset}`);
+  }
+  console.log();
 
   let cachedModels: ModelInfo[] = [];
 
@@ -2564,6 +2575,55 @@ async function handleSlashCommand(
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         console.error(`${ANSI.red}[diff 失败] ${msg}${ANSI.reset}\n`);
+      }
+      return false;
+    }
+
+    case "/upgrade":
+    case "/update": {
+      const sub = (rest[0] ?? "check").toLowerCase();
+      const autoStash = rest.includes("--stash");
+      if (sub === "rollback") {
+        const res = await rollbackUpgrade();
+        console.log(
+          res.ok
+            ? `${ANSI.green}✓ ${res.message}${ANSI.reset}\n`
+            : `${ANSI.red}[回退失败] ${res.message}${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      if (sub === "apply") {
+        console.log(`${ANSI.dim}⬆ 正在拉取远端更新并执行安全升级...${ANSI.reset}`);
+        const res = await applyUpgrade({ autoStash });
+        if (!res.ok) {
+          console.log(`${ANSI.red}[升级失败] ${res.message}${ANSI.reset}\n`);
+          return false;
+        }
+        console.log(`${ANSI.green}✓ ${res.message}${ANSI.reset}`);
+        if (res.commits && res.commits.length > 0) {
+          for (const c of res.commits) console.log(`  ${ANSI.dim}- ${c}${ANSI.reset}`);
+        }
+        console.log();
+        return false;
+      }
+      console.log(`${ANSI.dim}🔍 正在检查 ForkAgent 更新...${ANSI.reset}`);
+      const res = await checkForUpdates();
+      if (res.error) {
+        console.log(`${ANSI.yellow}[检查更新失败] ${res.error}${ANSI.reset}\n`);
+        return false;
+      }
+      if (!res.hasUpdate) {
+        console.log(
+          `${ANSI.green}✓ 当前已是最新版本${ANSI.reset} ${ANSI.dim}(v${res.currentVersion} @ ${res.currentCommit ?? "HEAD"}${res.aheadCount > 0 ? `，本地领先 ${res.aheadCount} 个提交` : ""})${ANSI.reset}\n`,
+        );
+      } else {
+        console.log(
+          `${ANSI.yellow}⬆ 发现更新：落后远端 ${res.behindCount} 个提交 (${res.currentCommit ?? "?"} → ${res.latestCommit ?? "latest"})${ANSI.reset}`,
+        );
+        for (const c of res.commits) console.log(`  - ${c}`);
+        console.log(
+          `${ANSI.dim}输入 /upgrade apply 立即升级（本地有改动可加 --stash）${ANSI.reset}\n`,
+        );
       }
       return false;
     }
