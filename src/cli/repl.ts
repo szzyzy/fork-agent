@@ -1,8 +1,9 @@
 import { existsSync } from "node:fs";
-import { stdout as output } from "node:process";
+import process, { stdout as output } from "node:process";
 import { runAgentLoop } from "../agent/loop.ts";
 import { formatHelpText } from "./commands.ts";
 import { readInteractiveLine } from "./prompt-input.ts";
+import { formatRelativeTime } from "./session-picker.ts";
 import {
   buildSystemPrompt,
   listPromptProfiles,
@@ -65,6 +66,7 @@ export async function runAgentTurn(options: {
   tools: ToolRegistry;
   cwd: string;
   maxSteps: number;
+  signal?: AbortSignal;
   showMeta?: boolean;
 }): Promise<{ steps: number; hadToolError: boolean }> {
   let inReasoning = false;
@@ -262,6 +264,21 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
 
   const inputHistory: string[] = [];
 
+  const printSessionExitSummary = () => {
+    if (session.getNodeCount() === 0) {
+      session.deleteIfEmpty();
+      console.log("Bye!");
+      return;
+    }
+    console.log(
+      `\n${ANSI.cyan}会话已保存${ANSI.reset}: ${ANSI.green}${session.sessionId}${ANSI.reset}${session.title ? ` (${session.title})` : ""} ${ANSI.dim}[保留 ${config.sessionRetentionDays} 天]${ANSI.reset}`,
+    );
+    console.log(
+      `${ANSI.dim}下次恢复: bun start -- -s ${session.sessionId}  (或 bun start -- -s 上下键选择)${ANSI.reset}`,
+    );
+    console.log("Bye!");
+  };
+
   while (true) {
     const headTag = session.headId
       ? `${ANSI.dim}@${session.headId}${ANSI.reset}`
@@ -273,9 +290,13 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         getPromptProfiles: () => listPromptProfiles(config.cwd),
         getSkills: () => config.skills,
         getCachedModels: () => cachedModels,
+        getSessions: () => SessionTree.listSessions(opts.sessionsDir),
       },
     });
-    if (line === null) break;
+    if (line === null) {
+      printSessionExitSummary();
+      break;
+    }
 
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -392,7 +413,10 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
             return resolved;
           },
         });
-        if (shouldExit) break;
+        if (shouldExit) {
+          printSessionExitSummary();
+          break;
+        }
         continue;
       }
     }
@@ -465,6 +489,12 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     );
     activeMessages.push({ role: "user", content: llmUserContent });
 
+    const turnAbort = new AbortController();
+    const onTurnSigint = () => {
+      turnAbort.abort();
+    };
+    process.on("SIGINT", onTurnSigint);
+
     try {
       const turnSummary = await runAgentTurn({
         client,
@@ -473,6 +503,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         tools: opts.tools,
         cwd: config.cwd,
         maxSteps: config.maxSteps,
+        signal: turnAbort.signal,
         showMeta: true,
       });
 
@@ -509,8 +540,16 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         });
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error(`\n${ANSI.red}[错误] ${msg}${ANSI.reset}`);
+      if (turnAbort.signal.aborted) {
+        console.log(
+          `\n${ANSI.yellow}[已中断当前生成] 输入继续对话，或再按 Ctrl+C 退出并保存 sessionId。${ANSI.reset}`,
+        );
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`\n${ANSI.red}[错误] ${msg}${ANSI.reset}`);
+      }
+    } finally {
+      process.off("SIGINT", onTurnSigint);
     }
     output.write("\n");
   }
@@ -545,10 +584,6 @@ async function handleSlashCommand(
   switch (cmd) {
     case "/exit":
     case "/quit":
-      console.log(
-        `${ANSI.dim}会话已保存: ${session.sessionId}（下次可用 bun start -- --resume 恢复）${ANSI.reset}`,
-      );
-      console.log("Bye!");
       return true;
 
     case "/clear":
@@ -639,11 +674,15 @@ async function handleSlashCommand(
         console.log(`${ANSI.dim}暂无历史会话。${ANSI.reset}\n`);
         return false;
       }
-      console.log(`${ANSI.dim}历史会话 (${list.length})，可用 /resume <id前缀> 切换:${ANSI.reset}`);
+      console.log(
+        `${ANSI.dim}历史会话 (${list.length}，保留 ${ctx.getConfig().sessionRetentionDays} 天)，可用 /resume <Tab> 选择切换:${ANSI.reset}`,
+      );
       for (const s of list.slice(0, 15)) {
-        const mark = s.sessionId === session.sessionId ? `${ANSI.green}*${ANSI.reset}` : " ";
+        const mark =
+          s.sessionId === session.sessionId ? `${ANSI.green}*${ANSI.reset}` : " ";
+        const rel = formatRelativeTime(s.updatedAt);
         console.log(
-          ` ${mark} ${ANSI.cyan}${s.sessionId}${ANSI.reset}  ${s.title} ${ANSI.dim}(nodes=${s.nodeCount}, branches=${s.branchCount})${ANSI.reset}`,
+          ` ${mark} ${ANSI.cyan}${s.sessionId}${ANSI.reset}  ${s.title} ${ANSI.dim}(${rel}, nodes=${s.nodeCount}, branches=${s.branchCount})${ANSI.reset}`,
         );
       }
       console.log();

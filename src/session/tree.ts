@@ -4,6 +4,8 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  statSync,
+  unlinkSync,
 } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
@@ -52,6 +54,8 @@ export interface SessionSummary {
   sessionId: string;
   filePath: string;
   createdAt: string;
+  /** 文件最后活跃时间（ms），用于排序与 3 天过期清理 */
+  updatedAt: number;
   title: string;
   nodeCount: number;
   branchCount: number;
@@ -149,24 +153,24 @@ export class SessionTree {
   }
 
   /**
-   * 列出目录下全部历史会话（按时间倒序）
+   * 列出目录下全部历史会话（按最后活跃时间倒序，跳过 0 节点空会话）
    */
   static listSessions(sessionsDir: string): SessionSummary[] {
     if (!existsSync(sessionsDir)) return [];
-    const files = readdirSync(sessionsDir)
-      .filter((f) => f.endsWith(".jsonl"))
-      .sort()
-      .reverse();
+    const files = readdirSync(sessionsDir).filter((f) => f.endsWith(".jsonl"));
 
     const summaries: SessionSummary[] = [];
     for (const file of files) {
       const filePath = join(sessionsDir, file);
       try {
+        const st = statSync(filePath);
         const tree = SessionTree.load(filePath);
+        if (tree.nodes.size === 0) continue;
         summaries.push({
           sessionId: tree.sessionId,
           filePath,
           createdAt: tree.createdAt,
+          updatedAt: st.mtimeMs,
           title: tree.title || "(未命名会话)",
           nodeCount: tree.nodes.size,
           branchCount: tree.countLeaves(),
@@ -175,7 +179,52 @@ export class SessionTree {
         // 忽略损坏文件
       }
     }
-    return summaries;
+    return summaries.sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  /**
+   * 自动清理超过 retentionDays 天未活跃的会话文件（默认保留 3 天）
+   */
+  static pruneExpired(
+    sessionsDir: string,
+    retentionDays = 3,
+    excludeSessionId?: string,
+  ): number {
+    if (!existsSync(sessionsDir) || retentionDays <= 0) return 0;
+    const cutoffMs = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
+    let removed = 0;
+
+    for (const file of readdirSync(sessionsDir)) {
+      if (!file.endsWith(".jsonl")) continue;
+      if (excludeSessionId && file === `${excludeSessionId}.jsonl`) continue;
+      const filePath = join(sessionsDir, file);
+      try {
+        const st = statSync(filePath);
+        if (st.mtimeMs < cutoffMs) {
+          unlinkSync(filePath);
+          removed++;
+        }
+      } catch {
+        // 忽略并发删除或权限异常
+      }
+    }
+    return removed;
+  }
+
+  /**
+   * 若本会话全程没有任何消息节点，退出时自动清理空文件，避免污染历史列表
+   */
+  deleteIfEmpty(): boolean {
+    if (this.nodes.size > 0) return false;
+    try {
+      if (existsSync(this.filePath)) {
+        unlinkSync(this.filePath);
+        return true;
+      }
+    } catch {
+      // 忽略
+    }
+    return false;
   }
 
   /**

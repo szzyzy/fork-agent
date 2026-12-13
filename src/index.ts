@@ -11,6 +11,11 @@ import { OpenAICompatClient } from "./llm/openai-client.ts";
 import { SessionTree } from "./session/tree.ts";
 import { createBuiltinRegistry } from "./tools/builtin.ts";
 import { runAgentTurn, startRepl } from "./cli/repl.ts";
+import {
+  formatRelativeTime,
+  pickSessionInteractively,
+  renderZshCompletionScript,
+} from "./cli/session-picker.ts";
 
 interface CliArgs {
   printPrompt: string | null;
@@ -22,7 +27,9 @@ interface CliArgs {
   listPrompts: boolean;
   listSkills: boolean;
   listSessions: boolean;
-  resumeTarget?: string | true;
+  completeSessions: boolean;
+  completionsShell?: string;
+  sessionTarget?: string | true;
   help: boolean;
 }
 
@@ -33,6 +40,7 @@ function parseArgs(argv: string[]): CliArgs {
     listPrompts: false,
     listSkills: false,
     listSessions: false,
+    completeSessions: false,
     help: false,
   };
 
@@ -48,13 +56,23 @@ function parseArgs(argv: string[]): CliArgs {
       result.listSkills = true;
     } else if (arg === "--sessions") {
       result.listSessions = true;
-    } else if (arg === "--resume" || arg === "-r") {
+    } else if (arg === "--complete-sessions") {
+      result.completeSessions = true;
+    } else if (arg === "--completions") {
+      result.completionsShell = argv[i + 1] ?? "zsh";
+      i++;
+    } else if (
+      arg === "-s" ||
+      arg === "--session" ||
+      arg === "--resume" ||
+      arg === "-r"
+    ) {
       const next = argv[i + 1];
       if (next && !next.startsWith("-")) {
-        result.resumeTarget = next;
+        result.sessionTarget = next;
         i++;
       } else {
-        result.resumeTarget = true;
+        result.sessionTarget = true;
       }
     } else if (arg === "-p" || arg === "--print") {
       result.printPrompt = argv[i + 1] ?? "";
@@ -82,8 +100,10 @@ function printUsage(): void {
 
 用法:
   bun run src/index.ts                   启动交互式 Agent REPL（自动创建树形 JSONL 会话）
-  bun run src/index.ts --resume [id]     恢复最近一次或指定 ID 前缀的历史会话（简写 -r）
-  bun run src/index.ts --sessions        列出 .forkagent/sessions/ 下所有历史会话
+  bun run src/index.ts -s                弹出交互式列表（↑/↓ + Enter）选择最近 3 天会话恢复
+  bun run src/index.ts -s <id前缀>       直接恢复指定 ID 的历史会话（兼容 --session / --resume / -r）
+  bun run src/index.ts --sessions        列出 .forkagent/sessions/ 下所有未过期历史会话
+  bun run src/index.ts --completions zsh 输出 Zsh 补全脚本（支持 forkagent -s <Tab> 补全会话）
   bun run src/index.ts -p "你的任务"      单次执行模式（Print Mode，完整支持工具调用）
   bun run src/index.ts --prompt <name>   选择 Prompt 预设（如 coding / research / review 或 .md 路径）
   bun run src/index.ts --prompts         列出 prompts/*.md 全部可用角色预设
@@ -95,7 +115,7 @@ function printUsage(): void {
   bun run src/index.ts --help            显示帮助
 
 配置文件（零依赖手写 YAML 解析器，优先级：CLI > 环境变量 > forkagent.local.yml > forkagent.yml）:
-  forkagent.yml                          项目主配置（修改保存后自动热更新）
+  forkagent.yml                          项目主配置（修改保存后自动热更新；默认会话保留 3 天）
   prompts/*.md                           多套 Markdown System Prompt 预设（新建即自动发现）`);
 }
 
@@ -133,17 +153,38 @@ async function main(): Promise<void> {
   }
 
   const sessionsDir = join(config.cwd, ".forkagent", "sessions");
+  // 启动时自动清理超过保留天数（默认 3 天）的过期会话
+  SessionTree.pruneExpired(sessionsDir, config.sessionRetentionDays);
+
+  if (args.completionsShell) {
+    console.log(renderZshCompletionScript("forkagent"));
+    return;
+  }
+
+  if (args.completeSessions) {
+    const list = SessionTree.listSessions(sessionsDir);
+    for (const s of list) {
+      const desc = `${s.title} (${formatRelativeTime(s.updatedAt)}, ${s.nodeCount}节点)`.replace(
+        /:/g,
+        " ",
+      );
+      console.log(`${s.sessionId}:${desc}`);
+    }
+    return;
+  }
 
   if (args.listSessions) {
     const list = SessionTree.listSessions(sessionsDir);
     if (list.length === 0) {
-      console.log("暂无历史会话。");
+      console.log(`暂无历史会话（自动保留 ${config.sessionRetentionDays} 天）。`);
       return;
     }
-    console.log(`历史会话 (${list.length}) — 目录: ${sessionsDir}\n`);
+    console.log(
+      `历史会话 (${list.length}，自动保留 ${config.sessionRetentionDays} 天) — 目录: ${sessionsDir}\n`,
+    );
     for (const s of list) {
       console.log(
-        `  ${s.sessionId}  ${s.title}  (nodes=${s.nodeCount}, branches=${s.branchCount})`,
+        `  ${s.sessionId}  ${s.title}  (${formatRelativeTime(s.updatedAt)}, nodes=${s.nodeCount}, branches=${s.branchCount})`,
       );
     }
     return;
@@ -226,17 +267,30 @@ async function main(): Promise<void> {
   }
 
   let session: SessionTree;
-  if (args.resumeTarget) {
-    const query =
-      typeof args.resumeTarget === "string" ? args.resumeTarget : undefined;
-    const found = SessionTree.findSession(sessionsDir, query);
-    if (!found) {
-      console.error(
-        `未找到可恢复的会话${query ? `: ${query}` : ""}（用 --sessions 查看列表）。`,
-      );
-      process.exit(1);
+  if (args.sessionTarget) {
+    if (args.sessionTarget === true) {
+      const list = SessionTree.listSessions(sessionsDir);
+      if (list.length === 0) {
+        console.error(
+          `暂无可恢复的历史会话（自动保留最近 ${config.sessionRetentionDays} 天）。`,
+        );
+        process.exit(1);
+      }
+      const picked = await pickSessionInteractively(list);
+      if (!picked) {
+        return;
+      }
+      session = SessionTree.load(picked.filePath);
+    } else {
+      const found = SessionTree.findSession(sessionsDir, args.sessionTarget);
+      if (!found) {
+        console.error(
+          `未找到可恢复的会话: ${args.sessionTarget}（用 -s 不带参数可上下键选择，或用 --sessions 查看列表）。`,
+        );
+        process.exit(1);
+      }
+      session = SessionTree.load(found.filePath);
     }
-    session = SessionTree.load(found.filePath);
   } else {
     session = SessionTree.create(sessionsDir, config.cwd);
   }

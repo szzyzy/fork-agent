@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionTree } from "../src/session/tree.ts";
@@ -87,5 +88,29 @@ describe("SessionTree (树形 JSONL 会话与 /fork 分叉)", () => {
     // 仍能切回旧话题
     tree.checkout(oldHead);
     expect(tree.getActiveMessages("SYS")[1]?.content).toBe("旧话题");
+  });
+
+  test("pruneExpired 自动清理超过 3 天的过期会话，保留 3 天内活跃会话；deleteIfEmpty 清理空会话", async () => {
+    const expired = SessionTree.create(sessionsDir, "/tmp/demo", "4天前的旧会话");
+    expired.appendMessage({ role: "user", content: "old" });
+    const fourDaysAgo = new Date(Date.now() - 4 * 24 * 60 * 60 * 1000);
+    await utimes(expired.filePath, fourDaysAgo, fourDaysAgo);
+
+    const recent = SessionTree.create(sessionsDir, "/tmp/demo", "昨天的会话");
+    recent.appendMessage({ role: "user", content: "recent" });
+    const oneDayAgo = new Date(Date.now() - 1 * 24 * 60 * 60 * 1000);
+    await utimes(recent.filePath, oneDayAgo, oneDayAgo);
+
+    const empty = SessionTree.create(sessionsDir, "/tmp/demo");
+    expect(empty.deleteIfEmpty()).toBe(true);
+    expect(existsSync(empty.filePath)).toBe(false);
+
+    const pruned = SessionTree.pruneExpired(sessionsDir, 3);
+    expect(pruned).toBe(1);
+    expect(existsSync(expired.filePath)).toBe(false);
+    expect(existsSync(recent.filePath)).toBe(true);
+
+    const listed = SessionTree.listSessions(sessionsDir);
+    expect(listed.map((s) => s.sessionId)).toEqual([recent.sessionId]);
   });
 });

@@ -33,6 +33,17 @@ const mockCtx = {
     { id: "auto/glm-5.4", label: "GLM-5.4" },
     { id: "auto/deepseek-v4.1-flash", label: "DeepSeek Flash" },
   ],
+  getSessions: () => [
+    {
+      sessionId: "20261213-132501-a1b2",
+      filePath: "/s/1.jsonl",
+      createdAt: new Date().toISOString(),
+      updatedAt: Date.now(),
+      title: "排查CPU型号",
+      nodeCount: 4,
+      branchCount: 1,
+    },
+  ],
 };
 
 describe("Slash 命令自动补全与 desc 说明", () => {
@@ -63,6 +74,10 @@ describe("Slash 命令自动补全与 desc 说明", () => {
 
     const modelRes = computeSlashCompletions("/model auto/g", mockCtx);
     expect(modelRes.completions).toEqual(["auto/glm-5.4"]);
+
+    const resumeRes = computeSlashCompletions("/resume 2026", mockCtx);
+    expect(resumeRes.completions).toEqual(["20261213-132501-a1b2"]);
+    expect(resumeRes.candidates[0]?.desc).toContain("排查CPU型号");
   });
 
   test("所有命令均具备非空 desc，且 formatHelpText 完整覆盖", () => {

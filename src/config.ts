@@ -50,6 +50,8 @@ export interface AppConfig {
   skillMaxSelected: number;
   /** 被禁用的技能名列表 */
   disabledSkills: string[];
+  /** 历史会话保留天数（默认 3 天） */
+  sessionRetentionDays: number;
   /** 附加自定义指令（热切换 Prompt 预设时继续保留） */
   extraInstructions?: string;
   /** 实际加载到的 YAML 配置文件路径（方便 /config 排查） */
@@ -71,6 +73,7 @@ const DEFAULT_MAX_STEPS = 15;
 const DEFAULT_SKILL_ROUTER_MODE: SkillRouterMode = "auto";
 const DEFAULT_SKILL_ROUTER_THRESHOLD = 15;
 const DEFAULT_SKILL_MAX_SELECTED = 3;
+const DEFAULT_SESSION_RETENTION_DAYS = 3;
 
 interface YamlConfigShape {
   llm?: {
@@ -91,6 +94,9 @@ interface YamlConfigShape {
     router_threshold?: number;
     max_selected?: number;
     disabled?: string[];
+  };
+  session?: {
+    retention_days?: number;
   };
 }
 
@@ -127,6 +133,7 @@ function readYamlFile(filePath: string): YamlConfigShape {
   const llmObj = asObject(parsed.llm);
   const agentObj = asObject(parsed.agent);
   const skillsObj = asObject(parsed.skills);
+  const sessionObj = asObject(parsed.session);
 
   return {
     llm: {
@@ -147,6 +154,9 @@ function readYamlFile(filePath: string): YamlConfigShape {
       router_threshold: asNumber(skillsObj.router_threshold),
       max_selected: asNumber(skillsObj.max_selected),
       disabled: asStringArray(skillsObj.disabled),
+    },
+    session: {
+      retention_days: asNumber(sessionObj.retention_days),
     },
   };
 }
@@ -177,6 +187,10 @@ function mergeYamlConfigs(
         override.skills?.router_threshold ?? base.skills?.router_threshold,
       max_selected: override.skills?.max_selected ?? base.skills?.max_selected,
       disabled: override.skills?.disabled ?? base.skills?.disabled,
+    },
+    session: {
+      retention_days:
+        override.session?.retention_days ?? base.session?.retention_days,
     },
   };
 }
@@ -292,6 +306,8 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
   const agentsMdContent = formatAgentsMdBlock(discoveredAgents);
 
   const disabledSkills = yamlCfg.skills?.disabled ?? [];
+  const sessionRetentionDays =
+    yamlCfg.session?.retention_days ?? DEFAULT_SESSION_RETENTION_DAYS;
   const skills = discoverSkills(cwd, { disabled: disabledSkills });
   const skillRouterMode = yamlCfg.skills?.router ?? DEFAULT_SKILL_ROUTER_MODE;
   const skillRouterThreshold =
@@ -336,6 +352,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     skillRouterThreshold,
     skillMaxSelected,
     disabledSkills,
+    sessionRetentionDays,
     extraInstructions,
     configFiles,
   };

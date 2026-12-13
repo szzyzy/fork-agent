@@ -42,3 +42,7 @@ skills:
   max_selected: 3
   # 临时屏蔽指定技能（支持行内数组或块级列表，保存即热生效）
   # disabled: [some-noisy-skill]
+
+session:
+  # 历史会话自动保留天数（超时自动清理，默认 3 天）
+  retention_days: 3

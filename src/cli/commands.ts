@@ -1,6 +1,8 @@
 import type { PromptProfileInfo } from "../agent/prompt.ts";
 import type { SkillMeta } from "../agent/skills.ts";
 import type { ModelInfo } from "../llm/types.ts";
+import type { SessionSummary } from "../session/tree.ts";
+import { formatRelativeTime } from "./session-picker.ts";
 
 export interface SlashCommandSpec {
   name: string;
@@ -169,6 +171,7 @@ export interface CompletionContext {
   getPromptProfiles: () => PromptProfileInfo[];
   getSkills: () => SkillMeta[];
   getCachedModels: () => ModelInfo[];
+  getSessions?: () => SessionSummary[];
 }
 
 export interface CompletionResult {
@@ -346,6 +349,18 @@ export function computeSlashCompletions(
         submitOnEnter: true,
       },
     ]);
+  }
+
+  if (cmd === "/resume" || cmd === "/s") {
+    const sessions = ctx.getSessions ? ctx.getSessions() : [];
+    return matchArg(
+      sessions.map((s) => ({
+        value: s.sessionId,
+        label: s.sessionId,
+        desc: `${s.title} · ${formatRelativeTime(s.updatedAt)} · ${s.nodeCount}节点`,
+        submitOnEnter: true,
+      })),
+    );
   }
 
   return { completions: [], substring: currentToken, candidates: [] };
