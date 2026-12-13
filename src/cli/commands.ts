@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { AgentPattern } from "../agent/patterns/types.ts";
 import type { WorkflowDef } from "../agent/patterns/workflow.ts";
+import type { PlanRecord } from "../agent/plan-store.ts";
 import type { PromptProfileInfo } from "../agent/prompt.ts";
 import type { SkillMeta } from "../agent/skills.ts";
 import type { ModelInfo } from "../llm/types.ts";
@@ -66,37 +67,28 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
   {
     name: "/resume",
     usage: "/resume [id前缀]",
-    desc: "切换到指定或最近一条历史会话",
+    desc: "切换到指定或最近一条历史会话（别名 /s）",
     group: "session",
     takesArgs: true,
+    aliases: ["/s"],
   },
 
   // Prompt 与 Skills
   {
-    name: "/prompts",
-    usage: "/prompts",
-    desc: "列出 prompts/*.md 全部可用角色预设",
-    group: "skill",
-  },
-  {
     name: "/prompt",
     usage: "/prompt [名称|序号]",
-    desc: "热切换当前会话的 System Prompt 预设",
+    desc: "查看或热切换 System Prompt 预设（无参列清单，别名 /prompts）",
     group: "skill",
     takesArgs: true,
-  },
-  {
-    name: "/skills",
-    usage: "/skills",
-    desc: "列出已自动发现的 Skills（渐进式披露索引）",
-    group: "skill",
+    aliases: ["/prompts"],
   },
   {
     name: "/skill",
     usage: "/skill [name|off]",
-    desc: "查看/激活/卸载多轮粘性技能（支持对话内 $技能名）",
+    desc: "查看/激活/卸载多轮粘性技能（别名 /skills，也支持对话内 $技能名）",
     group: "skill",
     takesArgs: true,
+    aliases: ["/skills"],
   },
   {
     name: "/learn",
@@ -108,43 +100,33 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
 
   // 模型与配置
   {
-    name: "/models",
-    usage: "/models",
-    desc: "从 Magpie/网关动态拉取可用模型列表",
-    group: "model",
-  },
-  {
     name: "/model",
     usage: "/model [id|序号]",
-    desc: "查看或切换大脑模型（主循环推理与工具编排）",
+    desc: "查看或切换大脑模型（别名 /models 拉取网关模型列表）",
     group: "model",
     takesArgs: true,
+    aliases: ["/models"],
   },
   {
     name: "/fast-model",
     usage: "/fast-model [id|序号]",
-    desc: "查看或切换小脑模型（命名/技能路由/提炼/压缩）",
+    desc: "查看或切换小脑模型（命名/技能路由/提炼/压缩，仅本会话生效）",
     group: "model",
     takesArgs: true,
   },
   {
     name: "/config",
     usage: "/config",
-    desc: "查看当前生效配置（修改 YAML/MD 保存自动热更新）",
-    group: "model",
-  },
-  {
-    name: "/themes",
-    usage: "/themes",
-    desc: "列出 themes/*.yml 全部可用配色主题（带色板预览）",
+    desc: "查看当前生效配置与运行态（权限模式/执行范式/模型/工作流）",
     group: "model",
   },
   {
     name: "/theme",
     usage: "/theme [名称|序号]",
-    desc: "热切换终端配色与图标主题（支持 Tab 上下选）",
+    desc: "查看或热切换终端配色主题（全局自动记忆，别名 /themes）",
     group: "model",
     takesArgs: true,
+    aliases: ["/themes"],
   },
 
   // 通用
@@ -161,17 +143,12 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     group: "general",
   },
   {
-    name: "/plugins",
-    usage: "/plugins",
-    desc: "查看全部已加载插件及其注册的工具/Hook/命令（Mini-Cordis）",
-    group: "general",
-  },
-  {
     name: "/plugin",
-    usage: "/plugin <on|off|reload> <名>",
-    desc: "运行时热启用、可逆卸载或绕缓存重读磁盘热重载插件",
+    usage: "/plugin [on|off|reload <名>]",
+    desc: "查看插件清单，或热启用/可逆卸载/重读磁盘热重载插件（别名 /plugins）",
     group: "general",
     takesArgs: true,
+    aliases: ["/plugins"],
   },
   {
     name: "/history",
@@ -299,6 +276,7 @@ export interface CompletionContext {
   getSubagents?: () => SubagentStatus[];
   getPatterns?: () => AgentPattern[];
   getWorkflows?: () => WorkflowDef[];
+  getPlans?: () => PlanRecord[];
   getCwd?: () => string;
 }
 
@@ -653,6 +631,14 @@ export function computeSlashCompletions(
   }
 
   if (cmd === "/proceed" || cmd === "/plando" || cmd === "/go") {
+    const planItems: CompletionCandidate[] = (ctx.getPlans ? ctx.getPlans() : []).map(
+      (p) => ({
+        value: `${p.fileName} `,
+        label: p.fileName,
+        desc: `[${p.status}] ${p.summary}`,
+        submitOnEnter: false,
+      }),
+    );
     return matchArg([
       {
         value: "--ask ",
@@ -660,6 +646,7 @@ export function computeSlashCompletions(
         desc: "切换为审批模式 (ask) 按计划执行（每次写文件前询问确认）",
         submitOnEnter: false,
       },
+      ...planItems,
     ]);
   }
 
@@ -682,6 +669,12 @@ export function computeSlashCompletions(
         label: "list",
         desc: "查看所有自治目标记录及状态",
         submitOnEnter: true,
+      },
+      {
+        value: "show ",
+        label: "show [文件名前缀]",
+        desc: "查看最近或指定 Goal 记录详情",
+        submitOnEnter: false,
       },
       {
         value: "clean",

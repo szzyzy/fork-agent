@@ -55,7 +55,6 @@ describe("Slash 命令自动补全与 desc 说明", () => {
     const multi = computeSlashCompletions("/s", mockCtx);
     const names = multi.candidates.map((c) => c.value.trim());
     expect(names).toContain("/sessions");
-    expect(names).toContain("/skills");
     expect(names).toContain("/skill");
     expect(multi.candidates.every((c) => c.desc.length > 0)).toBe(true);
   });
@@ -78,6 +77,33 @@ describe("Slash 命令自动补全与 desc 说明", () => {
     const resumeRes = computeSlashCompletions("/resume 2026", mockCtx);
     expect(resumeRes.completions).toEqual(["20261213-132501-a1b2"]);
     expect(resumeRes.candidates[0]?.desc).toContain("排查CPU型号");
+
+    // /s 别名与 /proceed Plan 文件名补全 + /goal show 补全
+    const sRes = computeSlashCompletions("/s 2026", mockCtx);
+    expect(sRes.completions).toEqual(["20261213-132501-a1b2"]);
+
+    const proceedPlanRes = computeSlashCompletions("/proceed plan-", {
+      ...mockCtx,
+      getPlans: () => [
+        {
+          filePath: "/p/plan-abc.md",
+          fileName: "plan-abc.md",
+          status: "pending",
+          sessionId: "abc",
+          nodeId: "n1",
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          summary: "重构方案",
+          body: "# 重构方案",
+          remainingDays: 3,
+          remainingHours: 72,
+        },
+      ],
+    });
+    expect(proceedPlanRes.completions).toEqual(["plan-abc.md "]);
+
+    const goalShowRes = computeSlashCompletions("/goal sh", mockCtx);
+    expect(goalShowRes.completions).toEqual(["show "]);
   });
 
   test("所有命令均具备非空 desc，且 formatHelpText 完整覆盖", () => {

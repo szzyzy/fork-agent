@@ -19,7 +19,8 @@ export const DEFAULT_GOAL_DONE_RETENTION_HOURS = 12;
 export const DEFAULT_GOAL_RETENTION_DAYS = 3;
 
 export interface ParsedGoalArgs {
-  subcommand?: "list" | "clean";
+  subcommand?: "list" | "clean" | "show";
+  target?: string;
   goal: string;
   verifyCmd?: string;
   maxRounds: number;
@@ -49,6 +50,14 @@ export function parseGoalArgs(raw: string): ParsedGoalArgs {
   }
   if (trimmed === "clean") {
     return { subcommand: "clean", goal: "", maxRounds: DEFAULT_GOAL_MAX_ROUNDS };
+  }
+  if (trimmed === "show" || trimmed.startsWith("show ")) {
+    return {
+      subcommand: "show",
+      target: trimmed.slice(4).trim() || undefined,
+      goal: "",
+      maxRounds: DEFAULT_GOAL_MAX_ROUNDS,
+    };
   }
 
   let verifyCmd: string | undefined;

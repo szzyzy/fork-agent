@@ -1,6 +1,8 @@
 import { join } from "node:path";
 import { discoverCustomHooks, HookManager } from "./agent/hooks.ts";
 import { createDefaultPatternRegistry } from "./agent/patterns/registry.ts";
+import { discoverWorkflows } from "./agent/patterns/workflow.ts";
+import { createPermissionHook, type PermissionMode } from "./agent/permission.ts";
 import { pruneExpiredGoals } from "./agent/goal-runner.ts";
 import {
   pruneExpiredPlans,
@@ -39,11 +41,14 @@ interface CliArgs {
   fastModel?: string;
   promptProfile?: string;
   theme?: string;
+  pattern?: string;
+  mode?: PermissionMode;
   configPath?: string;
   listModels: boolean;
   listPrompts: boolean;
   listSkills: boolean;
   listThemes: boolean;
+  listPatterns: boolean;
   listSessions: boolean;
   completeSessions: boolean;
   completionsShell?: string;
@@ -63,6 +68,7 @@ function parseArgs(argv: string[]): CliArgs {
     listPrompts: false,
     listSkills: false,
     listThemes: false,
+    listPatterns: false,
     listSessions: false,
     completeSessions: false,
     debugMode: false,
@@ -103,6 +109,8 @@ function parseArgs(argv: string[]): CliArgs {
       result.listSkills = true;
     } else if (arg === "--themes") {
       result.listThemes = true;
+    } else if (arg === "--patterns") {
+      result.listPatterns = true;
     } else if (arg === "--sessions") {
       result.listSessions = true;
     } else if (arg === "--complete-sessions") {
@@ -138,6 +146,15 @@ function parseArgs(argv: string[]): CliArgs {
     } else if (arg === "--theme") {
       result.theme = argv[i + 1];
       i++;
+    } else if (arg === "--pattern") {
+      result.pattern = argv[i + 1]?.trim().toLowerCase();
+      i++;
+    } else if (arg === "--mode") {
+      const m = argv[i + 1]?.trim().toLowerCase();
+      if (m === "auto" || m === "plan" || m === "ask") {
+        result.mode = m;
+      }
+      i++;
     } else if (arg === "-c" || arg === "--config") {
       result.configPath = argv[i + 1];
       i++;
@@ -162,6 +179,9 @@ function printUsage(): void {
   bun run src/index.ts --skills          列出已自动发现的 Skills（渐进式披露索引）
   bun run src/index.ts --theme <name>    选择配色主题（如 tokyo-night / catppuccin / dracula / minimal）
   bun run src/index.ts --themes          列出 themes/*.yml 全部可用配色主题（带色板预览）
+  bun run src/index.ts --pattern <name>  指定 Agent 执行范式（react / plan-execute / reflexion / workflow，兼容 -p 无头运行）
+  bun run src/index.ts --patterns        列出全部已注册执行范式与确定性 YAML 工作流
+  bun run src/index.ts --mode <mode>     指定启动权限模式（auto / plan / ask）
   bun run src/index.ts --debug           启动单步上下文调试模式（简写 -d，每步按 Enter 继续）
   bun run src/index.ts --rpc             启动无头 stdio JSON-RPC 2.0 服务（供 IDE / 桌面端 / 脚本接入）
   bun run src/index.ts --serve [port]    启动 HTTP/SSE + JSON-RPC + 内嵌 Web UI（默认 127.0.0.1:4321，可选 --token）
@@ -198,6 +218,22 @@ async function main(): Promise<void> {
     console.warn(
       `[主题警告] ${err instanceof Error ? err.message : String(err)}，已回退默认主题。`,
     );
+  }
+
+  if (args.listPatterns) {
+    const pats = createDefaultPatternRegistry().list();
+    console.log(`可用 Agent 执行范式 (${pats.length}):\n`);
+    for (const p of pats) {
+      console.log(`  ${p.icon} ${p.name.padEnd(14)} — ${p.description}`);
+    }
+    const wfs = discoverWorkflows(config.cwd);
+    if (wfs.length > 0) {
+      console.log(`\n已发现确定性工作流 (${wfs.length}，用法: --pattern workflow -p "<名称> [参数]"):\n`);
+      for (const w of wfs) {
+        console.log(`  ⛓ ${w.name.padEnd(14)} [${w.source}] (${w.steps.length} 节点) — ${w.description}`);
+      }
+    }
+    return;
   }
 
   if (args.listThemes) {
@@ -432,10 +468,31 @@ async function main(): Promise<void> {
       }
     }
 
+    let selectedPattern = args.pattern ? patterns.get(args.pattern) : undefined;
+    if (args.pattern && !selectedPattern) {
+      console.error(
+        `错误: 未找到执行范式 "${args.pattern}"，可用: ${patterns
+          .list()
+          .map((p) => p.name)
+          .join(" | ")}`,
+      );
+      await plugins.disposeAll();
+      process.exit(1);
+    }
+    if (args.mode) {
+      hooks.use(
+        createPermissionHook({
+          getMode: () => args.mode!,
+          askApproval: async () => "allow_once",
+        }),
+      );
+    }
+
     try {
       await runAgentTurn({
         client,
         model: config.model,
+        fastModel: config.fastModel,
         messages: [
           { role: "system", content: config.systemPrompt },
           { role: "user", content: userContent },
@@ -444,6 +501,9 @@ async function main(): Promise<void> {
         hooks,
         cwd: config.cwd,
         maxSteps: config.maxSteps,
+        pattern: selectedPattern,
+        patternArgs:
+          selectedPattern?.name === "workflow" ? args.printPrompt : undefined,
       });
     } finally {
       await plugins.disposeAll();
@@ -491,6 +551,8 @@ async function main(): Promise<void> {
     session,
     sessionsDir,
     debugMode: args.debugMode,
+    initialPattern: args.pattern,
+    initialMode: args.mode,
     reloadOverrides: {
       configPath: args.configPath,
       prompt: args.promptProfile,

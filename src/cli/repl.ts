@@ -410,6 +410,8 @@ export interface StartReplOptions {
   session: SessionTree;
   sessionsDir: string;
   debugMode?: boolean;
+  initialPattern?: string;
+  initialMode?: PermissionMode;
   reloadOverrides?: LoadConfigOverrides;
 }
 
@@ -424,9 +426,12 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   let currentModel = config.model;
   let currentFastModel = config.fastModel;
   let debugMode = Boolean(opts.debugMode);
-  let permissionMode: PermissionMode = "auto";
+  let permissionMode: PermissionMode = opts.initialMode ?? "auto";
   const patternRegistry = opts.patterns ?? createDefaultPatternRegistry();
-  let activePatternName = "react";
+  let activePatternName =
+    opts.initialPattern && patternRegistry.has(opts.initialPattern)
+      ? opts.initialPattern
+      : "react";
   /** 当前会话专属的最新 Plan 方案文件路径（多终端/多方案彼此隔离，不互相覆盖） */
   let currentPlanFile: string | null = null;
   let executingPlanFile: string | null = null;
@@ -694,6 +699,8 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           [],
         getPatterns: () => patternRegistry.list(),
         getWorkflows: () => discoverWorkflows(config.cwd),
+        getPlans: () =>
+          listPlans(join(config.cwd, ".forkagent", "plans"), config.planRetentionDays),
         getCwd: () => config.cwd,
       },
     });
@@ -865,6 +872,31 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         if (parsedGoal.subcommand === "clean") {
           const n = cleanAllGoals(goalsDir);
           console.log(`${ANSI.green}已清理 ${n} 个自治目标记录文件。${ANSI.reset}\n`);
+          continue;
+        }
+
+        if (parsedGoal.subcommand === "show") {
+          const recs = listGoalRecords(goalsDir);
+          if (recs.length === 0) {
+            console.log(`${ANSI.dim}暂无自治目标记录。${ANSI.reset}\n`);
+            continue;
+          }
+          const hit = parsedGoal.target
+            ? recs.find(
+                (r) =>
+                  r.fileName === parsedGoal.target ||
+                  r.fileName.includes(parsedGoal.target!),
+              )
+            : recs[0];
+          if (!hit) {
+            console.log(
+              `${ANSI.yellow}未找到匹配的 Goal 记录: ${parsedGoal.target}（用 /goal list 查看）${ANSI.reset}\n`,
+            );
+            continue;
+          }
+          console.log(`\n${ANSI.cyan}── ${hit.fileName} ──${ANSI.reset}`);
+          console.log(readFileSync(hit.filePath, "utf-8").trim());
+          console.log("");
           continue;
         }
 
@@ -1186,7 +1218,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         if (!trailingTask) {
           activePatternName = foundPat.name;
           console.log(
-            `${ANSI.green}${foundPat.icon} 已切换当前会话执行范式为 [${foundPat.label}] (${foundPat.name})${ANSI.reset} ${ANSI.dim}— ${foundPat.description}${ANSI.reset}\n`,
+            `${ANSI.green}${foundPat.icon} 已切换执行范式为 [${foundPat.label}] (${foundPat.name})${ANSI.reset} ${ANSI.dim}— ${foundPat.description}（仅本会话生效）${ANSI.reset}\n`,
           );
           continue;
         }
@@ -1246,7 +1278,10 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           getCurrentPlanFile: () => currentPlanFile,
           clearCurrentPlanFile: () => {
             currentPlanFile = null;
+            executingPlanFile = null;
           },
+          getActivePattern: () => activePatternName,
+          getEffectiveContextMaxTokens,
           getHooks: () => hookManager,
           plugins: opts.plugins,
           copyBuffer,
@@ -1672,6 +1707,8 @@ async function handleSlashCommand(
     setPermissionMode: (m: PermissionMode) => void;
     getCurrentPlanFile: () => string | null;
     clearCurrentPlanFile: () => void;
+    getActivePattern: () => string;
+    getEffectiveContextMaxTokens: () => number;
     getHooks: () => HookManager;
     plugins: PluginKernel;
     copyBuffer: CopyBuffer;
@@ -1798,7 +1835,8 @@ async function handleSlashCommand(
       return false;
     }
 
-    case "/resume": {
+    case "/resume":
+    case "/s": {
       const found = SessionTree.findSession(ctx.sessionsDir, arg || undefined);
       if (!found) {
         console.log(
@@ -1809,6 +1847,7 @@ async function handleSlashCommand(
       const loaded = SessionTree.load(found.filePath);
       ctx.setSession(loaded);
       ctx.deactivateSkill();
+      ctx.clearCurrentPlanFile();
       console.log(
         `${ANSI.green}已切换到会话 ${loaded.sessionId}${loaded.title ? ` (${loaded.title})` : ""}${ANSI.reset} ${ANSI.dim}(nodes=${loaded.getNodeCount()}, HEAD=${loaded.headId ?? "root"})${ANSI.reset}\n`,
       );
@@ -1862,14 +1901,18 @@ async function handleSlashCommand(
 
     case "/model":
       if (!arg) {
-        console.log(`${ANSI.dim}当前大脑模型: ${ctx.getModel()}${ANSI.reset}\n`);
+        console.log(
+          `${ANSI.dim}当前大脑模型: ${ctx.getModel()}（用 /model <ID|序号> 切换，/models 拉取全部模型）${ANSI.reset}\n`,
+        );
       } else {
         const idx = /^\d+$/.test(arg) ? Number(arg) - 1 : -1;
         const cached = ctx.getCachedModels();
         const resolved =
           idx >= 0 && idx < cached.length ? cached[idx]!.id : arg;
         ctx.setModel(resolved);
-        console.log(`${ANSI.yellow}已切换大脑模型为: ${resolved}${ANSI.reset}\n`);
+        console.log(
+          `${ANSI.yellow}已切换大脑模型为: ${resolved}${ANSI.reset} ${ANSI.dim}（仅本会话生效）${ANSI.reset}\n`,
+        );
       }
       return false;
 
@@ -1884,7 +1927,9 @@ async function handleSlashCommand(
         const resolved =
           idx >= 0 && idx < cached.length ? cached[idx]!.id : arg;
         ctx.setFastModel(resolved);
-        console.log(`${ANSI.yellow}已切换小脑模型为: ${resolved}${ANSI.reset}\n`);
+        console.log(
+          `${ANSI.yellow}已切换小脑模型为: ${resolved}${ANSI.reset} ${ANSI.dim}（仅本会话生效）${ANSI.reset}\n`,
+        );
       }
       return false;
 
@@ -1913,9 +1958,19 @@ async function handleSlashCommand(
     case "/prompt": {
       const cfg = ctx.getConfig();
       if (!arg) {
+        const profiles = listPromptProfiles(cfg.cwd);
         console.log(
-          `${ANSI.dim}当前 Prompt 预设: ${cfg.promptName} (${cfg.promptTemplateFile})${ANSI.reset}\n`,
+          `${ANSI.dim}当前 Prompt 预设: ${cfg.promptName}（用 /prompt <名称|序号> 切换，仅本会话生效）:${ANSI.reset}`,
         );
+        for (const [i, p] of profiles.entries()) {
+          const mark =
+            p.name === cfg.promptName ? `${ANSI.green}*${ANSI.reset}` : " ";
+          const src = p.source === "project" ? " [project]" : "";
+          console.log(
+            ` ${mark} [${i + 1}] ${ANSI.cyan}${p.name}${ANSI.reset}${ANSI.dim} — ${p.summary}${src}${ANSI.reset}`,
+          );
+        }
+        console.log();
         return false;
       }
       try {
@@ -1925,7 +1980,7 @@ async function handleSlashCommand(
           idx >= 0 && idx < profiles.length ? profiles[idx]!.name : arg;
         const resolved = ctx.switchPrompt(target);
         console.log(
-          `${ANSI.green}已切换 System Prompt 预设为 [${resolved.name}]${ANSI.reset} ${ANSI.dim}(${resolved.filePath})${ANSI.reset}\n`,
+          `${ANSI.green}已切换 System Prompt 预设为 [${resolved.name}]${ANSI.reset} ${ANSI.dim}(${resolved.filePath}，仅本会话生效)${ANSI.reset}\n`,
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -2065,10 +2120,18 @@ async function handleSlashCommand(
     case "/theme": {
       const cfg = ctx.getConfig();
       if (!arg) {
-        const cur = T();
+        const themes = listThemes(cfg.cwd);
         console.log(
-          `${ANSI.dim}当前主题: ${cur.name} — ${cur.description}${cur.filePath ? ` (${cur.filePath})` : ""}${ANSI.reset}\n`,
+          `${ANSI.dim}可用配色主题 (${themes.length})，用 /theme <名称|序号> 热切换并全局记住:${ANSI.reset}`,
         );
+        for (const [i, t] of themes.entries()) {
+          const mark =
+            t.name === cfg.themeName ? `${ANSI.green}*${ANSI.reset}` : " ";
+          console.log(
+            ` ${mark} [${i + 1}] ${t.swatches} ${ANSI.cyan}${t.name}${ANSI.reset} ${ANSI.dim}[${t.source}] — ${t.description}${ANSI.reset}`,
+          );
+        }
+        console.log();
         return false;
       }
       try {
@@ -2107,14 +2170,20 @@ async function handleSlashCommand(
         cfg.skillRouterThreshold,
       );
       const routerState = `${cfg.skillRouterMode} (阈值=${cfg.skillRouterThreshold}, 当前=${routerActive ? "小脑动态装配" : "静态全量索引"})`;
+      const wfs = discoverWorkflows(cfg.cwd);
+      const wfText = wfs.length > 0 ? wfs.map((w) => w.name).join(", ") : "(无)";
       console.log(
         [
-          `${ANSI.dim}当前生效配置:${ANSI.reset}`,
+          `${ANSI.dim}当前生效配置与运行态:${ANSI.reset}`,
           `  配置文件:   ${files}`,
           `  配色主题:   ${cfg.themeName}${cfg.themeFile ? ` (${cfg.themeFile})` : ""}`,
           `  Prompt预设: ${cfg.promptName} (${cfg.promptTemplateFile})`,
+          `  权限模式:   ${ctx.getPermissionMode()}`,
+          `  执行范式:   ${ctx.getActivePattern()}`,
+          `  单步调试:   ${ctx.getDebugMode() ? "开启" : "关闭"}`,
           `  AGENTS.md:  ${agentsText}`,
           `  Skills:     ${skillsText}`,
+          `  工作流:     ${wfText}`,
           `  Skill路由:  ${routerState}`,
           `  Endpoint:   ${cfg.baseUrl}`,
           `  大脑模型:   ${ctx.getModel()}`,
@@ -2155,6 +2224,22 @@ async function handleSlashCommand(
     }
 
     case "/plugin": {
+      if (!arg) {
+        const list = ctx.plugins.list();
+        console.log(
+          `${ANSI.dim}已加载插件 (${list.length}，用法: /plugin <on|off|reload> <插件名>):${ANSI.reset}`,
+        );
+        for (const p of list) {
+          const badge = p.enabled
+            ? `${ANSI.green}ON ${ANSI.reset}`
+            : `${ANSI.red}OFF${ANSI.reset}`;
+          console.log(
+            `  [${badge}] ${ANSI.cyan}${p.name}@${p.version}${ANSI.reset} ${ANSI.dim}[${p.source}] — ${p.description}${ANSI.reset}`,
+          );
+        }
+        console.log();
+        return false;
+      }
       const action = rest[0]?.toLowerCase();
       const target = rest[1]?.trim();
       if (
@@ -2434,13 +2519,12 @@ async function handleSlashCommand(
       const cfg = ctx.getConfig();
       const msgs = session.getActiveMessages(cfg.systemPrompt);
       const b = analyzeContextBudget(msgs);
-      const bar = renderBudgetBar(b.totalTokens, cfg.contextMaxTokens);
-      const autoAt = Math.floor(
-        cfg.contextMaxTokens * cfg.contextCompactThreshold,
-      );
+      const effMax = ctx.getEffectiveContextMaxTokens();
+      const bar = renderBudgetBar(b.totalTokens, effMax);
+      const autoAt = Math.floor(effMax * cfg.contextCompactThreshold);
       console.log(
         [
-          `${ANSI.cyan}当前上下文预算${ANSI.reset}  ${bar}  ${ANSI.dim}(~${b.totalTokens} / ${cfg.contextMaxTokens} tokens)${ANSI.reset}`,
+          `${ANSI.cyan}当前上下文预算${ANSI.reset}  ${bar}  ${ANSI.dim}(~${b.totalTokens} / ${effMax} tokens)${ANSI.reset}`,
           `  System Prompt:  ~${b.systemTokens} tokens`,
           `  对话消息:       ~${b.conversationTokens} tokens`,
           `  工具输出:       ~${b.toolOutputTokens} tokens`,
