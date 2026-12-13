@@ -2,6 +2,7 @@
 
 ## [2026-12-13]
 ### 新增
+- 支持句子任意位置 `$xxx` 按 `Tab` 弹出技能补全菜单（带 `desc` 说明，选完继续写句子），同时将全部 Skills 注册进 `/` 一级菜单支持 `/技能名 [任务]` 选中 `Enter` 一步直达立刻执行（`src/cli/commands.ts`、`src/cli/repl.ts`、`tests/commands.test.ts`）
 - 升级终端输入器为交互式弹窗补全菜单（`src/cli/prompt-input.ts`、`src/cli/repl.ts`）：按 `Tab` 在输入行下方渲染带 `desc` 说明的高亮候选列表，支持 `↑`/`↓` 循环选中、`Enter` 确认（无参命令或二级参数选完直接执行，带参命令自动展开下一级候选）、`Esc` 关闭、实时输入过滤与历史翻阅（`tests/prompt-input.test.ts`）
 - 新增斜杠命令统一注册表与 Tab 自动补全引擎（`src/cli/commands.ts`、`src/cli/repl.ts`）：支持一级 `/xxx` 命令补全与二级参数动态补全（`/prompt`、`/skill`、`/learn -u`、`/model`、`/checkout`），多候选时自动展示带 `desc` 介绍的对齐清单，并统一驱动 `/help` 分组文档（`tests/commands.test.ts`）
 - 增强旧 Skill 增量更新能力：支持 `/learn -u <name> [说明]` 定向原位修订旧技能并输出 `change_summary`、自动感知当前激活的粘性技能优先增量更新而非重复造轮子，同时更新 `skills/skill-creator/SKILL.md` 规范 `read -> edit` 修订流程（`src/agent/skill-learner.ts`、`src/cli/repl.ts`、`tests/skill-learner.test.ts`）

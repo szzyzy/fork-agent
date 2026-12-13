@@ -181,28 +181,68 @@ export interface CompletionResult {
 }
 
 /**
- * 纯函数斜杠命令补全引擎（支持一级 /xxx 补全 + 二级参数补全，附带 desc 介绍）
+ * 纯函数交互补全引擎：
+ * 1. 行内任意位置 `$xxx` -> 补全已发现 Skills（带 desc，选中后继续输入不提前提交）
+ * 2. 行首 `/xxx` -> 补全内置命令 + `/技能名` 一键执行（带 desc）
+ * 3. 二级参数（`/prompt`、`/skill`、`/learn -u`、`/model`、`/checkout`）-> 动态补全（带 desc）
  */
 export function computeSlashCompletions(
   line: string,
   ctx: CompletionContext,
 ): CompletionResult {
+  // 1. 优先支持句子任意位置的 `$skill-name` 行内技能补全（如 "帮我用 $git"）
+  const dollarMatch = line.match(/(?:^|\s)(\$[a-zA-Z0-9_-]*)$/);
+  if (dollarMatch) {
+    const token = dollarMatch[1]!;
+    const prefix = token.slice(1).toLowerCase();
+    const matchedSkills = ctx
+      .getSkills()
+      .filter((s) => s.name.toLowerCase().startsWith(prefix));
+    const candidates: CompletionCandidate[] = matchedSkills.map((s) => ({
+      value: `$${s.name} `,
+      label: `$${s.name}`,
+      desc: s.description,
+      // 句子里插技能名后通常还要继续写任务，不自动提交
+      submitOnEnter: false,
+    }));
+    return {
+      completions: candidates.map((c) => c.value),
+      substring: token,
+      candidates,
+    };
+  }
+
   if (!line.startsWith("/")) {
     return { completions: [], substring: line, candidates: [] };
   }
 
-  // 一级补全：仍在输入命令名（无空格）
+  // 2. 一级补全：内置命令 + 所有 Skill 作为 `/技能名` 一步直达
   if (!line.includes(" ")) {
     const lower = line.toLowerCase();
-    const matched = SLASH_COMMANDS.filter((c) =>
+    const builtinMatches: CompletionCandidate[] = SLASH_COMMANDS.filter((c) =>
       c.name.toLowerCase().startsWith(lower),
-    );
-    const candidates: CompletionCandidate[] = matched.map((c) => ({
+    ).map((c) => ({
       value: `${c.name} `,
       label: c.usage,
       desc: c.desc,
       submitOnEnter: !c.takesArgs,
     }));
+
+    const builtinNames = new Set(SLASH_COMMANDS.map((c) => c.name.toLowerCase()));
+    const skillMatches: CompletionCandidate[] = ctx
+      .getSkills()
+      .filter((s) => {
+        const slashName = `/${s.name.toLowerCase()}`;
+        return !builtinNames.has(slashName) && slashName.startsWith(lower);
+      })
+      .map((s) => ({
+        value: `/${s.name} `,
+        label: `/${s.name}`,
+        desc: `[skill] ${s.description}`,
+        submitOnEnter: true,
+      }));
+
+    const candidates = [...builtinMatches, ...skillMatches];
     return {
       completions: candidates.map((c) => c.value),
       substring: line,
@@ -330,6 +370,8 @@ export function formatHelpText(): string {
     }
     lines.push("");
   }
-  lines.push("提示: 输入 / 或命令前缀后按 Tab 可自动补全并显示命令说明。");
+  lines.push(
+    "提示: 输入 / 或在句子任意位置输入 $ 后按 Tab，即可上下键选择并查看说明；也可直接用 /技能名 立刻执行技能。",
+  );
   return lines.join("\n");
 }

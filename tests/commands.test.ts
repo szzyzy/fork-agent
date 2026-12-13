@@ -72,4 +72,26 @@ describe("Slash 命令自动补全与 desc 说明", () => {
     expect(help).toContain("/learn");
     expect(help).toContain("Tab");
   });
+
+  test("支持行内 $xxx 技能补全（含 desc）与 /技能名 一级直达补全", () => {
+    // 行首 $ 补全全部技能
+    const allDollar = computeSlashCompletions("$", mockCtx);
+    expect(allDollar.completions).toEqual([
+      "$git-commit-review ",
+      "$skill-creator ",
+    ]);
+    expect(allDollar.candidates[0]?.desc).toBe("提交前自检");
+    expect(allDollar.candidates[0]?.submitOnEnter).toBe(false);
+
+    // 句子中间 $g 补全
+    const midDollar = computeSlashCompletions("帮我改完代码后跑 $g", mockCtx);
+    expect(midDollar.substring).toBe("$g");
+    expect(midDollar.completions).toEqual(["$git-commit-review "]);
+
+    // /git 一级补全直接命中 Skill 并带 [skill] desc，选中 Enter 立刻执行
+    const slashSkill = computeSlashCompletions("/git", mockCtx);
+    expect(slashSkill.completions).toEqual(["/git-commit-review "]);
+    expect(slashSkill.candidates[0]?.desc).toContain("[skill]");
+    expect(slashSkill.candidates[0]?.submitOnEnter).toBe(true);
+  });
 });

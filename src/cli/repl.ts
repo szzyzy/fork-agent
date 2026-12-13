@@ -286,95 +286,118 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
 
     autoReloadIfChanged();
 
+    let userInputForTurn: string | null = trimmed;
+
     if (trimmed.startsWith("/")) {
-      const shouldExit = await handleSlashCommand(trimmed, {
-        getClient: () => client,
-        getConfig: () => config,
-        getSession: () => session,
-        setSession: (next) => {
-          session = next;
-        },
-        sessionsDir: opts.sessionsDir,
-        tools: opts.tools,
-        getModel: () => currentModel,
-        setModel: (m) => {
-          currentModel = m;
-        },
-        getFastModel: () => currentFastModel,
-        setFastModel: (m) => {
-          currentFastModel = m;
-        },
-        getCachedModels: () => cachedModels,
-        setCachedModels: (list) => {
-          cachedModels = list;
-        },
-        getActiveSkills: () => activeSkills,
-        activateSkill: (name: string) => {
-          const hit = config.skills.find((s) => s.name === name);
-          if (!hit) {
-            throw new Error(
-              `未找到技能 "${name}"，输入 /skills 查看可用列表。`,
+      // 支持 `/技能名 [补充任务]` 一步直达立刻执行该技能
+      const [firstTok, ...restToks] = trimmed.split(/\s+/);
+      const maybeSkillName = firstTok!.slice(1).toLowerCase();
+      const matchedSkill = config.skills.find(
+        (s) => s.name.toLowerCase() === maybeSkillName,
+      );
+
+      if (matchedSkill) {
+        if (!activeSkills.some((x) => x.name === matchedSkill.name)) {
+          activeSkills.push(matchedSkill);
+        }
+        const extraTask = restToks.join(" ").trim();
+        console.log(
+          `${ANSI.dim}⚡ [直接执行技能] ${matchedSkill.name}${ANSI.reset}`,
+        );
+        userInputForTurn =
+          extraTask || `请严格按照技能 ${matchedSkill.name} 的步骤执行。`;
+      } else {
+        const shouldExit = await handleSlashCommand(trimmed, {
+          getClient: () => client,
+          getConfig: () => config,
+          getSession: () => session,
+          setSession: (next) => {
+            session = next;
+          },
+          sessionsDir: opts.sessionsDir,
+          tools: opts.tools,
+          getModel: () => currentModel,
+          setModel: (m) => {
+            currentModel = m;
+          },
+          getFastModel: () => currentFastModel,
+          setFastModel: (m) => {
+            currentFastModel = m;
+          },
+          getCachedModels: () => cachedModels,
+          setCachedModels: (list) => {
+            cachedModels = list;
+          },
+          getActiveSkills: () => activeSkills,
+          activateSkill: (name: string) => {
+            const hit = config.skills.find((s) => s.name === name);
+            if (!hit) {
+              throw new Error(
+                `未找到技能 "${name}"，输入 /skills 查看可用列表。`,
+              );
+            }
+            if (!activeSkills.some((s) => s.name === hit.name)) {
+              activeSkills.push(hit);
+            }
+            return hit;
+          },
+          deactivateSkill: (name?: string) => {
+            if (!name) {
+              const count = activeSkills.length;
+              activeSkills = [];
+              return count;
+            }
+            const before = activeSkills.length;
+            activeSkills = activeSkills.filter((s) => s.name !== name);
+            return before - activeSkills.length;
+          },
+          refreshConfigNow: () => {
+            const next = loadConfig({
+              cwd: config.cwd,
+              configPath: opts.reloadOverrides?.configPath,
+              prompt: opts.reloadOverrides?.prompt,
+            });
+            config = next;
+            configFingerprint = getConfigFingerprint(
+              next.cwd,
+              opts.reloadOverrides?.configPath,
+              next.promptTemplateFile,
             );
-          }
-          if (!activeSkills.some((s) => s.name === hit.name)) {
-            activeSkills.push(hit);
-          }
-          return hit;
-        },
-        deactivateSkill: (name?: string) => {
-          if (!name) {
-            const count = activeSkills.length;
-            activeSkills = [];
-            return count;
-          }
-          const before = activeSkills.length;
-          activeSkills = activeSkills.filter((s) => s.name !== name);
-          return before - activeSkills.length;
-        },
-        refreshConfigNow: () => {
-          const next = loadConfig({
-            cwd: config.cwd,
-            configPath: opts.reloadOverrides?.configPath,
-            prompt: opts.reloadOverrides?.prompt,
-          });
-          config = next;
-          configFingerprint = getConfigFingerprint(
-            next.cwd,
-            opts.reloadOverrides?.configPath,
-            next.promptTemplateFile,
-          );
-        },
-        switchPrompt: (spec: string) => {
-          const resolved = resolvePromptTemplatePath(config.cwd, spec);
-          if (!existsSync(resolved.filePath)) {
-            throw new Error(
-              `未找到 Prompt 模板 "${spec}"（期望路径: ${resolved.filePath}）。输入 /prompts 查看全部可用预设。`,
+          },
+          switchPrompt: (spec: string) => {
+            const resolved = resolvePromptTemplatePath(config.cwd, spec);
+            if (!existsSync(resolved.filePath)) {
+              throw new Error(
+                `未找到 Prompt 模板 "${spec}"（期望路径: ${resolved.filePath}）。输入 /prompts 查看全部可用预设。`,
+              );
+            }
+            const nextSystemPrompt = buildSystemPrompt({
+              cwd: config.cwd,
+              prompt: spec,
+              agentsMd: config.agentsMdContent,
+              skillsIndex: config.skillsIndex,
+              extraInstructions: config.extraInstructions,
+            });
+            config = {
+              ...config,
+              promptName: resolved.name,
+              promptTemplateFile: resolved.filePath,
+              systemPrompt: nextSystemPrompt,
+            };
+            configFingerprint = getConfigFingerprint(
+              config.cwd,
+              opts.reloadOverrides?.configPath,
+              config.promptTemplateFile,
             );
-          }
-          const nextSystemPrompt = buildSystemPrompt({
-            cwd: config.cwd,
-            prompt: spec,
-            agentsMd: config.agentsMdContent,
-            skillsIndex: config.skillsIndex,
-            extraInstructions: config.extraInstructions,
-          });
-          config = {
-            ...config,
-            promptName: resolved.name,
-            promptTemplateFile: resolved.filePath,
-            systemPrompt: nextSystemPrompt,
-          };
-          configFingerprint = getConfigFingerprint(
-            config.cwd,
-            opts.reloadOverrides?.configPath,
-            config.promptTemplateFile,
-          );
-          return resolved;
-        },
-      });
-      if (shouldExit) break;
-      continue;
+            return resolved;
+          },
+        });
+        if (shouldExit) break;
+        continue;
+      }
     }
+
+    const effectivePrompt = userInputForTurn;
 
     // 从当前 HEAD 回溯组装活跃分支上下文
     const activeMessages = session.getActiveMessages(config.systemPrompt);
@@ -386,7 +409,10 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       .filter((s): s is SkillMeta => Boolean(s));
 
     // 2. 行内快捷点名（$skill-name）：0ms 精准激活，跳过小脑猜测
-    const inlineMentions = extractInlineSkillMentions(trimmed, config.skills);
+    const inlineMentions = extractInlineSkillMentions(
+      effectivePrompt,
+      config.skills,
+    );
     for (const s of inlineMentions) {
       if (!activeSkills.some((x) => x.name === s.name)) {
         activeSkills.push(s);
@@ -404,7 +430,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       config.skillRouterMode,
       config.skillRouterThreshold,
     );
-    if (useRouter && inlineMentions.length === 0) {
+    if (useRouter && inlineMentions.length === 0 && !trimmed.startsWith("/")) {
       const recentContext = activeMessages
         .filter((m) => m.role === "user" || m.role === "assistant")
         .slice(-4)
@@ -415,7 +441,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         client,
         fastModel: currentFastModel,
         skills: config.skills,
-        userQuery: trimmed,
+        userQuery: effectivePrompt,
         recentContext: recentContext || undefined,
         maxSelected: config.skillMaxSelected,
       });
@@ -433,7 +459,10 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       }
     }
 
-    const llmUserContent = formatAssembledSkillsForTurn(activeSkills, trimmed);
+    const llmUserContent = formatAssembledSkillsForTurn(
+      activeSkills,
+      effectivePrompt,
+    );
     activeMessages.push({ role: "user", content: llmUserContent });
 
     try {
