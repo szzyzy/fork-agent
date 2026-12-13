@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import process, { stdin as input, stdout as output } from "node:process";
 import { compactHistoryWithFastModel } from "../agent/compactor.ts";
@@ -12,6 +12,7 @@ import {
   cleanAllGoals,
   createGoalRecord,
   DEFAULT_GOAL_DONE_RETENTION_HOURS,
+  evaluateGoalDoneCriteria,
   hasGoalDoneSignal,
   listGoalRecords,
   parseGoalArgs,
@@ -82,7 +83,7 @@ import {
   routeSkillsWithFastModel,
   shouldUseSkillRouter,
 } from "../agent/skill-router.ts";
-import type { SkillMeta } from "../agent/skills.ts";
+import { parseSkillFrontmatter, type SkillMeta } from "../agent/skills.ts";
 import {
   getConfigFingerprint,
   loadConfig,
@@ -836,34 +837,68 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           permissionHook.resetSessionApprovals();
         }
 
+        // Goal = Skill + Loop：若目标文本中带 $skill-name，自动继承该 Skill 的 SOP / verify / max_rounds / done_criteria
+        const { skills: goalSkills } = extractInlineSkillMentions(
+          parsedGoal.goal,
+          config.skills,
+        );
+        const primarySkill = goalSkills[0];
+        let skillSopBody: string | undefined;
+        if (primarySkill && existsSync(primarySkill.filePath)) {
+          try {
+            skillSopBody = parseSkillFrontmatter(
+              readFileSync(primarySkill.filePath, "utf-8"),
+            ).body;
+          } catch {
+            // 忽略读取异常
+          }
+        }
+        const effectiveVerifyCmd = parsedGoal.verifyCmd ?? primarySkill?.verify;
+        const effectiveMaxRounds = rawGoalArg.includes("--max-rounds")
+          ? parsedGoal.maxRounds
+          : (primarySkill?.maxRounds ?? parsedGoal.maxRounds);
+        const effectiveDoneCriteria = primarySkill?.doneCriteria ?? [];
+
         const goalStart = performance.now();
         const goalRec = createGoalRecord(goalsDir, {
           sessionId: session.sessionId,
           goal: parsedGoal.goal,
-          verifyCmd: parsedGoal.verifyCmd,
-          maxRounds: parsedGoal.maxRounds,
+          verifyCmd: effectiveVerifyCmd,
+          maxRounds: effectiveMaxRounds,
         });
 
         const { colors: gc } = T();
+        const skillTag = primarySkill ? ` · Skill: $${primarySkill.name}` : "";
+        const dodTag =
+          effectiveDoneCriteria.length > 0
+            ? ` · DoD: ${effectiveDoneCriteria.length} 条`
+            : "";
         console.log(
-          `${gc.primary}╭─ 🎯 启动持久自治目标 (/goal)${gc.reset} ${gc.muted}(最多 ${parsedGoal.maxRounds} 轮${parsedGoal.verifyCmd ? ` · 验收: ${parsedGoal.verifyCmd}` : ""})${gc.reset}\n` +
+          `${gc.primary}╭─ 🎯 启动持久自治目标 (/goal)${gc.reset} ${gc.muted}(最多 ${effectiveMaxRounds} 轮${skillTag}${effectiveVerifyCmd ? ` · 验收: ${effectiveVerifyCmd}` : ""}${dodTag})${gc.reset}\n` +
             `${gc.primary}╰─${gc.reset} ${parsedGoal.goal} ${gc.muted}(随时按 Ctrl+C 安全刹车)${gc.reset}\n`,
         );
 
         let roundPrompt = buildGoalInitialPrompt(
           parsedGoal.goal,
-          parsedGoal.verifyCmd,
-          parsedGoal.maxRounds,
+          effectiveVerifyCmd,
+          effectiveMaxRounds,
+          primarySkill
+            ? {
+                skillName: primarySkill.name,
+                sopBody: skillSopBody,
+                doneCriteria: effectiveDoneCriteria,
+              }
+            : undefined,
         );
         let totalGoalSteps = 0;
         let idleRounds = 0;
         let finalStatus: "done" | "stopped" | "failed" = "stopped";
         let completedRounds = 0;
 
-        for (let round = 1; round <= parsedGoal.maxRounds; round++) {
+        for (let round = 1; round <= effectiveMaxRounds; round++) {
           completedRounds = round;
           console.log(
-            `${ANSI.dim}──── 🎯 [Goal 第 ${round}/${parsedGoal.maxRounds} 轮] ────${ANSI.reset}`,
+            `${ANSI.dim}──── 🎯 [Goal 第 ${round}/${effectiveMaxRounds} 轮] ────${ANSI.reset}`,
           );
 
           let goalMessages = session.getActiveMessages(config.systemPrompt);
@@ -934,33 +969,60 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
             );
 
             if (hasGoalDoneSignal(replyText)) {
-              if (parsedGoal.verifyCmd) {
+              if (effectiveVerifyCmd) {
                 console.log(
-                  `${ANSI.dim}🔍 [Goal 验收门禁] 正在执行: ${parsedGoal.verifyCmd}${ANSI.reset}`,
+                  `${ANSI.dim}🔍 [Goal 硬验收门禁] 正在执行: ${effectiveVerifyCmd}${ANSI.reset}`,
                 );
                 const verifyRes = await runGoalVerifyCommand(
-                  parsedGoal.verifyCmd,
+                  effectiveVerifyCmd,
                   config.cwd,
                   roundAbort.signal,
                 );
-                if (verifyRes.ok) {
+                if (!verifyRes.ok) {
                   console.log(
-                    `${ANSI.green}✓ [验收通过] exit_code=0${ANSI.reset}`,
+                    `${ANSI.red}✗ [硬验收未通过] exit_code=${verifyRes.exitCode}，自动驳回并进入下一轮修复...${ANSI.reset}\n`,
                   );
-                  finalStatus = "done";
-                  break;
+                  idleRounds = 0;
+                  roundPrompt = buildGoalContinuePrompt({
+                    round: round + 1,
+                    maxRounds: effectiveMaxRounds,
+                    goal: parsedGoal.goal,
+                    verifyFailure: verifyRes.output,
+                  });
+                  continue;
                 }
                 console.log(
-                  `${ANSI.red}✗ [验收未通过] exit_code=${verifyRes.exitCode}，自动驳回并进入下一轮修复...${ANSI.reset}\n`,
+                  `${ANSI.green}✓ [硬验收通过] exit_code=0${ANSI.reset}`,
                 );
-                idleRounds = 0;
-                roundPrompt = buildGoalContinuePrompt({
-                  round: round + 1,
-                  maxRounds: parsedGoal.maxRounds,
+              }
+              if (effectiveDoneCriteria.length > 0) {
+                console.log(
+                  `${ANSI.dim}🧠 [Goal DoD 软验收] 正在由小脑 (${currentFastModel}) 逐条核验 ${effectiveDoneCriteria.length} 项完成标准...${ANSI.reset}`,
+                );
+                const evalRes = await evaluateGoalDoneCriteria({
+                  client,
+                  fastModel: currentFastModel,
                   goal: parsedGoal.goal,
-                  verifyFailure: verifyRes.output,
+                  doneCriteria: effectiveDoneCriteria,
+                  finalReply: replyText,
+                  signal: roundAbort.signal,
                 });
-                continue;
+                if (!evalRes.passed) {
+                  console.log(
+                    `${ANSI.red}✗ [DoD 审核未通过] 缺失项: ${evalRes.missing.join("；")}，自动驳回继续补齐...${ANSI.reset}\n`,
+                  );
+                  idleRounds = 0;
+                  roundPrompt = buildGoalContinuePrompt({
+                    round: round + 1,
+                    maxRounds: effectiveMaxRounds,
+                    goal: parsedGoal.goal,
+                    criteriaMissing: evalRes.missing,
+                  });
+                  continue;
+                }
+                console.log(
+                  `${ANSI.green}✓ [DoD 软验收通过] 所有完成标准已核验达标${ANSI.reset}`,
+                );
               }
               finalStatus = "done";
               break;
@@ -982,7 +1044,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
 
             roundPrompt = buildGoalContinuePrompt({
               round: round + 1,
-              maxRounds: parsedGoal.maxRounds,
+              maxRounds: effectiveMaxRounds,
               goal: parsedGoal.goal,
             });
           } catch (err) {
@@ -1003,9 +1065,9 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
             updateGoalRecord(goalRec.filePath, {
               status: finalStatus === "done" ? "done" : "running",
               goal: parsedGoal.goal,
-              verifyCmd: parsedGoal.verifyCmd,
+              verifyCmd: effectiveVerifyCmd,
               rounds: completedRounds,
-              maxRounds: parsedGoal.maxRounds,
+              maxRounds: effectiveMaxRounds,
               createdAt: goalRec.createdAt,
             });
           }
@@ -1014,9 +1076,9 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         updateGoalRecord(goalRec.filePath, {
           status: finalStatus,
           goal: parsedGoal.goal,
-          verifyCmd: parsedGoal.verifyCmd,
+          verifyCmd: effectiveVerifyCmd,
           rounds: completedRounds,
-          maxRounds: parsedGoal.maxRounds,
+          maxRounds: effectiveMaxRounds,
           createdAt: goalRec.createdAt,
         });
 
@@ -1025,9 +1087,9 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           console.log(
             `${ANSI.green}🏁 [Goal 目标已彻底达成]${ANSI.reset} ${ANSI.dim}共 ${completedRounds} 轮 · ${totalGoalSteps} 步 · ${elapsedSec}s（记录保留 ${DEFAULT_GOAL_DONE_RETENTION_HOURS}h 后自动清理）${ANSI.reset}\n`,
           );
-        } else if (completedRounds >= parsedGoal.maxRounds && finalStatus !== "failed") {
+        } else if (completedRounds >= effectiveMaxRounds && finalStatus !== "failed") {
           console.log(
-            `${ANSI.yellow}⚠ [Goal 达到最大轮次上限 (${parsedGoal.maxRounds})]${ANSI.reset} ${ANSI.dim}共 ${totalGoalSteps} 步 · ${elapsedSec}s，可增大 --max-rounds 继续推进。${ANSI.reset}\n`,
+            `${ANSI.yellow}⚠ [Goal 达到最大轮次上限 (${effectiveMaxRounds})]${ANSI.reset} ${ANSI.dim}共 ${totalGoalSteps} 步 · ${elapsedSec}s，可增大 --max-rounds 继续推进。${ANSI.reset}\n`,
           );
         }
         continue;

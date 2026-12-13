@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   cleanAllGoals,
   createGoalRecord,
+  evaluateGoalDoneCriteria,
   hasGoalDoneSignal,
   listGoalRecords,
   loadGoalRecord,
@@ -14,6 +15,8 @@ import {
   runGoalVerifyCommand,
   updateGoalRecord,
 } from "../src/agent/goal-runner.ts";
+import { discoverSkills } from "../src/agent/skills.ts";
+import type { LLMClient, StreamEvent } from "../src/llm/types.ts";
 import { computeSlashCompletions } from "../src/cli/commands.ts";
 
 describe("持久自治目标引擎 (/goal /task)", () => {
@@ -118,5 +121,48 @@ describe("持久自治目标引擎 (/goal /task)", () => {
     expect(r2.completions[0]).toContain("--verify");
     const r3 = computeSlashCompletions("/task li", ctx);
     expect(r3.completions).toEqual(["list"]);
+  });
+
+  test("Goal = Skill + Loop：自动解析内置 feature-delivery 技能契约 + 小脑 DoD 软验收门禁", async () => {
+    const skills = discoverSkills(process.cwd(), { includeGlobal: false });
+    const fd = skills.find((s) => s.name === "feature-delivery");
+    expect(fd).toBeDefined();
+    expect(fd?.verify).toBe("bun test");
+    expect(fd?.maxRounds).toBe(12);
+    expect(fd?.doneCriteria && fd.doneCriteria.length).toBeGreaterThanOrEqual(3);
+
+    const mockFailClient: LLMClient = {
+      async *streamChat(): AsyncGenerator<StreamEvent> {
+        yield {
+          type: "text_delta",
+          text: '{"passed": false, "missing": ["未更新 CHANGELOG.md"]}',
+        };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+    const failEval = await evaluateGoalDoneCriteria({
+      client: mockFailClient,
+      fastModel: "fast",
+      goal: "实现新功能",
+      doneCriteria: fd!.doneCriteria!,
+      finalReply: "代码写完了，测试也过了。<GOAL_DONE>",
+    });
+    expect(failEval.passed).toBe(false);
+    expect(failEval.missing).toContain("未更新 CHANGELOG.md");
+
+    const mockPassClient: LLMClient = {
+      async *streamChat(): AsyncGenerator<StreamEvent> {
+        yield { type: "text_delta", text: '{"passed": true, "missing": []}' };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+    const passEval = await evaluateGoalDoneCriteria({
+      client: mockPassClient,
+      fastModel: "fast",
+      goal: "实现新功能",
+      doneCriteria: fd!.doneCriteria!,
+      finalReply: "代码已接入主程序，测试全绿，CHANGELOG.md 已更新。<GOAL_DONE>",
+    });
+    expect(passEval.passed).toBe(true);
   });
 });

@@ -2,6 +2,7 @@
 
 ## [2026-12-13]
 ### 新增
+- 升级 **`/goal` 为 `Skill + Loop` 架构**（`src/agent/skills.ts`、`src/agent/goal-runner.ts`、`src/cli/repl.ts`、`skills/feature-delivery/SKILL.md`）：`SKILL.md` frontmatter 支持声明 `verify`（默认硬验收命令）、`max_rounds` 与 `done_criteria`（完成判定清单 DoD）；输入 `/goal $skill-name <目标>` 自动继承该 Skill 的 SOP 与双层验收（先跑硬验收命令，再由小脑 `fastModel` 逐条核对 `done_criteria`，缺项自动驳回继续补齐），并内置 `feature-delivery` 示例 Goal Skill
 - 新增 **`/goal`（别名 `/task`）持久自治目标循环引擎**（`src/agent/goal-runner.ts`、`src/cli/repl.ts`、`src/cli/commands.ts`、`src/index.ts`）：支持多轮自动接力推进直到输出 `<GOAL_DONE>`、可选 `--verify "<命令>"` 硬验收门禁（不通过自动驳回并喂回报错继续修）、`--max-rounds N` 轮次上限、连续停滞保护、每轮自动 Compaction 防爆窗、`Ctrl+C` 即时安全刹车，以及 `.forkagent/goals/` 持久化台账（`done` 保留 12 小时，其余保留 3 天自动清理）
 - 新增 **CLI 代码块零依赖语法高亮**（`src/cli/highlight.ts`、`src/cli/markdown.ts`）：单遍词法扫描支持 TS/JS/Python/Go/Rust/JSON/YAML/Bash/SQL/Diff 与跨行块注释，自动跟随当前 Theme 24-bit TrueColor 配色（`/copy` 仍保持纯净无 ANSI 原文）
 - 新增 **交互式选择题卡片与 `ask_user` 工具**（`src/cli/choice-picker.ts`、`src/tools/ask-user.ts`、`src/cli/repl.ts`）：`/grill-me` 与 `/plan /grill-me` 逐题拷问时自动弹出主题化交互卡片，支持 **SGR 鼠标左键精准点击（DSR 光标行标定）**、**`↑`/`↓` 方向键 + `Enter`**、`A-Z`/`1-9` 快选，以及选中「✏️ 自定义输入」原地自由打字填写

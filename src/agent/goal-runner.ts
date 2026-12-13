@@ -9,6 +9,8 @@ import {
 } from "node:fs";
 import { basename, join } from "node:path";
 import { parseYaml } from "../config/yaml.ts";
+import { completeText } from "../llm/complete.ts";
+import type { LLMClient } from "../llm/types.ts";
 
 export type GoalStatus = "running" | "done" | "stopped" | "failed";
 
@@ -94,40 +96,62 @@ export function hasGoalDoneSignal(text: string): boolean {
 }
 
 /**
- * 构造首轮持久自治目标指令
+ * 构造首轮持久自治目标指令（支持融合 Skill SOP 与完成判定清单 DoD）
  */
 export function buildGoalInitialPrompt(
   goal: string,
   verifyCmd?: string,
   maxRounds: number = DEFAULT_GOAL_MAX_ROUNDS,
+  skillContract?: {
+    skillName: string;
+    sopBody?: string;
+    doneCriteria?: string[];
+  },
 ): string {
   const verifyRule = verifyCmd
     ? `- **硬性验收门禁**：你宣称完工后，系统会自动执行 \`${verifyCmd}\`，只有退出码为 0 才算真正完成；失败会自动退回给你继续修复。\n`
     : "";
+  const criteriaBlock =
+    skillContract?.doneCriteria && skillContract.doneCriteria.length > 0
+      ? `- **完成判定标准 (DoD · 小脑将逐条审核)**：\n${skillContract.doneCriteria.map((c, i) => `  ${i + 1}. ${c}`).join("\n")}\n`
+      : "";
+  const sopBlock = skillContract?.sopBody?.trim()
+    ? `\n## 挂载的 Goal Skill [${skillContract.skillName}] 执行规范\n${skillContract.sopBody.trim().slice(0, 4000)}\n`
+    : "";
   return (
-    `[Goal 持久自治模式 · 最多 ${maxRounds} 轮接力]\n` +
+    `[Goal 持久自治模式 · 最多 ${maxRounds} 轮接力${skillContract ? ` · Skill: ${skillContract.skillName}` : ""}]\n` +
     `请全力、彻底地完成以下目标，不要半途交差或只写骨架让用户自己补齐：\n` +
     `- 每轮尽量用并行只读工具高效定位，然后扎实写完代码并自我验证；\n` +
     verifyRule +
-    `- **完成协议**：只有在全部需求彻底落地且验证通过后，才在回复末尾单独输出 \`<GOAL_DONE>\`；如果本轮只完成了部分阶段，直接汇报已完成项与下一步，系统会自动接力下一轮。\n\n` +
+    criteriaBlock +
+    `- **完成协议**：只有在全部需求与完成标准彻底满足后，才在回复末尾单独输出 \`<GOAL_DONE>\`；如果本轮只完成了部分阶段，直接汇报已完成项与下一步，系统会自动接力下一轮。` +
+    `${sopBlock}\n` +
     `总目标：${goal}`
   );
 }
 
 /**
- * 构造下一轮自动接力续跑指令（或验收集失败驳回指令）
+ * 构造下一轮自动接力续跑指令（或硬验收 / 小脑软验收打回指令）
  */
 export function buildGoalContinuePrompt(params: {
   round: number;
   maxRounds: number;
   goal: string;
   verifyFailure?: string;
+  criteriaMissing?: string[];
 }): string {
   if (params.verifyFailure) {
     return (
-      `[Goal 第 ${params.round}/${params.maxRounds} 轮 · 验收未通过，驳回完工]\n` +
+      `[Goal 第 ${params.round}/${params.maxRounds} 轮 · 硬验收未通过，驳回完工]\n` +
       `系统执行验收命令失败，输出如下：\n\`\`\`\n${params.verifyFailure}\n\`\`\`\n` +
       `请定位根因并彻底修复，全部通过后再次在回复末尾输出 \`<GOAL_DONE>\`。`
+    );
+  }
+  if (params.criteriaMissing && params.criteriaMissing.length > 0) {
+    const list = params.criteriaMissing.map((m, i) => `${i + 1}. ${m}`).join("\n");
+    return (
+      `[Goal 第 ${params.round}/${params.maxRounds} 轮 · 完成标准 (DoD) 审核未通过，驳回完工]\n` +
+      `以下完成标准尚未满足，请继续补齐后再输出 \`<GOAL_DONE>\`：\n${list}`
     );
   }
   return (
@@ -135,6 +159,63 @@ export function buildGoalContinuePrompt(params: {
     `总目标尚未标记完成：${params.goal}\n` +
     `请基于当前进度继续推进剩余工作并验证，全部彻底完成后在回复末尾输出 \`<GOAL_DONE>\`。`
   );
+}
+
+/**
+ * 小脑软验收门禁（DoD Evaluator）：
+ * 对照 Skill 声明的 done_criteria 逐条检查大脑声称 `<GOAL_DONE>` 的总结是否真已达标。
+ * 解析失败或网络异常时优雅放行，绝不阻塞主循环。
+ */
+export async function evaluateGoalDoneCriteria(params: {
+  client: LLMClient;
+  fastModel: string;
+  goal: string;
+  doneCriteria: string[];
+  finalReply: string;
+  signal?: AbortSignal;
+}): Promise<{ passed: boolean; missing: string[] }> {
+  if (params.doneCriteria.length === 0) {
+    return { passed: true, missing: [] };
+  }
+
+  const criteriaList = params.doneCriteria
+    .map((c, i) => `${i + 1}. ${c}`)
+    .join("\n");
+  const prompt = [
+    "你是一名严格的交付验收裁判。请根据总目标、完成标准清单(DoD)以及执行者的最终汇报，判断是否所有标准都已明确完成。",
+    "仅输出合法 JSON（不要 markdown 代码块或多余文字）：{\"passed\": true/false, \"missing\": [\"未满足项1\"]}",
+    "",
+    `总目标：${params.goal}`,
+    `完成标准清单：\n${criteriaList}`,
+    `执行者最终汇报：\n${params.finalReply.slice(0, 3000)}`,
+  ].join("\n");
+
+  try {
+    const { text: raw } = await completeText({
+      client: params.client,
+      model: params.fastModel,
+      prompt,
+      temperature: 0,
+      signal: params.signal,
+    });
+    const jsonMatch = raw.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) return { passed: true, missing: [] };
+    const parsed = JSON.parse(jsonMatch[0]) as {
+      passed?: boolean;
+      missing?: unknown;
+    };
+    const missing = Array.isArray(parsed.missing)
+      ? parsed.missing.filter(
+          (x): x is string => typeof x === "string" && x.trim() !== "",
+        )
+      : [];
+    if (parsed.passed === false && missing.length > 0) {
+      return { passed: false, missing };
+    }
+    return { passed: true, missing: [] };
+  } catch {
+    return { passed: true, missing: [] };
+  }
 }
 
 /**

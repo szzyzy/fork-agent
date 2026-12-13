@@ -13,6 +13,12 @@ export interface SkillMeta {
   resources: string[];
   /** 可选：Frontmatter 中声明的允许工具白名单（软约束提示） */
   allowedTools?: string[];
+  /** 可选：Goal 自治模式默认硬验收命令（如 "bun test"） */
+  verify?: string;
+  /** 可选：Goal 自治模式默认最大接力轮数 */
+  maxRounds?: number;
+  /** 可选：Goal 自治模式软验收完成判定清单（DoD，由小脑模型核对） */
+  doneCriteria?: string[];
   source: "builtin" | "global" | "project";
 }
 
@@ -32,6 +38,9 @@ export function parseSkillFrontmatter(raw: string): {
   name?: string;
   description?: string;
   allowedTools?: string[];
+  verify?: string;
+  maxRounds?: number;
+  doneCriteria?: string[];
   body: string;
 } {
   const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
@@ -54,11 +63,35 @@ export function parseSkillFrontmatter(raw: string): {
           .map((x) => x.trim())
       : undefined;
 
+    const verify =
+      typeof meta.verify === "string" && meta.verify.trim() !== ""
+        ? meta.verify.trim()
+        : undefined;
+
+    const rawMaxRounds = meta.max_rounds ?? meta["max-rounds"];
+    const maxRounds =
+      typeof rawMaxRounds === "number" &&
+      Number.isFinite(rawMaxRounds) &&
+      rawMaxRounds >= 1
+        ? Math.floor(rawMaxRounds)
+        : undefined;
+
+    const rawCriteria = meta.done_criteria ?? meta["done-criteria"];
+    const doneCriteria = Array.isArray(rawCriteria)
+      ? rawCriteria
+          .filter((x): x is string => typeof x === "string" && x.trim() !== "")
+          .map((x) => x.trim())
+      : undefined;
+
     return {
       name,
       description,
       allowedTools:
         allowedTools && allowedTools.length > 0 ? allowedTools : undefined,
+      verify,
+      maxRounds,
+      doneCriteria:
+        doneCriteria && doneCriteria.length > 0 ? doneCriteria : undefined,
       body: (match[2] ?? "").trim(),
     };
   } catch {
@@ -178,6 +211,9 @@ export function discoverSkills(
           dirPath: absDir,
           resources: listSkillResources(absDir),
           allowedTools: parsed.allowedTools,
+          verify: parsed.verify,
+          maxRounds: parsed.maxRounds,
+          doneCriteria: parsed.doneCriteria,
           source,
         });
       } catch {
