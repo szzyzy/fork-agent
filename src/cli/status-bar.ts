@@ -62,7 +62,8 @@ export function readGitBranchFast(cwd: string): string | null {
  * 紧凑格式化 Token 数量（如 850 -> "850", 3502 -> "3.5k", 64000 -> "64k", 128000 -> "128k"）
  */
 export function formatTokenCompact(tokens: number): string {
-  if (tokens < 1000) return String(Math.max(0, Math.round(tokens)));
+  if (!Number.isFinite(tokens) || tokens <= 0) return "0";
+  if (tokens < 1000) return String(Math.round(tokens));
   const k = tokens / 1000;
   if (k >= 100) return `${Math.round(k)}k`;
   return k % 1 === 0 ? `${k.toFixed(0)}k` : `${k.toFixed(1)}k`;
