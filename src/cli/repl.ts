@@ -1,7 +1,8 @@
 import * as readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { runAgentLoop } from "../agent/loop.ts";
-import type { AppConfig } from "../config.ts";
+import { loadConfig, type AppConfig, type LoadConfigOverrides } from "../config.ts";
+import { OpenAICompatClient } from "../llm/openai-client.ts";
 import type { LLMClient, Message, ModelInfo } from "../llm/types.ts";
 import type { ToolRegistry } from "../tools/types.ts";
 
@@ -135,10 +136,13 @@ export async function runAgentTurn(options: {
  * 交互式终端 REPL（Stage 2：接入事件驱动 AgentLoop + 核心 4 工具）
  */
 export async function startRepl(
-  client: LLMClient,
-  config: AppConfig,
+  initialClient: LLMClient,
+  initialConfig: AppConfig,
   tools: ToolRegistry,
+  reloadOverrides?: LoadConfigOverrides,
 ): Promise<void> {
+  let client = initialClient;
+  let config = initialConfig;
   let currentModel = config.model;
   let currentFastModel = config.fastModel;
   const messages: Message[] = [
@@ -155,7 +159,7 @@ export async function startRepl(
     `${ANSI.dim}CWD: ${config.cwd} | Tools: ${tools.list().map((t) => t.definition.name).join(", ")}${ANSI.reset}`,
   );
   console.log(
-    `${ANSI.dim}输入任务开始对话；内置命令: /help /config /models /model /fast-model /tools /clear /history /exit${ANSI.reset}\n`,
+    `${ANSI.dim}输入任务开始对话；内置命令: /help /config /refresh /models /model /fast-model /tools /clear /history /exit${ANSI.reset}\n`,
   );
 
   let cachedModels: ModelInfo[] = [];
@@ -175,8 +179,8 @@ export async function startRepl(
 
       if (trimmed.startsWith("/")) {
         const shouldExit = await handleSlashCommand(trimmed, {
-          client,
-          config,
+          getClient: () => client,
+          getConfig: () => config,
           messages,
           tools,
           getModel: () => currentModel,
@@ -191,7 +195,48 @@ export async function startRepl(
           setCachedModels: (list) => {
             cachedModels = list;
           },
-          systemPrompt: config.systemPrompt,
+          reload: () => {
+            const prev = {
+              baseUrl: config.baseUrl,
+              model: currentModel,
+              fastModel: currentFastModel,
+              maxSteps: config.maxSteps,
+              systemPrompt: config.systemPrompt,
+            };
+            const next = loadConfig({
+              cwd: config.cwd,
+              configPath: reloadOverrides?.configPath,
+            });
+            config = next;
+            currentModel = next.model;
+            currentFastModel = next.fastModel;
+            client = new OpenAICompatClient({
+              apiKey: next.apiKey,
+              baseUrl: next.baseUrl,
+            });
+            cachedModels = [];
+            // 热更新当前会话的 system prompt，不清空已有对话历史
+            if (messages[0]?.role === "system") {
+              messages[0] = { role: "system", content: next.systemPrompt };
+            }
+            const changes: string[] = [];
+            if (prev.baseUrl !== next.baseUrl) {
+              changes.push(`base_url: ${prev.baseUrl} -> ${next.baseUrl}`);
+            }
+            if (prev.model !== next.model) {
+              changes.push(`model: ${prev.model} -> ${next.model}`);
+            }
+            if (prev.fastModel !== next.fastModel) {
+              changes.push(`fast_model: ${prev.fastModel} -> ${next.fastModel}`);
+            }
+            if (prev.maxSteps !== next.maxSteps) {
+              changes.push(`max_steps: ${prev.maxSteps} -> ${next.maxSteps}`);
+            }
+            if (prev.systemPrompt !== next.systemPrompt) {
+              changes.push("system_prompt: 已更新（保留当前对话历史）");
+            }
+            return { files: next.configFiles, changes };
+          },
         });
         if (shouldExit) break;
         continue;
@@ -226,8 +271,8 @@ export async function startRepl(
 async function handleSlashCommand(
   inputText: string,
   ctx: {
-    client: LLMClient;
-    config: AppConfig;
+    getClient: () => LLMClient;
+    getConfig: () => AppConfig;
     messages: Message[];
     tools: ToolRegistry;
     getModel: () => string;
@@ -236,7 +281,7 @@ async function handleSlashCommand(
     setFastModel: (m: string) => void;
     getCachedModels: () => ModelInfo[];
     setCachedModels: (list: ModelInfo[]) => void;
-    systemPrompt: string;
+    reload: () => { files: string[]; changes: string[] };
   },
 ): Promise<boolean> {
   const [cmd, ...rest] = inputText.split(/\s+/);
@@ -250,17 +295,46 @@ async function handleSlashCommand(
 
     case "/clear":
       ctx.messages.length = 0;
-      ctx.messages.push({ role: "system", content: ctx.systemPrompt });
+      ctx.messages.push({
+        role: "system",
+        content: ctx.getConfig().systemPrompt,
+      });
       console.log(`${ANSI.yellow}已清空当前对话上下文。${ANSI.reset}\n`);
       return false;
 
-    case "/models":
-      if (!ctx.client.listModels) {
+    case "/refresh":
+    case "/reload":
+      try {
+        const { files, changes } = ctx.reload();
+        const fileText =
+          files.length > 0 ? files.join(", ") : "(内置默认/环境变量)";
+        console.log(
+          `${ANSI.green}已热重载配置${ANSI.reset} ${ANSI.dim}[${fileText}]${ANSI.reset}`,
+        );
+        if (changes.length === 0) {
+          console.log(`${ANSI.dim}  (无字段变化)${ANSI.reset}\n`);
+        } else {
+          for (const line of changes) {
+            console.log(`  - ${ANSI.yellow}${line}${ANSI.reset}`);
+          }
+          console.log();
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(
+          `${ANSI.red}[重载失败，保留原配置] ${msg}${ANSI.reset}\n`,
+        );
+      }
+      return false;
+
+    case "/models": {
+      const client = ctx.getClient();
+      if (!client.listModels) {
         console.log(`${ANSI.yellow}当前客户端不支持列出模型。${ANSI.reset}\n`);
         return false;
       }
       try {
-        const models = await ctx.client.listModels();
+        const models = await client.listModels();
         ctx.setCachedModels(models);
         if (models.length === 0) {
           console.log(`${ANSI.yellow}网关未返回可用模型。${ANSI.reset}\n`);
@@ -287,6 +361,7 @@ async function handleSlashCommand(
         console.error(`${ANSI.red}[错误] ${msg}${ANSI.reset}\n`);
       }
       return false;
+    }
 
     case "/model":
       if (!arg) {
@@ -315,19 +390,20 @@ async function handleSlashCommand(
       return false;
 
     case "/config": {
+      const cfg = ctx.getConfig();
       const files =
-        ctx.config.configFiles.length > 0
-          ? ctx.config.configFiles.join(", ")
+        cfg.configFiles.length > 0
+          ? cfg.configFiles.join(", ")
           : "(未加载 YAML 文件，使用内置默认/环境变量)";
       console.log(
         [
           `${ANSI.dim}当前生效配置:${ANSI.reset}`,
           `  配置文件:   ${files}`,
-          `  Endpoint:   ${ctx.config.baseUrl}`,
+          `  Endpoint:   ${cfg.baseUrl}`,
           `  大脑模型:   ${ctx.getModel()}`,
           `  小脑模型:   ${ctx.getFastModel()}`,
-          `  最大步数:   ${ctx.config.maxSteps}`,
-          `  工作目录:   ${ctx.config.cwd}`,
+          `  最大步数:   ${cfg.maxSteps}`,
+          `  工作目录:   ${cfg.cwd}`,
           "",
         ].join("\n"),
       );
@@ -370,6 +446,7 @@ async function handleSlashCommand(
           "内置命令：",
           "  /help                 查看帮助",
           "  /config               查看当前生效的配置与加载的 YAML 文件",
+          "  /refresh              刷新配置（热重载 forkagent.yml，不重启、保留对话，兼容 /reload）",
           "  /models               从 Magpie/网关动态拉取可用模型列表",
           "  /model [id|序号]     查看或切换大脑模型（主循环推理/工具编排）",
           "  /fast-model [id|序号] 查看或切换小脑模型（后台命名/压缩/记忆提炼）",

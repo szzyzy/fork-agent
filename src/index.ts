@@ -105,7 +105,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  await startRepl(client, config, tools);
+  await startRepl(client, config, tools, { configPath: args.configPath });
 }
 
 main().catch((err) => {
