@@ -197,14 +197,19 @@ describe("Stage 7: Headless RPC（stdio JSON-RPC 2.0 + HTTP/SSE + Web UI）", ()
       const rpcJson = (await rpcRes.json()) as { result: { name: string } };
       expect(rpcJson.result.name).toBe("ForkAgent");
 
-      // 5. 带 Bearer Token 调用 POST /api/chat 消费 SSE 流
+      // 5. 带 Bearer Token 调用 POST /api/chat 消费 SSE 流（附带多模态图片并验证持久化附件读取）
+      const pngB64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
       const chatRes = await fetch(`${handle.url}/api/chat`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Authorization: "Bearer secret-123",
         },
-        body: JSON.stringify({ prompt: "hello http" }),
+        body: JSON.stringify({
+          prompt: "hello http",
+          images: [{ mimeType: "image/png", dataBase64: pngB64, label: "ui.png" }],
+        }),
       });
       expect(chatRes.status).toBe(200);
       expect(chatRes.headers.get("content-type")).toContain("text/event-stream");
@@ -212,6 +217,45 @@ describe("Stage 7: Headless RPC（stdio JSON-RPC 2.0 + HTTP/SSE + Web UI）", ()
       expect(sseText).toContain("event: agent_event");
       expect(sseText).toContain("HTTP_SSE_OK");
       expect(sseText).toContain("event: result");
+
+      // 6. 验证 P1-3：图片已持久化落盘且可通过 /api/attachments/:name 读取（刷新页面不丢图）
+      const sessGet = await engine.dispatch({
+        jsonrpc: "2.0",
+        id: 20,
+        method: "session.get",
+      });
+      const msgs = (
+        sessGet as { result: { messages: Array<{ images?: Array<{ filePath?: string }> }> } }
+      ).result.messages;
+      const savedPath = msgs[0]?.images?.[0]?.filePath;
+      expect(savedPath).toBeTruthy();
+      const fname = savedPath!.split(/[\\/]/).pop()!;
+      const imgFetch = await fetch(`${handle.url}/api/attachments/${fname}`);
+      expect(imgFetch.status).toBe(200);
+
+      // 7. 验证模型/Prompt 切换与 session.tree / session.fork
+      const setM = await engine.dispatch({
+        jsonrpc: "2.0",
+        id: 21,
+        method: "agent.setModel",
+        params: { model: "auto/glm-5.4" },
+      });
+      expect((setM as { result: { model: string } }).result.model).toBe("auto/glm-5.4");
+
+      const setP = await engine.dispatch({
+        jsonrpc: "2.0",
+        id: 22,
+        method: "agent.setPrompt",
+        params: { prompt: "review" },
+      });
+      expect((setP as { result: { promptProfile: string } }).result.promptProfile).toBe("review");
+
+      const treeRes = await engine.dispatch({
+        jsonrpc: "2.0",
+        id: 23,
+        method: "session.tree",
+      });
+      expect((treeRes as { result: { ascii: string } }).result.ascii).toContain("hello http");
     } finally {
       handle.stop();
     }

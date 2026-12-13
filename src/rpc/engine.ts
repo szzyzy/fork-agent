@@ -1,8 +1,20 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { analyzeContextBudget } from "../agent/context.ts";
 import type { HookManager } from "../agent/hooks.ts";
 import { runAgentLoop, type AgentEvent } from "../agent/loop.ts";
+import {
+  buildSystemPrompt,
+  listPromptProfiles,
+  resolvePromptTemplatePath,
+} from "../agent/prompt.ts";
 import type { AppConfig } from "../config.ts";
-import type { ImageAttachment, LLMClient, Message } from "../llm/types.ts";
+import type {
+  ImageAttachment,
+  LLMClient,
+  Message,
+  ModelInfo,
+} from "../llm/types.ts";
 import type { PluginKernel } from "../plugin/kernel.ts";
 import { SessionTree } from "../session/tree.ts";
 import type { ToolRegistry } from "../tools/types.ts";
@@ -71,10 +83,62 @@ export class RpcEngine {
   private session: SessionTree;
   private activeAbort: AbortController | null = null;
   private activeRequestId: string | number | null = null;
+  private currentModel: string;
+  private currentPromptName: string;
+  private currentSystemPrompt: string;
+  private cachedModels: ModelInfo[] = [];
 
   constructor(private readonly opts: RpcEngineOptions) {
     this.session =
       opts.session ?? SessionTree.create(opts.sessionsDir, opts.config.cwd);
+    this.currentModel = opts.config.model;
+    this.currentPromptName = opts.config.promptName;
+    this.currentSystemPrompt = opts.config.systemPrompt;
+  }
+
+  private getEffectiveContextMaxTokens(): number {
+    const meta = this.cachedModels.find((m) => m.id === this.currentModel);
+    if (meta?.contextWindow && meta.contextWindow > 1000) {
+      return meta.contextWindow;
+    }
+    return this.opts.config.contextMaxTokens;
+  }
+
+  /**
+   * 将内存 base64 图片持久化至 .forkagent/attachments/，并在 SessionTree 仅存轻量路径引用（刷新网页不丢图，不撑爆 JSONL）
+   */
+  private persistImageAttachments(
+    images?: ImageAttachment[],
+  ): ImageAttachment[] | undefined {
+    if (!images || images.length === 0) return undefined;
+    const attachDir = join(this.opts.config.cwd, ".forkagent", "attachments");
+    mkdirSync(attachDir, { recursive: true });
+    const persisted: ImageAttachment[] = [];
+
+    for (const img of images) {
+      let filePath = img.filePath;
+      if (!filePath && img.dataBase64) {
+        const ext =
+          img.mimeType === "image/jpeg"
+            ? "jpg"
+            : img.mimeType === "image/webp"
+              ? "webp"
+              : img.mimeType === "image/gif"
+                ? "gif"
+                : "png";
+        const fileName = `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}.${ext}`;
+        filePath = join(attachDir, fileName);
+        writeFileSync(filePath, Buffer.from(img.dataBase64, "base64"));
+      }
+      persisted.push({
+        mimeType: img.mimeType,
+        dataBase64: "",
+        filePath,
+        label: img.label || (filePath ? basename(filePath) : "image.png"),
+        sizeBytes: img.sizeBytes,
+      });
+    }
+    return persisted;
   }
 
   getCurrentSession(): SessionTree {
@@ -86,29 +150,26 @@ export class RpcEngine {
    */
   getInfo() {
     const activeMessages = this.session.getActiveMessages(
-      this.opts.config.systemPrompt,
+      this.currentSystemPrompt,
     );
     const budget = analyzeContextBudget(activeMessages);
+    const maxTokens = this.getEffectiveContextMaxTokens();
     return {
       name: "ForkAgent",
       version: "0.7.0",
       cwd: this.opts.config.cwd,
-      model: this.opts.config.model,
+      model: this.currentModel,
       fastModel: this.opts.config.fastModel,
-      promptProfile: this.opts.config.promptName,
+      promptProfile: this.currentPromptName,
       sessionId: this.session.sessionId,
       headId: this.session.headId,
       nodeCount: this.session.getNodeCount(),
       context: {
         usedTokens: budget.totalTokens,
-        maxTokens: this.opts.config.contextMaxTokens,
+        maxTokens,
         ratio:
-          this.opts.config.contextMaxTokens > 0
-            ? Number(
-                (budget.totalTokens / this.opts.config.contextMaxTokens).toFixed(
-                  3,
-                ),
-              )
+          maxTokens > 0
+            ? Number((budget.totalTokens / maxTokens).toFixed(3))
             : 0,
       },
       tools: this.opts.tools.definitions().map((d) => ({
@@ -154,11 +215,11 @@ export class RpcEngine {
       throw new Error("当前已有正在执行的任务，请先等待完成或调用 agent.abort 中止");
     }
 
-    const model = params.model?.trim() || this.opts.config.model;
+    const model = params.model?.trim() || this.currentModel;
     const maxSteps = params.maxSteps ?? this.opts.config.maxSteps;
 
     const activeMessages: Message[] = this.session.getActiveMessages(
-      this.opts.config.systemPrompt,
+      this.currentSystemPrompt,
     );
     const userMsg: Message = {
       role: "user",
@@ -215,9 +276,16 @@ export class RpcEngine {
         }
       }
 
-      // 将本轮产生的 user + assistant + tool 消息原子落盘到 SessionTree
+      // 将本轮产生的 user（含持久化图片引用）+ assistant + tool 消息原子落盘到 SessionTree
       const isFirstMessage = this.session.getNodeCount() === 0;
-      this.session.appendMessage({ role: "user", content: prompt });
+      const persistedImages = this.persistImageAttachments(params.images);
+      this.session.appendMessage({
+        role: "user",
+        content: prompt,
+        ...(persistedImages && persistedImages.length > 0
+          ? { images: persistedImages }
+          : {}),
+      });
       for (const msg of activeMessages.slice(prevLen)) {
         this.session.appendMessage(msg);
       }
@@ -272,6 +340,65 @@ export class RpcEngine {
 
         case "agent.info":
           return { jsonrpc: "2.0", id, result: this.getInfo() };
+
+        case "agent.models": {
+          if (this.opts.client.listModels) {
+            try {
+              const list = await this.opts.client.listModels();
+              if (list.length > 0) this.cachedModels = list;
+            } catch {
+              // 网关暂不可用时返回已有缓存
+            }
+          }
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              currentModel: this.currentModel,
+              models: this.cachedModels,
+            },
+          };
+        }
+
+        case "agent.setModel": {
+          const model =
+            typeof params.model === "string" ? params.model.trim() : "";
+          if (!model) throw new Error("agent.setModel 必须提供 model 参数");
+          this.currentModel = model;
+          return { jsonrpc: "2.0", id, result: this.getInfo() };
+        }
+
+        case "agent.prompts": {
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              currentPrompt: this.currentPromptName,
+              prompts: listPromptProfiles(this.opts.config.cwd),
+            },
+          };
+        }
+
+        case "agent.setPrompt": {
+          const promptName =
+            typeof params.prompt === "string" ? params.prompt.trim() : "";
+          if (!promptName) {
+            throw new Error("agent.setPrompt 必须提供 prompt 参数");
+          }
+          const resolved = resolvePromptTemplatePath(
+            this.opts.config.cwd,
+            promptName,
+          );
+          this.currentPromptName = resolved.name;
+          this.currentSystemPrompt = buildSystemPrompt({
+            cwd: this.opts.config.cwd,
+            prompt: promptName,
+            agentsMd: this.opts.config.agentsMdContent,
+            skillsIndex: this.opts.config.skillsIndex,
+            extraInstructions: this.opts.config.extraInstructions,
+          });
+          return { jsonrpc: "2.0", id, result: this.getInfo() };
+        }
 
         case "agent.prompt": {
           const result = await this.runPrompt(
@@ -343,7 +470,40 @@ export class RpcEngine {
               headId: this.session.headId,
               nodeCount: this.session.getNodeCount(),
               messages: this.session
-                .getActiveMessages(this.opts.config.systemPrompt)
+                .getActiveMessages(this.currentSystemPrompt)
+                .filter((m) => m.role !== "system"),
+            },
+          };
+        }
+
+        case "session.tree": {
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              sessionId: this.session.sessionId,
+              headId: this.session.headId,
+              ascii: this.session.renderTree(),
+            },
+          };
+        }
+
+        case "session.fork": {
+          const target =
+            typeof params.target === "string" ? params.target.trim() : undefined;
+          const label =
+            typeof params.label === "string" ? params.label.trim() : undefined;
+          const forked = this.session.fork(target, label);
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              sessionId: this.session.sessionId,
+              headId: this.session.headId,
+              nodeId: forked.node?.id ?? null,
+              label: forked.label ?? null,
+              messages: this.session
+                .getActiveMessages(this.currentSystemPrompt)
                 .filter((m) => m.role !== "system"),
             },
           };

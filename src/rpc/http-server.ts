@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import { basename, join } from "node:path";
 import type { AgentEvent } from "../agent/loop.ts";
 import type { ImageAttachment } from "../llm/types.ts";
 import type { JsonRpcRequest, RpcEngine } from "./engine.ts";
@@ -71,6 +73,23 @@ export function startHttpRpcServer(
         return new Response(WEB_UI_HTML, {
           headers: { "Content-Type": "text/html; charset=utf-8" },
         });
+      }
+
+      // 安全提供 .forkagent/attachments/ 下的持久化图片附件（刷新网页/切换历史会话直接显示）
+      if (
+        req.method === "GET" &&
+        url.pathname.startsWith("/api/attachments/")
+      ) {
+        const rawName = decodeURIComponent(
+          url.pathname.slice("/api/attachments/".length),
+        );
+        const safeName = basename(rawName);
+        const cwd = options.engine.getInfo().cwd;
+        const filePath = join(cwd, ".forkagent", "attachments", safeName);
+        if (!safeName || !existsSync(filePath)) {
+          return jsonResponse({ error: "Attachment not found" }, 404);
+        }
+        return new Response(Bun.file(filePath), { headers: CORS_HEADERS });
       }
 
       // 其余 /rpc 与 /api/* 接口走可选 Bearer Token 鉴权

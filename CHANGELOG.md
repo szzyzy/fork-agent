@@ -2,6 +2,9 @@
 
 ## [2026-12-13]
 ### 新增
+- P1-3 Web UI 与 CLI 能力全面对齐（`src/rpc/engine.ts`、`src/rpc/http-server.ts`、`src/rpc/web-ui.ts`）：
+  - 新增 `agent.models` / `agent.setModel` / `agent.prompts` / `agent.setPrompt` / `session.tree` / `session.fork` RPC 方法，Web UI 顶部新增模型与 Prompt 角色下拉热切换，新增 `🌳 分支树` 弹窗支持可视化查看与一键 `Checkout` / `Fork` 分叉
+  - Web 端上传/粘贴的图片自动落盘至 `.forkagent/attachments/` 并通过 `GET /api/attachments/:name` 安全提供，刷新页面或切换历史会话回来图片永不丢失
 - P1-2 流式 Markdown 正文零延迟输出（`src/cli/markdown.ts`）：
   - `StreamingMarkdownRenderer` 新增安全纯文本前缀即时刷出算法：普通正文段落无需等待 `\n` 即可逐 token 实时输出，遇到行内语法（`` ` ``/`*`/`[`）或块级语法自动无缝切回完整 Markdown 渲染
 - P1-1 权限审批与只读 Plan 模式（`src/agent/permission.ts`、`src/cli/repl.ts`、`src/cli/status-bar.ts`）：

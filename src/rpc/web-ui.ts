@@ -67,7 +67,36 @@ export const WEB_UI_HTML = `<!doctype html>
     font-size: 13px; gap: 12px; flex-wrap: wrap;
   }
   .brand { font-weight: 700; color: var(--accent); display: flex; align-items: center; gap: 10px; font-size: 14px; }
-  .meta { color: var(--muted); display: flex; gap: 14px; align-items: center; font-family: ui-monospace, monospace; font-size: 12px; }
+  .meta { color: var(--muted); display: flex; gap: 10px; align-items: center; font-family: ui-monospace, monospace; font-size: 12px; flex-wrap: wrap; }
+  select.ctrl-select {
+    background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 7px;
+    padding: 4px 8px; font-size: 12px; font-family: ui-monospace, monospace; outline: none; cursor: pointer; max-width: 210px;
+  }
+  select.ctrl-select:hover, select.ctrl-select:focus { border-color: var(--accent); }
+  .modal-mask {
+    position: fixed; inset: 0; background: rgba(10, 11, 18, 0.78); z-index: 90;
+    display: none; align-items: center; justify-content: center; padding: 20px;
+  }
+  .modal-mask.show { display: flex; }
+  .modal-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    width: min(680px, 94vw); max-height: 82vh; display: flex; flex-direction: column; overflow: hidden;
+  }
+  .modal-head {
+    padding: 12px 16px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center;
+    font-weight: 600; color: var(--accent);
+  }
+  .modal-body { padding: 14px 16px; overflow-y: auto; flex: 1; }
+  .tree-pre {
+    margin: 0; padding: 12px; background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px;
+    font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; line-height: 1.6; color: var(--fg); white-space: pre-wrap;
+  }
+  .tree-actions { margin-top: 12px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .tree-input {
+    background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 7px;
+    padding: 6px 10px; font-size: 12.5px; font-family: ui-monospace, monospace; outline: none;
+  }
+  .tree-input:focus { border-color: var(--accent); }
   .ctx-pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px; border-radius: 999px; background: var(--bg); border: 1px solid var(--border); }
   .ctx-bar { width: 52px; height: 6px; border-radius: 3px; background: var(--border); overflow: hidden; }
   .ctx-bar-fill { height: 100%; background: var(--green); transition: width 0.25s; }
@@ -209,12 +238,13 @@ export const WEB_UI_HTML = `<!doctype html>
       <span>✦ ForkAgent</span>
     </div>
     <div class="meta">
-      <span id="meta-model">◈ -</span>
+      <select class="ctrl-select" id="sel-model" title="切换大脑模型"></select>
+      <select class="ctrl-select" id="sel-prompt" title="切换 System Prompt 角色预设"></select>
       <span class="ctx-pill">
         <span id="meta-ctx">◔ 0/64k</span>
         <span class="ctx-bar"><span class="ctx-bar-fill" id="meta-ctx-fill" style="width:0%"></span></span>
       </span>
-      <span id="meta-sess">session: -</span>
+      <button class="btn-icon" id="btn-tree" title="查看会话分支树 / Fork 分叉 / Checkout">🌳 分支树</button>
     </div>
   </header>
 
@@ -246,6 +276,24 @@ export const WEB_UI_HTML = `<!doctype html>
 
 <div class="lightbox" id="lightbox"><img id="lightbox-img" alt="preview" /></div>
 
+<div class="modal-mask" id="tree-modal">
+  <div class="modal-card">
+    <div class="modal-head">
+      <span>🌳 树形会话与分叉管理</span>
+      <button class="btn-icon" id="btn-tree-close">×</button>
+    </div>
+    <div class="modal-body">
+      <pre class="tree-pre" id="tree-pre">加载中...</pre>
+      <div class="tree-actions">
+        <input class="tree-input" id="tree-target" placeholder="节点 ID / 标签 / root" style="width:180px" />
+        <input class="tree-input" id="tree-label" placeholder="可选分叉标签" style="width:140px" />
+        <button class="btn-icon" id="btn-tree-checkout">Checkout 切换</button>
+        <button class="btn-icon" id="btn-tree-fork">Fork 分叉</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script>
 const sidebar = document.getElementById("sidebar");
 const workspace = document.getElementById("workspace");
@@ -263,6 +311,16 @@ const btnRefresh = document.getElementById("btn-refresh");
 const btnToggle = document.getElementById("btn-toggle");
 const lightbox = document.getElementById("lightbox");
 const lightboxImg = document.getElementById("lightbox-img");
+const selModel = document.getElementById("sel-model");
+const selPrompt = document.getElementById("sel-prompt");
+const btnTree = document.getElementById("btn-tree");
+const treeModal = document.getElementById("tree-modal");
+const treePre = document.getElementById("tree-pre");
+const treeTarget = document.getElementById("tree-target");
+const treeLabel = document.getElementById("tree-label");
+const btnTreeClose = document.getElementById("btn-tree-close");
+const btnTreeCheckout = document.getElementById("btn-tree-checkout");
+const btnTreeFork = document.getElementById("btn-tree-fork");
 
 let busy = false;
 let currentSessionId = "";
@@ -569,14 +627,60 @@ async function refreshInfo() {
     if (!res.ok) return;
     const info = await res.json();
     currentSessionId = info.sessionId;
-    document.getElementById("meta-model").textContent = "◈ " + info.model;
+    if (selModel.options.length === 0) {
+      const opt = document.createElement("option");
+      opt.value = info.model;
+      opt.textContent = "◈ " + info.model;
+      selModel.appendChild(opt);
+    } else if ([...selModel.options].some((o) => o.value === info.model)) {
+      selModel.value = info.model;
+    }
+    if (selPrompt.options.length === 0) {
+      const opt = document.createElement("option");
+      opt.value = info.promptProfile;
+      opt.textContent = "🎭 " + info.promptProfile;
+      selPrompt.appendChild(opt);
+    } else if ([...selPrompt.options].some((o) => o.value === info.promptProfile)) {
+      selPrompt.value = info.promptProfile;
+    }
     const pct = Math.min(100, Math.round(info.context.ratio * 100));
     document.getElementById("meta-ctx").textContent =
       "◔ " + formatK(info.context.usedTokens) + "/" + formatK(info.context.maxTokens) + " (" + pct + "%)";
     const fill = document.getElementById("meta-ctx-fill");
     fill.style.width = pct + "%";
     fill.style.background = pct >= 75 ? "var(--red)" : pct >= 60 ? "var(--yellow)" : "var(--green)";
-    document.getElementById("meta-sess").textContent = "session: " + info.sessionId;
+  } catch {}
+}
+
+async function loadSelectors() {
+  try {
+    const [mRes, pRes] = await Promise.all([
+      callRpc("agent.models"),
+      callRpc("agent.prompts"),
+    ]);
+    const models = mRes.models || [];
+    selModel.innerHTML = "";
+    const modelIds = models.map((m) => m.id);
+    if (mRes.currentModel && !modelIds.includes(mRes.currentModel)) {
+      modelIds.unshift(mRes.currentModel);
+    }
+    for (const id of modelIds) {
+      const opt = document.createElement("option");
+      opt.value = id;
+      opt.textContent = "◈ " + id;
+      selModel.appendChild(opt);
+    }
+    if (mRes.currentModel) selModel.value = mRes.currentModel;
+
+    const prompts = pRes.prompts || [];
+    selPrompt.innerHTML = "";
+    for (const p of prompts) {
+      const opt = document.createElement("option");
+      opt.value = p.name;
+      opt.textContent = "🎭 " + p.name;
+      selPrompt.appendChild(opt);
+    }
+    if (pRes.currentPrompt) selPrompt.value = pRes.currentPrompt;
   } catch {}
 }
 
@@ -625,7 +729,14 @@ function appendUser(text, imgs) {
     wrap.className = "msg-images";
     for (const img of imgs) {
       const el = document.createElement("img");
-      el.src = img.dataUrl || ("data:" + img.mimeType + ";base64," + img.dataBase64);
+      if (img.dataUrl) {
+        el.src = img.dataUrl;
+      } else if (img.dataBase64) {
+        el.src = "data:" + img.mimeType + ";base64," + img.dataBase64;
+      } else if (img.filePath) {
+        const fname = img.filePath.split(/[\\\\/]/).pop();
+        el.src = "/api/attachments/" + encodeURIComponent(fname);
+      }
       el.alt = img.label || "image";
       wrap.appendChild(el);
     }
@@ -826,8 +937,62 @@ input.addEventListener("keydown", (e) => {
   }
 });
 
+selModel.onchange = async () => {
+  if (busy) return;
+  await callRpc("agent.setModel", { model: selModel.value });
+  await refreshInfo();
+};
+selPrompt.onchange = async () => {
+  if (busy) return;
+  await callRpc("agent.setPrompt", { prompt: selPrompt.value });
+  await refreshInfo();
+};
+
+async function openTreeModal() {
+  treeModal.classList.add("show");
+  try {
+    const res = await callRpc("session.tree");
+    treePre.textContent = res.ascii || "(当前为空会话)";
+  } catch (err) {
+    treePre.textContent = "加载失败: " + err.message;
+  }
+}
+btnTree.onclick = openTreeModal;
+btnTreeClose.onclick = () => treeModal.classList.remove("show");
+treeModal.onclick = (e) => {
+  if (e.target === treeModal) treeModal.classList.remove("show");
+};
+btnTreeCheckout.onclick = async () => {
+  const target = treeTarget.value.trim();
+  if (!target || busy) return;
+  try {
+    await callRpc("session.checkout", { target });
+    const s = await callRpc("session.get");
+    renderMessageHistory(s.messages);
+    await refreshInfo();
+    await openTreeModal();
+  } catch (err) {
+    alert("Checkout 失败: " + err.message);
+  }
+};
+btnTreeFork.onclick = async () => {
+  if (busy) return;
+  try {
+    const res = await callRpc("session.fork", {
+      target: treeTarget.value.trim() || undefined,
+      label: treeLabel.value.trim() || undefined,
+    });
+    renderMessageHistory(res.messages);
+    await refreshInfo();
+    await openTreeModal();
+  } catch (err) {
+    alert("Fork 失败: " + err.message);
+  }
+};
+
 (async () => {
   await refreshInfo();
+  await loadSelectors();
   await refreshSessions();
 })();
 </script>
