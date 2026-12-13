@@ -2,6 +2,12 @@ import { existsSync } from "node:fs";
 import process, { stdout as output } from "node:process";
 import { runAgentLoop } from "../agent/loop.ts";
 import { formatHelpText } from "./commands.ts";
+import {
+  CopyBuffer,
+  copyToClipboard,
+  renderMarkdownText,
+  StreamingMarkdownRenderer,
+} from "./markdown.ts";
 import { readInteractiveLine } from "./prompt-input.ts";
 import { formatRelativeTime } from "./session-picker.ts";
 import {
@@ -61,6 +67,7 @@ function formatToolOutputPreview(text: string): string {
  */
 function printSessionReplay(
   messages: Message[],
+  copyBuffer?: CopyBuffer,
   maxMessages = 20,
 ): void {
   const history = messages.filter((m) => m.role !== "system");
@@ -77,7 +84,9 @@ function printSessionReplay(
       console.log(`${ANSI.green}you>${ANSI.reset} ${m.content}`);
     } else if (m.role === "assistant") {
       if (m.content.trim()) {
-        console.log(`${ANSI.cyan}bot>${ANSI.reset} ${m.content}`);
+        console.log(
+          `${ANSI.cyan}bot>${ANSI.reset}\n${renderMarkdownText(m.content, copyBuffer)}`,
+        );
       }
       if (m.toolCalls && m.toolCalls.length > 0) {
         for (const call of m.toolCalls) {
@@ -105,6 +114,7 @@ export async function runAgentTurn(options: {
   tools: ToolRegistry;
   cwd: string;
   maxSteps: number;
+  copyBuffer?: CopyBuffer;
   signal?: AbortSignal;
   showMeta?: boolean;
 }): Promise<{ steps: number; hadToolError: boolean }> {
@@ -115,10 +125,19 @@ export async function runAgentTurn(options: {
   let hasUsage = false;
   let steps = 0;
   let hadToolError = false;
+  let mdRenderer: StreamingMarkdownRenderer | null = null;
+
+  const flushMarkdownIfOpen = () => {
+    if (mdRenderer) {
+      mdRenderer.flush();
+      mdRenderer = null;
+    }
+  };
 
   for await (const event of runAgentLoop(options)) {
     switch (event.type) {
       case "step_start":
+        flushMarkdownIfOpen();
         wroteTextInStep = false;
         break;
 
@@ -137,9 +156,13 @@ export async function runAgentTurn(options: {
         }
         if (!wroteTextInStep) {
           wroteTextInStep = true;
-          output.write(`${ANSI.cyan}bot>${ANSI.reset} `);
+          output.write(`${ANSI.cyan}bot>${ANSI.reset}\n`);
+          mdRenderer = new StreamingMarkdownRenderer(
+            (chunk) => output.write(chunk),
+            options.copyBuffer,
+          );
         }
-        output.write(event.text);
+        mdRenderer!.push(event.text);
         break;
 
       case "tool_call_start":
@@ -148,7 +171,7 @@ export async function runAgentTurn(options: {
           output.write(`${ANSI.reset}\n`);
         }
         if (wroteTextInStep) {
-          output.write("\n");
+          flushMarkdownIfOpen();
           wroteTextInStep = false;
         }
         output.write(
@@ -180,7 +203,7 @@ export async function runAgentTurn(options: {
           output.write(ANSI.reset);
         }
         if (wroteTextInStep) {
-          output.write("\n");
+          flushMarkdownIfOpen();
         }
         if (event.hitMaxSteps) {
           output.write(
@@ -239,14 +262,15 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     `${ANSI.dim}提示: 修改 forkagent.yml 或 prompts/*.md 保存即自动生效；命令: /help /prompts /prompt /tree /fork /checkout /sessions /config /exit${ANSI.reset}\n`,
   );
 
-  // 如果是恢复的历史会话，自动在终端回放之前的对话内容
-  if (session.getNodeCount() > 0) {
-    printSessionReplay(session.getActiveMessages(config.systemPrompt));
-  }
-
   let cachedModels: ModelInfo[] = [];
   /** 当前会话分支激活的粘性技能（多轮保持，避免第 2 轮追问“继续”丢失 SOP；可用 /skill off 卸载） */
   let activeSkills: SkillMeta[] = [];
+  const copyBuffer = new CopyBuffer();
+
+  // 如果是恢复的历史会话，自动在终端回放之前的对话内容（同时把历史中的代码块/表格加入 CopyBuffer）
+  if (session.getNodeCount() > 0) {
+    printSessionReplay(session.getActiveMessages(config.systemPrompt), copyBuffer);
+  }
 
   /** 检测 YAML 配置文件是否变更，若变更则无感热更新（保留当前对话树） */
   function autoReloadIfChanged(): void {
@@ -335,6 +359,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         getSkills: () => config.skills,
         getCachedModels: () => cachedModels,
         getSessions: () => SessionTree.listSessions(opts.sessionsDir),
+        getCopyableBlocks: () => copyBuffer.list(),
       },
     });
     if (line === null) {
@@ -393,6 +418,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           setCachedModels: (list) => {
             cachedModels = list;
           },
+          copyBuffer,
           getActiveSkills: () => activeSkills,
           activateSkill: (name: string) => {
             const hit = config.skills.find((s) => s.name === name);
@@ -547,6 +573,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         tools: opts.tools,
         cwd: config.cwd,
         maxSteps: config.maxSteps,
+        copyBuffer,
         signal: turnAbort.signal,
         showMeta: true,
       });
@@ -614,6 +641,7 @@ async function handleSlashCommand(
     setFastModel: (m: string) => void;
     getCachedModels: () => ModelInfo[];
     setCachedModels: (list: ModelInfo[]) => void;
+    copyBuffer: CopyBuffer;
     getActiveSkills: () => SkillMeta[];
     activateSkill: (name: string) => SkillMeta;
     deactivateSkill: (name?: string) => number;
@@ -750,6 +778,7 @@ async function handleSlashCommand(
       if (loaded.getNodeCount() > 0) {
         printSessionReplay(
           loaded.getActiveMessages(ctx.getConfig().systemPrompt),
+          ctx.copyBuffer,
         );
       }
       return false;
@@ -1030,6 +1059,39 @@ async function handleSlashCommand(
       }
       console.log();
       return false;
+
+    case "/copy": {
+      const targetId = arg ? Number(arg.replace(/^#/, "")) : undefined;
+      if (arg && (!Number.isInteger(targetId) || (targetId ?? 0) <= 0)) {
+        console.log(
+          `${ANSI.yellow}用法: /copy [编号]（不带编号复制最近一块，输入 /copy <Tab> 可上下键选择）。${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      const block = ctx.copyBuffer.get(targetId);
+      if (!block) {
+        console.log(
+          `${ANSI.yellow}${targetId ? `未找到编号 #${targetId} 的代码块或表格` : "当前会话还没有可复制的代码块或表格"}。${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      try {
+        await copyToClipboard(block.content);
+        const icon = block.kind === "code" ? "📋" : "📊";
+        const kindLabel =
+          block.kind === "code"
+            ? `Code #${block.id} · ${block.lang ?? "text"}`
+            : `Table #${block.id}`;
+        const linesCount = block.content.split(/\r?\n/).length;
+        console.log(
+          `${ANSI.green}${icon} 已复制 [${kindLabel}] 到系统剪贴板${ANSI.reset} ${ANSI.dim}(${linesCount} 行)${ANSI.reset}\n`,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`${ANSI.red}[复制失败] ${msg}${ANSI.reset}\n`);
+      }
+      return false;
+    }
 
     case "/history": {
       const msgs = session.getActiveMessages(ctx.getConfig().systemPrompt);

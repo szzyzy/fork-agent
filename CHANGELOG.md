@@ -2,6 +2,7 @@
 
 ## [2026-12-13]
 ### 新增
+- 实现零依赖流式终端 Markdown 渲染器与代码块/表格一键复制（`src/cli/markdown.ts`、`src/cli/repl.ts`、`src/cli/commands.ts`）：边流式输出边渲染标题/粗体/行内代码/列表/引用；代码块带 `📋` icon、语言标签、行号与边框；表格带 `📊` icon 与中英文宽字符对齐的 Unicode 框线；自动编号缓存至 `CopyBuffer`，支持 `/copy [编号]`（含 `Tab` 上下键选择）一键写入系统剪贴板（`tests/markdown.test.ts`）
 - 完善会话退出与恢复体验：`Ctrl+C` 优雅中断流式生成或退出并输出本次 `sessionId` 及恢复命令（空会话自动清理）；新增 `-s` / `--session` 参数（不带 ID 弹出交互式 `↑`/`↓` + `Enter` 会话选择器，带 ID 直接接上）、REPL `/resume <Tab>` 动态补全、`--completions zsh` 终端补全脚本，以及默认 3 天自动过期清理（`session.retention_days: 3`）（`src/session/tree.ts`、`src/cli/session-picker.ts`、`src/cli/repl.ts`、`src/index.ts`）
 - 支持句子任意位置 `$xxx` 按 `Tab` 弹出技能补全菜单（带 `desc` 说明，选完继续写句子），同时将全部 Skills 注册进 `/` 一级菜单支持 `/技能名 [任务]` 选中 `Enter` 一步直达立刻执行（`src/cli/commands.ts`、`src/cli/repl.ts`、`tests/commands.test.ts`）
 - 升级终端输入器为交互式弹窗补全菜单（`src/cli/prompt-input.ts`、`src/cli/repl.ts`）：按 `Tab` 在输入行下方渲染带 `desc` 说明的高亮候选列表，支持 `↑`/`↓` 循环选中、`Enter` 确认（无参命令或二级参数选完直接执行，带参命令自动展开下一级候选）、`Esc` 关闭、实时输入过滤与历史翻阅（`tests/prompt-input.test.ts`）

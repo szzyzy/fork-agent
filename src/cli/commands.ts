@@ -2,6 +2,7 @@ import type { PromptProfileInfo } from "../agent/prompt.ts";
 import type { SkillMeta } from "../agent/skills.ts";
 import type { ModelInfo } from "../llm/types.ts";
 import type { SessionSummary } from "../session/tree.ts";
+import type { CopyableBlock } from "./markdown.ts";
 import { formatRelativeTime } from "./session-picker.ts";
 
 export interface SlashCommandSpec {
@@ -139,6 +140,13 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     group: "general",
   },
   {
+    name: "/copy",
+    usage: "/copy [编号]",
+    desc: "复制最近或指定编号的代码块/表格到系统剪贴板",
+    group: "general",
+    takesArgs: true,
+  },
+  {
     name: "/clear",
     usage: "/clear",
     desc: "将 HEAD 切回 root 开启干净分支（不删历史）",
@@ -172,6 +180,7 @@ export interface CompletionContext {
   getSkills: () => SkillMeta[];
   getCachedModels: () => ModelInfo[];
   getSessions?: () => SessionSummary[];
+  getCopyableBlocks?: () => CopyableBlock[];
 }
 
 export interface CompletionResult {
@@ -360,6 +369,22 @@ export function computeSlashCompletions(
         desc: `${s.title} · ${formatRelativeTime(s.updatedAt)} · ${s.nodeCount}节点`,
         submitOnEnter: true,
       })),
+    );
+  }
+
+  if (cmd === "/copy") {
+    const blocks = ctx.getCopyableBlocks ? [...ctx.getCopyableBlocks()].reverse() : [];
+    return matchArg(
+      blocks.map((b) => {
+        const icon = b.kind === "code" ? "📋" : "📊";
+        const tag = b.kind === "code" ? `Code(${b.lang ?? "text"})` : "Table";
+        return {
+          value: String(b.id),
+          label: `#${b.id} ${icon} ${tag}`,
+          desc: b.preview,
+          submitOnEnter: true,
+        };
+      }),
     );
   }
 
