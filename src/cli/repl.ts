@@ -5,8 +5,9 @@ import {
   analyzeContextBudget,
   renderBudgetBar,
 } from "../agent/context.ts";
-import { runAgentLoop } from "../agent/loop.ts";
+import { runAgentLoop, type AgentLoopHooks } from "../agent/loop.ts";
 import { formatHelpText } from "./commands.ts";
+import { createStepDebuggerHooks } from "./debugger.ts";
 import {
   CopyBuffer,
   copyToClipboard,
@@ -149,6 +150,7 @@ export async function runAgentTurn(options: {
   cwd: string;
   maxSteps: number;
   copyBuffer?: CopyBuffer;
+  hooks?: AgentLoopHooks;
   signal?: AbortSignal;
   showMeta?: boolean;
 }): Promise<{ steps: number; hadToolError: boolean }> {
@@ -266,6 +268,7 @@ export interface StartReplOptions {
   tools: ToolRegistry;
   session: SessionTree;
   sessionsDir: string;
+  debugMode?: boolean;
   reloadOverrides?: LoadConfigOverrides;
 }
 
@@ -278,6 +281,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   let session = opts.session;
   let currentModel = config.model;
   let currentFastModel = config.fastModel;
+  let debugMode = Boolean(opts.debugMode);
   let configFingerprint = getConfigFingerprint(
     config.cwd,
     opts.reloadOverrides?.configPath,
@@ -399,8 +403,9 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     const headTag = session.headId
       ? `${pc.muted}@${session.headId}${pc.reset}`
       : "";
+    const debugTag = debugMode ? `${pc.warning}[DEBUG] ${pc.reset}` : "";
     const line = await readInteractiveLine({
-      prompt: `${pc.user}${pi.user} you${headTag}${pc.user}>${pc.reset} `,
+      prompt: `${debugTag}${pc.user}${pi.user} you${headTag}${pc.user}>${pc.reset} `,
       history: inputHistory,
       completionCtx: {
         getPromptProfiles: () => listPromptProfiles(config.cwd),
@@ -466,6 +471,10 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           getCachedModels: () => cachedModels,
           setCachedModels: (list) => {
             cachedModels = list;
+          },
+          getDebugMode: () => debugMode,
+          setDebugMode: (v: boolean) => {
+            debugMode = v;
           },
           copyBuffer,
           getActiveSkills: () => activeSkills,
@@ -677,6 +686,9 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         cwd: config.cwd,
         maxSteps: config.maxSteps,
         copyBuffer,
+        hooks: debugMode
+          ? createStepDebuggerHooks(config.contextMaxTokens)
+          : undefined,
         signal: turnAbort.signal,
         showMeta: true,
       });
@@ -744,6 +756,8 @@ async function handleSlashCommand(
     setFastModel: (m: string) => void;
     getCachedModels: () => ModelInfo[];
     setCachedModels: (list: ModelInfo[]) => void;
+    getDebugMode: () => boolean;
+    setDebugMode: (v: boolean) => void;
     copyBuffer: CopyBuffer;
     getActiveSkills: () => SkillMeta[];
     activateSkill: (name: string) => SkillMeta;
@@ -1239,6 +1253,22 @@ async function handleSlashCommand(
         const msg = err instanceof Error ? err.message : String(err);
         console.error(`${ANSI.red}[复制失败] ${msg}${ANSI.reset}\n`);
       }
+      return false;
+    }
+
+    case "/debug": {
+      const next =
+        arg === "on"
+          ? true
+          : arg === "off"
+            ? false
+            : !ctx.getDebugMode();
+      ctx.setDebugMode(next);
+      console.log(
+        next
+          ? `${ANSI.yellow}🐞 已开启单步上下文调试模式${ANSI.reset} ${ANSI.dim}（每步发给 LLM 和工具执行前后都会暂停，按 Enter 下一步 / m 展开上下文 / s 放行本轮 / q 中止）${ANSI.reset}\n`
+          : `${ANSI.green}已关闭单步调试模式，恢复自动连续执行。${ANSI.reset}\n`,
+      );
       return false;
     }
 

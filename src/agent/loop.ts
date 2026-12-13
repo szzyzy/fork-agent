@@ -29,6 +29,27 @@ export type AgentEvent =
       hitMaxSteps: boolean;
     };
 
+export interface AgentLoopHooks {
+  /** 每步请求 LLM 前触发；返回 false 可中止本轮循环 */
+  beforeStep?: (ctx: {
+    step: number;
+    messages: Message[];
+    model: string;
+  }) => Promise<boolean | void> | boolean | void;
+  /** 执行单个工具前触发；返回 false 可中止本轮循环 */
+  beforeTool?: (ctx: {
+    step: number;
+    call: ToolCall;
+  }) => Promise<boolean | void> | boolean | void;
+  /** 单个工具执行完成后触发；返回 false 可中止本轮循环 */
+  afterTool?: (ctx: {
+    step: number;
+    call: ToolCall;
+    result: ToolResult;
+    durationMs: number;
+  }) => Promise<boolean | void> | boolean | void;
+}
+
 export interface AgentLoopOptions {
   client: LLMClient;
   model: string;
@@ -37,6 +58,7 @@ export interface AgentLoopOptions {
   cwd: string;
   maxSteps?: number;
   signal?: AbortSignal;
+  hooks?: AgentLoopHooks;
 }
 
 /**
@@ -60,6 +82,23 @@ export async function* runAgentLoop(
   let lastFinishReason: string | null = null;
 
   for (let step = 1; step <= maxSteps; step++) {
+    if (options.hooks?.beforeStep) {
+      const proceed = await options.hooks.beforeStep({
+        step,
+        messages: options.messages,
+        model: options.model,
+      });
+      if (proceed === false) {
+        yield {
+          type: "done",
+          steps: step - 1,
+          finishReason: "aborted_by_debugger",
+          hitMaxSteps: false,
+        };
+        return;
+      }
+    }
+
     yield { type: "step_start", step };
 
     let assistantText = "";
@@ -133,6 +172,19 @@ export async function* runAgentLoop(
 
     // 3. 依次执行工具，并把每个结果以 role="tool" 追加回上下文
     for (const call of toolCalls) {
+      if (options.hooks?.beforeTool) {
+        const proceed = await options.hooks.beforeTool({ step, call });
+        if (proceed === false) {
+          yield {
+            type: "done",
+            steps: step,
+            finishReason: "aborted_by_debugger",
+            hitMaxSteps: false,
+          };
+          return;
+        }
+      }
+
       yield { type: "tool_call_start", call };
 
       const startTime = performance.now();
@@ -150,6 +202,24 @@ export async function* runAgentLoop(
       });
 
       yield { type: "tool_call_end", call, result, durationMs };
+
+      if (options.hooks?.afterTool) {
+        const proceed = await options.hooks.afterTool({
+          step,
+          call,
+          result,
+          durationMs,
+        });
+        if (proceed === false) {
+          yield {
+            type: "done",
+            steps: step,
+            finishReason: "aborted_by_debugger",
+            hitMaxSteps: false,
+          };
+          return;
+        }
+      }
     }
   }
 

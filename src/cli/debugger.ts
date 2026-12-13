@@ -1,0 +1,195 @@
+import { stdin as input, stdout as output } from "node:process";
+import {
+  analyzeContextBudget,
+  estimateTokens,
+  renderBudgetBar,
+} from "../agent/context.ts";
+import type { AgentLoopHooks } from "../agent/loop.ts";
+import type { Message } from "../llm/types.ts";
+import { getActiveTheme } from "./theme.ts";
+
+export type DebugAction = "next" | "inspect" | "skip" | "abort";
+
+/**
+ * 格式化即将发给 LLM 的上下文快照（标注 [NEW] 新增消息与每条估算 Token）
+ */
+export function formatMessagesSnapshot(
+  messages: Message[],
+  prevCount: number,
+  maxTokens: number,
+): string {
+  const { colors: c } = getActiveTheme();
+  const budget = analyzeContextBudget(messages);
+  const bar = renderBudgetBar(budget.totalTokens, maxTokens, 16);
+
+  const lines = [
+    `${c.warning}╭─ 🐞 [Debug · 上下文快照]${c.reset} ${c.muted}messages=${messages.length} | ~${budget.totalTokens}/${maxTokens} tokens ${bar}${c.reset}`,
+  ];
+
+  messages.forEach((m, idx) => {
+    const isNew = idx >= prevCount;
+    const newBadge = isNew ? `${c.success}[NEW] ${c.reset}` : "      ";
+    const tok = estimateTokens(m.content);
+    let label = m.role;
+    let preview = m.content.replace(/\s+/g, " ").trim().slice(0, 72);
+
+    if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
+      label = `assistant(calls:${m.toolCalls.map((tc) => tc.name).join(",")})`;
+      if (!preview) preview = m.toolCalls[0]!.arguments.slice(0, 72);
+    } else if (m.role === "tool") {
+      label = `tool(${m.name})`;
+    }
+
+    lines.push(
+      `${c.warning}│${c.reset} ${newBadge}${c.primary}[${idx}] ${label}${c.reset} ${c.muted}(~${tok} tok): ${preview}${c.reset}`,
+    );
+  });
+
+  lines.push(`${c.warning}╰${"─".repeat(52)}${c.reset}`);
+  return lines.join("\n");
+}
+
+/**
+ * 等待用户单键调试指令（Enter/Space=下一步，m=展开完整内容，s=放行本轮，q/Ctrl+C=中止）
+ */
+async function waitForDebugKey(promptText: string): Promise<DebugAction> {
+  if (!input.isTTY || !output.isTTY) {
+    return "next";
+  }
+
+  output.write(promptText);
+  return new Promise<DebugAction>((resolve) => {
+    const finish = (action: DebugAction) => {
+      output.write("\n");
+      input.off("data", onData);
+      if (input.isTTY) input.setRawMode(false);
+      input.pause();
+      resolve(action);
+    };
+
+    const onData = (chunk: Buffer | string) => {
+      const s = typeof chunk === "string" ? chunk : chunk.toString("utf-8");
+      if (s === "\r" || s === "\n" || s === " ") {
+        finish("next");
+      } else if (s === "m" || s === "M") {
+        finish("inspect");
+      } else if (s === "s" || s === "S") {
+        finish("skip");
+      } else if (s === "q" || s === "Q" || s === "\x03" || s === "\x1b") {
+        finish("abort");
+      }
+    };
+
+    input.setRawMode(true);
+    input.resume();
+    input.on("data", onData);
+  });
+}
+
+function printFullMessagesDump(messages: Message[]): void {
+  const { colors: c } = getActiveTheme();
+  console.log(`\n${c.primary}════ 完整 messages 详情 (${messages.length} 条) ════${c.reset}`);
+  messages.forEach((m, idx) => {
+    console.log(`${c.warning}--- [${idx}] role=${m.role} ---${c.reset}`);
+    if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
+      console.log(`tool_calls: ${JSON.stringify(m.toolCalls, null, 2)}`);
+    }
+    const content =
+      m.content.length > 1800
+        ? `${m.content.slice(0, 1800)}\n... [展开视图已截断，总长 ${m.content.length} 字符]`
+        : m.content;
+    console.log(content || "(空)");
+  });
+  console.log(`${c.primary}════════════════════════════════════${c.reset}`);
+}
+
+/**
+ * 创建单步调试钩子（注入 runAgentLoop）：
+ * - Step 开始前：展示上下文快照，按 Enter 发送给 LLM（m 展开全文 / s 放行本轮 / q 中止）
+ * - Tool 执行前：展示工具名与完整 JSON 入参，按 Enter 执行
+ * - Tool 执行后：展示新增 Token 与输出预览，按 Enter 追加上下文进入下一步
+ */
+export function createStepDebuggerHooks(maxTokens: number): AgentLoopHooks {
+  let skipRestOfTurn = false;
+  let lastSeenMessageCount = 0;
+
+  return {
+    async beforeStep({ step, messages, model }) {
+      if (skipRestOfTurn) return true;
+      const { colors: c } = getActiveTheme();
+      console.log(
+        `\n${formatMessagesSnapshot(messages, lastSeenMessageCount, maxTokens)}`,
+      );
+      lastSeenMessageCount = messages.length;
+
+      while (true) {
+        const action = await waitForDebugKey(
+          `${c.warning}⏸ [Step ${step} · 即将调用 ${model}]${c.reset} ${c.muted}Enter 下一步 · m 展开上下文 · s 放行本轮 · q 中止 > ${c.reset}`,
+        );
+        if (action === "inspect") {
+          printFullMessagesDump(messages);
+          continue;
+        }
+        if (action === "skip") {
+          skipRestOfTurn = true;
+          return true;
+        }
+        if (action === "abort") {
+          console.log(`${c.warning}[Debug] 已手动中止本轮执行。${c.reset}`);
+          return false;
+        }
+        return true;
+      }
+    },
+
+    async beforeTool({ step, call }) {
+      if (skipRestOfTurn) return true;
+      const { colors: c } = getActiveTheme();
+      console.log(
+        `\n${c.warning}🐞 [Step ${step} · 准备执行工具 ${call.name}]${c.reset}\n${c.muted}args: ${call.arguments}${c.reset}`,
+      );
+      const action = await waitForDebugKey(
+        `${c.warning}⏸ [工具断点]${c.reset} ${c.muted}Enter 执行工具 · s 放行本轮 · q 中止 > ${c.reset}`,
+      );
+      if (action === "skip") {
+        skipRestOfTurn = true;
+        return true;
+      }
+      if (action === "abort") {
+        console.log(`${c.warning}[Debug] 已取消工具执行并中止本轮。${c.reset}`);
+        return false;
+      }
+      return true;
+    },
+
+    async afterTool({ step, call, result, durationMs }) {
+      if (skipRestOfTurn) return true;
+      const { colors: c } = getActiveTheme();
+      const addedTokens = estimateTokens(result.output);
+      console.log(
+        `${c.muted}🐞 [Step ${step} · 工具 ${call.name} 已返回] ${result.isError ? "ERROR" : "OK"} · ${durationMs}ms · 新增 ~${addedTokens} tokens (${result.output.length} 字符)${c.reset}`,
+      );
+
+      while (true) {
+        const action = await waitForDebugKey(
+          `${c.warning}⏸ [结果已写入上下文]${c.reset} ${c.muted}Enter 进入下一步 · m 看完整工具输出 · s 放行本轮 · q 中止 > ${c.reset}`,
+        );
+        if (action === "inspect") {
+          console.log(`\n${c.primary}── 工具 [${call.name}] 完整输出 ──${c.reset}`);
+          console.log(result.output);
+          console.log(`${c.primary}────────────────────────${c.reset}`);
+          continue;
+        }
+        if (action === "skip") {
+          skipRestOfTurn = true;
+          return true;
+        }
+        if (action === "abort") {
+          console.log(`${c.warning}[Debug] 已中止本轮执行。${c.reset}`);
+          return false;
+        }
+        return true;
+      }
+    },
+  };
+}

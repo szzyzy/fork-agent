@@ -33,6 +33,7 @@ interface CliArgs {
   completeSessions: boolean;
   completionsShell?: string;
   sessionTarget?: string | true;
+  debugMode: boolean;
   help: boolean;
 }
 
@@ -45,6 +46,7 @@ function parseArgs(argv: string[]): CliArgs {
     listThemes: false,
     listSessions: false,
     completeSessions: false,
+    debugMode: false,
     help: false,
   };
 
@@ -52,6 +54,8 @@ function parseArgs(argv: string[]): CliArgs {
     const arg = argv[i];
     if (arg === "-h" || arg === "--help") {
       result.help = true;
+    } else if (arg === "--debug" || arg === "-d") {
+      result.debugMode = true;
     } else if (arg === "--models") {
       result.listModels = true;
     } else if (arg === "--prompts") {
@@ -119,6 +123,7 @@ function printUsage(): void {
   bun run src/index.ts --skills          列出已自动发现的 Skills（渐进式披露索引）
   bun run src/index.ts --theme <name>    选择配色主题（如 tokyo-night / catppuccin / dracula / minimal）
   bun run src/index.ts --themes          列出 themes/*.yml 全部可用配色主题（带色板预览）
+  bun run src/index.ts --debug           启动单步上下文调试模式（简写 -d，每步按 Enter 继续）
   bun run src/index.ts -c <path>         指定自定义 YAML 配置文件路径
   bun run src/index.ts -m <model>        临时覆盖大脑模型（如 auto/glm-5.4）
   bun run src/index.ts --fast-model <m>  临时覆盖小脑模型（如 auto/deepseek-v4.1-flash）
@@ -332,6 +337,7 @@ async function main(): Promise<void> {
     tools,
     session,
     sessionsDir,
+    debugMode: args.debugMode,
     reloadOverrides: {
       configPath: args.configPath,
       prompt: args.promptProfile,

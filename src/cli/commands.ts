@@ -167,6 +167,13 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     takesArgs: true,
   },
   {
+    name: "/debug",
+    usage: "/debug [on|off]",
+    desc: "开关单步上下文调试模式（每步暂停，按 Enter 进入下一步）",
+    group: "general",
+    takesArgs: true,
+  },
+  {
     name: "/copy",
     usage: "/copy [编号]",
     desc: "复制最近或指定编号的代码块/表格到系统剪贴板",
@@ -426,6 +433,23 @@ export function computeSlashCompletions(
         submitOnEnter: true,
       })),
     );
+  }
+
+  if (cmd === "/debug") {
+    return matchArg([
+      {
+        value: "on",
+        label: "on",
+        desc: "开启单步调试（每步发送 LLM 与工具调用前暂停）",
+        submitOnEnter: true,
+      },
+      {
+        value: "off",
+        label: "off",
+        desc: "关闭单步调试，恢复自动连续执行",
+        submitOnEnter: true,
+      },
+    ]);
   }
 
   return { completions: [], substring: currentToken, candidates: [] };

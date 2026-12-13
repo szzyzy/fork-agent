@@ -2,6 +2,7 @@
 
 ## [2026-12-13]
 ### 新增
+- 新增**单步上下文调试模式**（`--debug` / `/debug [on|off]`）：为 `runAgentLoop` 增加零开销调试钩子（`beforeStep` / `beforeTool` / `afterTool`），在每步发给 LLM 前、工具执行前、工具返回后自动暂停，展示 `[NEW]` 新增消息与 Token 预算快照，支持单键 `Enter` 下一步、`m` 展开完整上下文/工具输出、`s` 放行本轮、`q` 中止（`src/cli/debugger.ts`、`src/agent/loop.ts`、`src/cli/repl.ts`、`tests/debugger.test.ts`）
 - Stage 4：实现上下文工程与无损自动 Compaction 摘要压缩：
   - 新增中英文混合 Token 预算分析器与大工具输出自动落盘截断 `.forkagent/tool-outputs/`（`src/agent/context.ts`、`src/tools/builtin.ts`）
   - 新增小脑压缩引擎 `compactHistoryWithFastModel` 与安全切分算法 `splitForCompaction`（绝不劈断 `assistant(toolCalls) + tool` 工具调用组）（`src/agent/compactor.ts`）
