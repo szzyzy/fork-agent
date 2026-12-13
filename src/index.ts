@@ -1,5 +1,9 @@
 import { join } from "node:path";
 import { discoverCustomHooks, HookManager } from "./agent/hooks.ts";
+import {
+  pruneExpiredPlans,
+  startPlanCleanupTimer,
+} from "./agent/plan-store.ts";
 import { listPromptProfiles } from "./agent/prompt.ts";
 import { createCoreGuardrailsPlugin } from "./plugin/builtin-plugins.ts";
 import { discoverPlugins, PluginKernel } from "./plugin/kernel.ts";
@@ -224,8 +228,11 @@ async function main(): Promise<void> {
   }
 
   const sessionsDir = join(config.cwd, ".forkagent", "sessions");
-  // 启动时自动清理超过保留天数（默认 3 天）的过期会话
+  const plansDir = join(config.cwd, ".forkagent", "plans");
+  // 启动时自动清理超过保留天数（默认 3 天）的过期会话与过期/已拒绝 Plan 方案，并开启后台定时清理器（unref 不阻塞退出）
   SessionTree.pruneExpired(sessionsDir, config.sessionRetentionDays);
+  pruneExpiredPlans(plansDir, config.planRetentionDays);
+  startPlanCleanupTimer(plansDir, config.planRetentionDays);
 
   if (args.completionsShell) {
     console.log(renderZshCompletionScript("forkagent"));

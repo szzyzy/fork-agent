@@ -48,6 +48,8 @@ skills:
 session:
   # 历史会话自动保留天数（超时自动清理，默认 3 天）
   retention_days: 3
+  # Plan 方案自动保留天数（执行完成即删；未理睬或已拒绝方案超时自动清理，默认 3 天）
+  plan_retention_days: 3
 
 context:
   # 上下文窗口预算（估算 Token 数，默认 64000）

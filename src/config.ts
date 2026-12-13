@@ -58,6 +58,8 @@ export interface AppConfig {
   disabledSkills: string[];
   /** 历史会话保留天数（默认 3 天） */
   sessionRetentionDays: number;
+  /** Plan 方案文件保留天数（未理睬/已拒绝方案超时自动清理，默认 3 天） */
+  planRetentionDays: number;
   /** 上下文 Token 预算上限（默认 64000） */
   contextMaxTokens: number;
   /** 自动触发小脑压缩的预算占比阈值（默认 0.75） */
@@ -102,6 +104,7 @@ const DEFAULT_SKILL_ROUTER_MODE: SkillRouterMode = "auto";
 const DEFAULT_SKILL_ROUTER_THRESHOLD = 15;
 const DEFAULT_SKILL_MAX_SELECTED = 3;
 const DEFAULT_SESSION_RETENTION_DAYS = 3;
+const DEFAULT_PLAN_RETENTION_DAYS = 3;
 const DEFAULT_CONTEXT_MAX_TOKENS = 64_000;
 const DEFAULT_CONTEXT_COMPACT_THRESHOLD = 0.75;
 const DEFAULT_CONTEXT_KEEP_RECENT = 6;
@@ -129,6 +132,7 @@ interface YamlConfigShape {
   };
   session?: {
     retention_days?: number;
+    plan_retention_days?: number;
   };
   context?: {
     max_tokens?: number;
@@ -305,6 +309,7 @@ function readYamlFile(filePath: string): YamlConfigShape {
     },
     session: {
       retention_days: asNumber(sessionObj.retention_days),
+      plan_retention_days: asNumber(sessionObj.plan_retention_days),
     },
     context: {
       max_tokens: asNumber(contextObj.max_tokens),
@@ -366,6 +371,9 @@ function mergeYamlConfigs(
     session: {
       retention_days:
         override.session?.retention_days ?? base.session?.retention_days,
+      plan_retention_days:
+        override.session?.plan_retention_days ??
+        base.session?.plan_retention_days,
     },
     context: {
       max_tokens: override.context?.max_tokens ?? base.context?.max_tokens,
@@ -530,6 +538,8 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
   const disabledSkills = yamlCfg.skills?.disabled ?? [];
   const sessionRetentionDays =
     yamlCfg.session?.retention_days ?? DEFAULT_SESSION_RETENTION_DAYS;
+  const planRetentionDays =
+    yamlCfg.session?.plan_retention_days ?? DEFAULT_PLAN_RETENTION_DAYS;
   const contextMaxTokens =
     yamlCfg.context?.max_tokens ?? DEFAULT_CONTEXT_MAX_TOKENS;
   const contextCompactThreshold =
@@ -605,6 +615,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     skillMaxSelected,
     disabledSkills,
     sessionRetentionDays,
+    planRetentionDays,
     contextMaxTokens,
     contextCompactThreshold,
     contextKeepRecent,

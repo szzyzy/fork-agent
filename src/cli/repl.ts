@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { basename } from "node:path";
 import process, { stdout as output } from "node:process";
 import { compactHistoryWithFastModel } from "../agent/compactor.ts";
 import {
@@ -12,6 +13,14 @@ import {
   type ApprovalDecision,
   type PermissionMode,
 } from "../agent/permission.ts";
+import {
+  cleanAllPlans,
+  deletePlan,
+  listPlans,
+  loadPlan,
+  savePlan,
+  updatePlanStatus,
+} from "../agent/plan-store.ts";
 import type { PluginKernel } from "../plugin/kernel.ts";
 import {
   extractInlineSubagentMentions,
@@ -371,6 +380,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   let permissionMode: PermissionMode = "auto";
   /** 当前会话专属的最新 Plan 方案文件路径（多终端/多方案彼此隔离，不互相覆盖） */
   let currentPlanFile: string | null = null;
+  let executingPlanFile: string | null = null;
 
   const askToolApproval = (call: {
     name: string;
@@ -658,7 +668,9 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       } else if (
         firstTok!.toLowerCase() === "/plan" &&
         restToks.length > 0 &&
-        !["on", "off", "list"].includes(restToks[0]!.toLowerCase())
+        !["on", "off", "list", "reject", "cancel", "clean"].includes(
+          restToks[0]!.toLowerCase(),
+        )
       ) {
         // 支持 `/plan <任务描述>` 一步直达：自动开启只读 Plan 模式并注入结构化规划指令立刻执行
         permissionMode = "plan";
@@ -701,13 +713,11 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
 
         let planContext = "";
         if (planFileToRun && existsSync(planFileToRun)) {
-          try {
-            const planText = readFileSync(planFileToRun, "utf-8").trim();
-            if (planText) {
-              planContext = `\n\n[已批准的方案原文 (${planFileToRun})]:\n${planText}`;
-            }
-          } catch {
-            // 忽略读取异常，回退使用会话上下文
+          const rec = loadPlan(planFileToRun, config.planRetentionDays);
+          if (rec?.body) {
+            updatePlanStatus(planFileToRun, "running");
+            executingPlanFile = planFileToRun;
+            planContext = `\n\n[已批准的方案原文 (${rec.fileName})]:\n${rec.body}`;
           }
         }
 
@@ -750,6 +760,10 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           setPermissionMode: (m: PermissionMode) => {
             permissionMode = m;
             permissionHook.resetSessionApprovals();
+          },
+          getCurrentPlanFile: () => currentPlanFile,
+          clearCurrentPlanFile: () => {
+            currentPlanFile = null;
           },
           getHooks: () => hookManager,
           plugins: opts.plugins,
@@ -1071,21 +1085,33 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         if (lastAssistant) {
           try {
             const plansDir = join(config.cwd, ".forkagent", "plans");
-            mkdirSync(plansDir, { recursive: true });
-            const nodeTag = session.headId || Date.now().toString(36);
-            const planFileName = `plan-${session.sessionId}-${nodeTag}.md`;
-            const planFile = join(plansDir, planFileName);
-            writeFileSync(planFile, `${lastAssistant.content.trim()}\n`, "utf-8");
-            currentPlanFile = planFile;
+            const saved = savePlan(plansDir, {
+              sessionId: session.sessionId,
+              nodeId: session.headId,
+              content: lastAssistant.content,
+            });
+            currentPlanFile = saved.filePath;
             const { colors: tc } = T();
             console.log(
-              `${tc.primary}╭─ 📋 Plan 方案已就绪${tc.reset} ${tc.muted}(.forkagent/plans/${planFileName})${tc.reset}\n` +
-                `${tc.primary}╰─${tc.reset} 输入 ${tc.success}${tc.bold}/proceed${tc.reset}${tc.muted}（或 ${tc.success}/plando${tc.muted}）[补充范围] 立即按本方案执行 · ${tc.warning}/proceed --ask${tc.muted} 审批执行 · /plan list 查看全部方案${tc.reset}\n`,
+              `${tc.primary}╭─ 📋 Plan 方案已就绪${tc.reset} ${tc.muted}(.forkagent/plans/${saved.fileName} · 未执行将于 ${config.planRetentionDays} 天后自动清理)${tc.reset}\n` +
+                `${tc.primary}╰─${tc.reset} ${tc.success}${tc.bold}/proceed${tc.reset}${tc.muted}（或 ${tc.success}/plando${tc.muted}）立即执行 · ${tc.warning}/proceed --ask${tc.muted} 审批执行 · ${tc.error}/plan reject${tc.muted} 拒绝 · 直接打字继续改方案${tc.reset}\n`,
             );
           } catch {
             // 写计划文件失败不影响主流程
           }
         }
+      } else if (executingPlanFile) {
+        // 本轮为 /proceed 执行 Plan 且已顺利完成 -> 立刻自动清理该 Plan 文件，零残留！
+        const cleanedName = basename(executingPlanFile);
+        if (deletePlan(executingPlanFile)) {
+          console.log(
+            `${ANSI.dim}🧹 [Plan 已执行完毕并自动清理] ${cleanedName}${ANSI.reset}`,
+          );
+        }
+        if (currentPlanFile === executingPlanFile) {
+          currentPlanFile = null;
+        }
+        executingPlanFile = null;
       }
 
       if (
@@ -1111,6 +1137,11 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         });
       }
     } catch (err) {
+      if (executingPlanFile) {
+        // 执行中途被中断或异常，恢复为 pending 保留文件方便下次继续 /proceed
+        updatePlanStatus(executingPlanFile, "pending");
+        executingPlanFile = null;
+      }
       if (turnAbort.signal.aborted) {
         console.log(
           `\n${ANSI.yellow}[已中断当前生成] 输入继续对话，或再按 Ctrl+C 退出并保存 sessionId。${ANSI.reset}`,
@@ -1145,6 +1176,8 @@ async function handleSlashCommand(
     setDebugMode: (v: boolean) => void;
     getPermissionMode: () => PermissionMode;
     setPermissionMode: (m: PermissionMode) => void;
+    getCurrentPlanFile: () => string | null;
+    clearCurrentPlanFile: () => void;
     getHooks: () => HookManager;
     plugins: PluginKernel;
     copyBuffer: CopyBuffer;
@@ -1759,29 +1792,59 @@ async function handleSlashCommand(
 
     case "/plan": {
       const target = arg.trim().toLowerCase();
+      const cfg = ctx.getConfig();
+      const plansDir = join(cfg.cwd, ".forkagent", "plans");
+
       if (target === "list") {
-        const plansDir = join(ctx.getConfig().cwd, ".forkagent", "plans");
-        if (!existsSync(plansDir)) {
+        const records = listPlans(plansDir, cfg.planRetentionDays);
+        if (records.length === 0) {
           console.log(`${ANSI.dim}暂无已保存的 Plan 方案。${ANSI.reset}\n`);
           return false;
-        }
-        const files = readdirSync(plansDir)
-          .filter((f) => f.endsWith(".md"))
-          .sort()
-          .reverse();
-        if (files.length === 0) {
-          console.log(`${ANSI.dim}暂无已保存的 Plan 方案。${ANSI.reset}\n`);
-          return false;
-        }
-        console.log(`\n已保存的 Plan 方案 (${files.length}) — 目录: ${plansDir}`);
-        for (const f of files.slice(0, 15)) {
-          console.log(`  - ${ANSI.cyan}${f}${ANSI.reset}`);
         }
         console.log(
-          `${ANSI.dim}提示: 输入 /proceed <文件名> 可指定执行任意历史方案。${ANSI.reset}\n`,
+          `\n已保存的 Plan 方案 (${records.length}，自动保留 ${cfg.planRetentionDays} 天) — 目录: ${plansDir}`,
+        );
+        for (const r of records.slice(0, 15)) {
+          const badge =
+            r.status === "rejected"
+              ? `${ANSI.red}[rejected]${ANSI.reset}`
+              : r.status === "running"
+                ? `${ANSI.yellow}[running]${ANSI.reset}`
+                : `${ANSI.green}[pending]${ANSI.reset}`;
+          console.log(
+            `  - ${ANSI.cyan}${r.fileName}${ANSI.reset} ${badge} ${ANSI.dim}(剩余 ${r.remainingDays} 天) — ${r.summary}${ANSI.reset}`,
+          );
+        }
+        console.log(
+          `${ANSI.dim}提示: /proceed <文件名> 执行指定方案 | /plan clean 清空全部${ANSI.reset}\n`,
         );
         return false;
       }
+
+      if (target === "reject" || target === "cancel") {
+        const curFile = ctx.getCurrentPlanFile();
+        if (curFile && updatePlanStatus(curFile, "rejected")) {
+          ctx.clearCurrentPlanFile();
+          ctx.setPermissionMode("auto");
+          console.log(
+            `${ANSI.yellow}已拒绝当前方案 (${basename(curFile)})${ANSI.reset} ${ANSI.dim}— 已切回 auto 模式；该方案将在 ${cfg.planRetentionDays} 天后自动清理（期间可用 /plan list 找回）。${ANSI.reset}\n`,
+          );
+        } else {
+          ctx.setPermissionMode("auto");
+          console.log(
+            `${ANSI.dim}当前无待处理方案，已恢复 auto 模式。${ANSI.reset}\n`,
+          );
+        }
+        return false;
+      }
+
+      if (target === "clean") {
+        const count = cleanAllPlans(plansDir);
+        ctx.clearCurrentPlanFile();
+        console.log(`${ANSI.green}已清理 ${count} 个 Plan 方案文件。${ANSI.reset}\n`);
+        return false;
+      }
+
       const next: PermissionMode =
         target === "off"
           ? "auto"

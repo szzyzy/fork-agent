@@ -588,6 +588,9 @@ export function computeSlashCompletions(
 
   if (cmd === "/plan") {
     return matchArg([
+      { value: "list", label: "list", desc: "查看所有已保存的 Plan 方案及状态/剩余天数", submitOnEnter: true },
+      { value: "reject", label: "reject", desc: "拒绝当前方案并退出 Plan 模式（保留过期天数后自动清理）", submitOnEnter: true },
+      { value: "clean", label: "clean", desc: "一键清空所有历史 Plan 方案文件", submitOnEnter: true },
       { value: "on", label: "on", desc: "开启只读 Plan 模式", submitOnEnter: true },
       { value: "off", label: "off", desc: "关闭 Plan 模式，恢复 auto", submitOnEnter: true },
     ]);
