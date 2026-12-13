@@ -198,6 +198,20 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     takesArgs: true,
   },
   {
+    name: "/mode",
+    usage: "/mode [auto|plan|ask]",
+    desc: "切换权限模式：auto（默认自动）/ plan（只读规划）/ ask（写操作弹窗审批）",
+    group: "general",
+    takesArgs: true,
+  },
+  {
+    name: "/plan",
+    usage: "/plan [on|off]",
+    desc: "一键开关只读 Plan 规划模式（拦截 write/edit 与写操作 bash）",
+    group: "general",
+    takesArgs: true,
+  },
+  {
     name: "/copy",
     usage: "/copy [编号]",
     desc: "复制最近或指定编号的代码块/表格到系统剪贴板",
@@ -538,6 +552,36 @@ export function computeSlashCompletions(
         desc: "关闭单步调试，恢复自动连续执行",
         submitOnEnter: true,
       },
+    ]);
+  }
+
+  if (cmd === "/mode") {
+    return matchArg([
+      {
+        value: "auto",
+        label: "auto",
+        desc: "自动执行模式（默认，仍受 bash-guard 高危黑名单保护）",
+        submitOnEnter: true,
+      },
+      {
+        value: "plan",
+        label: "plan",
+        desc: "只读规划模式（拦截 write/edit 与写操作 bash，仅做调研与方案设计）",
+        submitOnEnter: true,
+      },
+      {
+        value: "ask",
+        label: "ask",
+        desc: "交互审批模式（每次写文件或运行写命令前询问 [y/a/n]）",
+        submitOnEnter: true,
+      },
+    ]);
+  }
+
+  if (cmd === "/plan") {
+    return matchArg([
+      { value: "on", label: "on", desc: "开启只读 Plan 模式", submitOnEnter: true },
+      { value: "off", label: "off", desc: "关闭 Plan 模式，恢复 auto", submitOnEnter: true },
     ]);
   }
 

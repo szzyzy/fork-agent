@@ -15,6 +15,7 @@ export interface StatusBarInfo {
   activeSkillCount?: number;
   runningSubagents?: number;
   debugMode?: boolean;
+  permissionMode?: "auto" | "plan" | "ask";
 }
 
 /**
@@ -117,7 +118,12 @@ export function renderStatusBar(info: StatusBarInfo, maxCols = 100): string {
     segments.push(`${bg}${c.secondary}⎇ ${info.gitBranch}${fg}`);
   }
 
-  // 4. Debug / 后台 Subagent / 粘性技能状态（有则显示）
+  // 4. Debug / 权限模式 / 后台 Subagent / 粘性技能状态（有则显示）
+  if (info.permissionMode === "plan") {
+    segments.push(`${bg}${c.warning}📋 PLAN${fg}`);
+  } else if (info.permissionMode === "ask") {
+    segments.push(`${bg}${c.warning}🛡 ASK${fg}`);
+  }
   if (info.debugMode) {
     segments.push(`${bg}${c.warning}🐞 DEBUG${fg}`);
   }

@@ -7,6 +7,11 @@ import {
 } from "../agent/context.ts";
 import type { ContextHook, HookManager } from "../agent/hooks.ts";
 import { runAgentLoop } from "../agent/loop.ts";
+import {
+  createPermissionHook,
+  type ApprovalDecision,
+  type PermissionMode,
+} from "../agent/permission.ts";
 import type { PluginKernel } from "../plugin/kernel.ts";
 import {
   extractInlineSubagentMentions,
@@ -363,6 +368,48 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   let currentModel = config.model;
   let currentFastModel = config.fastModel;
   let debugMode = Boolean(opts.debugMode);
+  let permissionMode: PermissionMode = "auto";
+
+  const askToolApproval = (call: {
+    name: string;
+    arguments: string;
+  }): Promise<ApprovalDecision> => {
+    if (!input.isTTY) return Promise.resolve("allow_once");
+    const preview = formatToolArgsPreview(call.arguments);
+    output.write(
+      `\n${ANSI.yellow}🛡 [审批] 允许执行 [${call.name}] ${preview} ?${ANSI.reset} ${ANSI.dim}(y 放行一次 / a 本会话放行 / n 拒绝)${ANSI.reset} `,
+    );
+    return new Promise<ApprovalDecision>((resolve) => {
+      const wasRaw = input.isRaw;
+      input.setRawMode(true);
+      input.resume();
+      const onKey = (chunk: Buffer | string) => {
+        const key = (typeof chunk === "string" ? chunk : chunk.toString("utf-8"))
+          .trim()
+          .toLowerCase();
+        input.off("data", onKey);
+        if (!wasRaw) input.setRawMode(false);
+        input.pause();
+        if (key === "a") {
+          output.write(`${ANSI.green}→ 本会话自动放行 ${call.name}${ANSI.reset}\n`);
+          resolve("allow_session");
+        } else if (key === "y" || key === "") {
+          output.write(`${ANSI.green}→ 放行一次${ANSI.reset}\n`);
+          resolve("allow_once");
+        } else {
+          output.write(`${ANSI.red}→ 已拒绝${ANSI.reset}\n`);
+          resolve("deny");
+        }
+      };
+      input.on("data", onKey);
+    });
+  };
+
+  const permissionHook = createPermissionHook({
+    getMode: () => permissionMode,
+    askApproval: askToolApproval,
+  });
+  hookManager.use(permissionHook);
   let configFingerprint = getConfigFingerprint(
     config.cwd,
     opts.reloadOverrides?.configPath,
@@ -553,6 +600,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
             activeSkillCount: activeSkills.length,
             runningSubagents,
             debugMode,
+            permissionMode,
           },
           termCols,
         ),
@@ -630,6 +678,11 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           getDebugMode: () => debugMode,
           setDebugMode: (v: boolean) => {
             debugMode = v;
+          },
+          getPermissionMode: () => permissionMode,
+          setPermissionMode: (m: PermissionMode) => {
+            permissionMode = m;
+            permissionHook.resetSessionApprovals();
           },
           getHooks: () => hookManager,
           plugins: opts.plugins,
@@ -998,6 +1051,8 @@ async function handleSlashCommand(
     setCachedModels: (list: ModelInfo[]) => void;
     getDebugMode: () => boolean;
     setDebugMode: (v: boolean) => void;
+    getPermissionMode: () => PermissionMode;
+    setPermissionMode: (m: PermissionMode) => void;
     getHooks: () => HookManager;
     plugins: PluginKernel;
     copyBuffer: CopyBuffer;
@@ -1579,6 +1634,53 @@ async function handleSlashCommand(
         const msg = err instanceof Error ? err.message : String(err);
         console.error(`${ANSI.red}[复制失败] ${msg}${ANSI.reset}\n`);
       }
+      return false;
+    }
+
+    case "/mode": {
+      const target = arg.trim().toLowerCase();
+      if (!target) {
+        const cur = ctx.getPermissionMode();
+        console.log(
+          `${ANSI.dim}当前权限模式: ${ANSI.bold}${cur}${ANSI.reset}${ANSI.dim}（可选: /mode auto | /mode plan | /mode ask）${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      if (target !== "auto" && target !== "plan" && target !== "ask") {
+        console.log(
+          `${ANSI.yellow}未知权限模式 "${target}"，可选: auto / plan / ask${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      ctx.setPermissionMode(target);
+      const desc =
+        target === "plan"
+          ? "只读规划模式（拦截 write/edit 与写操作 bash）"
+          : target === "ask"
+            ? "交互审批模式（写文件与写命令执行前询问 [y/a/n]）"
+            : "自动执行模式（默认）";
+      console.log(
+        `${ANSI.green}已切换权限模式为 [${target}]${ANSI.reset} ${ANSI.dim}— ${desc}${ANSI.reset}\n`,
+      );
+      return false;
+    }
+
+    case "/plan": {
+      const target = arg.trim().toLowerCase();
+      const next: PermissionMode =
+        target === "off"
+          ? "auto"
+          : target === "on"
+            ? "plan"
+            : ctx.getPermissionMode() === "plan"
+              ? "auto"
+              : "plan";
+      ctx.setPermissionMode(next);
+      console.log(
+        next === "plan"
+          ? `${ANSI.yellow}📋 已开启只读 Plan 模式${ANSI.reset} ${ANSI.dim}（禁止改文件与写命令，再次输入 /plan 或 /mode auto 恢复）${ANSI.reset}\n`
+          : `${ANSI.green}已关闭只读 Plan 模式，恢复 auto 执行模式。${ANSI.reset}\n`,
+      );
       return false;
     }
 

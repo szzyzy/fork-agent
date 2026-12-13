@@ -14,6 +14,11 @@ import {
   discoverCustomHooks,
   HookManager,
 } from "../src/agent/hooks.ts";
+import {
+  createPermissionHook,
+  isReadOnlyBashCommand,
+  type PermissionMode,
+} from "../src/agent/permission.ts";
 import { runAgentLoop } from "../src/agent/loop.ts";
 import type {
   LLMClient,
@@ -170,5 +175,63 @@ describe("上下文 Hook 管道 (HookManager + 内置护栏 + 自定义扩展)",
     expect(custom).toHaveLength(1);
     expect(custom[0]?.name).toBe("demo-custom");
     expect(custom[0]?.source).toBe("custom");
+  });
+
+  test("P1-1 permission-guard：plan 模式拦截写工具并放行只读命令；ask 模式支持一次性/会话级审批与拒绝", async () => {
+    expect(isReadOnlyBashCommand("git status")).toBe(true);
+    expect(isReadOnlyBashCommand("ls -la src")).toBe(true);
+    expect(isReadOnlyBashCommand("echo hi > a.txt")).toBe(false);
+    expect(isReadOnlyBashCommand("rm -rf tmp")).toBe(false);
+
+    let mode: PermissionMode = "plan";
+    let askCount = 0;
+    const permHook = createPermissionHook({
+      getMode: () => mode,
+      askApproval: async (call) => {
+        askCount++;
+        return call.name === "write" ? "allow_session" : "deny";
+      },
+    });
+    const hm = new HookManager().use(permHook);
+
+    // plan 模式：拦截 write，放行只读 bash
+    const blockedWrite = await hm.runBeforeTool({
+      step: 1,
+      call: { id: "1", name: "write", arguments: '{"path":"a.ts","content":"x"}' },
+      cwd: workDir,
+    });
+    expect(blockedWrite.blocked).toBe(true);
+    expect(blockedWrite.reason).toContain("Plan 只读模式");
+
+    const okReadonlyBash = await hm.runBeforeTool({
+      step: 1,
+      call: { id: "2", name: "bash", arguments: '{"command":"git status"}' },
+      cwd: workDir,
+    });
+    expect(okReadonlyBash.blocked).toBe(false);
+
+    // ask 模式：write 选 allow_session 后第二次不再弹窗；edit 选 deny 被拦截
+    mode = "ask";
+    const w1 = await hm.runBeforeTool({
+      step: 2,
+      call: { id: "3", name: "write", arguments: '{"path":"a.ts","content":"x"}' },
+      cwd: workDir,
+    });
+    const w2 = await hm.runBeforeTool({
+      step: 3,
+      call: { id: "4", name: "write", arguments: '{"path":"b.ts","content":"y"}' },
+      cwd: workDir,
+    });
+    expect(w1.blocked).toBe(false);
+    expect(w2.blocked).toBe(false);
+    expect(askCount).toBe(1);
+
+    const deniedEdit = await hm.runBeforeTool({
+      step: 4,
+      call: { id: "5", name: "edit", arguments: "{}" },
+      cwd: workDir,
+    });
+    expect(deniedEdit.blocked).toBe(true);
+    expect(deniedEdit.reason).toContain("用户已拒绝");
   });
 });
