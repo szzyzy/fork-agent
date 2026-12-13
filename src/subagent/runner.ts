@@ -530,6 +530,7 @@ export class SubagentManager {
           timeoutMs,
           start,
           req.signal,
+          req.model,
         );
       }
     } catch (err) {
@@ -633,6 +634,7 @@ export class SubagentManager {
     timeoutMs: number,
     start: number,
     outerSignal?: AbortSignal,
+    modelOverride?: string,
   ): Promise<SubagentRunResult> {
     const systemPrompt =
       profile.systemPrompt ||
@@ -648,7 +650,7 @@ export class SubagentManager {
     ];
 
     const subTools = this.buildSubagentTools(profile);
-    const model = this.resolveModel(profile.model);
+    const model = this.resolveModel(modelOverride?.trim() || profile.model);
     const maxSteps = profile.maxSteps ?? DEFAULT_NATIVE_MAX_STEPS;
 
     const controller = new AbortController();
@@ -693,6 +695,7 @@ export class SubagentManager {
         return {
           agent: profile.name,
           backend: "native",
+          model,
           ok: false,
           output: lastNonEmptyText,
           error: `内置子代理 "${profile.name}" 执行超时 (${timeoutMs}ms)`,
@@ -704,6 +707,7 @@ export class SubagentManager {
       return {
         agent: profile.name,
         backend: "native",
+        model,
         ok: true,
         output: lastNonEmptyText || "(子代理已完成，无文本输出)",
         durationMs: Date.now() - start,
@@ -713,6 +717,7 @@ export class SubagentManager {
       return {
         agent: profile.name,
         backend: "native",
+        model,
         ok: false,
         output: lastNonEmptyText,
         error: timedOut

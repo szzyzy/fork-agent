@@ -566,4 +566,40 @@ if (arg === "--help") {
     const runOptComp = computeSlashCompletions("/subagent run claude --", compCtx);
     expect(runOptComp.candidates.some((c) => c.value.trim() === "--bg")).toBe(true);
   });
+
+  test("创建子代理时支持由 AI / 调用方按次传入 model 覆盖（优先级：本次传入 > 角色默认 > 主会话模型）", async () => {
+    const seenModels: string[] = [];
+    const { client: mockClient } = createMockLLMClient((opts) => {
+      seenModels.push(opts.model);
+      return `ok:${opts.model}`;
+    });
+
+    const manager = new SubagentManager({
+      cwd: workDir,
+      client: mockClient,
+      model: "main-default",
+      fastModel: "fast-default",
+      tools: createBuiltinRegistry(),
+    });
+
+    // 1. 未传 model -> 走 researcher 角色默认 fast
+    const r1 = await manager.run({ agent: "researcher", task: "查结构" });
+    expect(r1.ok).toBe(true);
+    expect(r1.model).toBe("fast-default");
+
+    // 2. AI 显式指定具体跨厂商模型 -> 覆盖角色默认
+    const r2 = await manager.run({
+      agent: "researcher",
+      task: "深度分析",
+      model: "claude/claude-sonnet-4",
+    });
+    expect(r2.ok).toBe(true);
+    expect(r2.model).toBe("claude/claude-sonnet-4");
+
+    // 3. 运行期主会话切模型后，传入 "main" 或回退默认立即可见新模型
+    manager.updateRuntimeLLM({ model: "auto/glm-5.4" });
+    const r3 = await manager.run({ agent: "researcher", task: "用主模型", model: "main" });
+    expect(r3.model).toBe("auto/glm-5.4");
+    expect(seenModels).toEqual(["fast-default", "claude/claude-sonnet-4", "auto/glm-5.4"]);
+  });
 });

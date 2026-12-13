@@ -103,6 +103,10 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
             properties: {
               agent: { type: "string", description: "角色名" },
               task: { type: "string", description: "子任务指令" },
+              model: {
+                type: "string",
+                description: "可选指定本次子代理使用的模型（main / fast / 具体模型ID或 <provider>/<model>）",
+              },
               context: { type: "string", description: "补充上下文" },
               worktree: { type: "boolean", description: "git worktree 隔离" },
               background: { type: "boolean", description: "后台运行" },
@@ -113,6 +117,7 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
         async execute(args, toolCtx) {
           const agent = typeof args.agent === "string" ? args.agent.trim() : "";
           const task = typeof args.task === "string" ? args.task.trim() : "";
+          const model = typeof args.model === "string" && args.model.trim() ? args.model.trim() : undefined;
           if (!agent || !task) {
             return {
               output: "Error: delegate_subagent 必须提供非空的 agent 和 task 参数。",
@@ -124,6 +129,7 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
             const job = manager.startBackground({
               agent,
               task,
+              model,
               context: typeof args.context === "string" ? args.context : undefined,
               worktree: typeof args.worktree === "boolean" ? args.worktree : undefined,
               cwd: toolCtx.cwd,
@@ -137,6 +143,7 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
           const res = await manager.run({
             agent,
             task,
+            model,
             context: typeof args.context === "string" ? args.context : undefined,
             worktree: typeof args.worktree === "boolean" ? args.worktree : undefined,
             cwd: toolCtx.cwd,
@@ -164,6 +171,7 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
                   properties: {
                     agent: { type: "string" },
                     task: { type: "string" },
+                    model: { type: "string", description: "可选指定该子任务使用的模型（main/fast/具体模型ID）" },
                     context: { type: "string" },
                     worktree: { type: "boolean" },
                   },
@@ -190,6 +198,10 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
             return {
               agent: typeof obj.agent === "string" ? obj.agent.trim() : "",
               task: typeof obj.task === "string" ? obj.task.trim() : "",
+              model:
+                typeof obj.model === "string" && obj.model.trim()
+                  ? obj.model.trim()
+                  : undefined,
               context:
                 typeof obj.context === "string" ? obj.context : undefined,
               worktree:
@@ -493,6 +505,7 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
             options: [
               { flag: "--bg", desc: "后台异步运行，立刻返回主对话（用 jobs/logs 查看）" },
               { flag: "--worktree", desc: "在独立 git worktree 隔离分支运行，避免改乱当前工作区" },
+              { flag: "--model", valueHint: "<模型ID>", desc: "指定本次子代理使用的模型（main / fast / <provider>/<model>）" },
             ],
           },
           { name: "jobs", desc: "查看当前运行中与历史子代理任务台账（runId / 状态 / 耗时）" },
@@ -870,20 +883,34 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
             }
             let worktree: boolean | undefined;
             let background = false;
+            let model: string | undefined;
 
-            while (task.startsWith("--bg ") || task.startsWith("--worktree ")) {
+            while (
+              task.startsWith("--bg ") ||
+              task.startsWith("--worktree ") ||
+              task.startsWith("--model ")
+            ) {
               if (task.startsWith("--bg ")) {
                 background = true;
                 task = task.slice("--bg ".length).trim();
               } else if (task.startsWith("--worktree ")) {
                 worktree = true;
                 task = task.slice("--worktree ".length).trim();
+              } else if (task.startsWith("--model ")) {
+                const afterFlag = task.slice("--model ".length).trim();
+                const sp = afterFlag.indexOf(" ");
+                if (sp > 0) {
+                  model = afterFlag.slice(0, sp).trim();
+                  task = afterFlag.slice(sp + 1).trim();
+                } else {
+                  break;
+                }
               }
             }
 
             if (background) {
               const job = manager.startBackground(
-                { agent, task, worktree },
+                { agent, task, model, worktree },
                 (doneJob) => {
                   const dur = formatDuration(
                     (doneJob.endedAt ?? Date.now()) - doneJob.startedAt,
@@ -895,15 +922,15 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
                 },
               );
               console.log(
-                `\n🚀 已后台启动子代理 [${agent}] (runId=${job.runId})，可用 /subagent jobs / logs ${job.runId} / stop ${job.runId} 管理。\n`,
+                `\n🚀 已后台启动子代理 [${agent}]${model ? ` (model=${model})` : ""} (runId=${job.runId})，可用 /subagent jobs / logs ${job.runId} / stop ${job.runId} 管理。\n`,
               );
               return;
             }
 
             console.log(
-              `\n🚀 正在调度子代理 [${agent}]${worktree ? " (git worktree 隔离)" : ""}...`,
+              `\n🚀 正在调度子代理 [${agent}]${model ? ` (model=${model})` : ""}${worktree ? " (git worktree 隔离)" : ""}...`,
             );
-            const res = await manager.run({ agent, task, worktree });
+            const res = await manager.run({ agent, task, model, worktree });
             console.log(`\n${formatSubagentResult(res)}\n`);
           };
 

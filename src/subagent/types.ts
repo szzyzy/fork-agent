@@ -65,6 +65,8 @@ export interface SubagentRunRequest {
   context?: string;
   /** 可选覆盖工作目录（默认继承主代理 cwd） */
   cwd?: string;
+  /** 可选覆盖本次子代理使用的模型（支持 "main" / "fast" 或具体 "<provider>/<model>"，由主代理创建子任务时按需指定；未传则回退角色默认） */
+  model?: string;
   /** 是否强制开启/关闭 git worktree 隔离（覆盖角色默认值） */
   worktree?: boolean;
   /** 是否在执行后保留有改动的 worktree（默认 true，无改动则始终自动清理） */
@@ -78,6 +80,8 @@ export interface SubagentRunRequest {
 export interface SubagentRunResult {
   agent: string;
   backend: SubagentBackendKind;
+  /** 本次实际执行所用的模型 ID（仅原生子代理） */
+  model?: string;
   ok: boolean;
   output: string;
   error?: string;

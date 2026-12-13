@@ -5,7 +5,7 @@
 - 新增 **模型切换默认全局持久化与 Subagent 运行期热同步（`/model` / `/fast-model`）**（`src/cli/init-wizard.ts`、`src/cli/repl.ts`、`src/cli/commands.ts`、`src/subagent/runner.ts`、`tests/multi-provider.test.ts`）：
   - `/model` 与 `/fast-model` 切换后默认持久化到 `~/.forkagent/provider.yml`（跨项目与后续新建会话自动生效，并记住对应提供商的默认模型）；若当前项目 `forkagent.local.yml` 显式锁定了旧模型则自动手术式同步更新（保留注释与其他配置块）
   - 新增 `-s`/`--session`（仅本会话临时试用）与 `-l`/`--local`（仅当前项目 `forkagent.local.yml`）作用域标志；启动参数 `-m`/`--fast-model` 与环境变量仍保持最高优先级
-  - `SubagentManager.updateRuntimeLLM` 实时同步主会话切换后的 `model` / `fastModel` / `client`，切换模型或提供商后原生子代理（`coder`/`researcher`/`reviewer`）立即生效
+  - `SubagentManager.updateRuntimeLLM` 实时同步主会话切换后的 `model` / `fastModel` / `client`；同时 `delegate_subagent`、`parallel_subagents` 与 `/subagent run --model` 均支持**由 AI 或用户创建子任务时按次显式指定模型**（优先级：`本次传入 model > 角色默认 > 主会话实时模型`）
 - 新增 **去中心化命令注册中心与无限级递归补全/子帮助引擎（`CommandRegistry`）**（`src/command/tree.ts`、`src/cli/commands.ts`、`src/plugin/kernel.ts`、`src/plugin/subagent-plugin.ts`、`src/plugin/memory-plugin.ts`、`src/cli/repl.ts`、`tests/command-tree.test.ts`）：
   - **无限级递归补全**：底层实现 `CommandNode` 声明式命令树与 `walkCommandTree` / `resolveCommandTreeCompletions`，支持 2 级、3 级、N 级嵌套 `subcommands`、位置参数 `args`、`--flag` 选项名及 `--flag <val>` 选项值精准补全，彻底杜绝进入子命令后泄漏父级菜单（如 `/provider add ` 自动展示 `add` 专属选项，`--api ` 自动弹出 `openai|anthropic|gemini`）
   - **全命令自动子帮助**：任意内置或插件命令在任意层级后输入 `help` / `--help` / `-h`（如 `/provider add --help`、`/subagent run --help`），自动渲染该层级的用法、位置参数、子命令与选项说明
