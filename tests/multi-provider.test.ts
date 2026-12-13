@@ -297,7 +297,18 @@ describe("多模型提供商与按需协议架构 (provider.yml + MultiProviderL
 
     const top = computeSlashCompletions("/provider ", ctx);
     expect(top.candidates.some((c) => c.value === "protocols")).toBe(true);
-    expect(top.candidates.some((c) => c.value === "add")).toBe(true);
+    expect(top.candidates.some((c) => c.value.trim() === "add")).toBe(true);
+
+    // 2 级与 3 级补全：/provider add 后不再泄漏父级 list/use/rm，而是展示 add 专属选项与 --api 协议值
+    const addLvl = computeSlashCompletions("/provider add ", ctx);
+    expect(addLvl.candidates.some((c) => c.value.trim() === "list")).toBe(false);
+    expect(addLvl.candidates.some((c) => c.value === "--api ")).toBe(true);
+
+    const apiValLvl = computeSlashCompletions(
+      "/provider add claude https://api.anthropic.com/v1 sk-123 --api ",
+      ctx,
+    );
+    expect(apiValLvl.completions).toEqual(["openai", "anthropic", "gemini"]);
 
     const useComp = computeSlashCompletions("/provider use c", ctx);
     expect(useComp.completions).toEqual(["claude"]);

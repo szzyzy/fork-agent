@@ -2,6 +2,10 @@
 
 ## [2026-12-13]
 ### 新增
+- 新增 **去中心化命令注册中心与无限级递归补全/子帮助引擎（`CommandRegistry`）**（`src/command/tree.ts`、`src/cli/commands.ts`、`src/plugin/kernel.ts`、`src/plugin/subagent-plugin.ts`、`src/plugin/memory-plugin.ts`、`src/cli/repl.ts`、`tests/command-tree.test.ts`）：
+  - **无限级递归补全**：底层实现 `CommandNode` 声明式命令树与 `walkCommandTree` / `resolveCommandTreeCompletions`，支持 2 级、3 级、N 级嵌套 `subcommands`、位置参数 `args`、`--flag` 选项名及 `--flag <val>` 选项值精准补全，彻底杜绝进入子命令后泄漏父级菜单（如 `/provider add ` 自动展示 `add` 专属选项，`--api ` 自动弹出 `openai|anthropic|gemini`）
+  - **全命令自动子帮助**：任意内置或插件命令在任意层级后输入 `help` / `--help` / `-h`（如 `/provider add --help`、`/subagent run --help`），自动渲染该层级的用法、位置参数、子命令与选项说明
+  - **去中心化二开友好**：`PluginCommandSpec` 直接继承 `CommandNode`，内置与第三方插件调用 `ctx.registerCommand(...)` 时即可自包含声明完整多级子命令树（`/subagent`、`/memory` 已完成去中心化迁移，零耦合 `src/cli/commands.ts`）
 - 新增 **多模型提供商与按需加载异构协议架构（`~/.forkagent/provider.yml` + `/provider`）**（`src/llm/protocols/`、`src/llm/multi-client.ts`、`src/config.ts`、`src/cli/init-wizard.ts`、`src/cli/repl.ts`、`src/cli/commands.ts`、`src/index.ts`、`tests/multi-provider.test.ts`）：
   - **配置独立分离**：模型提供商与 API Key 独立存放于 `~/.forkagent/provider.yml`（权限 `0600` 扁平 YAML，亦兼容读取 `~/.fork-agent/provider.yml` 回退），与通用配置 `config.yml`、UI 偏好 `preferences.yml` 和项目共享 `forkagent.yml` 彻底解耦，支持 `${ENV_VAR}` 环境变量引用
   - **多厂商跨协议混搭**：支持在 `providers:` 下同时配置多个厂商与协议，大脑/小脑可通过 `<provider>/<model>` 跨厂商混搭（如大脑 `anthropic/claude-sonnet-4-20250514` + 小脑本地 `ollama/qwen2.5-coder:7b`），且仅当首段命中已注册提供商名时才拆分，不误伤网关自带斜杠模型 ID（如 `auto/deepseek-v4.1-flash`）

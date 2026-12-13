@@ -451,13 +451,138 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
         },
       });
 
-      // 4. 完整 CLI 管理命令 /subagent
+      // 4. 完整 CLI 管理命令 /subagent（自包含声明多级 subcommands / args / options，二开零耦合 cli/commands.ts）
+      const buildAgentCandidates = (withSpace: boolean) =>
+        manager.listStatuses().map((s) => {
+          const mark = s.profile.disabled ? "⏸" : s.available ? "✓" : "✗";
+          return {
+            value: withSpace ? `${s.profile.name} ` : s.profile.name,
+            label: s.profile.name,
+            desc: `[${s.profile.backend} ${mark}] ${s.profile.description}`,
+            submitOnEnter: !withSpace,
+          };
+        });
+
       ctx.registerCommand({
         name: "/subagent",
         desc: "Subagent 全生命周期管理（<角色> <任务> / list / scan / show / add / enable / disable / remove / jobs / logs / stop / worktrees / clean）",
         usage:
           "/subagent [<角色名> <任务>|list|scan|show|add|enable|disable|remove|run|jobs|logs|stop|worktrees|clean]",
         takesArgs: true,
+        complete: () => buildAgentCandidates(true),
+        subcommands: [
+          { name: "list", desc: "查看全部原生 & 外部 CLI 子代理状态" },
+          {
+            name: "scan",
+            desc: "一键扫描本机 PATH 中已安装的外部 AI CLI（claude/codex/gemini/opencode/aider 等）",
+          },
+          {
+            name: "run",
+            usage: "run <名> [--bg] [--worktree] <任务>",
+            desc: "前台或后台(--bg)运行指定子代理",
+            takesArgs: true,
+            args: [
+              {
+                name: "角色名",
+                desc: "要执行的子代理名称",
+                required: true,
+                complete: () => buildAgentCandidates(true),
+              },
+              { name: "任务", desc: "要委派给子代理的具体任务描述", required: true },
+            ],
+            options: [
+              { flag: "--bg", desc: "后台异步运行，立刻返回主对话（用 jobs/logs 查看）" },
+              { flag: "--worktree", desc: "在独立 git worktree 隔离分支运行，避免改乱当前工作区" },
+            ],
+          },
+          { name: "jobs", desc: "查看当前运行中与历史子代理任务台账（runId / 状态 / 耗时）" },
+          {
+            name: "logs",
+            usage: "logs <runId>",
+            desc: "查看指定子代理任务的完整输出与 diff",
+            takesArgs: true,
+            args: [{ name: "runId", desc: "任务运行 ID", required: true }],
+          },
+          {
+            name: "stop",
+            usage: "stop <runId>",
+            desc: "立即中止正在运行的后台子代理",
+            takesArgs: true,
+            args: [{ name: "runId", desc: "任务运行 ID", required: true }],
+          },
+          {
+            name: "add",
+            usage: "add <名> --cli|--native ...",
+            desc: "新增外部 CLI 或原生子代理（--global 写全局）",
+            takesArgs: true,
+            args: [{ name: "名称", desc: "新子代理的唯一名称", required: true }],
+            options: [
+              { flag: "--cli", valueHint: "<命令>", desc: "注册外部 CLI 子代理（如 claude / codex）" },
+              { flag: "--native", desc: "注册内置原生 ForkAgent 子代理" },
+              { flag: "--global", desc: "写入全局 ~/.forkagent/subagents.yml" },
+              { flag: "--desc", valueHint: "<说明>", desc: "子代理职责说明" },
+              { flag: "--model", valueHint: "<main|fast|模型ID>", desc: "原生子代理使用的模型" },
+            ],
+          },
+          {
+            name: "show",
+            usage: "show <名>",
+            desc: "查看指定子代理的完整 JSON 配置",
+            takesArgs: true,
+            args: [
+              {
+                name: "角色名",
+                desc: "子代理名称",
+                required: true,
+                complete: () => buildAgentCandidates(false),
+              },
+            ],
+          },
+          {
+            name: "enable",
+            usage: "enable <名>",
+            desc: "启用指定子代理",
+            takesArgs: true,
+            args: [
+              {
+                name: "角色名",
+                desc: "子代理名称",
+                required: true,
+                complete: () => buildAgentCandidates(false),
+              },
+            ],
+          },
+          {
+            name: "disable",
+            usage: "disable <名>",
+            desc: "禁用指定子代理",
+            takesArgs: true,
+            args: [
+              {
+                name: "角色名",
+                desc: "子代理名称",
+                required: true,
+                complete: () => buildAgentCandidates(false),
+              },
+            ],
+          },
+          {
+            name: "remove",
+            usage: "remove <名>",
+            desc: "移除自定义/覆盖子代理配置",
+            takesArgs: true,
+            args: [
+              {
+                name: "角色名",
+                desc: "子代理名称",
+                required: true,
+                complete: () => buildAgentCandidates(false),
+              },
+            ],
+          },
+          { name: "worktrees", desc: "查看保留的 subagent git worktree 隔离分支" },
+          { name: "clean", desc: "一键清理全部临时 subagent worktree 及分支" },
+        ],
         async execute(arg) {
           const trimmed = arg.trim();
           const [sub = "list", ...restTokens] = trimmed ? splitShellWords(trimmed) : [];

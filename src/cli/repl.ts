@@ -52,7 +52,7 @@ import {
   loadImageFileAsAttachment,
   readSystemClipboard,
 } from "./clipboard.ts";
-import { formatHelpText } from "./commands.ts";
+import { formatHelpText, resolveSlashCommandHelp } from "./commands.ts";
 import { createStepDebuggerHook } from "./debugger.ts";
 import {
   getGlobalProviderConfigPath,
@@ -1914,6 +1914,15 @@ async function handleSlashCommand(
   const [cmd, ...rest] = inputText.split(/\s+/);
   const arg = rest.join(" ").trim();
   const session = ctx.getSession();
+
+  // 通用无限级子帮助拦截：任意内置或插件命令后加 `help` / `--help` / `-h` 均可查看该层用法
+  if (cmd && arg) {
+    const subHelp = resolveSlashCommandHelp(cmd, arg, ctx.plugins.listCommands());
+    if (subHelp) {
+      console.log(`${ANSI.dim}${subHelp}${ANSI.reset}`);
+      return false;
+    }
+  }
 
   switch (cmd) {
     case "/exit":

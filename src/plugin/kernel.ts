@@ -12,17 +12,14 @@ import { pathToFileURL } from "node:url";
 import type { ContextHook, HookManager } from "../agent/hooks.ts";
 import type { PatternRegistry } from "../agent/patterns/registry.ts";
 import type { AgentPattern } from "../agent/patterns/types.ts";
+import type { CommandNode } from "../command/tree.ts";
 import type { YamlValue } from "../config/yaml.ts";
 import type { Tool, ToolRegistry } from "../tools/types.ts";
 
 export type Disposer = () => void | Promise<void>;
 
-export interface PluginCommandSpec {
-  /** 斜杠命令名（自动补全前导 `/`） */
-  name: string;
-  usage?: string;
-  desc: string;
-  takesArgs?: boolean;
+export interface PluginCommandSpec extends CommandNode {
+  /** 斜杠命令名（自动补全前导 `/`）；支持声明任意深度的 subcommands / args / options / complete */
   execute: (args: string) => Promise<void> | void;
 }
 

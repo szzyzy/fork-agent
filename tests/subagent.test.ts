@@ -524,6 +524,37 @@ if (arg === "--help") {
           available: true,
         },
       ],
+      getPluginCommands: () => [
+        {
+          name: "/subagent",
+          desc: "Subagent 管理",
+          takesArgs: true,
+          complete: () => [
+            { value: "researcher ", label: "researcher", desc: "调研员", submitOnEnter: false },
+            { value: "claude ", label: "claude", desc: "Claude Code", submitOnEnter: false },
+          ],
+          subcommands: [
+            { name: "list", desc: "列出子代理" },
+            {
+              name: "run",
+              desc: "运行子代理",
+              takesArgs: true,
+              args: [
+                {
+                  name: "角色名",
+                  desc: "子代理名",
+                  required: true,
+                  complete: () => [
+                    { value: "claude ", label: "claude", desc: "Claude Code", submitOnEnter: false },
+                  ],
+                },
+              ],
+              options: [{ flag: "--bg", desc: "后台运行" }],
+            },
+          ],
+          execute() {},
+        },
+      ],
     };
 
     const atComp = computeSlashCompletions("帮我用 @re", compCtx);
@@ -531,5 +562,8 @@ if (arg === "--help") {
 
     const subComp = computeSlashCompletions("/subagent cla", compCtx);
     expect(subComp.completions).toEqual(["claude "]);
+
+    const runOptComp = computeSlashCompletions("/subagent run claude --", compCtx);
+    expect(runOptComp.candidates.some((c) => c.value.trim() === "--bg")).toBe(true);
   });
 });

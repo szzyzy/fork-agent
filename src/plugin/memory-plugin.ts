@@ -181,12 +181,50 @@ export function createMemoryPlugin(options?: {
         },
       });
 
-      // 4. 注册 /memory 交互斜杠命令
+      // 4. 注册 /memory 交互斜杠命令（自包含声明多级子命令与选项）
       ctx.registerCommand({
         name: "/memory",
-        usage: "/memory [add [-g] <内容> | search <词> | del <id> [global]]",
+        usage: "/memory [list | add [-g] [-p] <内容> | search <词> | del <id> [global]]",
         desc: "查看、新增、搜索或删除跨会话长期记忆",
         takesArgs: true,
+        subcommands: [
+          { name: "list", desc: "列出最近 20 条项目与全局长期记忆" },
+          {
+            name: "add",
+            usage: "add [-g] [-p] <内容>",
+            desc: "新增一条长期记忆",
+            takesArgs: true,
+            args: [{ name: "内容", desc: "要记住的事实、偏好或决策", required: true }],
+            options: [
+              { flag: "-g", aliases: ["--global"], desc: "写入用户全局记忆库（跨所有项目生效）" },
+              { flag: "-p", aliases: ["--pin"], desc: "置顶该条记忆，每次对话优先注入" },
+            ],
+          },
+          {
+            name: "search",
+            usage: "search <关键词>",
+            desc: "按关键词检索长期记忆",
+            takesArgs: true,
+            args: [{ name: "关键词", desc: "检索词", required: true }],
+          },
+          {
+            name: "del",
+            aliases: ["rm", "delete"],
+            usage: "del <id> [global]",
+            desc: "删除指定编号的长期记忆",
+            takesArgs: true,
+            args: [
+              { name: "id", desc: "记忆编号", required: true },
+              {
+                name: "scope",
+                desc: "可选 global 表示删除全局库记录",
+                complete: () => [
+                  { value: "global", label: "global", desc: "从全局记忆库删除", submitOnEnter: true },
+                ],
+              },
+            ],
+          },
+        ],
         execute(rawArgs) {
           const tokens = rawArgs.trim() ? rawArgs.trim().split(/\s+/) : [];
           const sub = tokens[0]?.toLowerCase();
