@@ -206,8 +206,8 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
   },
   {
     name: "/plan",
-    usage: "/plan [on|off]",
-    desc: "一键开关只读 Plan 规划模式（拦截 write/edit 与写操作 bash）",
+    usage: "/plan [on|off|<任务>]",
+    desc: "开关只读 Plan 规划模式，或直接 /plan <任务> 一步进入只读调研规划",
     group: "general",
     takesArgs: true,
   },

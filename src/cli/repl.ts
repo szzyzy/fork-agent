@@ -653,6 +653,22 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         );
         userInputForTurn =
           extraTask || `请严格按照技能 ${matchedSkill.name} 的步骤执行。`;
+      } else if (
+        firstTok!.toLowerCase() === "/plan" &&
+        restToks.length > 0 &&
+        !["on", "off"].includes(restToks[0]!.toLowerCase())
+      ) {
+        // 支持 `/plan <任务描述>` 一步直达：自动开启只读 Plan 模式并注入结构化规划指令立刻执行
+        permissionMode = "plan";
+        permissionHook.resetSessionApprovals();
+        const planTask = trimmed.slice(firstTok!.length).trim();
+        console.log(
+          `${ANSI.yellow}📋 [已开启只读 Plan 模式]${ANSI.reset} ${ANSI.dim}正在只读调研并制定方案（不会修改文件，确认后可输入 /plan off 恢复执行）${ANSI.reset}`,
+        );
+        userInputForTurn =
+          `[Plan 只读规划指令] 当前处于只读 Plan 模式，禁止修改任何文件或执行写命令。` +
+          `请先使用只读工具（read / grep / glob / 只读 bash）充分调研代码现状，然后输出一份结构清晰的实施计划（包含：现状分析、具体优化/改造方案、涉及文件与步骤、验证方式），末尾等待用户确认后再动手。\n\n` +
+          `用户需求：${planTask}`;
       } else {
         const shouldExit = await handleSlashCommand(trimmed, {
           getClient: () => client,
