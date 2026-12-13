@@ -6,7 +6,10 @@ import {
   type CompletionCandidate,
   type CompletionContext,
 } from "./commands.ts";
-import { formatTokenPreviewLines } from "./preview.ts";
+import {
+  formatTokenPreviewLines,
+  openImageExternally,
+} from "./preview.ts";
 import { getActiveTheme } from "./theme.ts";
 
 const CLEAR_TO_END = "\x1b[J";
@@ -141,6 +144,28 @@ export function findAtomicTokenSpan(
     }
   }
   return null;
+}
+
+/**
+ * 纯函数：将输入框中折叠的长文本令牌原地展开为可自由修改的多行原文（保留图片令牌不变）
+ */
+export function unfoldTextTokensInBuffer(
+  rawText: string,
+  tokens: PasteToken[],
+): { text: string; remainingTokens: PasteToken[]; unfoldedCount: number } {
+  let text = rawText;
+  const remainingTokens: PasteToken[] = [];
+  let unfoldedCount = 0;
+
+  for (const tk of tokens) {
+    if (tk.kind === "text" && tk.text !== undefined && text.includes(tk.token)) {
+      text = text.replace(tk.token, () => tk.text!);
+      unfoldedCount++;
+    } else {
+      remainingTokens.push(tk);
+    }
+  }
+  return { text, remainingTokens, unfoldedCount };
 }
 
 /**
@@ -573,7 +598,15 @@ export async function readInteractiveInput(
               renderedMenuLines++;
             }
           } else {
-            buf += `\n${c.muted}  📎 已挂载 ${tokens.length} 个附件（按 Ctrl+O 预览详情 · Backspace 整块删除）${c.reset}`;
+            const hasText = tokens.some((t) => t.kind === "text");
+            const hasImage = tokens.some((t) => t.kind === "image");
+            const hints = [
+              "Ctrl+O 预览",
+              ...(hasText ? ["Ctrl+X 展开编辑文字"] : []),
+              ...(hasImage ? ["Ctrl+P 看原图"] : []),
+              "Backspace 整块删除",
+            ].join(" · ");
+            buf += `\n${c.muted}  📎 已挂载 ${tokens.length} 个附件（${hints}）${c.reset}`;
             renderedMenuLines++;
           }
         }
@@ -743,6 +776,31 @@ export async function readInteractiveInput(
           previewOpen = !previewOpen;
           menuOpen = false;
           render();
+        }
+        return;
+      }
+
+      // Ctrl+X -> 将折叠的长文本标记原地展开为可自由修改的多行原文
+      if (s === "\x18" || isCtrlLetter(120)) {
+        const res = unfoldTextTokensInBuffer(getText(), tokens);
+        if (res.unfoldedCount > 0) {
+          tokens = res.remainingTokens;
+          if (tokens.length === 0) previewOpen = false;
+          setText(res.text);
+          menuOpen = false;
+          render();
+        }
+        return;
+      }
+
+      // Ctrl+P -> 发送前直接用系统看图器弹窗预览当前已挂载的图片原图
+      if (s === "\x10" || isCtrlLetter(112)) {
+        const imageTokens = tokens.filter(
+          (t) => t.kind === "image" && t.image?.filePath,
+        );
+        const latest = imageTokens[imageTokens.length - 1];
+        if (latest?.image?.filePath) {
+          void openImageExternally(latest.image.filePath);
         }
         return;
       }

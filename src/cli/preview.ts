@@ -134,9 +134,19 @@ export function formatTokenPreviewLines(
   if (tokens.length === 0) return [];
   const c = getActiveTheme().colors;
   const budget = Math.max(36, maxCols - 6);
+  const hasText = tokens.some((t) => t.kind === "text");
+  const hasImage = tokens.some((t) => t.kind === "image");
+  const actions = [
+    "Ctrl+O 收起",
+    ...(hasText ? ["Ctrl+X 展开编辑文字"] : []),
+    ...(hasImage ? ["Ctrl+P 弹窗看原图"] : []),
+    "Backspace 整块删除",
+  ].join(" · ");
   const lines: string[] = [
-    `${c.muted}  ── 附件预览 (${tokens.length} 项 · Ctrl+O 收起 · Backspace 整块删除) ──${c.reset}`,
+    `${c.muted}  ── 附件预览 (${tokens.length} 项 · ${actions}) ──${c.reset}`,
   ];
+
+  const maxLinesPerText = tokens.filter((t) => t.kind === "text").length === 1 ? 10 : 5;
 
   for (const tk of tokens) {
     if (tk.kind === "image" && tk.image) {
@@ -151,7 +161,7 @@ export function formatTokenPreviewLines(
     } else if (tk.kind === "text" && tk.text !== undefined) {
       lines.push(`${c.primary}  ${tk.token}${c.reset}`);
       const rawLines = tk.text.split("\n");
-      const previewCount = Math.min(4, rawLines.length);
+      const previewCount = Math.min(maxLinesPerText, rawLines.length);
       for (let i = 0; i < previewCount; i++) {
         const content = rawLines[i]!.replace(/\t/g, "  ");
         const clipped =
@@ -162,7 +172,7 @@ export function formatTokenPreviewLines(
       }
       if (rawLines.length > previewCount) {
         lines.push(
-          `${c.muted}    … 还有 ${rawLines.length - previewCount} 行${c.reset}`,
+          `${c.muted}    … 还有 ${rawLines.length - previewCount} 行（按 Ctrl+X 展开完整内容并修改）${c.reset}`,
         );
       }
     }

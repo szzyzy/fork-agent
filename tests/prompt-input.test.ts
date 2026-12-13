@@ -34,6 +34,7 @@ import {
   moveMenuSelection,
   shouldCollapsePastedText,
   terminalWidth,
+  unfoldTextTokensInBuffer,
   type PasteToken,
 } from "../src/cli/prompt-input.ts";
 
@@ -310,6 +311,26 @@ describe("交互式补全菜单辅助函数 (↑/↓ + Enter)", () => {
     const joined = previewLines.join("\n");
     expect(joined).toContain("1×1");
     expect(joined).toContain("1│ L1");
-    expect(joined).toContain("还有 4 行");
+    expect(joined).toContain("Ctrl+X 展开编辑文字");
+    expect(joined).toContain("Ctrl+P 弹窗看原图");
+
+    // 验证 Ctrl+X 原地展开折叠长文本为可修改多行原文（同时保留图片令牌不动）
+    const unfolded = unfoldTextTokensInBuffer(
+      "请帮我改一下 [📋 #2 8行/80字] 和 [🖼 #1 demo.png]",
+      [
+        { id: 1, kind: "image", token: "[🖼 #1 demo.png]", image: att },
+        {
+          id: 2,
+          kind: "text",
+          token: "[📋 #2 8行/80字]",
+          text: "L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8",
+        },
+      ],
+    );
+    expect(unfolded.unfoldedCount).toBe(1);
+    expect(unfolded.text).toContain("L1\nL2\nL3");
+    expect(unfolded.text).toContain("[🖼 #1 demo.png]");
+    expect(unfolded.remainingTokens.length).toBe(1);
+    expect(unfolded.remainingTokens[0]?.kind).toBe("image");
   });
 });
