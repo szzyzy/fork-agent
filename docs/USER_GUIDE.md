@@ -1,0 +1,178 @@
+# ForkAgent 完整使用手册
+
+本手册覆盖 ForkAgent 的日常工作流、核心命令与进阶配置。插件二开、MCP、Subagent 与 RPC 专题请参考同目录下的专项指南。
+
+---
+
+## 1. 终端交互与快捷键
+
+- **多行输入**：`Shift+Enter` / `Alt+Enter` / `Ctrl+J` 换行，`Enter` 发送；支持跨行 `↑/↓` 移动光标与按项目目录持久化的整条历史回溯（`.forkagent/input-history.jsonl`）。
+- **智能补全**：
+  - 行首输入 `/` 按 `Tab`：补全全部内置/插件命令与 `/技能名`，支持 `↑/↓ + Enter` 选中并展示中文说明。
+  - 句子任意位置输入 `$`：补全 Skills；输入 `@`：点名 Subagent；输入 `./` 或 `src/`：补全本地路径。
+- **粘贴图片与长文本**：
+  - `Ctrl+V`（macOS 支持 Kitty 协议下的 `Cmd+V`）或直接拖入图片路径，自动转为原子令牌 `[🖼 #1]`；
+  - 粘贴超过 6 行或 400 字的文本自动折叠为 `[📋 #1]`，退格可原子删除；
+  - `Ctrl+O` 预览最近图片/展开粘贴文本、`Ctrl+X` 外部编辑器修改粘贴文本、`/preview [编号|open]` 终端内联预览（Kitty/iTerm2）或系统看图器打开。
+- **代码高亮与复制**：输出自动流式渲染 Markdown 并按当前主题语法高亮，输入 `/copy [编号]` 一键复制最近代码块或表格原文到剪贴板。
+- **主题持久化**：`/theme` 列出主题，`/theme catppuccin` 热切换并全局记住至 `~/.forkagent/preferences.yml`。
+
+---
+
+## 2. 多范式执行引擎（`/pattern`）
+
+ForkAgent 将**思考与执行拓扑**抽象为可插拔的 `AgentPattern`，与安全模式（`/mode`）、角色预设（`/prompt`）正交解耦：
+
+| 命令 | 作用 |
+| :--- | :--- |
+| `/pattern`（别名 `/arch`） | 列出全部已注册范式与已发现的确定性工作流 |
+| `/pattern <name>` | 持久切换当前会话默认范式（仅本会话生效，状态栏同步显示徽章） |
+| `/pattern <name> <任务>` | 单次以指定范式运行任务，不改变会话默认范式 |
+
+### 内置 4 大范式
+1. **`react`（默认）**：标准 `Reason → Tool → Observe` 单循环，响应最快，适合日常问答与快速修改。
+2. **`plan-execute`**：Planner 先生成结构化步骤清单 → Executor 逐项推进 → 某步工具报错时自动触发 Re-planner 修订剩余步骤。
+3. **`reflexion`**：Actor 产出初版 → Critic（小脑）按 1~10 打分挑刺 → 未达阈值将根因浓缩为反思记忆喂给下一轮 Actor 重写。支持参数：
+   ```text
+   /pattern reflexion --max-iters 3 --threshold 8 重构错误处理与边界校验
+   ```
+4. **`workflow`（Deterministic Tool Use）**：基于零依赖 YAML 驱动固定流水线，`tool`/`shell`/`gate` 节点**全程不经过 LLM、零幻觉可复现**，仅在显式 `llm` 节点调用模型。
+
+### 编写自定义确定性工作流
+在项目 `.forkagent/workflows/<名称>.yml` 新建文件即自动发现（内置示例见 `workflows/repo-check.yml`）：
+
+```yaml
+name: repo-check
+description: 确定性仓库健康自检流水线
+steps:
+  - id: git_status
+    type: shell
+    command: git status --short
+  - id: test_suite
+    type: shell
+    command: bun test
+    continue_on_error: true
+  - id: src_files
+    type: tool
+    tool: glob
+    args:
+      pattern: "src/**/*.ts"
+  - id: summary
+    type: llm
+    model: fast
+    when: "{{steps.test_suite.ok}} == true"
+    prompt: |
+      基于检查结果输出 3 行中文摘要：
+      {{steps.git_status.output}}
+```
+
+交互式运行：`/pattern workflow repo-check 提交前检查`；无头/CI 运行：`bun start -- --pattern workflow -p "repo-check"`。
+
+---
+
+## 3. 规划、设计拷问与权限边界（`/mode` · `/plan` · `/grill-me` · `/proceed`）
+
+- **三种权限模式**：
+  - `/mode auto`（默认）：自动执行工具（仍受 `bash-guard` 高危黑名单保护）。
+  - `/mode plan`（只读规划）：放行 `read` / `grep` / `glob` / 语义索引与只读 `bash`，硬拦截写操作。
+  - `/mode ask`（逐次审批）：每次写文件或写命令前询问 `[y] 放行一次 / [a] 本会话放行 / [n] 拒绝`。
+- **Plan → Proceed 闭环**：
+  - `/plan <任务>`：进入只读调研并输出方案，自动按「会话 ID + 节点 ID」隔离落盘至 `.forkagent/plans/`；
+  - `/grill-me <需求>` 或 `/plan /grill-me <需求>`：一次只问一个关键设计问题，弹出支持**鼠标点击 + `↑/↓` + 自定义输入**的选择题卡片，逐步收敛后再出最终方案；
+  - `/proceed [--ask] [文件名] [补充范围]`（别名 `/plando` / `/go`）：批准方案、解除只读并立即按计划执行（支持 Plan 文件名 Tab 补全）；执行完毕标记 `done` 并保留 12 小时供复盘，未理睬/已拒绝方案默认 3 天后自动清理。
+  - `/plan list` / `/plan reject` / `/plan clean`：查看、拒绝或清空方案。
+
+---
+
+## 4. 持久自治目标循环（`/goal` · 别名 `/task`）
+
+用于需要多轮接力直到彻底交付的复杂任务（与 `/pattern` 解耦，专注于外层持久迭代与验收闭环）：
+
+```text
+# 挂载内置 feature-delivery 技能（自动继承 verify="bun test"、12 轮上限与 3 条 DoD）
+/goal $feature-delivery 为 ForkAgent 补齐导出 CSV 能力
+
+# 手动指定硬验收命令与最大轮次
+/goal --verify "bun test" --max-rounds 10 修复并发竞态并补齐单测
+
+# 查看台账、查看详情、清空记录
+/goal list
+/goal show [文件名前缀]
+/goal clean
+```
+
+- 每轮自动检查上下文预算并在超阈值时触发小脑无损压缩防爆窗；
+- 大脑输出 `<GOAL_DONE>` 后，依次通过 `--verify` **硬命令门禁** 与 Skill 声明的 `done_criteria` **小脑软验收门禁**，任意一项未通过自动驳回并喂回具体缺项继续修复；
+- 随时按 `Ctrl+C` 安全刹车并保留已有进度。
+
+---
+
+## 5. 工作区后悔药（`/undo` · `/diff` · `/snapshots` · `/restore`）
+
+内置 `workspace-snapshot` Hook 会在 `write` / `edit` / `bash` 改文件前后自动记录轻量快照（Git 仓走独立隐藏 ref，绝不污染 `HEAD` 和 `git status`；非 Git 目录自动回退文件副本）：
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `/diff [fromId] [toId]` | 无参自动展示最近一次 AI 改动（或未捕获工作区改动）的彩色 unified diff |
+| `/undo [N]` | 一键回滚最近 `N` 步文件改动（默认 1 步） |
+| `/restore <快照ID>` | 还原到任意历史快照点（支持 `/undo` 后前进救回，带 Tab 补全） |
+| `/snapshots [clean]` | 列出所有快照（含 `+A ~M -D` 统计与触发工具）或清空 |
+
+---
+
+## 6. 零依赖语义代码导航
+
+ForkAgent 内置 3 个只读并发语义工具（支持 TS/JS/Python/Go/Rust/Java，带 `mtime+size` 增量缓存，在 `/mode plan` 下天然可用）：
+
+- **`code_outline`**：提取文件/目录的类、函数、方法、接口、类型及精确起止行号，读大文件前先看大纲。
+- **`find_symbol`**：跨仓库定位符号定义，精确匹配优先排序。
+- **`find_references`**：跨文件区分 **Definitions / Imports / References**，自动跳过注释与字符串，并标注每处调用所在的外层函数/类。
+
+---
+
+## 7. 树形会话与无损压缩
+
+所有会话以树形 JSONL 保存在 `.forkagent/sessions/`（默认保留 3 天）：
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `/tree` | 可视化查看当前会话的完整分叉树与 `*HEAD*` |
+| `/fork [节点ID] [标签]` | 在当前或指定节点打分叉点，下一条消息长出新分支（支持节点/标签 Tab 补全） |
+| `/checkout <ID\|标签\|root>`（`/co`） | 切换 `HEAD` 到任意节点、书签或 `root`（支持 Tab 补全） |
+| `/label <标签名>` | 给当前 `HEAD` 贴书签 |
+| `/new [标题]` | 原地开启全新独立会话（自动清理旧空会话） |
+| `/rename <新标题>` | 重命名当前会话标题 |
+| `/sessions [rm <id>]` | 列出历史会话或删除废弃会话（禁止误删当前会话） |
+| `/resume [id]`（`/s`） | 切换到指定历史会话并自动回放对话 |
+| `/export [路径.md]` | 将当前活跃分支导出为干净的 Markdown 文档 |
+| `/clear` | 将 `HEAD` 退回 `root` 开启干净分支（原分支保留在 `/tree` 中） |
+| `/context` / `/compact [保留重点]` | 查看动态模型上下文预算 / 触发小脑无损压缩（原历史保留可回溯） |
+
+---
+
+## 8. 技能与实战自学习
+
+- **三级发现**：内置 `skills/`、全局 `~/.forkagent/skills/`、项目 `skills/`（同名项目优先）。
+- **三种触发方式**：
+  1. 行内点名：对话中直接写 `$feature-delivery` 或 `/git-commit-review`；
+  2. 粘性挂载：`/skill <名>` 多轮保持，`/skill off` 卸载；
+  3. 自动路由：技能数超过 `skills.router_threshold` 自动启用「本地粗筛 + 小脑精准装配」。
+- **从实战学习**：完成复杂排查后输入 `/learn [主题]` 提炼新技能，或 `/learn -u <旧技能名>` 增量修订旧技能（加 `-g` 写入全局目录）。
+- **`SKILL.md` Frontmatter 扩展字段**：支持 `allowed_tools`、`verify`、`max_rounds`、`done_criteria`、`pattern`。
+
+---
+
+## 9. 调试、配置与热更新
+
+- `/debug [on|off]`：单步上下文调试模式，每次调用 LLM 与执行工具前暂停，按 `Enter` 下一步、`m` 展开完整消息、`c` 放行本轮、`q` 中止。
+- `/config`：查看生效配置文件、权限模式、执行范式、模型、Skills、工作流与会话路径。
+- `/model` / `/fast-model` / `/prompt` / `/plugin` / `/hooks` / `/tools`：运行时查看与热切换。
+- 修改保存 `forkagent.yml`、`AGENTS.md`、`prompts/*.md`、`themes/*.yml` 后**无需重启，下一轮自动热更新**。
+
+---
+
+## 10. 无头模式与多端接入
+
+- **CI / 脚本单次执行**：`bun start -- -p "任务"`（可组合 `--pattern`、`--mode`、`-m`）。
+- **stdio JSON-RPC 2.0**：`bun start -- --rpc`（供 IDE / 桌面端集成）。
+- **HTTP/SSE + Web UI**：`bun start -- --serve [port] [--token <secret>]`，浏览器打开即用（支持会话侧栏、Markdown 渲染、贴图上传、模型/Prompt 切换与分支树分叉）。详见 [RPC_GUIDE.md](./RPC_GUIDE.md)。
