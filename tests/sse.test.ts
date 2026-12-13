@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { OpenAICompatClient } from "../src/llm/openai-client.ts";
 import { parseSSEStream } from "../src/llm/sse.ts";
 
 function makeStream(chunks: Uint8Array[]): ReadableStream<Uint8Array> {
@@ -55,5 +56,52 @@ describe("parseSSEStream", () => {
     }
 
     expect(payloads).toEqual(['{"text":"从零实现Agent"}']);
+  });
+
+  test("OpenAICompatClient 遇到 503/429 时自动指数退避重试直至成功", async () => {
+    let attempts = 0;
+    const server = Bun.serve({
+      port: 0,
+      fetch() {
+        attempts++;
+        if (attempts === 1) {
+          return new Response("busy", { status: 503 });
+        }
+        if (attempts === 2) {
+          return new Response("rate limited", { status: 429 });
+        }
+        const sse = [
+          'data: {"choices":[{"delta":{"content":"重试成功"},"finish_reason":null}]}',
+          "",
+          'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
+          "",
+          "data: [DONE]",
+          "",
+        ].join("\n");
+        return new Response(sse, {
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      },
+    });
+
+    try {
+      const client = new OpenAICompatClient({
+        apiKey: "test",
+        baseUrl: `http://127.0.0.1:${server.port}/v1`,
+        maxRetries: 2,
+        baseRetryDelayMs: 20,
+      });
+      let out = "";
+      for await (const ev of client.streamChat({
+        model: "test-model",
+        messages: [{ role: "user", content: "hi" }],
+      })) {
+        if (ev.type === "text_delta") out += ev.text;
+      }
+      expect(attempts).toBe(3);
+      expect(out).toBe("重试成功");
+    } finally {
+      server.stop(true);
+    }
   });
 });

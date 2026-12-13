@@ -385,6 +385,24 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   );
 
   let cachedModels: ModelInfo[] = [];
+
+  // 后台零阻塞预拉取网关模型元数据，自动适配各模型真实 contextWindow 与 /model Tab 补全
+  if (client.listModels) {
+    void client
+      .listModels()
+      .then((list) => {
+        if (list.length > 0) cachedModels = list;
+      })
+      .catch(() => {});
+  }
+
+  const getEffectiveContextMaxTokens = (): number => {
+    const meta = cachedModels.find((m) => m.id === currentModel);
+    if (meta?.contextWindow && meta.contextWindow > 1000) {
+      return meta.contextWindow;
+    }
+    return config.contextMaxTokens;
+  };
   /** 当前会话分支激活的粘性技能（多轮保持，避免第 2 轮追问“继续”丢失 SOP；可用 /skill off 卸载） */
   let activeSkills: SkillMeta[] = [];
   const copyBuffer = new CopyBuffer();
@@ -527,7 +545,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
             model: currentModel,
             fastModel: currentFastModel,
             contextUsedTokens: statusBudget.totalTokens,
-            contextMaxTokens: config.contextMaxTokens,
+            contextMaxTokens: getEffectiveContextMaxTokens(),
             compactThreshold: config.contextCompactThreshold,
             gitBranch,
             promptName: config.promptName,
@@ -716,7 +734,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     // 自动上下文压缩：达到预算阈值时由小脑执行无损 Compaction，防止长对话炸窗口
     const budget = analyzeContextBudget(activeMessages);
     const triggerLimit = Math.floor(
-      config.contextMaxTokens * config.contextCompactThreshold,
+      getEffectiveContextMaxTokens() * config.contextCompactThreshold,
     );
     const historyOnly = activeMessages.filter((m) => m.role !== "system");
     if (

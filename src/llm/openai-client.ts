@@ -53,6 +53,31 @@ export interface OpenAIClientConfig {
   /** 发送给网关（如 Magpie / OpenRouter）的客户端标识，默认 ForkAgent/0.3 */
   userAgent?: string;
   clientName?: string;
+  /** 可恢复错误（429/5xx/网络抖动）最大自动重试次数，默认 2 */
+  maxRetries?: number;
+  /** 指数退避初始延迟（毫秒），默认 600 */
+  baseRetryDelayMs?: number;
+}
+
+const RETRYABLE_HTTP_STATUS = new Set([408, 429, 500, 502, 503, 504]);
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error("Aborted"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error("Aborted"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /**
@@ -118,12 +143,16 @@ export class OpenAICompatClient implements LLMClient {
   private readonly baseUrl: string;
   private readonly userAgent: string;
   private readonly clientName: string;
+  private readonly maxRetries: number;
+  private readonly baseRetryDelayMs: number;
 
   constructor(config: OpenAIClientConfig) {
     this.apiKey = config.apiKey;
     this.baseUrl = config.baseUrl;
     this.clientName = config.clientName ?? "ForkAgent";
     this.userAgent = config.userAgent ?? `${this.clientName}/0.3`;
+    this.maxRetries = Math.max(0, config.maxRetries ?? 2);
+    this.baseRetryDelayMs = Math.max(10, config.baseRetryDelayMs ?? 600);
   }
 
   /**
@@ -178,6 +207,9 @@ export class OpenAICompatClient implements LLMClient {
     if (options.temperature !== undefined) {
       body.temperature = options.temperature;
     }
+    if (options.reasoningEffort) {
+      body.reasoning_effort = options.reasoningEffort;
+    }
 
     if (options.tools && options.tools.length > 0) {
       body.tools = options.tools.map((t) => ({
@@ -190,23 +222,65 @@ export class OpenAICompatClient implements LLMClient {
       }));
     }
 
-    const response = await fetch(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${this.apiKey}`,
-        "User-Agent": this.userAgent,
-        "X-Title": this.clientName,
-      },
-      body: JSON.stringify(body),
-      signal: options.signal,
-    });
+    const requestBody = JSON.stringify(body);
+    let response: Response | null = null;
+    let lastError: Error | null = null;
 
-    if (!response.ok) {
-      const errorText = await response.text().catch(() => "");
-      throw new Error(
-        `LLM API 请求失败 (${response.status} ${response.statusText}): ${errorText.slice(0, 400)}`,
-      );
+    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${this.apiKey}`,
+            "User-Agent": this.userAgent,
+            "X-Title": this.clientName,
+          },
+          body: requestBody,
+          signal: options.signal,
+        });
+
+        if (res.ok) {
+          response = res;
+          break;
+        }
+
+        const errorText = await res.text().catch(() => "");
+        lastError = new Error(
+          `LLM API 请求失败 (${res.status} ${res.statusText}): ${errorText.slice(0, 400)}`,
+        );
+
+        if (!RETRYABLE_HTTP_STATUS.has(res.status) || attempt >= this.maxRetries) {
+          throw lastError;
+        }
+
+        const retryAfterSec = Number(res.headers.get("retry-after"));
+        const delayMs =
+          Number.isFinite(retryAfterSec) && retryAfterSec > 0
+            ? Math.min(10_000, retryAfterSec * 1000)
+            : this.baseRetryDelayMs * Math.pow(2, attempt);
+        await sleepWithAbort(delayMs, options.signal);
+      } catch (err) {
+        if (options.signal?.aborted) {
+          throw err;
+        }
+        const errObj = err instanceof Error ? err : new Error(String(err));
+        if (lastError && errObj === lastError) {
+          throw errObj;
+        }
+        lastError = errObj;
+        if (attempt >= this.maxRetries) {
+          throw errObj;
+        }
+        await sleepWithAbort(
+          this.baseRetryDelayMs * Math.pow(2, attempt),
+          options.signal,
+        );
+      }
+    }
+
+    if (!response) {
+      throw lastError ?? new Error("LLM API 请求失败");
     }
 
     if (!response.body) {

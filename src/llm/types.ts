@@ -58,6 +58,7 @@ export interface StreamChatOptions {
   messages: Message[];
   tools?: ToolDefinition[];
   temperature?: number;
+  reasoningEffort?: "low" | "medium" | "high";
   signal?: AbortSignal;
 }
 

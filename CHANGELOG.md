@@ -2,6 +2,9 @@
 
 ## [2026-12-13]
 ### 新增
+- P0-2 LLM 容错与动态模型上下文上限（`src/llm/openai-client.ts`、`src/cli/repl.ts`）：
+  - `OpenAICompatClient.streamChat` 新增指数退避自动重试（兼容 HTTP 408/429/500/502/503/504 与临时网络抖动，尊重 `Retry-After` 响应头并支持 `AbortSignal` 随时中断）与 `reasoning_effort` 参数透传
+  - REPL 启动时后台零阻塞预拉取 `/models` 元数据，状态栏与自动 Compaction 阈值自动适配当前模型的真实 `contextWindow` 上限
 - P0-1 强工具原语与只读工具并发执行（`src/tools/builtin.ts`、`src/tools/types.ts`、`src/agent/loop.ts`）：
   - 新增零依赖只读搜索工具 `grep`（文本/正则搜索，自动跳过二进制与 `.git`/`node_modules`）与 `glob`（基于 `Bun.Glob` 极速路径扫描）
   - 升级 `edit` 工具支持 `edits: [{ oldText, newText }]` 同文件多处原子批量替换（任一校验失败则整文件不写入）
