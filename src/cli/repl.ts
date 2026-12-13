@@ -33,6 +33,7 @@ import {
   createDefaultPatternRegistry,
   type PatternRegistry,
 } from "../agent/patterns/registry.ts";
+import type { AgentPattern } from "../agent/patterns/types.ts";
 import { discoverWorkflows } from "../agent/patterns/workflow.ts";
 import {
   createPermissionHook,
@@ -155,6 +156,7 @@ import { promptInteractiveChoice } from "./choice-picker.ts";
 import { runCommandSelector } from "./selector-engine.ts";
 import {
   ANSI,
+  formatToolArgsPreview,
   printSessionReplay,
   runAgentTurn,
   T,
@@ -922,7 +924,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         }
 
         // Goal = Skill + Loop：若目标文本中带 $skill-name，自动继承该 Skill 的 SOP / verify / max_rounds / done_criteria
-        const { skills: goalSkills } = extractInlineSkillMentions(
+        const goalSkills = extractInlineSkillMentions(
           parsedGoal.goal,
           config.skills,
         );
@@ -1039,9 +1041,10 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
             recordTurnUsage(turnRes);
 
             session.appendMessage({ role: "user", content: roundPrompt });
+            const added = goalMessages.slice(prevLen);
             appendTurnMessagesWithWindowTokens(
               session,
-              goalMessages.slice(prevLen),
+              added,
               turnRes.lastWindowTokens,
             );
 

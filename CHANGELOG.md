@@ -1,6 +1,12 @@
 # Changelog
 
 ## [2026-12-13]
+### 修复（全量 TypeScript 静态扫描清雷）
+- 修复 **6 处隐藏运行时隐患**（`src/cli/repl.ts`、`src/cli/turn-runner.ts`、`src/cli/interaction-cli.ts`、`src/cli/slash-handlers/config.ts`）：
+  - 补回 `repl.ts` 中 `/mode ask` 审批提示漏导入的 `formatToolArgsPreview`、`type AgentPattern` 与 `/goal` 轮末漏声明的 `added`
+  - 修复 `/goal` 解析 `$skill-name` 时对 `extractInlineSkillMentions` 返回数组误解构 `{ skills }` 导致带技能启动 `/goal` 崩溃的遗留 Bug
+  - 修复 `/provider add|use|rm` 调用不存在的 `ctx.reloadConfig()` 导致报错的遗留 Bug（统一改为 `ctx.refreshConfigNow()`）
+  - 修正 `createCliInteractionPort` 对接 `promptInteractiveChoice` 的字段名（`initialIndex` / `res.answer`）并为 `ANSI` 补齐 `bold` 代理属性
 ### 新增（架构底座演进）
 - **落地 `AgentRuntime` + `InteractionPort` + `ContextPipeline` + `TraceRecorder` 四大核心架构底座**（`src/agent/runtime.ts`、`src/agent/interaction.ts`、`src/cli/interaction-cli.ts`、`src/agent/context-pipeline.ts`、`src/agent/trace.ts`、`src/rpc/engine.ts`、`src/cli/repl.ts`、`src/cli/turn-runner.ts`、`src/cli/slash-handlers/session.ts`、`tests/architecture-core.test.ts`）：
   - **协议无关统一内核 `AgentRuntime`**：统一封装会话状态、模型上限缓存、上下文装配、自动 Compaction、Trace 旁路落盘与单轮执行；`RpcEngine`（Web UI / JSON-RPC）已全面切换至 `AgentRuntime` 驱动，代码精简 94 行同时获得多端一致能力

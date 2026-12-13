@@ -39,6 +39,9 @@ export const ANSI = {
   get red() {
     return getActiveTheme().colors.error;
   },
+  get bold() {
+    return getActiveTheme().colors.bold;
+  },
 };
 
 /** 终端展示辅助：把工具参数压缩为可读的一行摘要 */

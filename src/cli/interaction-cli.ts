@@ -21,12 +21,12 @@ export function createCliInteractionPort(): InteractionPort {
       const res = await promptInteractiveChoice({
         question: req.question,
         options: req.options,
-        allowMultiple: req.allowMultiple,
         allowCustom: req.allowCustom,
+        initialIndex: req.defaultIndex,
       });
       return {
         cancelled: res.cancelled,
-        selected: res.selected,
+        selected: !res.cancelled && res.answer ? [res.answer] : [],
         isCustom: res.isCustom,
       };
     },
@@ -43,7 +43,7 @@ export function createCliInteractionPort(): InteractionPort {
         allowCustom: false,
       });
       if (res.cancelled) return false;
-      return res.selected[0] === "确认执行";
+      return res.answer === "确认执行";
     },
     notify(level, message) {
       const color =

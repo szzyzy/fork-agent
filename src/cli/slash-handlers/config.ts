@@ -260,7 +260,7 @@ export async function handleConfigSlashCommand(
         if (parts.length === 1) {
           const wiz = await runInitWizard({ cwd: cfg.cwd });
           if (wiz.saved) {
-            ctx.reloadConfig();
+            ctx.refreshConfigNow();
             console.log(
               `${ANSI.green}✓ 已热加载新提供商（当前大脑: ${ctx.getModel()} · 默认提供商: ${ctx.getConfig().defaultProvider}）${ANSI.reset}\n`,
             );
@@ -301,7 +301,7 @@ export async function handleConfigSlashCommand(
           fastModel,
           setAsDefault: false,
         });
-        ctx.reloadConfig();
+        ctx.refreshConfigNow();
         console.log(
           `${ANSI.green}✓ 已保存提供商 [${name}] (${api}) 到 ${saved}，使用 \`/provider use ${name}\` 设为默认或 \`/model ${name}/<模型>\` 直接调用。${ANSI.reset}\n`,
         );
@@ -322,7 +322,7 @@ export async function handleConfigSlashCommand(
           })),
           onSelect: ({ id }) => {
             if (setDefaultProviderInConfigFile(providerFile, id)) {
-              ctx.reloadConfig();
+              ctx.refreshConfigNow();
               console.log(
                 `${ANSI.green}✓ 已切换默认提供商为 [${id}]（当前大脑: ${ctx.getModel()} · 小脑: ${ctx.getFastModel()}）${ANSI.reset}\n`,
               );
@@ -348,7 +348,7 @@ export async function handleConfigSlashCommand(
           return false;
         }
         if (removeProviderFromConfigFile(providerFile, target)) {
-          ctx.reloadConfig();
+          ctx.refreshConfigNow();
           console.log(`${ANSI.green}✓ 已从 ${providerFile} 移除提供商 [${target}]${ANSI.reset}\n`);
         } else {
           console.log(`${ANSI.yellow}在 ${providerFile} 中未找到提供商 "${target}"。${ANSI.reset}\n`);
