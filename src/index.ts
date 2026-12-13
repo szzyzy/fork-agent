@@ -3,6 +3,8 @@ import { discoverCustomHooks, HookManager } from "./agent/hooks.ts";
 import { listPromptProfiles } from "./agent/prompt.ts";
 import { createCoreGuardrailsPlugin } from "./plugin/builtin-plugins.ts";
 import { discoverPlugins, PluginKernel } from "./plugin/kernel.ts";
+import { createMcpPlugin } from "./plugin/mcp-plugin.ts";
+import { createMemoryPlugin } from "./plugin/memory-plugin.ts";
 import {
   extractInlineSkillMentions,
   formatAssembledSkillsForTurn,
@@ -265,6 +267,8 @@ async function main(): Promise<void> {
   });
   const allPlugins = [
     createCoreGuardrailsPlugin(config.disabledHooks),
+    createMemoryPlugin(),
+    createMcpPlugin(config.mcpServers),
     ...(await discoverPlugins(config.cwd)),
   ];
   const mountErrors = await plugins.registerAll(

@@ -16,7 +16,7 @@
 - [x] **Stage 4：上下文工程（Context Engineering）与自动压缩**
   - System Prompt 分层组装、Token 预算估算、长输出落盘截断
   - 接近窗口上限时自动 Compaction（保留关键事实与决策摘要）
-- [ ] **Stage 5：持久化记忆系统与 MCP 客户端**
+- [x] **Stage 5：持久化记忆系统与 MCP 客户端**
   - 跨会话项目/全局记忆工具
   - 手写轻量 MCP Client（stdio JSON-RPC 2.0），动态接入外部生态工具
 - [ ] **Stage 6：子代理（Subagent）与多 Agent 协作**

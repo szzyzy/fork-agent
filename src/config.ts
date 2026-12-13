@@ -21,6 +21,7 @@ import {
 import { DEFAULT_THEME_NAME, loadTheme } from "./cli/theme.ts";
 import { loadUserPreferences } from "./config/preferences.ts";
 import { parseYaml, type YamlValue } from "./config/yaml.ts";
+import type { McpServerConfig } from "./mcp/client.ts";
 
 export interface AppConfig {
   apiKey: string;
@@ -68,6 +69,8 @@ export interface AppConfig {
   disabledPlugins: string[];
   /** 插件专属配置映射（来自 forkagent.yml 的 plugins.<name> 对象，透传给 ctx.config） */
   pluginConfigs: Record<string, Record<string, YamlValue>>;
+  /** MCP stdio Server 配置（来自 forkagent.yml 的 mcp.servers） */
+  mcpServers: Record<string, McpServerConfig>;
   /** 终端 UI 主题名（如 tokyo-night / catppuccin / dracula / minimal） */
   themeName: string;
   /** 当前主题 YAML 文件路径（用于自动热更新） */
@@ -136,6 +139,9 @@ interface YamlConfigShape {
     disabled?: string[];
     configs?: Record<string, Record<string, YamlValue>>;
   };
+  mcp?: {
+    servers?: Record<string, McpServerConfig>;
+  };
   ui?: {
     theme?: string;
   };
@@ -178,6 +184,7 @@ function readYamlFile(filePath: string): YamlConfigShape {
   const contextObj = asObject(parsed.context);
   const hooksObj = asObject(parsed.hooks);
   const pluginsObj = asObject(parsed.plugins);
+  const mcpObj = asObject(parsed.mcp);
   const uiObj = asObject(parsed.ui);
 
   const pluginConfigs: Record<string, Record<string, YamlValue>> = {};
@@ -186,6 +193,19 @@ function readYamlFile(filePath: string): YamlConfigShape {
     if (typeof v === "object" && v !== null && !Array.isArray(v)) {
       pluginConfigs[k] = v;
     }
+  }
+
+  const mcpServers: Record<string, McpServerConfig> = {};
+  const rawMcpServers = asObject(mcpObj.servers);
+  for (const [srvName, srvVal] of Object.entries(rawMcpServers)) {
+    const obj = asObject(srvVal);
+    const command = asString(obj.command);
+    if (!command) continue;
+    mcpServers[srvName] = {
+      command,
+      args: asStringArray(obj.args) ?? [],
+      timeoutMs: asNumber(obj.timeout_ms),
+    };
   }
 
   return {
@@ -223,6 +243,9 @@ function readYamlFile(filePath: string): YamlConfigShape {
     plugins: {
       disabled: asStringArray(pluginsObj.disabled),
       configs: pluginConfigs,
+    },
+    mcp: {
+      servers: mcpServers,
     },
     ui: {
       theme: asString(uiObj.theme),
@@ -283,6 +306,12 @@ function mergeYamlConfigs(
     plugins: {
       disabled: override.plugins?.disabled ?? base.plugins?.disabled,
       configs: mergedPluginConfigs,
+    },
+    mcp: {
+      servers: {
+        ...(base.mcp?.servers ?? {}),
+        ...(override.mcp?.servers ?? {}),
+      },
     },
     ui: {
       theme: override.ui?.theme ?? base.ui?.theme,
@@ -426,6 +455,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
   const disabledHooks = yamlCfg.hooks?.disabled ?? [];
   const disabledPlugins = yamlCfg.plugins?.disabled ?? [];
   const pluginConfigs = yamlCfg.plugins?.configs ?? {};
+  const mcpServers = yamlCfg.mcp?.servers ?? {};
   const userPrefs = loadUserPreferences();
   // 主题优先级：CLI --theme > 环境变量 > forkagent.local.yml > 全局偏好 ~/.forkagent/preferences.yml > forkagent.yml > 默认
   const themeSpec =
@@ -496,6 +526,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     disabledHooks,
     disabledPlugins,
     pluginConfigs,
+    mcpServers,
     themeName,
     themeFile,
     extraInstructions,

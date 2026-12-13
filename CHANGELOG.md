@@ -2,6 +2,10 @@
 
 ## [2026-12-13]
 ### 新增
+- Stage 5：以标准 Mini-Cordis 插件形态实现 **L3 跨会话长期记忆系统** 与 **零依赖手写 MCP Client（stdio JSON-RPC 2.0）**：
+  - 新增 `MemoryStore`（`src/memory/store.ts`，基于 Bun 原生 `bun:sqlite`，项目/全局双库物理隔离、去重写入、关键词检索与置顶优先）与 `memory-store` 插件（`src/plugin/memory-plugin.ts`，提供 `memory` 服务 DI、`memory_write`/`memory_search`/`memory_forget` 工具、保 Prompt Cache 的首步自动注入 Hook 与 `/memory` 命令）
+  - 从零手写 `StdioMcpClient`（`src/mcp/client.ts`，完整实现 `initialize` → `notifications/initialized` → `tools/list` → `tools/call` 与行缓冲拆包解析）与 `mcp-client` 插件（`src/plugin/mcp-plugin.ts`，读取 `forkagent.yml` 的 `mcp.servers`，自动以 `mcp_<server>_<tool>` 注册外部工具、提供 `/mcp` 命令并在卸载/退出时回收子进程）
+  - 新增长期记忆与真实子进程 stdio MCP 端到端单元测试（`tests/memory.test.ts`、`tests/mcp.test.ts`）
 - 借鉴 DSH（DeepSeek Harness / Cordis）实现 **Mini-Cordis 零依赖插件微内核**（`src/plugin/kernel.ts`、`src/plugin/builtin-plugins.ts`）：
   - 支持可逆副作用（`ctx.registerTool` / `registerHook` / `registerCommand` / `onDispose`）、`setup()` 异常原子回滚、LIFO 逆序零残留卸载与退出自动清理
   - 内置护栏收编为标准插件 `core-guardrails`，自动发现 `plugins/*.ts` / `plugins/<name>/index.ts` 与全局 `~/.forkagent/plugins/`，`forkagent.yml` 新增 `plugins.disabled`，REPL 新增 `/plugins` 与 `/plugin <on|off> <name>` 热拔插，插件命令自动接入 `/` Tab 补全与 `/help`

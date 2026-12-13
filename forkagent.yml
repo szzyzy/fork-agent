@@ -64,8 +64,16 @@ hooks:
 
 plugins:
   # Mini-Cordis 插件扩展目录：plugins/*.ts 或 plugins/<name>/index.ts（全局放 ~/.forkagent/plugins/）
+  # 内置插件：core-guardrails / memory-store / mcp-client
   # 二次开发文档见 docs/PLUGIN_DEV.md；如需禁用指定插件可填名称列表：
   # disabled: [core-guardrails]
+
+mcp:
+  # 零依赖手写 stdio MCP 客户端（JSON-RPC 2.0），按需取消注释即可接入外部 MCP Server：
+  # servers:
+  #   filesystem:
+  #     command: npx
+  #     args: ["-y", "@modelcontextprotocol/server-filesystem", "."]
 
 ui:
   # 终端配色与图标主题（自动发现 themes/<name>.yml，内置 tokyo-night / catppuccin / dracula / minimal）
