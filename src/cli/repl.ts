@@ -679,16 +679,17 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           ? trimmed.replace(/^\/plan\s+\/grill-me\b/i, "").trim()
           : trimmed.replace(/^\/grill-me\b/i, "").trim();
         console.log(
-          `${ANSI.yellow}🔥 [Grill-Me 交互拷问 · 只读 Plan 模式]${ANSI.reset} ${ANSI.dim}先只读摸底并向你追问关键设计决策，对齐后再输出最终 Plan（确认后 /proceed 执行）${ANSI.reset}`,
+          `${ANSI.yellow}🔥 [Grill-Me 逐题拷问 · 只读 Plan 模式]${ANSI.reset} ${ANSI.dim}每轮只问 1 个关键决策，根据你的回答动态推进，对齐后再出最终 Plan${ANSI.reset}`,
         );
         const topicText =
           rawTopic || "当前项目架构与下一步改造需求（请先了解现状后向我提问）";
         userInputForTurn =
-          `[Grill-Me 交互式设计拷问指令] 当前处于只读 Plan 模式，严禁修改任何文件或执行写命令。` +
-          `你的目标是帮用户在写代码前彻底消除需求歧义与架构隐患：\n` +
-          `1. 如有必要，先用 1~3 步只读工具（glob / grep / read）快速摸清相关代码现状；\n` +
-          `2. **本轮不要直接输出最终实施代码，也不要替用户做重大设计假设**，而是针对核心权衡（范围边界、数据结构、异常/降级策略、兼容性、性能/体验取舍）提出 **3~5 个最锋利、最关键的选择题或简短追问**，每个问题给出你的「(推荐)」默认选项；\n` +
-          `3. 等待用户回答对齐所有关键决策后，再在下一轮输出结构化最终 Plan（届时用户可直接 /proceed 执行）。\n\n` +
+          `[Grill-Me 逐题交互式设计拷问指令] 当前处于只读 Plan 模式，严禁修改任何文件或执行写命令。\n` +
+          `严格遵守「一次只问一题（One Question at a Time）」访谈纪律：\n` +
+          `1. 如需了解代码现状，最多用 1~3 步并行只读工具（glob / grep / read）快速摸底，不要过度调研；\n` +
+          `2. **每轮只抛出 1 个当前最核心、决定后续走向的关键问题**（严禁一次列出 Q1/Q2/Q3 多道题！），给出 2~4 个简洁选项（标注「(推荐)」），方便用户只需回一个字母（如 A）或简短补充即可推进；\n` +
+          `3. 收到用户回答后，根据该决定**动态调整下一个问题和选项**（剪掉无关分支，深入已选方向的关键取舍）；\n` +
+          `4. 通常 2~4 轮把核心决策对齐后，自动收尾输出完整、可直接 /proceed 执行的结构化最终 Plan。\n\n` +
           `待拷问主题：${topicText}`;
       } else if (
         firstTok!.toLowerCase() === "/plan" &&

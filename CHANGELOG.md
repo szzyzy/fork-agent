@@ -2,7 +2,7 @@
 
 ## [2026-12-13]
 ### 新增
-- 新增 **`/grill-me` 与 `/plan /grill-me <需求>` 交互式设计拷问模式**（`src/cli/repl.ts`、`src/cli/commands.ts`）：自动进入只读 Plan 模式，先只读摸底并向用户抛出 3~5 个带推荐项的关键设计追问，对齐全部决策后再输出最终 Plan（无缝衔接 `/proceed` / `/plando` 一键执行）
+- 新增 **`/grill-me` 与 `/plan /grill-me <需求>` 交互式逐题设计拷问模式**（`src/cli/repl.ts`、`src/cli/commands.ts`）：自动进入只读 Plan 模式，严格遵循「一次只问一题」纪律，根据用户每步选择动态裁剪/调整下一题与选项，全部对齐后再输出最终 Plan（无缝衔接 `/proceed` / `/plando` 一键执行）
 - 新增 **Plan 完整生命周期与自动清理引擎**（`src/agent/plan-store.ts`、`src/cli/repl.ts`、`src/index.ts`、`forkagent.yml`）：
   - `/plan <任务>` 生成的方案带 YAML frontmatter 状态（`pending`/`running`/`rejected`）按 `plan-<sessionId>-<nodeId>.md` 隔离落盘
   - `/proceed`（`/plando`）执行完毕后**立即自动删除**该 Plan 文件（零残留，中途中断则保留重试）；`/plan reject` 标记拒绝并切回 `auto` 模式；启动时与后台 `unref()` 定时器自动清理超过保留天数（默认 3 天，可由 `session.plan_retention_days` 配置）的未理睬与已拒绝方案；支持 `/plan list` 与 `/plan clean`

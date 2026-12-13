@@ -214,7 +214,7 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
   {
     name: "/grill-me",
     usage: "/grill-me <需求或方案>",
-    desc: "交互式需求拷问模式（只读摸底后先抛出 3~5 个关键设计追问对齐决策，再出最终 Plan）",
+    desc: "交互式逐题设计拷问（每轮只问 1 个关键决策，按回答动态收敛后再出最终 Plan）",
     group: "general",
     takesArgs: true,
   },
