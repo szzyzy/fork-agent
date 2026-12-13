@@ -62,6 +62,8 @@ export interface AppConfig {
   contextCompactThreshold: number;
   /** 压缩时原样保留的最近消息条数（默认 6） */
   contextKeepRecent: number;
+  /** 被禁用的上下文 Hook 名称列表 */
+  disabledHooks: string[];
   /** 终端 UI 主题名（如 tokyo-night / catppuccin / dracula / minimal） */
   themeName: string;
   /** 当前主题 YAML 文件路径（用于自动热更新） */
@@ -123,6 +125,9 @@ interface YamlConfigShape {
     compact_threshold?: number;
     keep_recent_messages?: number;
   };
+  hooks?: {
+    disabled?: string[];
+  };
   ui?: {
     theme?: string;
   };
@@ -163,6 +168,7 @@ function readYamlFile(filePath: string): YamlConfigShape {
   const skillsObj = asObject(parsed.skills);
   const sessionObj = asObject(parsed.session);
   const contextObj = asObject(parsed.context);
+  const hooksObj = asObject(parsed.hooks);
   const uiObj = asObject(parsed.ui);
 
   return {
@@ -193,6 +199,9 @@ function readYamlFile(filePath: string): YamlConfigShape {
       max_tokens: asNumber(contextObj.max_tokens),
       compact_threshold: asNumber(contextObj.compact_threshold),
       keep_recent_messages: asNumber(contextObj.keep_recent_messages),
+    },
+    hooks: {
+      disabled: asStringArray(hooksObj.disabled),
     },
     ui: {
       theme: asString(uiObj.theme),
@@ -239,6 +248,9 @@ function mergeYamlConfigs(
       keep_recent_messages:
         override.context?.keep_recent_messages ??
         base.context?.keep_recent_messages,
+    },
+    hooks: {
+      disabled: override.hooks?.disabled ?? base.hooks?.disabled,
     },
     ui: {
       theme: override.ui?.theme ?? base.ui?.theme,
@@ -379,6 +391,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     yamlCfg.context?.compact_threshold ?? DEFAULT_CONTEXT_COMPACT_THRESHOLD;
   const contextKeepRecent =
     yamlCfg.context?.keep_recent_messages ?? DEFAULT_CONTEXT_KEEP_RECENT;
+  const disabledHooks = yamlCfg.hooks?.disabled ?? [];
   const userPrefs = loadUserPreferences();
   // 主题优先级：CLI --theme > 环境变量 > forkagent.local.yml > 全局偏好 ~/.forkagent/preferences.yml > forkagent.yml > 默认
   const themeSpec =
@@ -446,6 +459,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     contextMaxTokens,
     contextCompactThreshold,
     contextKeepRecent,
+    disabledHooks,
     themeName,
     themeFile,
     extraInstructions,

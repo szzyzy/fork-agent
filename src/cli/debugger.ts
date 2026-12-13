@@ -4,7 +4,7 @@ import {
   estimateTokens,
   renderBudgetBar,
 } from "../agent/context.ts";
-import type { AgentLoopHooks } from "../agent/loop.ts";
+import { defineHook, type ContextHook } from "../agent/hooks.ts";
 import type { Message } from "../llm/types.ts";
 import { getActiveTheme } from "./theme.ts";
 
@@ -104,18 +104,22 @@ function printFullMessagesDump(messages: Message[]): void {
 }
 
 /**
- * 创建单步调试钩子（注入 runAgentLoop）：
- * - Step 开始前：展示上下文快照，按 Enter 发送给 LLM（m 展开全文 / s 放行本轮 / q 中止）
- * - Tool 执行前：展示工具名与完整 JSON 入参，按 Enter 执行
- * - Tool 执行后：展示新增 Token 与输出预览，按 Enter 追加上下文进入下一步
+ * 创建单步调试标准 ContextHook（挂载进 HookManager）：
+ * - beforeModel：展示上下文快照，按 Enter/n 发送给 LLM（m 展开全文 / c 放行本轮 / q 中止）
+ * - beforeTool：展示工具名与完整 JSON 入参，按 Enter/n 执行
+ * - afterTool：展示新增 Token 与输出预览，按 Enter/n 追加上下文进入下一步
  */
-export function createStepDebuggerHooks(maxTokens: number): AgentLoopHooks {
+export function createStepDebuggerHook(maxTokens: number): ContextHook {
   let skipRestOfTurn = false;
   let lastSeenMessageCount = 0;
 
-  return {
-    async beforeStep({ step, messages, model }) {
-      if (skipRestOfTurn) return true;
+  return defineHook({
+    name: "step-debugger",
+    description: "单步上下文调试断点（每步发给 LLM 与工具调用前后暂停）",
+    source: "runtime",
+
+    async beforeModel({ step, messages, model }) {
+      if (skipRestOfTurn) return;
       const { colors: c } = getActiveTheme();
       console.log(
         `\n${formatMessagesSnapshot(messages, lastSeenMessageCount, maxTokens)}`,
@@ -132,18 +136,18 @@ export function createStepDebuggerHooks(maxTokens: number): AgentLoopHooks {
         }
         if (action === "skip") {
           skipRestOfTurn = true;
-          return true;
+          return;
         }
         if (action === "abort") {
           console.log(`${c.warning}[Debug] 已手动中止本轮执行。${c.reset}`);
-          return false;
+          return { abort: true, reason: "aborted_by_debugger" };
         }
-        return true;
+        return;
       }
     },
 
     async beforeTool({ step, call }) {
-      if (skipRestOfTurn) return true;
+      if (skipRestOfTurn) return;
       const { colors: c } = getActiveTheme();
       // 先重置 ANSI（防止前一段 [思考] 的暗色残留影响调试块）
       output.write(`${c.reset}\n`);
@@ -155,17 +159,16 @@ export function createStepDebuggerHooks(maxTokens: number): AgentLoopHooks {
       );
       if (action === "skip") {
         skipRestOfTurn = true;
-        return true;
+        return;
       }
       if (action === "abort") {
         console.log(`${c.warning}[Debug] 已取消工具执行并中止本轮。${c.reset}`);
-        return false;
+        return { abort: true, reason: "aborted_by_debugger" };
       }
-      return true;
     },
 
     async afterTool({ step, call, result, durationMs }) {
-      if (skipRestOfTurn) return true;
+      if (skipRestOfTurn) return;
       const { colors: c } = getActiveTheme();
       const addedTokens = estimateTokens(result.output);
       console.log(
@@ -184,14 +187,14 @@ export function createStepDebuggerHooks(maxTokens: number): AgentLoopHooks {
         }
         if (action === "skip") {
           skipRestOfTurn = true;
-          return true;
+          return;
         }
         if (action === "abort") {
           console.log(`${c.warning}[Debug] 已中止本轮执行。${c.reset}`);
-          return false;
+          return { abort: true, reason: "aborted_by_debugger" };
         }
-        return true;
+        return;
       }
     },
-  };
+  });
 }

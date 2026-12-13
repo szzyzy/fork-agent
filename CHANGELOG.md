@@ -2,6 +2,10 @@
 
 ## [2026-12-13]
 ### 新增
+- 实现**可插拔上下文 Hook 管道系统**（`src/agent/hooks.ts`、`src/agent/builtin-hooks.ts`）：
+  - 统一 `beforeModel` / `beforeTool` / `afterTool` / `afterTurn` 4 个生命周期钩子点，内置异常隔离保护与 `defineHook()` 辅助，`/debug` 单步调试无缝统一为标准 Hook
+  - 内置 3 个开箱即用上下文 Hook：`bash-guard`（拦截 `rm -rf /`、`git push --force` 等高危命令）、`secret-redactor`（自动脱敏 `sk-`/`ghp_`/`AKIA`/`.env` 密钥）、`tool-output-spiller`（统一保护所有工具的超大输出落盘）
+  - 支持 `hooks/*.ts`（及全局 `~/.forkagent/hooks/*.ts`）零编译自动发现，`forkagent.yml` 新增 `hooks.disabled` 开关，REPL 新增 `/hooks` 命令一览状态（`tests/hooks.test.ts`）
 - 新增**单步上下文调试模式**（`--debug` / `/debug [on|off]`）：为 `runAgentLoop` 增加零开销调试钩子（`beforeStep` / `beforeTool` / `afterTool`），在每步发给 LLM 前、工具执行前、工具返回后自动暂停，展示 `[NEW]` 新增消息与 Token 预算快照，支持单键 `Enter` 下一步、`m` 展开完整上下文/工具输出、`s` 放行本轮、`q` 中止（`src/cli/debugger.ts`、`src/agent/loop.ts`、`src/cli/repl.ts`、`tests/debugger.test.ts`）
 - Stage 4：实现上下文工程与无损自动 Compaction 摘要压缩：
   - 新增中英文混合 Token 预算分析器与大工具输出自动落盘截断 `.forkagent/tool-outputs/`（`src/agent/context.ts`、`src/tools/builtin.ts`）

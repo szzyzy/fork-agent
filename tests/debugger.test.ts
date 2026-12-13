@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { defineHook, HookManager } from "../src/agent/hooks.ts";
 import { runAgentLoop } from "../src/agent/loop.ts";
 import { formatMessagesSnapshot } from "../src/cli/debugger.ts";
 import type {
@@ -50,14 +51,11 @@ describe("单步上下文调试模式 (/debug)", () => {
       { role: "user", content: "run echo" },
     ];
 
-    for await (const _ev of runAgentLoop({
-      client: new TwoStepMockLLM(),
-      model: "mock",
-      messages,
-      tools: createBuiltinRegistry(),
-      cwd: workDir,
-      hooks: {
-        beforeStep({ step, messages: m }) {
+    const manager = new HookManager().use(
+      defineHook({
+        name: "trace-test",
+        description: "trace",
+        beforeModel({ step, messages: m }) {
           trace.push(`beforeStep:${step}:msgs=${m.length}`);
         },
         beforeTool({ step, call }) {
@@ -66,7 +64,16 @@ describe("单步上下文调试模式 (/debug)", () => {
         afterTool({ step, call }) {
           trace.push(`afterTool:${step}:${call.name}`);
         },
-      },
+      }),
+    );
+
+    for await (const _ev of runAgentLoop({
+      client: new TwoStepMockLLM(),
+      model: "mock",
+      messages,
+      tools: createBuiltinRegistry(),
+      cwd: workDir,
+      hooks: manager,
     })) {
       // consume
     }
@@ -86,17 +93,23 @@ describe("单步上下文调试模式 (/debug)", () => {
     ];
     let lastReason: string | null = null;
 
+    const abortManager = new HookManager().use(
+      defineHook({
+        name: "abort-test",
+        description: "abort",
+        beforeTool() {
+          return { abort: true, reason: "aborted_by_debugger" };
+        },
+      }),
+    );
+
     for await (const ev of runAgentLoop({
       client: new TwoStepMockLLM(),
       model: "mock",
       messages,
       tools: createBuiltinRegistry(),
       cwd: workDir,
-      hooks: {
-        beforeTool() {
-          return false;
-        },
-      },
+      hooks: abortManager,
     })) {
       if (ev.type === "done") lastReason = ev.finishReason;
     }

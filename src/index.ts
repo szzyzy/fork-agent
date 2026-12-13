@@ -1,4 +1,6 @@
 import { join } from "node:path";
+import { createDefaultHookManager } from "./agent/builtin-hooks.ts";
+import { discoverCustomHooks } from "./agent/hooks.ts";
 import { listPromptProfiles } from "./agent/prompt.ts";
 import {
   extractInlineSkillMentions,
@@ -244,6 +246,11 @@ async function main(): Promise<void> {
   }
 
   const tools = createBuiltinRegistry();
+  const customHooks = await discoverCustomHooks(config.cwd);
+  const hooks = createDefaultHookManager({
+    disabled: config.disabledHooks,
+    customHooks,
+  });
 
   if (args.printPrompt !== null) {
     if (!args.printPrompt.trim()) {
@@ -297,6 +304,7 @@ async function main(): Promise<void> {
         { role: "user", content: userContent },
       ],
       tools,
+      hooks,
       cwd: config.cwd,
       maxSteps: config.maxSteps,
     });
@@ -336,6 +344,8 @@ async function main(): Promise<void> {
     client,
     config,
     tools,
+    hooks,
+    customHooks,
     session,
     sessionsDir,
     debugMode: args.debugMode,

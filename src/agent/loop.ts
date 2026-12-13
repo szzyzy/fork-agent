@@ -5,6 +5,7 @@ import type {
   ToolCall,
 } from "../llm/types.ts";
 import type { ToolRegistry, ToolResult } from "../tools/types.ts";
+import type { HookManager } from "./hooks.ts";
 
 /**
  * AgentLoop 对外发射的生命周期事件（核心引擎与 UI 彻底解耦）
@@ -29,27 +30,6 @@ export type AgentEvent =
       hitMaxSteps: boolean;
     };
 
-export interface AgentLoopHooks {
-  /** 每步请求 LLM 前触发；返回 false 可中止本轮循环 */
-  beforeStep?: (ctx: {
-    step: number;
-    messages: Message[];
-    model: string;
-  }) => Promise<boolean | void> | boolean | void;
-  /** 执行单个工具前触发；返回 false 可中止本轮循环 */
-  beforeTool?: (ctx: {
-    step: number;
-    call: ToolCall;
-  }) => Promise<boolean | void> | boolean | void;
-  /** 单个工具执行完成后触发；返回 false 可中止本轮循环 */
-  afterTool?: (ctx: {
-    step: number;
-    call: ToolCall;
-    result: ToolResult;
-    durationMs: number;
-  }) => Promise<boolean | void> | boolean | void;
-}
-
 export interface AgentLoopOptions {
   client: LLMClient;
   model: string;
@@ -58,7 +38,8 @@ export interface AgentLoopOptions {
   cwd: string;
   maxSteps?: number;
   signal?: AbortSignal;
-  hooks?: AgentLoopHooks;
+  /** 可插拔上下文 Hook 管道（安全护栏、脱敏、落盘截断、/debug 单步调试统一走这里） */
+  hooks?: HookManager;
 }
 
 /**
@@ -82,17 +63,18 @@ export async function* runAgentLoop(
   let lastFinishReason: string | null = null;
 
   for (let step = 1; step <= maxSteps; step++) {
-    if (options.hooks?.beforeStep) {
-      const proceed = await options.hooks.beforeStep({
+    if (options.hooks) {
+      const preModel = await options.hooks.runBeforeModel({
         step,
-        messages: options.messages,
         model: options.model,
+        messages: options.messages,
+        cwd: options.cwd,
       });
-      if (proceed === false) {
+      if (preModel.aborted) {
         yield {
           type: "done",
           steps: step - 1,
-          finishReason: "aborted_by_debugger",
+          finishReason: preModel.reason || "aborted_by_hook",
           hitMaxSteps: false,
         };
         return;
@@ -170,29 +152,57 @@ export async function* runAgentLoop(
       return;
     }
 
-    // 3. 依次执行工具，并把每个结果以 role="tool" 追加回上下文
+    // 3. 依次执行工具，并把每个结果经 afterTool Hook 治理后以 role="tool" 追加回上下文
     for (const call of toolCalls) {
-      if (options.hooks?.beforeTool) {
-        const proceed = await options.hooks.beforeTool({ step, call });
-        if (proceed === false) {
+      let blockedReason: string | undefined;
+      if (options.hooks) {
+        const preTool = await options.hooks.runBeforeTool({
+          step,
+          call,
+          cwd: options.cwd,
+        });
+        if (preTool.aborted) {
           yield {
             type: "done",
             steps: step,
-            finishReason: "aborted_by_debugger",
+            finishReason: preTool.reason || "aborted_by_hook",
             hitMaxSteps: false,
           };
           return;
+        }
+        if (preTool.blocked) {
+          blockedReason = preTool.reason;
         }
       }
 
       yield { type: "tool_call_start", call };
 
       const startTime = performance.now();
-      const result = await options.tools.execute(call.name, call.arguments, {
-        cwd: options.cwd,
-        signal: options.signal,
-      });
+      let result: ToolResult;
+      if (blockedReason) {
+        result = { output: blockedReason, isError: true };
+      } else {
+        result = await options.tools.execute(call.name, call.arguments, {
+          cwd: options.cwd,
+          signal: options.signal,
+        });
+      }
       const durationMs = Math.round(performance.now() - startTime);
+
+      let abortedAfterTool = false;
+      let abortAfterReason: string | undefined;
+      if (options.hooks) {
+        const postTool = await options.hooks.runAfterTool({
+          step,
+          call,
+          result,
+          durationMs,
+          cwd: options.cwd,
+        });
+        result = postTool.result;
+        abortedAfterTool = postTool.aborted;
+        abortAfterReason = postTool.reason;
+      }
 
       options.messages.push({
         role: "tool",
@@ -203,22 +213,14 @@ export async function* runAgentLoop(
 
       yield { type: "tool_call_end", call, result, durationMs };
 
-      if (options.hooks?.afterTool) {
-        const proceed = await options.hooks.afterTool({
-          step,
-          call,
-          result,
-          durationMs,
-        });
-        if (proceed === false) {
-          yield {
-            type: "done",
-            steps: step,
-            finishReason: "aborted_by_debugger",
-            hitMaxSteps: false,
-          };
-          return;
-        }
+      if (abortedAfterTool) {
+        yield {
+          type: "done",
+          steps: step,
+          finishReason: abortAfterReason || "aborted_by_hook",
+          hitMaxSteps: false,
+        };
+        return;
       }
     }
   }

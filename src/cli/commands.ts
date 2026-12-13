@@ -148,6 +148,12 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     group: "general",
   },
   {
+    name: "/hooks",
+    usage: "/hooks",
+    desc: "查看已挂载的上下文 Hook 管道（安全护栏/脱敏/落盘/自定义）",
+    group: "general",
+  },
+  {
     name: "/history",
     usage: "/history",
     desc: "查看当前活跃分支发给 LLM 的完整 messages",

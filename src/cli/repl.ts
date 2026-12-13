@@ -1,13 +1,15 @@
 import { existsSync } from "node:fs";
 import process, { stdout as output } from "node:process";
+import { createDefaultHookManager } from "../agent/builtin-hooks.ts";
 import { compactHistoryWithFastModel } from "../agent/compactor.ts";
 import {
   analyzeContextBudget,
   renderBudgetBar,
 } from "../agent/context.ts";
-import { runAgentLoop, type AgentLoopHooks } from "../agent/loop.ts";
+import type { ContextHook, HookManager } from "../agent/hooks.ts";
+import { runAgentLoop } from "../agent/loop.ts";
 import { formatHelpText } from "./commands.ts";
-import { createStepDebuggerHooks } from "./debugger.ts";
+import { createStepDebuggerHook } from "./debugger.ts";
 import {
   CopyBuffer,
   copyToClipboard,
@@ -150,7 +152,7 @@ export async function runAgentTurn(options: {
   cwd: string;
   maxSteps: number;
   copyBuffer?: CopyBuffer;
-  hooks?: AgentLoopHooks;
+  hooks?: HookManager;
   signal?: AbortSignal;
   showMeta?: boolean;
 }): Promise<{ steps: number; hadToolError: boolean }> {
@@ -266,6 +268,8 @@ export interface StartReplOptions {
   client: LLMClient;
   config: AppConfig;
   tools: ToolRegistry;
+  hooks: HookManager;
+  customHooks?: ContextHook[];
   session: SessionTree;
   sessionsDir: string;
   debugMode?: boolean;
@@ -278,6 +282,7 @@ export interface StartReplOptions {
 export async function startRepl(opts: StartReplOptions): Promise<void> {
   let client = opts.client;
   let config = opts.config;
+  let hookManager = opts.hooks;
   let session = opts.session;
   let currentModel = config.model;
   let currentFastModel = config.fastModel;
@@ -352,6 +357,10 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         apiKey: next.apiKey,
         baseUrl: next.baseUrl,
         clientName: next.clientName,
+      });
+      hookManager = createDefaultHookManager({
+        disabled: next.disabledHooks,
+        customHooks: opts.customHooks,
       });
       cachedModels = [];
       try {
@@ -477,6 +486,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           setDebugMode: (v: boolean) => {
             debugMode = v;
           },
+          getHooks: () => hookManager,
           copyBuffer,
           getActiveSkills: () => activeSkills,
           activateSkill: (name: string) => {
@@ -678,6 +688,10 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     };
     process.on("SIGINT", onTurnSigint);
 
+    const turnHooks = debugMode
+      ? hookManager.forkWith([createStepDebuggerHook(config.contextMaxTokens)])
+      : hookManager;
+
     try {
       const turnSummary = await runAgentTurn({
         client,
@@ -687,9 +701,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         cwd: config.cwd,
         maxSteps: config.maxSteps,
         copyBuffer,
-        hooks: debugMode
-          ? createStepDebuggerHooks(config.contextMaxTokens)
-          : undefined,
+        hooks: turnHooks,
         signal: turnAbort.signal,
         showMeta: true,
       });
@@ -702,6 +714,14 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       for (const msg of newMessages) {
         session.appendMessage(msg);
       }
+
+      // 触发 afterTurn Hook（为 Stage 5 自动记记忆等后台能力预留统一扩展点）
+      await hookManager.runAfterTurn({
+        steps: turnSummary.steps,
+        hadToolError: turnSummary.hadToolError,
+        newMessages,
+        cwd: config.cwd,
+      });
 
       // 复杂多步排查或纠错后轻量提醒（只提醒不擅自落盘，防止 Skill 库被噪音污染）
       if (
@@ -759,6 +779,7 @@ async function handleSlashCommand(
     setCachedModels: (list: ModelInfo[]) => void;
     getDebugMode: () => boolean;
     setDebugMode: (v: boolean) => void;
+    getHooks: () => HookManager;
     copyBuffer: CopyBuffer;
     getActiveSkills: () => SkillMeta[];
     activateSkill: (name: string) => SkillMeta;
@@ -1209,6 +1230,24 @@ async function handleSlashCommand(
           "",
         ].join("\n"),
       );
+      return false;
+    }
+
+    case "/hooks": {
+      const list = ctx.getHooks().list();
+      console.log(
+        `${ANSI.dim}已挂载上下文 Hook (${list.length}，可在 forkagent.yml 的 hooks.disabled 开关，自定义扩展放 hooks/*.ts):${ANSI.reset}`,
+      );
+      for (const h of list) {
+        const badge = h.enabled
+          ? `${ANSI.green}ON ${ANSI.reset}`
+          : `${ANSI.red}OFF${ANSI.reset}`;
+        const stages = h.stages.join(",") || "-";
+        console.log(
+          `  [${badge}] ${ANSI.cyan}${h.name}${ANSI.reset} ${ANSI.dim}[${h.source} · ${stages}]${ANSI.reset} — ${h.description}`,
+        );
+      }
+      console.log();
       return false;
     }
 
