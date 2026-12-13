@@ -29,6 +29,12 @@ import {
   renderMarkdownText,
   StreamingMarkdownRenderer,
 } from "./markdown.ts";
+import {
+  detectInlineImageProtocol,
+  getImageDimensions,
+  openImageExternally,
+  renderInlineImage,
+} from "./preview.ts";
 import { readInteractiveInput } from "./prompt-input.ts";
 import { formatRelativeTime } from "./session-picker.ts";
 import {
@@ -382,6 +388,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   /** 当前会话分支激活的粘性技能（多轮保持，避免第 2 轮追问“继续”丢失 SOP；可用 /skill off 卸载） */
   let activeSkills: SkillMeta[] = [];
   const copyBuffer = new CopyBuffer();
+  const recentImages: ImageAttachment[] = [];
 
   // 如果是恢复的历史会话，自动在终端回放之前的对话内容（同时把历史中的代码块/表格加入 CopyBuffer）
   if (session.getNodeCount() > 0) {
@@ -609,6 +616,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           getHooks: () => hookManager,
           plugins: opts.plugins,
           copyBuffer,
+          recentImages,
           getActiveSkills: () => activeSkills,
           activateSkill: (name: string) => {
             const hit = config.skills.find((s) => s.name === name);
@@ -840,15 +848,33 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       }
     }
     if (turnImages.length > 0) {
+      for (const img of turnImages) {
+        recentImages.push(img);
+        if (recentImages.length > 20) recentImages.shift();
+      }
       const desc = turnImages
-        .map(
-          (img) =>
-            `${img.label ?? "image"} (${formatBytesCompact(img.sizeBytes ?? 0)})`,
-        )
+        .map((img) => {
+          const dims = getImageDimensions(img);
+          const dimStr = dims ? `${dims.width}×${dims.height} · ` : "";
+          return `${img.label ?? "image"} (${dimStr}${formatBytesCompact(img.sizeBytes ?? 0)})`;
+        })
         .join(", ");
+      const proto = detectInlineImageProtocol();
+      const previewHint =
+        proto === "none" ? " · 输入 /preview open 可弹窗看原图" : "";
       console.log(
-        `${ANSI.dim}🖼 [已附带图片 x${turnImages.length}] ${desc}${ANSI.reset}`,
+        `${ANSI.dim}🖼 [已附带图片 x${turnImages.length}] ${desc}${previewHint}${ANSI.reset}`,
       );
+      if (proto !== "none") {
+        for (const img of turnImages) {
+          const seq = renderInlineImage(img, {
+            protocol: proto,
+            widthCols: 30,
+            heightRows: 10,
+          });
+          if (seq) output.write(`${seq}\n`);
+        }
+      }
     }
 
     activeMessages.push({
@@ -957,6 +983,7 @@ async function handleSlashCommand(
     getHooks: () => HookManager;
     plugins: PluginKernel;
     copyBuffer: CopyBuffer;
+    recentImages: ImageAttachment[];
     getActiveSkills: () => SkillMeta[];
     activateSkill: (name: string) => SkillMeta;
     deactivateSkill: (name?: string) => number;
@@ -1550,6 +1577,58 @@ async function handleSlashCommand(
           ? `${ANSI.yellow}🐞 已开启单步上下文调试模式${ANSI.reset} ${ANSI.dim}（每步发给 LLM 和工具执行前后都会暂停，按 Enter/n 下一步 / m 展开上下文 / c 放行本轮 / q 中止）${ANSI.reset}\n`
           : `${ANSI.green}已关闭单步调试模式，恢复自动连续执行。${ANSI.reset}\n`,
       );
+      return false;
+    }
+
+    case "/preview": {
+      if (ctx.recentImages.length === 0) {
+        console.log(
+          `${ANSI.dim}当前会话暂无可预览的图片附件（按 Ctrl+V 粘贴截图或拖入图片文件即可添加）。${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      const tokens = arg.trim() ? arg.trim().split(/\s+/) : [];
+      const openExternal = tokens.includes("open");
+      const numTok = tokens.find((t) => /^\d+$/.test(t));
+      const idx = numTok
+        ? Number(numTok) - 1
+        : ctx.recentImages.length - 1;
+      const target = ctx.recentImages[idx];
+      if (!target) {
+        console.log(
+          `${ANSI.yellow}未找到编号 #${numTok} 的图片（当前共 ${ctx.recentImages.length} 张）。${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      const dims = getImageDimensions(target);
+      const dimStr = dims ? `${dims.width}×${dims.height} · ` : "";
+      console.log(
+        `${ANSI.cyan}🖼 #${idx + 1} ${target.label ?? "image.png"}${ANSI.reset} ${ANSI.dim}(${dimStr}${formatBytesCompact(target.sizeBytes ?? 0)}${target.filePath ? ` · ${target.filePath}` : ""})${ANSI.reset}`,
+      );
+
+      if (openExternal) {
+        if (!target.filePath) {
+          console.log(`${ANSI.yellow}该图片无本地文件路径，无法外部打开。${ANSI.reset}\n`);
+          return false;
+        }
+        const ok = await openImageExternally(target.filePath);
+        console.log(
+          ok
+            ? `${ANSI.green}已在系统看图器中打开原图。${ANSI.reset}\n`
+            : `${ANSI.red}打开系统看图器失败。${ANSI.reset}\n`,
+        );
+        return false;
+      }
+
+      const proto = detectInlineImageProtocol();
+      const seq = renderInlineImage(target, { protocol: proto, widthCols: 36, heightRows: 14 });
+      if (seq) {
+        output.write(`${seq}\n\n`);
+      } else {
+        console.log(
+          `${ANSI.dim}当前终端不支持内联图片协议，可输入 /preview open 在系统看图器中打开原图。${ANSI.reset}\n`,
+        );
+      }
       return false;
     }
 

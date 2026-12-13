@@ -205,6 +205,13 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     takesArgs: true,
   },
   {
+    name: "/preview",
+    usage: "/preview [编号|open]",
+    desc: "在终端内联预览最近/指定图片（Kitty/iTerm2），或用 open 弹窗看原图",
+    group: "general",
+    takesArgs: true,
+  },
+  {
     name: "/clear",
     usage: "/clear",
     desc: "将 HEAD 切回 root 开启干净分支（不删历史）",

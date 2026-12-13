@@ -5,6 +5,12 @@ import { join } from "node:path";
 import { extractImageAttachmentsFromText } from "../src/cli/clipboard.ts";
 import { computeSlashCompletions } from "../src/cli/commands.ts";
 import {
+  detectInlineImageProtocol,
+  formatTokenPreviewLines,
+  readPngDimensions,
+  renderInlineImage,
+} from "../src/cli/preview.ts";
+import {
   appendInputHistory,
   loadInputHistory,
 } from "../src/cli/input-history.ts";
@@ -265,5 +271,45 @@ describe("交互式补全菜单辅助函数 (↑/↓ + Enter)", () => {
     expect(expanded.text).toContain("line-10");
     expect(expanded.text).not.toContain(textTokenStr);
     expect(expanded.images.length).toBe(0);
+  });
+
+  test("多模态附件预览：PNG 零子进程尺寸解析、Kitty/iTerm2 内联图序列与 Ctrl+O 预览面板", () => {
+    const pngBytes = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    expect(readPngDimensions(pngBytes)).toEqual({ width: 1, height: 1 });
+
+    expect(detectInlineImageProtocol({ GHOSTTY_RESOURCES_DIR: "/app" })).toBe("kitty");
+    expect(detectInlineImageProtocol({ TERM_PROGRAM: "iTerm.app" })).toBe("iterm2");
+    expect(detectInlineImageProtocol({ TERM_PROGRAM: "Apple_Terminal" })).toBe("none");
+
+    const att = {
+      mimeType: "image/png",
+      dataBase64: pngBytes.toString("base64"),
+      label: "demo.png",
+      sizeBytes: pngBytes.byteLength,
+    };
+    const kittySeq = renderInlineImage(att, { protocol: "kitty" });
+    expect(kittySeq).toContain("\x1b_Ga=T,f=100");
+    const itermSeq = renderInlineImage(att, { protocol: "iterm2" });
+    expect(itermSeq).toContain("\x1b]1337;File=");
+
+    const previewLines = formatTokenPreviewLines(
+      [
+        { id: 1, kind: "image", token: "[🖼 #1 demo.png]", image: att },
+        {
+          id: 2,
+          kind: "text",
+          token: "[📋 #2 8行/80字]",
+          text: "L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8",
+        },
+      ],
+      100,
+    );
+    const joined = previewLines.join("\n");
+    expect(joined).toContain("1×1");
+    expect(joined).toContain("1│ L1");
+    expect(joined).toContain("还有 4 行");
   });
 });

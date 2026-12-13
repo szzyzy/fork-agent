@@ -6,6 +6,7 @@ import {
   type CompletionCandidate,
   type CompletionContext,
 } from "./commands.ts";
+import { formatTokenPreviewLines } from "./preview.ts";
 import { getActiveTheme } from "./theme.ts";
 
 const CLEAR_TO_END = "\x1b[J";
@@ -390,9 +391,10 @@ export async function readInteractiveInput(
     let historyIdx = opts.history.length;
     let draftBeforeHistory = "";
 
-    // 原子粘贴令牌管理（图片 & 折叠长文本，支持一键 Backspace/Delete 整块删除）
+    // 原子粘贴令牌管理（图片 & 折叠长文本，支持一键 Backspace/Delete 整块删除与 Ctrl+O 预览）
     let tokens: PasteToken[] = [];
     let nextTokenId = 1;
+    let previewOpen = false;
 
     let menuOpen = false;
     let menuCandidates: CompletionCandidate[] = [];
@@ -563,11 +565,24 @@ export async function readInteractiveInput(
           }
           renderedMenuLines++;
         }
-      } else if (renderedStatusVisible && opts.statusLine) {
-        const footer = opts.statusLine(termCols);
-        if (footer) {
-          buf += `\n${footer}`;
-          renderedMenuLines++;
+      } else if (renderedStatusVisible) {
+        if (tokens.length > 0) {
+          if (previewOpen) {
+            for (const pLine of formatTokenPreviewLines(tokens, termCols)) {
+              buf += `\n${pLine}`;
+              renderedMenuLines++;
+            }
+          } else {
+            buf += `\n${c.muted}  📎 已挂载 ${tokens.length} 个附件（按 Ctrl+O 预览详情 · Backspace 整块删除）${c.reset}`;
+            renderedMenuLines++;
+          }
+        }
+        if (opts.statusLine) {
+          const footer = opts.statusLine(termCols);
+          if (footer) {
+            buf += `\n${footer}`;
+            renderedMenuLines++;
+          }
         }
       }
 
@@ -722,6 +737,16 @@ export async function readInteractiveInput(
         return;
       }
 
+      // Ctrl+O -> 开关当前附件（图片信息 / 折叠长文本原文）的实时预览面板
+      if (s === "\x0f" || isCtrlLetter(111)) {
+        if (tokens.length > 0) {
+          previewOpen = !previewOpen;
+          menuOpen = false;
+          render();
+        }
+        return;
+      }
+
       // Ctrl+V / Cmd+V（兼容传统与 Kitty CSI-u）-> 智能粘贴图片或折叠长文本
       if (isPasteShortcutSequence(s)) {
         triggerClipboardPaste();
@@ -865,6 +890,7 @@ export async function readInteractiveInput(
             chars.splice(span.start, deleteEnd - span.start);
             cursor = span.start;
             tokens = tokens.filter((t) => t.id !== span.token.id);
+            if (tokens.length === 0) previewOpen = false;
           } else {
             chars.splice(cursor - 1, 1);
             cursor--;
