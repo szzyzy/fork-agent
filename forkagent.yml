@@ -19,10 +19,11 @@ agent:
   # 单轮对话最大工具循环步数，防止死循环烧 token
   max_steps: 15
 
-  # System Prompt Markdown 模板路径（支持 {{cwd}} / {{os}} / {{#if extra_instructions}}，修改保存即自动热更新）
-  system_prompt_file: prompts/system.md
+  # 使用哪套 System Prompt 预设（自动扫描 prompts/<name>.md，内置 coding / research / review，也可填自定义 .md 路径）
+  # 在 prompts/ 下新建任意 <名字>.md 即可扩展新角色，修改保存自动热更新
+  prompt: coding
 
-  # 追加在模板末尾的自定义指令（会渲染到 prompts/system.md 的 {{#if extra_instructions}} 区块）
+  # 追加在模板末尾的自定义指令（会渲染到模板的 {{#if extra_instructions}} 区块）
   # extra_instructions: |
   #   - 所有代码注释统一使用中文
   #   - 修改代码后主动运行 bun test 验证

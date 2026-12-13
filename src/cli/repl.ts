@@ -1,6 +1,12 @@
+import { existsSync } from "node:fs";
 import * as readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { runAgentLoop } from "../agent/loop.ts";
+import {
+  buildSystemPrompt,
+  listPromptProfiles,
+  resolvePromptTemplatePath,
+} from "../agent/prompt.ts";
 import {
   getConfigFingerprint,
   loadConfig,
@@ -168,13 +174,13 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     `${ANSI.cyan}ForkAgent v0.3 (Stage 3: Tree JSONL Session + /fork)${ANSI.reset}`,
   );
   console.log(
-    `${ANSI.dim}Brain: ${currentModel} | Fast: ${currentFastModel} | Endpoint: ${config.baseUrl}${ANSI.reset}`,
+    `${ANSI.dim}Brain: ${currentModel} | Fast: ${currentFastModel} | Prompt: ${config.promptName} | Endpoint: ${config.baseUrl}${ANSI.reset}`,
   );
   console.log(
     `${ANSI.dim}Session: ${session.sessionId}${session.title ? ` (${session.title})` : ""} | Nodes: ${session.getNodeCount()} | HEAD: ${session.headId ?? "root"}${ANSI.reset}`,
   );
   console.log(
-    `${ANSI.dim}提示: 修改 forkagent.yml 保存即自动生效；命令: /help /tree /fork /checkout /sessions /resume /config /models /exit${ANSI.reset}\n`,
+    `${ANSI.dim}提示: 修改 forkagent.yml 或 prompts/*.md 保存即自动生效；命令: /help /prompts /prompt /tree /fork /checkout /sessions /config /exit${ANSI.reset}\n`,
   );
 
   let cachedModels: ModelInfo[] = [];
@@ -200,6 +206,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       const next = loadConfig({
         cwd: config.cwd,
         configPath: opts.reloadOverrides?.configPath,
+        prompt: opts.reloadOverrides?.prompt,
       });
       configFingerprint = getConfigFingerprint(
         next.cwd,
@@ -275,6 +282,31 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           setCachedModels: (list) => {
             cachedModels = list;
           },
+          switchPrompt: (spec: string) => {
+            const resolved = resolvePromptTemplatePath(config.cwd, spec);
+            if (!existsSync(resolved.filePath)) {
+              throw new Error(
+                `未找到 Prompt 模板 "${spec}"（期望路径: ${resolved.filePath}）。输入 /prompts 查看全部可用预设。`,
+              );
+            }
+            const nextSystemPrompt = buildSystemPrompt({
+              cwd: config.cwd,
+              prompt: spec,
+              extraInstructions: config.extraInstructions,
+            });
+            config = {
+              ...config,
+              promptName: resolved.name,
+              promptTemplateFile: resolved.filePath,
+              systemPrompt: nextSystemPrompt,
+            };
+            configFingerprint = getConfigFingerprint(
+              config.cwd,
+              opts.reloadOverrides?.configPath,
+              config.promptTemplateFile,
+            );
+            return resolved;
+          },
         });
         if (shouldExit) break;
         continue;
@@ -341,6 +373,7 @@ async function handleSlashCommand(
     setFastModel: (m: string) => void;
     getCachedModels: () => ModelInfo[];
     setCachedModels: (list: ModelInfo[]) => void;
+    switchPrompt: (spec: string) => { name: string; filePath: string };
   },
 ): Promise<boolean> {
   const [cmd, ...rest] = inputText.split(/\s+/);
@@ -537,6 +570,52 @@ async function handleSlashCommand(
       }
       return false;
 
+    case "/prompts": {
+      const cfg = ctx.getConfig();
+      const profiles = listPromptProfiles(cfg.cwd);
+      if (profiles.length === 0) {
+        console.log(`${ANSI.yellow}未找到任何 prompts/*.md 预设。${ANSI.reset}\n`);
+        return false;
+      }
+      console.log(
+        `${ANSI.dim}可用 Prompt 预设 (${profiles.length})，用 /prompt <名称|序号> 切换:${ANSI.reset}`,
+      );
+      for (const [i, p] of profiles.entries()) {
+        const mark =
+          p.name === cfg.promptName ? `${ANSI.green}*${ANSI.reset}` : " ";
+        const src = p.source === "project" ? " [project]" : "";
+        console.log(
+          ` ${mark} [${i + 1}] ${ANSI.cyan}${p.name}${ANSI.reset}${ANSI.dim} — ${p.summary}${src}${ANSI.reset}`,
+        );
+      }
+      console.log();
+      return false;
+    }
+
+    case "/prompt": {
+      const cfg = ctx.getConfig();
+      if (!arg) {
+        console.log(
+          `${ANSI.dim}当前 Prompt 预设: ${cfg.promptName} (${cfg.promptTemplateFile})${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      try {
+        const profiles = listPromptProfiles(cfg.cwd);
+        const idx = /^\d+$/.test(arg) ? Number(arg) - 1 : -1;
+        const target =
+          idx >= 0 && idx < profiles.length ? profiles[idx]!.name : arg;
+        const resolved = ctx.switchPrompt(target);
+        console.log(
+          `${ANSI.green}已切换 System Prompt 预设为 [${resolved.name}]${ANSI.reset} ${ANSI.dim}(${resolved.filePath})${ANSI.reset}\n`,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`${ANSI.red}[错误] ${msg}${ANSI.reset}\n`);
+      }
+      return false;
+    }
+
     case "/config": {
       const cfg = ctx.getConfig();
       const files =
@@ -547,7 +626,7 @@ async function handleSlashCommand(
         [
           `${ANSI.dim}当前生效配置:${ANSI.reset}`,
           `  配置文件:   ${files}`,
-          `  提示词模板: ${cfg.promptTemplateFile}`,
+          `  Prompt预设: ${cfg.promptName} (${cfg.promptTemplateFile})`,
           `  Endpoint:   ${cfg.baseUrl}`,
           `  大脑模型:   ${ctx.getModel()}`,
           `  小脑模型:   ${ctx.getFastModel()}`,
@@ -606,7 +685,9 @@ async function handleSlashCommand(
           "  /resume [id前缀]       切换到指定或最近一条历史会话",
           "",
           "通用命令：",
-          "  /config                查看当前生效配置（修改 forkagent.yml 保存即自动生效）",
+          "  /prompts               列出 prompts/*.md 全部可用角色预设",
+          "  /prompt [名称|序号]    热切换当前会话的 System Prompt 预设",
+          "  /config                查看当前生效配置（修改 forkagent.yml 或 prompts/*.md 保存即自动生效）",
           "  /models                从 Magpie/网关动态拉取可用模型列表",
           "  /model [id|序号]       查看或切换大脑模型",
           "  /fast-model [id|序号]  查看或切换小脑模型",

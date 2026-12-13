@@ -2,6 +2,7 @@
 
 ## [2026-12-13]
 ### 新增
+- 支持多套 Markdown System Prompt 预设（`prompts/coding.md`、`prompts/research.md`、`prompts/review.md`，目录内新建任意 `<name>.md` 自动发现），CLI 新增 `--prompts` / `--prompt <name>`，REPL 新增 `/prompts` / `/prompt <name|序号>` 热切换（`src/agent/prompt.ts`、`src/config.ts`、`src/cli/repl.ts`、`src/index.ts`、`forkagent.yml`）
 - Stage 3：实现树形 JSONL 会话持久化引擎 `SessionTree`（`src/session/tree.ts`），支持 append-only 落盘、`id + parentId` 分支树、短 ID 前缀/标签定位、`fork` 分叉、`checkout` 切分支与 ASCII 树形可视化
 - Stage 3：小脑模型正式上岗，实现 `generateShortTitle`（`src/session/namer.ts`），首轮对话后后台异步为会话生成简短中文标题
 - Stage 3：CLI/REPL 全面接入树形会话，新增 `--sessions`、`--resume [id]` 及 `/tree`、`/fork`、`/checkout`、`/label`、`/sessions`、`/resume` 命令（`src/cli/repl.ts`、`src/index.ts`）

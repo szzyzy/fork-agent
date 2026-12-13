@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { listPromptProfiles } from "./agent/prompt.ts";
 import { loadConfig } from "./config.ts";
 import { OpenAICompatClient } from "./llm/openai-client.ts";
 import { SessionTree } from "./session/tree.ts";
@@ -9,8 +10,10 @@ interface CliArgs {
   printPrompt: string | null;
   model?: string;
   fastModel?: string;
+  promptProfile?: string;
   configPath?: string;
   listModels: boolean;
+  listPrompts: boolean;
   listSessions: boolean;
   resumeTarget?: string | true;
   help: boolean;
@@ -20,6 +23,7 @@ function parseArgs(argv: string[]): CliArgs {
   const result: CliArgs = {
     printPrompt: null,
     listModels: false,
+    listPrompts: false,
     listSessions: false,
     help: false,
   };
@@ -30,6 +34,8 @@ function parseArgs(argv: string[]): CliArgs {
       result.help = true;
     } else if (arg === "--models") {
       result.listModels = true;
+    } else if (arg === "--prompts") {
+      result.listPrompts = true;
     } else if (arg === "--sessions") {
       result.listSessions = true;
     } else if (arg === "--resume" || arg === "-r") {
@@ -49,6 +55,9 @@ function parseArgs(argv: string[]): CliArgs {
     } else if (arg === "--fast-model") {
       result.fastModel = argv[i + 1];
       i++;
+    } else if (arg === "--prompt") {
+      result.promptProfile = argv[i + 1];
+      i++;
     } else if (arg === "-c" || arg === "--config") {
       result.configPath = argv[i + 1];
       i++;
@@ -66,6 +75,8 @@ function printUsage(): void {
   bun run src/index.ts --resume [id]     恢复最近一次或指定 ID 前缀的历史会话（简写 -r）
   bun run src/index.ts --sessions        列出 .forkagent/sessions/ 下所有历史会话
   bun run src/index.ts -p "你的任务"      单次执行模式（Print Mode，完整支持工具调用）
+  bun run src/index.ts --prompt <name>   选择 Prompt 预设（如 coding / research / review 或 .md 路径）
+  bun run src/index.ts --prompts         列出 prompts/*.md 全部可用角色预设
   bun run src/index.ts -c <path>         指定自定义 YAML 配置文件路径
   bun run src/index.ts -m <model>        临时覆盖大脑模型（如 auto/glm-5.4）
   bun run src/index.ts --fast-model <m>  临时覆盖小脑模型（如 auto/deepseek-v4.1-flash）
@@ -74,7 +85,7 @@ function printUsage(): void {
 
 配置文件（零依赖手写 YAML 解析器，优先级：CLI > 环境变量 > forkagent.local.yml > forkagent.yml）:
   forkagent.yml                          项目主配置（修改保存后自动热更新）
-  forkagent.local.yml                    本机私人覆盖配置（已被 .gitignore 忽略）`);
+  prompts/*.md                           多套 Markdown System Prompt 预设（新建即自动发现）`);
 }
 
 async function main(): Promise<void> {
@@ -87,8 +98,19 @@ async function main(): Promise<void> {
   const config = loadConfig({
     model: args.model,
     fastModel: args.fastModel,
+    prompt: args.promptProfile,
     configPath: args.configPath,
   });
+
+  if (args.listPrompts) {
+    const profiles = listPromptProfiles(config.cwd);
+    console.log(`可用 Prompt 预设 (${profiles.length}):\n`);
+    for (const p of profiles) {
+      const mark = p.name === config.promptName ? "*" : " ";
+      console.log(` ${mark} ${p.name} — ${p.summary} (${p.filePath})`);
+    }
+    return;
+  }
 
   const sessionsDir = join(config.cwd, ".forkagent", "sessions");
 
@@ -166,7 +188,10 @@ async function main(): Promise<void> {
     tools,
     session,
     sessionsDir,
-    reloadOverrides: { configPath: args.configPath },
+    reloadOverrides: {
+      configPath: args.configPath,
+      prompt: args.promptProfile,
+    },
   });
 }
 
