@@ -66,6 +66,8 @@ export interface AppConfig {
   disabledHooks: string[];
   /** 被禁用的插件名称列表 */
   disabledPlugins: string[];
+  /** 插件专属配置映射（来自 forkagent.yml 的 plugins.<name> 对象，透传给 ctx.config） */
+  pluginConfigs: Record<string, Record<string, YamlValue>>;
   /** 终端 UI 主题名（如 tokyo-night / catppuccin / dracula / minimal） */
   themeName: string;
   /** 当前主题 YAML 文件路径（用于自动热更新） */
@@ -132,6 +134,7 @@ interface YamlConfigShape {
   };
   plugins?: {
     disabled?: string[];
+    configs?: Record<string, Record<string, YamlValue>>;
   };
   ui?: {
     theme?: string;
@@ -177,6 +180,14 @@ function readYamlFile(filePath: string): YamlConfigShape {
   const pluginsObj = asObject(parsed.plugins);
   const uiObj = asObject(parsed.ui);
 
+  const pluginConfigs: Record<string, Record<string, YamlValue>> = {};
+  for (const [k, v] of Object.entries(pluginsObj)) {
+    if (k === "disabled") continue;
+    if (typeof v === "object" && v !== null && !Array.isArray(v)) {
+      pluginConfigs[k] = v;
+    }
+  }
+
   return {
     llm: {
       base_url: asString(llmObj.base_url),
@@ -211,6 +222,7 @@ function readYamlFile(filePath: string): YamlConfigShape {
     },
     plugins: {
       disabled: asStringArray(pluginsObj.disabled),
+      configs: pluginConfigs,
     },
     ui: {
       theme: asString(uiObj.theme),
@@ -222,6 +234,13 @@ function mergeYamlConfigs(
   base: YamlConfigShape,
   override: YamlConfigShape,
 ): YamlConfigShape {
+  const mergedPluginConfigs: Record<string, Record<string, YamlValue>> = {
+    ...(base.plugins?.configs ?? {}),
+  };
+  for (const [k, v] of Object.entries(override.plugins?.configs ?? {})) {
+    mergedPluginConfigs[k] = { ...(mergedPluginConfigs[k] ?? {}), ...v };
+  }
+
   return {
     llm: {
       base_url: override.llm?.base_url ?? base.llm?.base_url,
@@ -263,6 +282,7 @@ function mergeYamlConfigs(
     },
     plugins: {
       disabled: override.plugins?.disabled ?? base.plugins?.disabled,
+      configs: mergedPluginConfigs,
     },
     ui: {
       theme: override.ui?.theme ?? base.ui?.theme,
@@ -405,6 +425,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     yamlCfg.context?.keep_recent_messages ?? DEFAULT_CONTEXT_KEEP_RECENT;
   const disabledHooks = yamlCfg.hooks?.disabled ?? [];
   const disabledPlugins = yamlCfg.plugins?.disabled ?? [];
+  const pluginConfigs = yamlCfg.plugins?.configs ?? {};
   const userPrefs = loadUserPreferences();
   // 主题优先级：CLI --theme > 环境变量 > forkagent.local.yml > 全局偏好 ~/.forkagent/preferences.yml > forkagent.yml > 默认
   const themeSpec =
@@ -474,6 +495,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     contextKeepRecent,
     disabledHooks,
     disabledPlugins,
+    pluginConfigs,
     themeName,
     themeFile,
     extraInstructions,

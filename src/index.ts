@@ -256,22 +256,23 @@ async function main(): Promise<void> {
     hooks.use({ ...h, enabled: !disabledHookSet.has(h.name.toLowerCase()) });
   }
 
-  // 启动 Mini-Cordis 插件内核：先挂内置 core-guardrails 插件，再挂自动发现的 plugins/*.ts
-  const plugins = new PluginKernel({ cwd: config.cwd, tools, hooks });
-  const disabledPluginSet = new Set(
-    config.disabledPlugins.map((n) => n.toLowerCase()),
-  );
+  // 启动 Mini-Cordis 插件内核：按 requires 拓扑顺序挂载内置护栏 + 自动发现的 plugins/*.ts
+  const plugins = new PluginKernel({
+    cwd: config.cwd,
+    tools,
+    hooks,
+    pluginConfigs: config.pluginConfigs,
+  });
   const allPlugins = [
     createCoreGuardrailsPlugin(config.disabledHooks),
     ...(await discoverPlugins(config.cwd)),
   ];
-  for (const p of allPlugins) {
-    try {
-      await plugins.register(p, !disabledPluginSet.has(p.name.toLowerCase()));
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error(`[Plugin:${p.name}] 启动挂载失败（已原子回滚）: ${msg}`);
-    }
+  const mountErrors = await plugins.registerAll(
+    allPlugins,
+    config.disabledPlugins,
+  );
+  for (const e of mountErrors) {
+    console.error(`[Plugin:${e.name}] 启动挂载失败（已原子回滚）: ${e.error}`);
   }
 
   if (args.printPrompt !== null) {

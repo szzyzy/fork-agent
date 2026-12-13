@@ -162,8 +162,8 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
   },
   {
     name: "/plugin",
-    usage: "/plugin <on|off> <名称>",
-    desc: "运行时热启用或可逆卸载指定插件（零残留）",
+    usage: "/plugin <on|off|reload> <名>",
+    desc: "运行时热启用、可逆卸载或绕缓存重读磁盘热重载插件",
     group: "general",
     takesArgs: true,
   },
@@ -489,7 +489,7 @@ export function computeSlashCompletions(
   }
 
   if (cmd === "/plugin") {
-    if (prevToken === "on" || prevToken === "off") {
+    if (prevToken === "on" || prevToken === "off" || prevToken === "reload") {
       const plugins = ctx.getPlugins ? ctx.getPlugins() : [];
       return matchArg(
         plugins.map((p) => ({
@@ -502,9 +502,15 @@ export function computeSlashCompletions(
     }
     return matchArg([
       {
+        value: "reload ",
+        label: "reload <插件名>",
+        desc: "绕过 ESM 缓存重读磁盘最新代码并重新挂载（二开调试神器）",
+        submitOnEnter: false,
+      },
+      {
         value: "off ",
         label: "off <插件名>",
-        desc: "运行时可逆卸载指定插件",
+        desc: "运行时可逆卸载指定插件（含级联卸载依赖方）",
         submitOnEnter: false,
       },
       {

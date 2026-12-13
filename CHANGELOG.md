@@ -39,6 +39,11 @@
 - 优化 `/debug` 单步调试按键与回显：放行本轮由易与 step 混淆的 `s` 改为标准调试键 `c`（Continue），所有按键即时回显动作（`→ 下一步` / `→ 放行本轮剩余断点`），并在 `beforeTool` 前重置 ANSI 避免 `[思考]` 暗色残留；移除 `package.json` 中会触发联网下载的 `bunx tsc` 脚本（`src/cli/debugger.ts`、`src/cli/repl.ts`、`package.json`）
 
 ### 优化
+- 升级 Mini-Cordis 插件内核 4 项生产级能力（`src/plugin/kernel.ts`、`src/config.ts`、`src/cli/repl.ts`、`docs/PLUGIN_DEV.md`、`tests/plugin-kernel.test.ts`）：
+  - 插件间服务共享（`ctx.provide` / `ctx.getService`）+ `requires` 拓扑排序挂载与级联卸载
+  - 插件专属配置透传（`forkagent.yml` 中 `plugins.<name>:` 自动注入 `ctx.config`）
+  - 绕过 Bun ESM 缓存的磁盘代码真热重载（`/plugin reload <name>`）
+  - Tool / Hook / Command / Service 命名冲突检测与归属权保护
 - 为 `OpenAICompatClient` 的 HTTP 请求显式设置可配置的客户端标识 `llm.client_name`（默认 `ForkAgent`，自动同步至 `User-Agent` 与 `X-Title`），避免在 Magpie 等网关中被识别为 `bun`（`src/llm/openai-client.ts`、`src/config.ts`、`forkagent.yml`）
 - 通过 `-s` 或 `/resume` 进入历史会话时，自动在终端回放当前分支的历史对话内容（含 `you>`、`bot>` 及折叠的工具调用记录），直观接上上次进度（`src/cli/repl.ts`）
 - 将 System Prompt 迁移至独立 Markdown 模板 `prompts/system.md`，手写零依赖模板渲染器（支持 `{{var}}` 与 `{{#if}}`），并纳入文件指纹实现保存即自动热更新（`src/agent/prompt.ts`、`src/config.ts`、`forkagent.yml`）

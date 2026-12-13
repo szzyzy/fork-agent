@@ -111,13 +111,46 @@ export default definePlugin({
 ## 四、核心 API 速查
 
 ### 1. `PluginContext`（`src/plugin/kernel.ts`）
-| 方法 | 签名 | 说明 |
+| 方法 / 属性 | 签名 | 说明 |
 | :--- | :--- | :--- |
 | `ctx.cwd` | `readonly string` | 当前工作目录 |
-| `ctx.registerTool` | `(tool: Tool) => Disposer` | 注册工具到 `ToolRegistry` |
-| `ctx.registerHook` | `(hook: ContextHook) => Disposer` | 注册上下文 Hook 到 `HookManager` |
+| `ctx.config` | `readonly Record<string, YamlValue>` | 来自 `forkagent.yml` 中 `plugins.<插件名>` 的专属配置 |
+| `ctx.registerTool` | `(tool: Tool) => Disposer` | 注册工具（带重名冲突检测与归属权保护） |
+| `ctx.registerHook` | `(hook: ContextHook) => Disposer` | 注册上下文 Hook（带重名冲突检测与归属权保护） |
 | `ctx.registerCommand` | `(cmd: PluginCommandSpec) => Disposer` | 注册斜杠命令（自动接入 Tab 补全与 `/help`） |
-| `ctx.onDispose` | `(fn: () => void \| Promise<void>) => void` | 登记自定义资源释放逻辑 |
+| `ctx.provide` | `<T>(serviceName: string, impl: T) => Disposer` | 向内核服务表提供跨插件共享服务（DI / Seam） |
+| `ctx.getService` | `<T>(serviceName: string) => T \| undefined` | 消费其他插件提供的服务实例 |
+| `ctx.onDispose` | `(fn: () => void \| Promise<void>) => void` | 登记自定义资源释放逻辑（LIFO 逆序执行） |
+
+### 1.1 插件间依赖（`requires`）与服务共享示例
+```ts
+// 插件 A：提供服务
+export const memoryPlugin = definePlugin({
+  name: "memory-store",
+  description: "提供记忆存储服务",
+  setup(ctx) {
+    ctx.provide("memory", { recall: (q: string) => `result:${q}` });
+  },
+});
+
+// 插件 B：声明依赖并消费服务（内核自动按拓扑顺序挂载；卸载 A 时自动级联卸载 B）
+export const reportPlugin = definePlugin({
+  name: "daily-report",
+  description: "依赖 memory 服务生成日报",
+  requires: ["memory-store"],
+  setup(ctx) {
+    const mem = ctx.getService<{ recall(q: string): string }>("memory")!;
+    // ...
+  },
+});
+```
+
+### 1.2 二开调试热重载（无需重启 REPL）
+改完 `plugins/<name>/index.ts` 按保存后，在正在运行的 REPL 里直接执行：
+```text
+/plugin reload <插件名>
+```
+内核会自动先卸载（含级联卸载下游依赖），再通过 `?t=<timestamp>` 绕过 Bun ESM 缓存重读磁盘最新代码并重新挂载。
 
 ### 2. `ContextHook` 生命周期（`src/agent/hooks.ts`）
 | 阶段 | 参数 | 返回值能力 |
@@ -127,10 +160,14 @@ export default definePlugin({
 | `afterTool` | `{ step, call, result, durationMs, cwd }` | 返回 `{ result: newResult }` 改写工具输出（脱敏/截断/格式化） |
 | `afterTurn` | `{ steps, hadToolError, newMessages, cwd }` | 整轮结束后的异步收尾（记忆提炼、指标上报等） |
 
-### 3. 配置屏蔽（`forkagent.yml`）
+### 3. 配置屏蔽与专属配置（`forkagent.yml`）
 ```yaml
 plugins:
   disabled: [todo-tracker]
+  # 任意插件都可以在这里配置专属参数，setup(ctx) 里直接读 ctx.config
+  todo-tracker:
+    max_items: 50
+    auto_save: true
 
 hooks:
   disabled: [bash-guard]

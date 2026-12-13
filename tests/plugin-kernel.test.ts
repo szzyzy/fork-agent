@@ -135,4 +135,140 @@ describe("Mini-Cordis 插件内核 (PluginKernel)", () => {
     await kernel.disposeAll();
     expect(kernel.getCommand("/hello")).toBeUndefined();
   });
+
+  test("服务共享 (provide/getService)、requires 拓扑排序挂载与级联卸载", async () => {
+    const tools = new ToolRegistry();
+    const hooks = new HookManager();
+    const kernel = new PluginKernel({
+      cwd: workDir,
+      tools,
+      hooks,
+      pluginConfigs: {
+        "provider-a": { prefix: "MEM" },
+      },
+    });
+    const order: string[] = [];
+
+    const consumer = definePlugin({
+      name: "consumer-b",
+      description: "消费 memory 服务",
+      requires: ["provider-a"],
+      setup(ctx) {
+        order.push("mount:consumer-b");
+        const svc = ctx.getService<{ tag: (s: string) => string }>("memory")!;
+        ctx.registerTool({
+          definition: { name: "use_mem", description: "use", parameters: { type: "object", properties: {} } },
+          async execute() {
+            return { output: svc.tag("ok") };
+          },
+        });
+      },
+    });
+
+    const provider = definePlugin({
+      name: "provider-a",
+      description: "提供 memory 服务",
+      setup(ctx) {
+        order.push("mount:provider-a");
+        const prefix = String(ctx.config.prefix ?? "DEF");
+        ctx.provide("memory", { tag: (s: string) => `${prefix}:${s}` });
+      },
+    });
+
+    // 故意把 consumer 排在 provider 前面，验证 registerAll 自动拓扑排序
+    const errs = await kernel.registerAll([consumer, provider]);
+    expect(errs).toEqual([]);
+    expect(order).toEqual(["mount:provider-a", "mount:consumer-b"]);
+
+    const res = await tools.execute("use_mem", "{}", { cwd: workDir });
+    expect(res.output).toBe("MEM:ok");
+
+    // 卸载 provider-a 时必须先级联卸载 consumer-b，并清理服务与工具
+    const unmounted = await kernel.unmount("provider-a");
+    expect(unmounted).toEqual(["consumer-b", "provider-a"]);
+    expect(tools.get("use_mem")).toBeUndefined();
+    expect(kernel.getService("memory")).toBeUndefined();
+  });
+
+  test("命名冲突检测与归属权保护：重名工具直接报错并原子回滚，不覆盖原插件", async () => {
+    const tools = new ToolRegistry();
+    const hooks = new HookManager();
+    const kernel = new PluginKernel({ cwd: workDir, tools, hooks });
+
+    await kernel.register(
+      definePlugin({
+        name: "p1",
+        description: "p1",
+        setup(ctx) {
+          ctx.registerTool({
+            definition: { name: "dup_tool", description: "v1", parameters: { type: "object", properties: {} } },
+            async execute() {
+              return { output: "from-p1" };
+            },
+          });
+        },
+      }),
+    );
+
+    await expect(
+      kernel.register(
+        definePlugin({
+          name: "p2",
+          description: "p2",
+          setup(ctx) {
+            ctx.registerTool({
+              definition: { name: "dup_tool", description: "v2", parameters: { type: "object", properties: {} } },
+              async execute() {
+                return { output: "from-p2" };
+              },
+            });
+          },
+        }),
+      ),
+    ).rejects.toThrow("工具名冲突");
+
+    // 原插件 p1 的工具必须安然无恙
+    const out = await tools.execute("dup_tool", "{}", { cwd: workDir });
+    expect(out.output).toBe("from-p1");
+  });
+
+  test("reload() 绕过 Bun ESM 缓存重读磁盘最新代码", async () => {
+    const pluginFile = join(workDir, "plugins", "live-ext.ts");
+    await mkdir(join(workDir, "plugins"), { recursive: true });
+    await writeFile(
+      pluginFile,
+      `export default {
+        name: "live-ext",
+        description: "v1",
+        setup(ctx) {
+          ctx.registerCommand({ name: "/ver", desc: "v1", execute() {} });
+        }
+      };`,
+    );
+
+    const discovered = await discoverPlugins(workDir, { includeGlobal: false });
+    const kernel = new PluginKernel({
+      cwd: workDir,
+      tools: new ToolRegistry(),
+      hooks: new HookManager(),
+    });
+    await kernel.register(discovered[0]!);
+    expect(kernel.getCommand("/ver")?.desc).toBe("v1");
+
+    // 修改磁盘文件为 v2，执行 reload() 验证拿到最新代码
+    await writeFile(
+      pluginFile,
+      `export default {
+        name: "live-ext",
+        description: "v2",
+        setup(ctx) {
+          ctx.registerCommand({ name: "/ver", desc: "v2-reloaded", execute() {} });
+        }
+      };`,
+    );
+
+    const res = await kernel.reload("live-ext");
+    expect(res.reloadedFromDisk).toBe(true);
+    expect(kernel.getCommand("/ver")?.desc).toBe("v2-reloaded");
+  });
 });

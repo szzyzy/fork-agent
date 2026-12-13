@@ -1,8 +1,16 @@
-import { existsSync, readdirSync, statSync } from "node:fs";
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ContextHook, HookManager } from "../agent/hooks.ts";
+import type { YamlValue } from "../config/yaml.ts";
 import type { Tool, ToolRegistry } from "../tools/types.ts";
 
 export type Disposer = () => void | Promise<void>;
@@ -18,12 +26,18 @@ export interface PluginCommandSpec {
 
 export interface PluginContext {
   readonly cwd: string;
-  /** 注册工具（插件卸载时自动从 ToolRegistry 注销） */
+  /** 来自 forkagent.yml 中 plugins.<name> 的专属配置对象 */
+  readonly config: Record<string, YamlValue>;
+  /** 注册工具（冲突检测 + 插件卸载时自动从 ToolRegistry 注销） */
   registerTool(tool: Tool): Disposer;
-  /** 注册上下文 Hook（插件卸载时自动从 HookManager 注销） */
+  /** 注册上下文 Hook（冲突检测 + 插件卸载时自动从 HookManager 注销） */
   registerHook(hook: ContextHook): Disposer;
-  /** 注册自定义斜杠命令（自动进入 /help 与 Tab 补全，卸载时自动移除） */
+  /** 注册自定义斜杠命令（冲突检测 + 自动进入 /help 与 Tab 补全，卸载时自动移除） */
   registerCommand(cmd: PluginCommandSpec): Disposer;
+  /** 向内核服务表提供跨插件共享服务（DI / Seam），卸载时自动撤销 */
+  provide<T>(serviceName: string, impl: T): Disposer;
+  /** 获取其他插件提供的服务实例 */
+  getService<T>(serviceName: string): T | undefined;
   /** 登记任意资源清理回调（如关闭子进程、定时器、文件句柄），卸载时按 LIFO 逆序执行 */
   onDispose(fn: Disposer): void;
 }
@@ -32,6 +46,8 @@ export interface ForkPlugin {
   name: string;
   version?: string;
   description: string;
+  /** 声明依赖的前置插件名或服务名（支持拓扑排序挂载与级联卸载） */
+  requires?: string[];
   source?: "builtin" | "global" | "project";
   filePath?: string;
   setup(ctx: PluginContext): Promise<void> | void;
@@ -43,9 +59,11 @@ export interface PluginSummary {
   description: string;
   source: "builtin" | "global" | "project";
   enabled: boolean;
+  requires: string[];
   tools: string[];
   hooks: string[];
   commands: string[];
+  services: string[];
 }
 
 interface MountedRecord {
@@ -55,6 +73,7 @@ interface MountedRecord {
   tools: string[];
   hooks: string[];
   commands: string[];
+  services: string[];
 }
 
 /**
@@ -65,25 +84,48 @@ export function definePlugin(plugin: ForkPlugin): ForkPlugin {
 }
 
 /**
- * Mini-Cordis 零依赖插件微内核（借鉴 DeepSeek Harness / Cordis 的“可逆副作用”架构）：
- * - 每个插件拿到独立 PluginContext，所有注册操作自动登记反向清理函数（Disposer）
- * - setup() 中途抛错时自动执行原子回滚（已注册的部分能力全部撤销，零半残状态）
- * - unmount() / disable() 按 LIFO 逆序执行全部 Disposer，实现真正的运行时热拔插与零残留卸载
+ * Mini-Cordis 零依赖插件微内核（借鉴 DeepSeek Harness / Cordis）：
+ * 1. 可逆副作用（Reversible Effects）与原子回滚（setup 中途失败零残留）
+ * 2. 插件间服务共享（provide / getService）+ requires 依赖拓扑排序与级联卸载
+ * 3. 命名空间冲突检测与归属权保护（绝不静默覆盖或误删其他插件能力）
+ * 4. 专属配置注入（ctx.config）与绕过 ESM 缓存的磁盘代码真热重载（reload）
  */
 export class PluginKernel {
   private readonly records = new Map<string, MountedRecord>();
   private readonly commands = new Map<string, PluginCommandSpec>();
+  private readonly services = new Map<string, unknown>();
+
+  /** 归属权表：防止插件间静默覆盖或卸载时误删他人能力 */
+  private readonly toolOwners = new Map<string, string>();
+  private readonly hookOwners = new Map<string, string>();
+  private readonly commandOwners = new Map<string, string>();
+  private readonly serviceOwners = new Map<string, string>();
+
+  private pluginConfigs: Record<string, Record<string, YamlValue>>;
 
   constructor(
     private readonly deps: {
       cwd: string;
       tools: ToolRegistry;
       hooks: HookManager;
+      pluginConfigs?: Record<string, Record<string, YamlValue>>;
     },
-  ) {}
+  ) {
+    this.pluginConfigs = deps.pluginConfigs ?? {};
+  }
+
+  updatePluginConfigs(
+    configs: Record<string, Record<string, YamlValue>>,
+  ): void {
+    this.pluginConfigs = configs;
+  }
+
+  getService<T>(serviceName: string): T | undefined {
+    return this.services.get(serviceName) as T | undefined;
+  }
 
   /**
-   * 登记并挂载一个插件（若 enabled=false 仅登记元数据暂不执行 setup）
+   * 登记并挂载单个插件（若 enabled=false 仅登记元数据暂不执行 setup）
    */
   async register(plugin: ForkPlugin, enabled = true): Promise<void> {
     if (this.records.has(plugin.name)) {
@@ -97,6 +139,7 @@ export class PluginKernel {
       tools: [],
       hooks: [],
       commands: [],
+      services: [],
     };
     this.records.set(plugin.name, record);
 
@@ -106,7 +149,32 @@ export class PluginKernel {
   }
 
   /**
-   * 挂载（启用）已登记的插件；若 setup 失败自动原子回滚全部副作用
+   * 批量登记并按 requires 拓扑顺序依次挂载（自动检测循环依赖）
+   */
+  async registerAll(
+    plugins: ForkPlugin[],
+    disabledNames: string[] = [],
+  ): Promise<Array<{ name: string; error: string }>> {
+    const disabledSet = new Set(disabledNames.map((n) => n.trim().toLowerCase()));
+    const ordered = sortPluginsByRequires(plugins);
+    const errors: Array<{ name: string; error: string }> = [];
+
+    for (const plugin of ordered) {
+      const shouldEnable = !disabledSet.has(plugin.name.toLowerCase());
+      try {
+        await this.register(plugin, shouldEnable);
+      } catch (err) {
+        errors.push({
+          name: plugin.name,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return errors;
+  }
+
+  /**
+   * 挂载（启用）已登记的插件；校验前置 requires，若 setup 失败自动原子回滚全部副作用
    */
   async mount(name: string): Promise<void> {
     const rec = this.records.get(name);
@@ -115,24 +183,65 @@ export class PluginKernel {
     }
     if (rec.enabled) return;
 
+    // 校验 requires：支持声明依赖前置插件名或服务名
+    for (const dep of rec.plugin.requires ?? []) {
+      const depPlugin = this.records.get(dep);
+      const hasPluginReady = Boolean(depPlugin?.enabled);
+      const hasServiceReady = this.services.has(dep);
+      if (!hasPluginReady && !hasServiceReady) {
+        throw new Error(
+          `插件 "${name}" 依赖的前置插件或服务 "${dep}" 尚未就绪`,
+        );
+      }
+    }
+
+    const pluginName = rec.plugin.name;
+    const pluginConfig = this.pluginConfigs[pluginName] ?? {};
+
     const ctx: PluginContext = {
       cwd: this.deps.cwd,
+      config: pluginConfig,
       registerTool: (tool) => {
         const toolName = tool.definition.name;
+        const owner = this.toolOwners.get(toolName);
+        if (owner && owner !== pluginName) {
+          throw new Error(
+            `工具名冲突: "${toolName}" 已被插件 "${owner}" 注册`,
+          );
+        }
+        if (!owner && this.deps.tools.get(toolName)) {
+          throw new Error(
+            `工具名冲突: "${toolName}" 与内置核心工具重名，请使用带前缀的唯一名称`,
+          );
+        }
         this.deps.tools.register(tool);
+        this.toolOwners.set(toolName, pluginName);
         rec.tools.push(toolName);
         const dispose = () => {
-          this.deps.tools.unregister(toolName);
+          if (this.toolOwners.get(toolName) === pluginName) {
+            this.deps.tools.unregister(toolName);
+            this.toolOwners.delete(toolName);
+          }
         };
         rec.disposers.push(dispose);
         return dispose;
       },
       registerHook: (hook) => {
         const hookName = hook.name;
+        const owner = this.hookOwners.get(hookName);
+        if (owner && owner !== pluginName) {
+          throw new Error(
+            `Hook 名冲突: "${hookName}" 已被插件 "${owner}" 注册`,
+          );
+        }
         this.deps.hooks.use(hook);
+        this.hookOwners.set(hookName, pluginName);
         rec.hooks.push(hookName);
         const dispose = () => {
-          this.deps.hooks.unregister(hookName);
+          if (this.hookOwners.get(hookName) === pluginName) {
+            this.deps.hooks.unregister(hookName);
+            this.hookOwners.delete(hookName);
+          }
         };
         rec.disposers.push(dispose);
         return dispose;
@@ -141,19 +250,50 @@ export class PluginKernel {
         const normalizedName = cmd.name.startsWith("/")
           ? cmd.name
           : `/${cmd.name}`;
+        const key = normalizedName.toLowerCase();
+        const owner = this.commandOwners.get(key);
+        if (owner && owner !== pluginName) {
+          throw new Error(
+            `斜杠命令冲突: "${normalizedName}" 已被插件 "${owner}" 注册`,
+          );
+        }
         const spec: PluginCommandSpec = {
           ...cmd,
           name: normalizedName,
           usage: cmd.usage ?? normalizedName,
         };
-        this.commands.set(normalizedName.toLowerCase(), spec);
+        this.commands.set(key, spec);
+        this.commandOwners.set(key, pluginName);
         rec.commands.push(normalizedName);
         const dispose = () => {
-          this.commands.delete(normalizedName.toLowerCase());
+          if (this.commandOwners.get(key) === pluginName) {
+            this.commands.delete(key);
+            this.commandOwners.delete(key);
+          }
         };
         rec.disposers.push(dispose);
         return dispose;
       },
+      provide: <T>(serviceName: string, impl: T) => {
+        const owner = this.serviceOwners.get(serviceName);
+        if (owner && owner !== pluginName) {
+          throw new Error(
+            `服务名冲突: "${serviceName}" 已被插件 "${owner}" 提供`,
+          );
+        }
+        this.services.set(serviceName, impl);
+        this.serviceOwners.set(serviceName, pluginName);
+        rec.services.push(serviceName);
+        const dispose = () => {
+          if (this.serviceOwners.get(serviceName) === pluginName) {
+            this.services.delete(serviceName);
+            this.serviceOwners.delete(serviceName);
+          }
+        };
+        rec.disposers.push(dispose);
+        return dispose;
+      },
+      getService: <T>(serviceName: string) => this.getService<T>(serviceName),
       onDispose: (fn) => {
         rec.disposers.push(fn);
       },
@@ -170,15 +310,90 @@ export class PluginKernel {
   }
 
   /**
-   * 卸载（禁用）插件：按 LIFO 逆序执行全部 Disposer，撤销工具/Hook/命令并释放资源
+   * 卸载（禁用）插件：
+   * 若存在其他已挂载插件依赖当前插件或其提供的服务，先自动级联卸载依赖方，再按 LIFO 逆序执行 Disposer。
    */
-  async unmount(name: string): Promise<boolean> {
+  async unmount(name: string): Promise<string[]> {
     const rec = this.records.get(name);
-    if (!rec) return false;
-    if (!rec.enabled && rec.disposers.length === 0) return false;
+    if (!rec) return [];
+    if (!rec.enabled && rec.disposers.length === 0) return [];
+
+    const unmounted: string[] = [];
+    const providedSet = new Set([name, ...rec.services]);
+
+    // 先级联卸载所有依赖当前插件或其服务的下游插件
+    for (const [otherName, otherRec] of this.records.entries()) {
+      if (otherName === name || !otherRec.enabled) continue;
+      const dependsOnUs = (otherRec.plugin.requires ?? []).some((r) =>
+        providedSet.has(r),
+      );
+      if (dependsOnUs) {
+        const cascaded = await this.unmount(otherName);
+        unmounted.push(...cascaded);
+      }
+    }
+
     await this.runDisposers(rec);
     rec.enabled = false;
-    return true;
+    unmounted.push(name);
+    return unmounted;
+  }
+
+  /**
+   * 真正的热重载（绕过 Bun ESM 模块缓存，重读磁盘最新代码并重新挂载）
+   */
+  async reload(name: string): Promise<{ reloadedFromDisk: boolean; remounted: string[] }> {
+    const rec = this.records.get(name);
+    if (!rec) {
+      throw new Error(`未找到插件 "${name}"`);
+    }
+
+    const filePath = rec.plugin.filePath;
+    const source = rec.plugin.source;
+    const unmounted = await this.unmount(name);
+
+    let reloadedFromDisk = false;
+    if (filePath && existsSync(filePath)) {
+      // Bun 的模块缓存会忽略 file://?t=... 查询参数；
+      // 在同目录写一次性临时文件导入后立即删除，既 100% 绕过缓存又保持相对 import 路径不变。
+      const ext = extname(filePath) || ".ts";
+      const stem = basename(filePath, ext);
+      const tempFile = join(
+        dirname(filePath),
+        `.${stem}.reload-${Date.now()}-${Math.random().toString(36).slice(2, 6)}${ext}`,
+      );
+      try {
+        writeFileSync(tempFile, readFileSync(filePath, "utf-8"), "utf-8");
+        const mod = (await import(pathToFileURL(tempFile).href)) as {
+          default?: ForkPlugin;
+        };
+        const fresh = mod.default;
+        if (
+          !fresh ||
+          typeof fresh.name !== "string" ||
+          typeof fresh.setup !== "function"
+        ) {
+          throw new Error(`热重载失败: ${filePath} 未默认导出有效的 ForkPlugin`);
+        }
+        rec.plugin = { ...fresh, source, filePath };
+        reloadedFromDisk = true;
+      } finally {
+        try {
+          if (existsSync(tempFile)) unlinkSync(tempFile);
+        } catch {
+          // 忽略清理异常
+        }
+      }
+    }
+
+    // 按卸载的反序重新挂载（先挂自身，再恢复被级联卸载的下游插件）
+    const toRemount = [...unmounted].reverse();
+    if (!toRemount.includes(name)) toRemount.unshift(name);
+    for (const target of toRemount) {
+      await this.mount(target);
+    }
+
+    return { reloadedFromDisk, remounted: toRemount };
   }
 
   /**
@@ -206,9 +421,11 @@ export class PluginKernel {
       description: r.plugin.description,
       source: r.plugin.source ?? "builtin",
       enabled: r.enabled,
+      requires: [...(r.plugin.requires ?? [])],
       tools: [...r.tools],
       hooks: [...r.hooks],
       commands: [...r.commands],
+      services: [...r.services],
     }));
   }
 
@@ -225,7 +442,38 @@ export class PluginKernel {
     rec.tools.length = 0;
     rec.hooks.length = 0;
     rec.commands.length = 0;
+    rec.services.length = 0;
   }
+}
+
+/**
+ * 按 requires 拓扑排序（把被依赖的前置插件排在前面，检测循环依赖）
+ */
+function sortPluginsByRequires(plugins: ForkPlugin[]): ForkPlugin[] {
+  const byName = new Map(plugins.map((p) => [p.name, p]));
+  const visited = new Set<string>();
+  const visiting = new Set<string>();
+  const sorted: ForkPlugin[] = [];
+
+  const visit = (p: ForkPlugin) => {
+    if (visited.has(p.name)) return;
+    if (visiting.has(p.name)) {
+      throw new Error(`检测到插件循环依赖: ${p.name}`);
+    }
+    visiting.add(p.name);
+    for (const dep of p.requires ?? []) {
+      const depPlugin = byName.get(dep);
+      if (depPlugin) visit(depPlugin);
+    }
+    visiting.delete(p.name);
+    visited.add(p.name);
+    sorted.push(p);
+  };
+
+  for (const p of plugins) {
+    visit(p);
+  }
+  return sorted;
 }
 
 /**

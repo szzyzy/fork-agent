@@ -365,6 +365,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       for (const h of hookManager.list()) {
         hookManager.setEnabled(h.name, !disabledHookSet.has(h.name.toLowerCase()));
       }
+      opts.plugins.updatePluginConfigs(next.pluginConfigs);
       cachedModels = [];
       try {
         setActiveTheme(loadTheme(next.cwd, next.themeName));
@@ -1254,6 +1255,8 @@ async function handleSlashCommand(
           p.tools.length > 0 ? `tools:${p.tools.join(",")}` : "",
           p.hooks.length > 0 ? `hooks:${p.hooks.join(",")}` : "",
           p.commands.length > 0 ? `cmds:${p.commands.join(",")}` : "",
+          p.services.length > 0 ? `svc:${p.services.join(",")}` : "",
+          p.requires.length > 0 ? `req:${p.requires.join(",")}` : "",
         ]
           .filter(Boolean)
           .join(" | ");
@@ -1268,19 +1271,28 @@ async function handleSlashCommand(
     case "/plugin": {
       const action = rest[0]?.toLowerCase();
       const target = rest[1]?.trim();
-      if ((action !== "on" && action !== "off") || !target) {
+      if (
+        (action !== "on" && action !== "off" && action !== "reload") ||
+        !target
+      ) {
         console.log(
-          `${ANSI.yellow}用法: /plugin <on|off> <插件名>（输入 /plugins 查看全部插件，支持 Tab 补全）${ANSI.reset}\n`,
+          `${ANSI.yellow}用法: /plugin <on|off|reload> <插件名>（输入 /plugins 查看全部插件，支持 Tab 补全）${ANSI.reset}\n`,
         );
         return false;
       }
       try {
         if (action === "off") {
-          const ok = await ctx.plugins.unmount(target);
+          const unmounted = await ctx.plugins.unmount(target);
           console.log(
-            ok
-              ? `${ANSI.yellow}已可逆卸载插件 [${target}]（其注册的工具/Hook/命令已全部清理）。${ANSI.reset}\n`
+            unmounted.length > 0
+              ? `${ANSI.yellow}已可逆卸载插件: [${unmounted.join(", ")}]（工具/Hook/命令/服务已全部清理）。${ANSI.reset}\n`
               : `${ANSI.dim}插件 [${target}] 未处于挂载状态或不存在。${ANSI.reset}\n`,
+          );
+        } else if (action === "reload") {
+          const res = await ctx.plugins.reload(target);
+          const diskNote = res.reloadedFromDisk ? "（已重读磁盘最新代码）" : "";
+          console.log(
+            `${ANSI.green}已热重载插件 [${res.remounted.join(", ")}]${diskNote}${ANSI.reset}\n`,
           );
         } else {
           await ctx.plugins.mount(target);
