@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
 import process, { stdin as input, stdout as output } from "node:process";
 import { compactHistoryWithFastModel } from "../agent/compactor.ts";
 import {
