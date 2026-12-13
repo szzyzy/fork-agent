@@ -87,48 +87,25 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
       ctx.provide("subagent", manager);
       ctx.onDispose(() => manager.disposeAll());
 
-      const availableSummary = manager
+      const availableNames = manager
         .listStatuses()
-        .map((s) => {
-          const mark = s.available ? "可用" : "不可用";
-          return `${s.profile.name}[${s.profile.backend},${mark}]`;
-        })
-        .join(", ");
+        .filter((s) => s.available)
+        .map((s) => s.profile.name)
+        .join("/");
 
-      // 1. 单任务委派工具
+      // 1. 单任务委派工具（精简 Schema 降低首轮 Token 开销）
       ctx.registerTool({
         definition: {
           name: "delegate_subagent",
-          description:
-            `将独立子任务委派给指定子代理（支持原生 ForkAgent 引擎与外部 CLI Agent）。` +
-            `需要修改代码且避免污染主工作区时可传 worktree: true；耗时任务可传 background: true 后台运行并通过 manage_subagent(action="jobs"/"logs") 查看。` +
-            `初始角色: ${availableSummary}（最新清单可用 manage_subagent action="list" 查询）`,
+          description: `委派单个子任务给子代理（可用: ${availableNames}）。写代码建议 worktree:true。`,
           parameters: {
             type: "object",
             properties: {
-              agent: {
-                type: "string",
-                description:
-                  "子代理角色名（如 researcher / coder / reviewer / claude / codex / gemini 或自定义名称）",
-              },
-              task: {
-                type: "string",
-                description: "清晰、自包含的子任务指令",
-              },
-              context: {
-                type: "string",
-                description: "可选补充上下文（关键文件路径、约束或已知背景）",
-              },
-              worktree: {
-                type: "boolean",
-                description:
-                  "是否开启 git worktree 独立分支隔离（写代码或并行修改文件时推荐设为 true）",
-              },
-              background: {
-                type: "boolean",
-                description:
-                  "是否后台异步执行（true 时立即返回 runId，可用 manage_subagent 查看进度/日志或中止）",
-              },
+              agent: { type: "string", description: "角色名" },
+              task: { type: "string", description: "子任务指令" },
+              context: { type: "string", description: "补充上下文" },
+              worktree: { type: "boolean", description: "git worktree 隔离" },
+              background: { type: "boolean", description: "后台运行" },
             },
             required: ["agent", "task"],
           },
@@ -176,24 +153,19 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
       ctx.registerTool({
         definition: {
           name: "parallel_subagents",
-          description:
-            "并发扇出执行多个相互独立的子代理任务（可混排原生角色与外部 CLI Agent，写代码任务请分别开启 worktree: true 防冲突）。",
+          description: "并发执行多个独立子代理任务（写代码分别设 worktree:true）。",
           parameters: {
             type: "object",
             properties: {
               tasks: {
                 type: "array",
-                description: "并行执行的子任务数组（建议 2~6 个）",
                 items: {
                   type: "object",
                   properties: {
-                    agent: { type: "string", description: "子代理角色名" },
-                    task: { type: "string", description: "子任务指令" },
-                    context: { type: "string", description: "可选补充上下文" },
-                    worktree: {
-                      type: "boolean",
-                      description: "是否为该任务开启独立 git worktree",
-                    },
+                    agent: { type: "string" },
+                    task: { type: "string" },
+                    context: { type: "string" },
+                    worktree: { type: "boolean" },
                   },
                   required: ["agent", "task"],
                 },
@@ -238,14 +210,12 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
         },
       });
 
-      // 3. AI 自助对接 & 运行时管理工具
+      // 3. AI 自助对接 & 运行时管理工具（精简 Schema 减少常驻 Token）
       ctx.registerTool({
         definition: {
           name: "manage_subagent",
           description:
-            "管理与自助对接 Subagent：当用户要求「帮我把某个外部 CLI 接进来当 subagent」或「帮我建一个新子代理」时使用本工具。" +
-            "推荐对接流程：1) scan 或 probe(command) 读取目标 CLI 的 --help 参数格式；2) upsert 持久化写入项目或全局 subagents.yml（立刻热生效）；3) test 验证连通性。" +
-            "也可用于查看后台任务 jobs / logs / stop 或启停、删除角色。",
+            "管理/自动对接 Subagent：scan/probe 探测外部 CLI，upsert 写入配置并热生效，test 自检，jobs/logs/stop 管理后台任务。",
           parameters: {
             type: "object",
             properties: {
@@ -264,71 +234,24 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
                   "logs",
                   "stop",
                 ],
-                description: "要执行的管理动作",
               },
-              name: {
-                type: "string",
-                description: "子代理名称（upsert / remove / enable / disable / test 时必填）",
-              },
-              scope: {
-                type: "string",
-                enum: ["project", "global"],
-                description:
-                  "持久化作用域：project（.forkagent/subagents.yml，默认）或 global（~/.forkagent/subagents.yml，跨项目生效）",
-              },
-              backend: {
-                type: "string",
-                enum: ["native", "cli"],
-                description: "后端类型（upsert 时可选，传 command 时默认推断为 cli）",
-              },
-              description: { type: "string", description: "角色职责描述" },
-              command: {
-                type: "string",
-                description: "外部 CLI 可执行文件名或路径（probe / upsert cli 时使用）",
-              },
-              args: {
-                type: "array",
-                items: { type: "string" },
-                description: "外部 CLI 参数模板（支持 {{task}} / {{prompt}} / {{cwd}}）",
-              },
-              input_mode: {
-                type: "string",
-                enum: ["arg", "stdin"],
-                description: "外部 CLI 任务传参方式（默认含 {{task}} 走 arg，否则 stdin）",
-              },
-              output_mode: {
-                type: "string",
-                enum: ["text", "json"],
-                description: "外部 CLI 输出解析方式",
-              },
-              env: {
-                type: "object",
-                description: "外部 CLI 附加环境变量键值对象（支持 ${ENV_VAR}）",
-              },
-              prompt: {
-                type: "string",
-                description: "native 子代理复用的 prompts/<name>.md 预设名",
-              },
-              system_prompt: {
-                type: "string",
-                description: "native 子代理自定义内联 System Prompt",
-              },
-              model: {
-                type: "string",
-                description: "native 子代理模型（main / fast / 具体模型 ID）",
-              },
-              tools: {
-                type: "array",
-                items: { type: "string" },
-                description: "native 子代理工具白名单（如 [\"read\", \"bash\"]）",
-              },
-              max_steps: { type: "number", description: "native 子代理最大步数" },
-              worktree: { type: "boolean", description: "是否默认开启 git worktree 隔离" },
-              timeout_ms: { type: "number", description: "执行超时（毫秒）" },
-              run_id: {
-                type: "string",
-                description: "任务 ID（logs / stop 时必填，如 r1）",
-              },
+              name: { type: "string" },
+              scope: { type: "string", enum: ["project", "global"] },
+              backend: { type: "string", enum: ["native", "cli"] },
+              description: { type: "string" },
+              command: { type: "string" },
+              args: { type: "array", items: { type: "string" } },
+              input_mode: { type: "string", enum: ["arg", "stdin"] },
+              output_mode: { type: "string", enum: ["text", "json"] },
+              env: { type: "object" },
+              prompt: { type: "string" },
+              system_prompt: { type: "string" },
+              model: { type: "string" },
+              tools: { type: "array", items: { type: "string" } },
+              max_steps: { type: "number" },
+              worktree: { type: "boolean" },
+              timeout_ms: { type: "number" },
+              run_id: { type: "string" },
             },
             required: ["action"],
           },

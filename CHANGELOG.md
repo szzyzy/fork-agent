@@ -60,6 +60,9 @@
 - 修复 `/subagent` 插件命令字段名误写为 `handler`/`description` 导致执行报错 `pluginCmd.execute is not a function`，统一对齐 `PluginCommandSpec`（`desc` / `takesArgs: true` / `execute`）并补齐执行回归测试（`src/plugin/subagent-plugin.ts`、`tests/subagent.test.ts`）
 
 ### 优化
+- 优化首字响应体感与工具 Schema 体积（`src/cli/repl.ts`、`src/plugin/subagent-plugin.ts`）：
+  - TTY 模式下等待模型响应时新增实时动态 Spinner（`⠋ 思考中... 0.4s`），首字节到达瞬间无缝擦除；底部元信息新增 `ttft` 与 `total` 耗时统计
+  - 精简 `delegate_subagent` / `parallel_subagents` / `manage_subagent` 工具 JSON Schema 描述，显著降低每轮常驻输入 Token 开销
 - 升级 Mini-Cordis 插件内核 4 项生产级能力（`src/plugin/kernel.ts`、`src/config.ts`、`src/cli/repl.ts`、`docs/PLUGIN_DEV.md`、`tests/plugin-kernel.test.ts`）：
   - 插件间服务共享（`ctx.provide` / `ctx.getService`）+ `requires` 拓扑排序挂载与级联卸载
   - 插件专属配置透传（`forkagent.yml` 中 `plugins.<name>:` 自动注入 `ctx.config`）

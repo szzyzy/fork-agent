@@ -171,6 +171,47 @@ export async function runAgentTurn(options: {
   let hadToolError = false;
   let mdRenderer: StreamingMarkdownRenderer | null = null;
 
+  const turnStart = performance.now();
+  let ttftMs: number | null = null;
+  const markFirstByte = () => {
+    if (ttftMs === null) {
+      ttftMs = Math.round(performance.now() - turnStart);
+    }
+  };
+
+  // TTY 模式下显示轻盈的实时等待动画（首字节到达或工具开始时瞬间擦除，零残影）
+  const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+  let spinnerTimer: ReturnType<typeof setInterval> | null = null;
+  let spinnerActive = false;
+  let spinnerFrame = 0;
+  let spinnerStart = 0;
+
+  const startSpinner = (label = "思考中...") => {
+    if (!output.isTTY || spinnerTimer) return;
+    spinnerStart = performance.now();
+    spinnerFrame = 0;
+    spinnerActive = true;
+    const renderFrame = () => {
+      const elapsed = ((performance.now() - spinnerStart) / 1000).toFixed(1);
+      const frame = SPINNER_FRAMES[spinnerFrame++ % SPINNER_FRAMES.length]!;
+      const c = T().colors;
+      output.write(`\r\x1b[2K${c.muted}${frame} ${label} ${elapsed}s${c.reset}`);
+    };
+    renderFrame();
+    spinnerTimer = setInterval(renderFrame, 80);
+  };
+
+  const stopSpinner = () => {
+    if (spinnerTimer) {
+      clearInterval(spinnerTimer);
+      spinnerTimer = null;
+    }
+    if (spinnerActive) {
+      spinnerActive = false;
+      output.write("\r\x1b[2K");
+    }
+  };
+
   const flushMarkdownIfOpen = () => {
     if (mdRenderer) {
       mdRenderer.flush();
@@ -178,93 +219,108 @@ export async function runAgentTurn(options: {
     }
   };
 
-  for await (const event of runAgentLoop(options)) {
-    switch (event.type) {
-      case "step_start":
-        flushMarkdownIfOpen();
-        wroteTextInStep = false;
-        break;
-
-      case "reasoning_delta":
-        if (!inReasoning) {
-          inReasoning = true;
-          output.write(`${ANSI.dim}[思考] `);
-        }
-        output.write(event.text);
-        break;
-
-      case "text_delta":
-        if (inReasoning) {
-          inReasoning = false;
-          output.write(`${ANSI.reset}\n\n`);
-        }
-        if (!wroteTextInStep) {
-          wroteTextInStep = true;
-          const { colors: c, icons } = T();
-          output.write(`${c.assistant}${c.bold}${icons.assistant} ForkAgent${c.reset}\n`);
-          mdRenderer = new StreamingMarkdownRenderer(
-            (chunk) => output.write(chunk),
-            options.copyBuffer,
-          );
-        }
-        mdRenderer!.push(event.text);
-        break;
-
-      case "tool_call_start":
-        if (inReasoning) {
-          inReasoning = false;
-          output.write(`${ANSI.reset}\n`);
-        }
-        if (wroteTextInStep) {
+  try {
+    for await (const event of runAgentLoop(options)) {
+      switch (event.type) {
+        case "step_start":
           flushMarkdownIfOpen();
           wroteTextInStep = false;
-        }
-        output.write(
-          `${ANSI.magenta}${T().icons.tool} [${event.call.name}]${ANSI.reset} ${ANSI.dim}${formatToolArgsPreview(event.call.arguments)}${ANSI.reset}\n`,
-        );
-        break;
+          startSpinner(event.step === 1 ? "思考中..." : `第 ${event.step} 步推理中...`);
+          break;
 
-      case "tool_call_end": {
-        if (event.result.isError) hadToolError = true;
-        const badge = event.result.isError
-          ? `${ANSI.red}✗${ANSI.reset}`
-          : `${ANSI.green}✓${ANSI.reset}`;
-        const preview = formatToolOutputPreview(event.result.output);
-        output.write(
-          `  ${badge} ${ANSI.dim}(${event.durationMs}ms) ${preview}${ANSI.reset}\n`,
-        );
-        break;
+        case "reasoning_delta":
+          stopSpinner();
+          markFirstByte();
+          if (!inReasoning) {
+            inReasoning = true;
+            output.write(`${ANSI.dim}[思考] `);
+          }
+          output.write(event.text);
+          break;
+
+        case "text_delta":
+          stopSpinner();
+          markFirstByte();
+          if (inReasoning) {
+            inReasoning = false;
+            output.write(`${ANSI.reset}\n\n`);
+          }
+          if (!wroteTextInStep) {
+            wroteTextInStep = true;
+            const { colors: c, icons } = T();
+            output.write(`${c.assistant}${c.bold}${icons.assistant} ForkAgent${c.reset}\n`);
+            mdRenderer = new StreamingMarkdownRenderer(
+              (chunk) => output.write(chunk),
+              options.copyBuffer,
+            );
+          }
+          mdRenderer!.push(event.text);
+          break;
+
+        case "tool_call_start":
+          stopSpinner();
+          markFirstByte();
+          if (inReasoning) {
+            inReasoning = false;
+            output.write(`${ANSI.reset}\n`);
+          }
+          if (wroteTextInStep) {
+            flushMarkdownIfOpen();
+            wroteTextInStep = false;
+          }
+          output.write(
+            `${ANSI.magenta}${T().icons.tool} [${event.call.name}]${ANSI.reset} ${ANSI.dim}${formatToolArgsPreview(event.call.arguments)}${ANSI.reset}\n`,
+          );
+          break;
+
+        case "tool_call_end": {
+          if (event.result.isError) hadToolError = true;
+          const badge = event.result.isError
+            ? `${ANSI.red}✗${ANSI.reset}`
+            : `${ANSI.green}✓${ANSI.reset}`;
+          const preview = formatToolOutputPreview(event.result.output);
+          output.write(
+            `  ${badge} ${ANSI.dim}(${event.durationMs}ms) ${preview}${ANSI.reset}\n`,
+          );
+          break;
+        }
+
+        case "usage":
+          hasUsage = true;
+          totalPrompt += event.usage.promptTokens;
+          totalCompletion += event.usage.completionTokens;
+          break;
+
+        case "done":
+          stopSpinner();
+          steps = event.steps;
+          if (inReasoning) {
+            output.write(ANSI.reset);
+          }
+          if (wroteTextInStep) {
+            flushMarkdownIfOpen();
+          }
+          if (event.hitMaxSteps) {
+            output.write(
+              `${ANSI.yellow}[提示] 已达到最大步数上限 (${options.maxSteps})，本轮提前结束。${ANSI.reset}\n`,
+            );
+          }
+          if (options.showMeta) {
+            const totalSec = ((performance.now() - turnStart) / 1000).toFixed(1);
+            const ttftInfo =
+              ttftMs !== null ? ` | ttft=${(ttftMs / 1000).toFixed(1)}s` : "";
+            const tokenInfo = hasUsage
+              ? ` | tokens: in=${totalPrompt} out=${totalCompletion}`
+              : "";
+            output.write(
+              `${ANSI.dim}[steps=${event.steps}${ttftInfo} | total=${totalSec}s${tokenInfo}]${ANSI.reset}\n`,
+            );
+          }
+          break;
       }
-
-      case "usage":
-        hasUsage = true;
-        totalPrompt += event.usage.promptTokens;
-        totalCompletion += event.usage.completionTokens;
-        break;
-
-      case "done":
-        steps = event.steps;
-        if (inReasoning) {
-          output.write(ANSI.reset);
-        }
-        if (wroteTextInStep) {
-          flushMarkdownIfOpen();
-        }
-        if (event.hitMaxSteps) {
-          output.write(
-            `${ANSI.yellow}[提示] 已达到最大步数上限 (${options.maxSteps})，本轮提前结束。${ANSI.reset}\n`,
-          );
-        }
-        if (options.showMeta) {
-          const tokenInfo = hasUsage
-            ? ` | tokens: in=${totalPrompt} out=${totalCompletion}`
-            : "";
-          output.write(
-            `${ANSI.dim}[steps=${event.steps}${tokenInfo}]${ANSI.reset}\n`,
-          );
-        }
-        break;
     }
+  } finally {
+    stopSpinner();
   }
 
   return { steps, hadToolError };
