@@ -15,7 +15,7 @@ import {
 } from "../agent/permission.ts";
 import {
   cleanAllPlans,
-  deletePlan,
+  DEFAULT_DONE_PLAN_RETENTION_HOURS,
   listPlans,
   loadPlan,
   savePlan,
@@ -1138,11 +1138,11 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           }
         }
       } else if (executingPlanFile) {
-        // 本轮为 /proceed 执行 Plan 且已顺利完成 -> 立刻自动清理该 Plan 文件，零残留！
-        const cleanedName = basename(executingPlanFile);
-        if (deletePlan(executingPlanFile)) {
+        // 本轮为 /proceed 执行 Plan 且已顺利完成 -> 标记 status=done 并保留 12 小时供复盘验收，之后自动清理
+        const doneName = basename(executingPlanFile);
+        if (updatePlanStatus(executingPlanFile, "done")) {
           console.log(
-            `${ANSI.dim}🧹 [Plan 已执行完毕并自动清理] ${cleanedName}${ANSI.reset}`,
+            `${ANSI.dim}✅ [Plan 已标记完成] ${doneName}（保留 ${DEFAULT_DONE_PLAN_RETENTION_HOURS} 小时供复盘验收，超时自动清理）${ANSI.reset}`,
           );
         }
         if (currentPlanFile === executingPlanFile) {
@@ -1843,13 +1843,19 @@ async function handleSlashCommand(
         );
         for (const r of records.slice(0, 15)) {
           const badge =
-            r.status === "rejected"
-              ? `${ANSI.red}[rejected]${ANSI.reset}`
-              : r.status === "running"
-                ? `${ANSI.yellow}[running]${ANSI.reset}`
-                : `${ANSI.green}[pending]${ANSI.reset}`;
+            r.status === "done"
+              ? `${ANSI.green}[done]${ANSI.reset}`
+              : r.status === "rejected"
+                ? `${ANSI.red}[rejected]${ANSI.reset}`
+                : r.status === "running"
+                  ? `${ANSI.yellow}[running]${ANSI.reset}`
+                  : `${ANSI.cyan}[pending]${ANSI.reset}`;
+          const remainText =
+            r.status === "done"
+              ? `剩余 ${r.remainingHours}h`
+              : `剩余 ${r.remainingDays} 天`;
           console.log(
-            `  - ${ANSI.cyan}${r.fileName}${ANSI.reset} ${badge} ${ANSI.dim}(剩余 ${r.remainingDays} 天) — ${r.summary}${ANSI.reset}`,
+            `  - ${ANSI.cyan}${r.fileName}${ANSI.reset} ${badge} ${ANSI.dim}(${remainText}) — ${r.summary}${ANSI.reset}`,
           );
         }
         console.log(

@@ -10,11 +10,13 @@ import {
 import { basename, join } from "node:path";
 import { parseYaml } from "../config/yaml.ts";
 
-export type PlanStatus = "pending" | "running" | "rejected";
+export type PlanStatus = "pending" | "running" | "done" | "rejected";
 
-/** 默认保留 3 天（与会话历史保留期一致，代码变动快，超时自动清理） */
+/** 未理睬/已拒绝方案默认保留 3 天 */
 export const DEFAULT_PLAN_RETENTION_DAYS = 3;
-const DEFAULT_CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 小时
+/** 已执行完毕 (done) 的方案默认保留 12 小时（半天，方便复盘验收），超时自动清理 */
+export const DEFAULT_DONE_PLAN_RETENTION_HOURS = 12;
+const DEFAULT_CLEANUP_INTERVAL_MS = 60 * 60 * 1000; // 每小时巡检一次（兼容 12h 粒度）
 
 export interface PlanRecord {
   filePath: string;
@@ -26,6 +28,7 @@ export interface PlanRecord {
   body: string;
   summary: string;
   remainingDays: number;
+  remainingHours: number;
 }
 
 function parseFrontmatter(raw: string): {
@@ -100,6 +103,17 @@ export function savePlan(
   return { filePath, fileName };
 }
 
+function getTtlMsForStatus(
+  status: PlanStatus,
+  retentionDays: number,
+  doneRetentionHours: number,
+): number {
+  if (status === "done") {
+    return Math.max(0, doneRetentionHours) * 60 * 60 * 1000;
+  }
+  return Math.max(0, retentionDays) * 24 * 60 * 60 * 1000;
+}
+
 /**
  * 读取并解析单个 Plan 文件
  */
@@ -107,6 +121,7 @@ export function loadPlan(
   filePath: string,
   retentionDays: number = DEFAULT_PLAN_RETENTION_DAYS,
   nowMs: number = Date.now(),
+  doneRetentionHours: number = DEFAULT_DONE_PLAN_RETENTION_HOURS,
 ): PlanRecord | null {
   if (!existsSync(filePath)) return null;
   try {
@@ -115,14 +130,17 @@ export function loadPlan(
     const { meta, body } = parseFrontmatter(raw);
     const rawStatus = meta.status;
     const status: PlanStatus =
-      rawStatus === "running" || rawStatus === "rejected"
+      rawStatus === "running" ||
+      rawStatus === "done" ||
+      rawStatus === "rejected"
         ? rawStatus
         : "pending";
     const createdAt = meta.created_at || new Date(st.birthtimeMs || st.mtimeMs).toISOString();
     const updatedAt = meta.updated_at || new Date(st.mtimeMs).toISOString();
     const updatedMs = Date.parse(updatedAt) || st.mtimeMs;
-    const ttlMs = Math.max(1, retentionDays) * 24 * 60 * 60 * 1000;
+    const ttlMs = getTtlMsForStatus(status, retentionDays, doneRetentionHours);
     const remainingMs = Math.max(0, updatedMs + ttlMs - nowMs);
+    const remainingHours = Number((remainingMs / (60 * 60 * 1000)).toFixed(1));
     const remainingDays = Number((remainingMs / (24 * 60 * 60 * 1000)).toFixed(1));
 
     return {
@@ -135,6 +153,7 @@ export function loadPlan(
       body,
       summary: extractSummary(body),
       remainingDays,
+      remainingHours,
     };
   } catch {
     return null;
@@ -201,24 +220,28 @@ export function listPlans(
 }
 
 /**
- * 自动清理超过保留天数（默认 3 天）的未理睬(pending)/已拒绝(rejected)/残留 Plan 文件
+ * 自动清理过期 Plan 文件：
+ * - status === "done"：保留 12 小时（半天）后自动清理
+ * - status === "pending" / "rejected" / "running"：保留 retentionDays 天（默认 3 天）后自动清理
  */
 export function pruneExpiredPlans(
   plansDir: string,
   retentionDays: number = DEFAULT_PLAN_RETENTION_DAYS,
   nowMs: number = Date.now(),
+  doneRetentionHours: number = DEFAULT_DONE_PLAN_RETENTION_HOURS,
 ): number {
   if (!existsSync(plansDir)) return 0;
-  const ttlMs = Math.max(0, retentionDays) * 24 * 60 * 60 * 1000;
   let removed = 0;
 
   for (const name of readdirSync(plansDir)) {
     if (!name.endsWith(".md")) continue;
     const filePath = join(plansDir, name);
     try {
-      const rec = loadPlan(filePath, retentionDays, nowMs);
+      const rec = loadPlan(filePath, retentionDays, nowMs, doneRetentionHours);
       const st = statSync(filePath);
+      const status: PlanStatus = rec?.status ?? "pending";
       const refMs = rec ? Date.parse(rec.updatedAt) || st.mtimeMs : st.mtimeMs;
+      const ttlMs = getTtlMsForStatus(status, retentionDays, doneRetentionHours);
       if (nowMs - refMs >= ttlMs) {
         unlinkSync(filePath);
         removed++;

@@ -7,7 +7,7 @@
 - 新增 **`/grill-me` 与 `/plan /grill-me <需求>` 交互式逐题设计拷问模式**（`src/cli/repl.ts`、`src/cli/commands.ts`）：自动进入只读 Plan 模式，严格遵循「一次只问一题」纪律，根据用户每步选择动态裁剪/调整下一题与选项，全部对齐后再输出最终 Plan（无缝衔接 `/proceed` / `/plando` 一键执行）
 - 新增 **Plan 完整生命周期与自动清理引擎**（`src/agent/plan-store.ts`、`src/cli/repl.ts`、`src/index.ts`、`forkagent.yml`）：
   - `/plan <任务>` 生成的方案带 YAML frontmatter 状态（`pending`/`running`/`rejected`）按 `plan-<sessionId>-<nodeId>.md` 隔离落盘
-  - `/proceed`（`/plando`）执行完毕后**立即自动删除**该 Plan 文件（零残留，中途中断则保留重试）；`/plan reject` 标记拒绝并切回 `auto` 模式；启动时与后台 `unref()` 定时器自动清理超过保留天数（默认 3 天，可由 `session.plan_retention_days` 配置）的未理睬与已拒绝方案；支持 `/plan list` 与 `/plan clean`
+  - `/proceed`（`/plando`）执行完毕后将方案标记为 `status: done` 并**保留 12 小时（半天）**供复盘验收，超时由每小时巡检的 `unref()` 后台定时器自动清理（中途中断则恢复 `pending` 重试）；`/plan reject` 标记拒绝并切回 `auto` 模式；未理睬与已拒绝方案按保留天数（默认 3 天，可由 `session.plan_retention_days` 配置）自动清理；支持 `/plan list` 与 `/plan clean`
 - 新增 **Plan → Proceed 一键闭环工作流**（`src/cli/repl.ts`、`src/cli/commands.ts`）：`/plan <任务>` 输出方案后按「会话 ID + 节点 ID」唯一落盘至 `.forkagent/plans/plan-<sessionId>-<nodeId>.md`（多终端/多方案完全隔离不互相覆盖）并展示一键决策卡片；支持 `/plan list` 查看历史方案，输入 `/proceed`（别名 `/plando` / `/go`，可指定 `<文件名>` 或附加裁剪范围与 `--ask`）自动解除只读并按本会话专属方案立即执行
 - P1-3 Web UI 与 CLI 能力全面对齐（`src/rpc/engine.ts`、`src/rpc/http-server.ts`、`src/rpc/web-ui.ts`）：
   - 新增 `agent.models` / `agent.setModel` / `agent.prompts` / `agent.setPrompt` / `session.tree` / `session.fork` RPC 方法，Web UI 顶部新增模型与 Prompt 角色下拉热切换，新增 `🌳 分支树` 弹窗支持可视化查看与一键 `Checkout` / `Fork` 分叉

@@ -25,7 +25,7 @@ describe("Plan 方案全生命周期管理与定时自动清理 (plan-store)", (
     await rm(plansDir, { recursive: true, force: true });
   });
 
-  test("保存 -> 读取 -> 状态流转 (pending -> rejected / running) -> 执行完毕立即删除", () => {
+  test("保存 -> 读取 -> 状态流转 (pending -> rejected / done 保留12h) -> 清理", async () => {
     const saved = savePlan(plansDir, {
       sessionId: "sess-1",
       nodeId: "n4",
@@ -43,7 +43,27 @@ describe("Plan 方案全生命周期管理与定时自动清理 (plan-store)", (
     expect(updatePlanStatus(saved.filePath, "rejected")).toBe(true);
     expect(loadPlan(saved.filePath, 3)?.status).toBe("rejected");
 
-    // 执行完毕立即删除
+    // 标记为 done -> 保留 12 小时，6 小时内不被清理，超过 12 小时自动清理
+    const nowMs = Date.parse("2026-12-13T12:00:00.000Z");
+    const sixHoursAgo = new Date(nowMs - 6 * 60 * 60 * 1000).toISOString();
+    const thirteenHoursAgo = new Date(nowMs - 13 * 60 * 60 * 1000).toISOString();
+
+    const freshDone = join(plansDir, "plan-done-fresh.md");
+    const expiredDone = join(plansDir, "plan-done-expired.md");
+    await writeFile(
+      freshDone,
+      `---\nstatus: done\nsession_id: "s4"\ncreated_at: "${sixHoursAgo}"\nupdated_at: "${sixHoursAgo}"\n---\n\n刚完成的方案\n`,
+    );
+    await writeFile(
+      expiredDone,
+      `---\nstatus: done\nsession_id: "s5"\ncreated_at: "${thirteenHoursAgo}"\nupdated_at: "${thirteenHoursAgo}"\n---\n\n半天前完成的方案\n`,
+    );
+
+    expect(pruneExpiredPlans(plansDir, 3, nowMs, 12)).toBe(1);
+    expect(existsSync(freshDone)).toBe(true);
+    expect(existsSync(expiredDone)).toBe(false);
+    expect(loadPlan(freshDone, 3, nowMs, 12)?.remainingHours).toBe(6);
+
     expect(deletePlan(saved.filePath)).toBe(true);
     expect(existsSync(saved.filePath)).toBe(false);
   });
