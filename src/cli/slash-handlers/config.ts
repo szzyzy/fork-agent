@@ -1,13 +1,16 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { discoverWorkflows } from "../../agent/patterns/workflow.ts";
 import type { PermissionMode } from "../../agent/permission.ts";
 import { listPromptProfiles } from "../../agent/prompt.ts";
+import { shouldUseSkillRouter } from "../../agent/skill-router.ts";
 import {
   getGlobalProviderFilePath,
   maskApiKey,
 } from "../../config.ts";
 import { getDefaultPreferencesPath } from "../../config/preferences.ts";
 import { defaultProtocolRegistry } from "../../llm/protocols/registry.ts";
+import type { ModelInfo } from "../../llm/types.ts";
 import {
   getGlobalProviderConfigPath,
   persistModelSelection,

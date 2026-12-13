@@ -1,4 +1,6 @@
 import { basename, join } from "node:path";
+import { stdout as output } from "node:process";
+import type { PermissionMode } from "../../agent/permission.ts";
 import {
   cleanAllPlans,
   listPlans,
@@ -16,6 +18,7 @@ import {
   renderInlineImage,
 } from "../preview.ts";
 import { runCommandSelector } from "../selector-engine.ts";
+import { formatRelativeTime } from "../session-picker.ts";
 import { ANSI } from "../turn-runner.ts";
 import type { ParsedSlashInput, SlashCommandContext } from "./types.ts";
 

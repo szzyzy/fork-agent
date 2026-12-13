@@ -1,5 +1,5 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { compactHistoryWithFastModel } from "../../agent/compactor.ts";
 import {
   analyzeContextBudget,
