@@ -54,6 +54,12 @@ export interface AppConfig {
   disabledSkills: string[];
   /** 历史会话保留天数（默认 3 天） */
   sessionRetentionDays: number;
+  /** 上下文 Token 预算上限（默认 64000） */
+  contextMaxTokens: number;
+  /** 自动触发小脑压缩的预算占比阈值（默认 0.75） */
+  contextCompactThreshold: number;
+  /** 压缩时原样保留的最近消息条数（默认 6） */
+  contextKeepRecent: number;
   /** 终端 UI 主题名（如 tokyo-night / catppuccin / dracula / minimal） */
   themeName: string;
   /** 当前主题 YAML 文件路径（用于自动热更新） */
@@ -81,6 +87,9 @@ const DEFAULT_SKILL_ROUTER_MODE: SkillRouterMode = "auto";
 const DEFAULT_SKILL_ROUTER_THRESHOLD = 15;
 const DEFAULT_SKILL_MAX_SELECTED = 3;
 const DEFAULT_SESSION_RETENTION_DAYS = 3;
+const DEFAULT_CONTEXT_MAX_TOKENS = 64_000;
+const DEFAULT_CONTEXT_COMPACT_THRESHOLD = 0.75;
+const DEFAULT_CONTEXT_KEEP_RECENT = 6;
 
 interface YamlConfigShape {
   llm?: {
@@ -104,6 +113,11 @@ interface YamlConfigShape {
   };
   session?: {
     retention_days?: number;
+  };
+  context?: {
+    max_tokens?: number;
+    compact_threshold?: number;
+    keep_recent_messages?: number;
   };
   ui?: {
     theme?: string;
@@ -144,6 +158,7 @@ function readYamlFile(filePath: string): YamlConfigShape {
   const agentObj = asObject(parsed.agent);
   const skillsObj = asObject(parsed.skills);
   const sessionObj = asObject(parsed.session);
+  const contextObj = asObject(parsed.context);
   const uiObj = asObject(parsed.ui);
 
   return {
@@ -168,6 +183,11 @@ function readYamlFile(filePath: string): YamlConfigShape {
     },
     session: {
       retention_days: asNumber(sessionObj.retention_days),
+    },
+    context: {
+      max_tokens: asNumber(contextObj.max_tokens),
+      compact_threshold: asNumber(contextObj.compact_threshold),
+      keep_recent_messages: asNumber(contextObj.keep_recent_messages),
     },
     ui: {
       theme: asString(uiObj.theme),
@@ -205,6 +225,14 @@ function mergeYamlConfigs(
     session: {
       retention_days:
         override.session?.retention_days ?? base.session?.retention_days,
+    },
+    context: {
+      max_tokens: override.context?.max_tokens ?? base.context?.max_tokens,
+      compact_threshold:
+        override.context?.compact_threshold ?? base.context?.compact_threshold,
+      keep_recent_messages:
+        override.context?.keep_recent_messages ??
+        base.context?.keep_recent_messages,
     },
     ui: {
       theme: override.ui?.theme ?? base.ui?.theme,
@@ -334,6 +362,12 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
   const disabledSkills = yamlCfg.skills?.disabled ?? [];
   const sessionRetentionDays =
     yamlCfg.session?.retention_days ?? DEFAULT_SESSION_RETENTION_DAYS;
+  const contextMaxTokens =
+    yamlCfg.context?.max_tokens ?? DEFAULT_CONTEXT_MAX_TOKENS;
+  const contextCompactThreshold =
+    yamlCfg.context?.compact_threshold ?? DEFAULT_CONTEXT_COMPACT_THRESHOLD;
+  const contextKeepRecent =
+    yamlCfg.context?.keep_recent_messages ?? DEFAULT_CONTEXT_KEEP_RECENT;
   const userPrefs = loadUserPreferences();
   // 主题优先级：CLI --theme > 环境变量 > forkagent.local.yml > 全局偏好 ~/.forkagent/preferences.yml > forkagent.yml > 默认
   const themeSpec =
@@ -397,6 +431,9 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     skillMaxSelected,
     disabledSkills,
     sessionRetentionDays,
+    contextMaxTokens,
+    contextCompactThreshold,
+    contextKeepRecent,
     themeName,
     themeFile,
     extraInstructions,

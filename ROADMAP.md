@@ -13,7 +13,7 @@
 - [x] **Stage 3：树形 JSONL 会话与 Fork 分叉机制**
   - 线性对话升级为 `id + parentId` 树形结构并持久化为 JSONL
   - 实现 `/fork`、`/tree`、`/checkout`、历史恢复与分支对比
-- [ ] **Stage 4：上下文工程（Context Engineering）与自动压缩**
+- [x] **Stage 4：上下文工程（Context Engineering）与自动压缩**
   - System Prompt 分层组装、Token 预算估算、长输出落盘截断
   - 接近窗口上限时自动 Compaction（保留关键事实与决策摘要）
 - [ ] **Stage 5：持久化记忆系统与 MCP 客户端**

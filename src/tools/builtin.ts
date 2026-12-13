@@ -1,9 +1,9 @@
 import { mkdir } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
+import { spillLargeToolOutput } from "../agent/context.ts";
 import {
   resolveToolPath,
   ToolRegistry,
-  truncateOutput,
   type Tool,
 } from "./types.ts";
 
@@ -59,9 +59,11 @@ export const readTool: Tool = {
 
     const endLine = Math.min(lines.length, startIdx + slice.length);
     const header = `[${absPath}] 显示第 ${offset}-${endLine} 行（共 ${lines.length} 行）`;
-    return {
-      output: truncateOutput(`${header}\n${numbered}`),
-    };
+    const { output } = spillLargeToolOutput(`${header}\n${numbered}`, {
+      spillDir: join(ctx.cwd, ".forkagent", "tool-outputs"),
+      toolName: "read",
+    });
+    return { output };
   },
 };
 
@@ -252,7 +254,13 @@ export const bashTool: Tool = {
       }
 
       const body = parts.length > 0 ? parts.join("\n\n") : "(无输出)";
-      const resultText = truncateOutput(`exit_code=${exitCode}\n${body}`);
+      const { output: resultText } = spillLargeToolOutput(
+        `exit_code=${exitCode}\n${body}`,
+        {
+          spillDir: join(ctx.cwd, ".forkagent", "tool-outputs"),
+          toolName: "bash",
+        },
+      );
 
       return {
         output: resultText,

@@ -47,6 +47,14 @@ session:
   # 历史会话自动保留天数（超时自动清理，默认 3 天）
   retention_days: 3
 
+context:
+  # 上下文窗口预算（估算 Token 数，默认 64000）
+  max_tokens: 64000
+  # 达到预算占比时自动触发小脑无损 Compaction 压缩（0.75 = 75%）
+  compact_threshold: 0.75
+  # 压缩时原样保留的最近消息条数（自动对齐到干净的 user 边界）
+  keep_recent_messages: 6
+
 ui:
   # 终端配色与图标主题（自动发现 themes/<name>.yml，内置 tokyo-night / catppuccin / dracula / minimal）
   # 也可在 ~/.forkagent/themes/ 或当前项目 themes/ 下放自定义 .yml 主题，修改保存自动热更新

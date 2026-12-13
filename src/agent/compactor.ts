@@ -1,0 +1,178 @@
+import { completeText } from "../llm/complete.ts";
+import type { LLMClient, Message } from "../llm/types.ts";
+import { analyzeContextBudget } from "./context.ts";
+
+export interface CompactionSplit {
+  /** 待送去给小脑压缩的早期消息 */
+  toCompact: Message[];
+  /** 原样保留的最近消息（保证从干净边界开始，绝不劈断 tool_calls + tool 组） */
+  toKeep: Message[];
+}
+
+export interface CompactOptions {
+  client: LLMClient;
+  fastModel: string;
+  /** 不含 system 的当前活跃分支消息 */
+  historyMessages: Message[];
+  keepRecentMessages?: number;
+  focusHint?: string;
+  timeoutMs?: number;
+}
+
+export interface CompactResult {
+  summary: string;
+  compactedCount: number;
+  keptMessages: Message[];
+  tokensBefore: number;
+  tokensAfter: number;
+  durationMs: number;
+}
+
+/**
+ * 安全切分待压缩消息与保留消息：
+ * 关键规则：绝不能把 `assistant(toolCalls)` 与紧随其后的 `role: "tool"` 从中间劈断，
+ * 否则后续发给 OpenAI/DeepSeek/GLM API 会报 400（孤立 tool 消息）。
+ * 因此切分点会自动向更早位置回退，直到落在一个干净的 `user` 消息起点上。
+ */
+export function splitForCompaction(
+  historyMessages: Message[],
+  keepRecentMessages = 6,
+): CompactionSplit {
+  if (historyMessages.length <= keepRecentMessages) {
+    return { toCompact: [], toKeep: [...historyMessages] };
+  }
+
+  let cutIdx = Math.max(0, historyMessages.length - keepRecentMessages);
+
+  // 向前回退，确保保留区第一条不是孤立的 tool 消息或带 toolCalls 的半截轮次
+  while (cutIdx > 0 && historyMessages[cutIdx]!.role !== "user") {
+    cutIdx--;
+  }
+
+  if (cutIdx === 0) {
+    return { toCompact: [], toKeep: [...historyMessages] };
+  }
+
+  return {
+    toCompact: historyMessages.slice(0, cutIdx),
+    toKeep: historyMessages.slice(cutIdx),
+  };
+}
+
+function formatMessagesForCompactor(messages: Message[]): string {
+  const chunks: string[] = [];
+  for (const m of messages) {
+    if (m.role === "user") {
+      chunks.push(`[USER]\n${m.content.slice(0, 1200)}`);
+    } else if (m.role === "assistant") {
+      const calls =
+        m.toolCalls && m.toolCalls.length > 0
+          ? ` (calls: ${m.toolCalls.map((c) => `${c.name}(${c.arguments.slice(0, 120)})`).join(", ")})`
+          : "";
+      chunks.push(`[ASSISTANT${calls}]\n${m.content.slice(0, 1200)}`);
+    } else if (m.role === "tool") {
+      chunks.push(`[TOOL:${m.name}]\n${m.content.slice(0, 600)}`);
+    }
+  }
+  return chunks.join("\n\n").slice(-16_000);
+}
+
+function buildFallbackSummary(messages: Message[]): string {
+  const userPoints = messages
+    .filter((m) => m.role === "user")
+    .slice(-6)
+    .map((m) => `- 用户曾提出: ${m.content.replace(/\s+/g, " ").slice(0, 100)}`);
+  return [
+    "### 已压缩早期对话要点（离线降级摘要）",
+    ...userPoints,
+    `- 共压缩 ${messages.length} 条历史消息。`,
+  ].join("\n");
+}
+
+/**
+ * 调用小脑模型（fastModel）将早期历史浓缩为高密度结构化摘要。
+ */
+export async function compactHistoryWithFastModel(
+  options: CompactOptions,
+): Promise<CompactResult> {
+  const start = performance.now();
+  const keepRecent = options.keepRecentMessages ?? 6;
+  const { toCompact, toKeep } = splitForCompaction(
+    options.historyMessages,
+    keepRecent,
+  );
+
+  if (toCompact.length === 0) {
+    throw new Error(
+      `当前活跃分支历史较短（仅 ${options.historyMessages.length} 条），暂无需压缩。`,
+    );
+  }
+
+  const tokensBefore = analyzeContextBudget(options.historyMessages).totalTokens;
+  const transcript = formatMessagesForCompactor(toCompact);
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 25_000);
+
+  let summary: string;
+  try {
+    const { text } = await completeText({
+      client: options.client,
+      model: options.fastModel,
+      systemPrompt: [
+        "你是 Coding Agent 的上下文压缩专家（Compactor）。",
+        "请将以下较早的对话与工具调用记录浓缩为一份**高密度、无废话的中文 Markdown 交接摘要**，供主模型无缝继续工作。",
+        "必须包含以下 4 个小节（无内容可简写“无”）：",
+        "1. **已完成目标与结论**",
+        "2. **涉及的文件路径、符号与关键代码变更**",
+        "3. **已确认的约束、用户偏好与踩过的坑**",
+        "4. **当前未完成事项 / 下一步**",
+        "严禁编造未出现过的文件名或命令结果。",
+      ].join("\n"),
+      prompt: [
+        options.focusHint ? `用户要求重点保留：${options.focusHint}\n` : "",
+        `待压缩历史（共 ${toCompact.length} 条消息）：\n${transcript}`,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+      temperature: 0.1,
+      signal: controller.signal,
+    });
+    summary = text.trim() || buildFallbackSummary(toCompact);
+  } catch {
+    summary = buildFallbackSummary(toCompact);
+  } finally {
+    clearTimeout(timer);
+  }
+
+  const compactedPreview: Message[] = [
+    { role: "user", content: formatCompactionBoundaryMessage(summary, toCompact.length) },
+    ...toKeep,
+  ];
+  const tokensAfter = analyzeContextBudget(compactedPreview).totalTokens;
+
+  return {
+    summary,
+    compactedCount: toCompact.length,
+    keptMessages: toKeep,
+    tokensBefore,
+    tokensAfter,
+    durationMs: Math.round(performance.now() - start),
+  };
+}
+
+/**
+ * 格式化注入上下文的压缩摘要边界消息
+ */
+export function formatCompactionBoundaryMessage(
+  summary: string,
+  compactedCount: number,
+): string {
+  return [
+    `<context_compaction compacted_messages="${compactedCount}">`,
+    "以下是更早历史对话的压缩摘要（原始完整历史仍保留在会话树中）：",
+    "",
+    summary.trim(),
+    "</context_compaction>",
+  ].join("\n");
+}

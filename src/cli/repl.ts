@@ -1,5 +1,10 @@
 import { existsSync } from "node:fs";
 import process, { stdout as output } from "node:process";
+import { compactHistoryWithFastModel } from "../agent/compactor.ts";
+import {
+  analyzeContextBudget,
+  renderBudgetBar,
+} from "../agent/context.ts";
 import { runAgentLoop } from "../agent/loop.ts";
 import { formatHelpText } from "./commands.ts";
 import {
@@ -557,7 +562,42 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     const effectivePrompt = userInputForTurn;
 
     // 从当前 HEAD 回溯组装活跃分支上下文
-    const activeMessages = session.getActiveMessages(config.systemPrompt);
+    let activeMessages = session.getActiveMessages(config.systemPrompt);
+
+    // 自动上下文压缩：达到预算阈值时由小脑执行无损 Compaction，防止长对话炸窗口
+    const budget = analyzeContextBudget(activeMessages);
+    const triggerLimit = Math.floor(
+      config.contextMaxTokens * config.contextCompactThreshold,
+    );
+    const historyOnly = activeMessages.filter((m) => m.role !== "system");
+    if (
+      budget.totalTokens >= triggerLimit &&
+      historyOnly.length > config.contextKeepRecent
+    ) {
+      console.log(
+        `${ANSI.dim}🗜️ [自动上下文压缩] 当前估算 ~${budget.totalTokens} tokens（已达阈值 ${triggerLimit}），正在由小脑无损压缩...${ANSI.reset}`,
+      );
+      try {
+        const compacted = await compactHistoryWithFastModel({
+          client,
+          fastModel: currentFastModel,
+          historyMessages: historyOnly,
+          keepRecentMessages: config.contextKeepRecent,
+        });
+        session.appendCompaction({
+          summary: compacted.summary,
+          compactedCount: compacted.compactedCount,
+          keptMessages: compacted.keptMessages,
+        });
+        activeMessages = session.getActiveMessages(config.systemPrompt);
+        console.log(
+          `${ANSI.green}✓ 压缩完成${ANSI.reset} ${ANSI.dim}(已浓缩 ${compacted.compactedCount} 条早期消息，~${compacted.tokensBefore} -> ~${compacted.tokensAfter} tokens，原历史保留在 /tree)${ANSI.reset}`,
+        );
+      } catch {
+        // 压缩失败不影响主对话继续
+      }
+    }
+
     const checkpointLen = activeMessages.length;
 
     // 1. 过滤掉配置热更新后可能被禁用/删除的旧粘性技能
@@ -777,8 +817,10 @@ async function handleSlashCommand(
         if (!node) {
           console.log(`${ANSI.yellow}HEAD 已切换到 root（空上下文）。${ANSI.reset}\n`);
         } else {
+          const kind =
+            node.type === "compaction" ? "compaction" : node.message.role;
           console.log(
-            `${ANSI.green}HEAD 已切换到节点 [${node.id}] (${node.message.role})${ANSI.reset}\n`,
+            `${ANSI.green}HEAD 已切换到节点 [${node.id}] (${kind})${ANSI.reset}\n`,
           );
         }
       } catch (err) {
@@ -1196,6 +1238,60 @@ async function handleSlashCommand(
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         console.error(`${ANSI.red}[复制失败] ${msg}${ANSI.reset}\n`);
+      }
+      return false;
+    }
+
+    case "/context": {
+      const cfg = ctx.getConfig();
+      const msgs = session.getActiveMessages(cfg.systemPrompt);
+      const b = analyzeContextBudget(msgs);
+      const bar = renderBudgetBar(b.totalTokens, cfg.contextMaxTokens);
+      const autoAt = Math.floor(
+        cfg.contextMaxTokens * cfg.contextCompactThreshold,
+      );
+      console.log(
+        [
+          `${ANSI.cyan}当前上下文预算${ANSI.reset}  ${bar}  ${ANSI.dim}(~${b.totalTokens} / ${cfg.contextMaxTokens} tokens)${ANSI.reset}`,
+          `  System Prompt:  ~${b.systemTokens} tokens`,
+          `  对话消息:       ~${b.conversationTokens} tokens`,
+          `  工具输出:       ~${b.toolOutputTokens} tokens`,
+          `  活跃消息数:     ${b.messageCount} 条（自动压缩阈值: ~${autoAt} tokens，保留最近 ${cfg.contextKeepRecent} 条）`,
+          "",
+        ].join("\n"),
+      );
+      return false;
+    }
+
+    case "/compact": {
+      const cfg = ctx.getConfig();
+      const msgs = session.getActiveMessages(cfg.systemPrompt);
+      const historyOnly = msgs.filter((m) => m.role !== "system");
+      console.log(
+        `${ANSI.dim}🗜️ [小脑压缩中] 正在无损浓缩早期对话（保留最近 ${cfg.contextKeepRecent} 条）...${ANSI.reset}`,
+      );
+      try {
+        const res = await compactHistoryWithFastModel({
+          client: ctx.getClient(),
+          fastModel: ctx.getFastModel(),
+          historyMessages: historyOnly,
+          keepRecentMessages: cfg.contextKeepRecent,
+          focusHint: arg || undefined,
+        });
+        const node = session.appendCompaction({
+          summary: res.summary,
+          compactedCount: res.compactedCount,
+          keptMessages: res.keptMessages,
+        });
+        console.log(
+          `${ANSI.green}✓ 无损压缩完成 [${node.id}]${ANSI.reset} ${ANSI.dim}(${res.durationMs}ms，浓缩 ${res.compactedCount} 条，保留 ${res.keptMessages.length} 条，~${res.tokensBefore} -> ~${res.tokensAfter} tokens)${ANSI.reset}`,
+        );
+        console.log(
+          `${ANSI.dim}原完整历史仍保留在 /tree，随时可 /checkout 回溯。${ANSI.reset}\n`,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`${ANSI.yellow}[提示] ${msg}${ANSI.reset}\n`);
       }
       return false;
     }

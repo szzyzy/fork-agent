@@ -154,6 +154,19 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     group: "general",
   },
   {
+    name: "/context",
+    usage: "/context",
+    desc: "可视化查看当前上下文 Token 预算与各部分占比",
+    group: "general",
+  },
+  {
+    name: "/compact",
+    usage: "/compact [重点]",
+    desc: "由小脑无损压缩早期对话为摘要（原历史保留在 /tree）",
+    group: "general",
+    takesArgs: true,
+  },
+  {
     name: "/copy",
     usage: "/copy [编号]",
     desc: "复制最近或指定编号的代码块/表格到系统剪贴板",

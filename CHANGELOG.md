@@ -2,6 +2,11 @@
 
 ## [2026-12-13]
 ### 新增
+- Stage 4：实现上下文工程与无损自动 Compaction 摘要压缩：
+  - 新增中英文混合 Token 预算分析器与大工具输出自动落盘截断 `.forkagent/tool-outputs/`（`src/agent/context.ts`、`src/tools/builtin.ts`）
+  - 新增小脑压缩引擎 `compactHistoryWithFastModel` 与安全切分算法 `splitForCompaction`（绝不劈断 `assistant(toolCalls) + tool` 工具调用组）（`src/agent/compactor.ts`）
+  - `SessionTree` 新增 append-only 无损 `compaction` 节点：压缩不删历史，随时可 `/tree` + `/checkout` 回到压缩前完整上下文（`src/session/tree.ts`）
+  - `forkagent.yml` 新增 `context.max_tokens` / `compact_threshold` / `keep_recent_messages`，REPL 新增 `/context` 预算进度条与 `/compact [重点]` 手动压缩及超阈值自动压缩（`src/config.ts`、`src/cli/repl.ts`、`src/cli/commands.ts`）
 - 新增全局用户偏好持久化 `~/.forkagent/preferences.yml`（`src/config/preferences.ts`）：在 REPL 执行 `/theme` 切换主题后自动全局记住，下次在任意项目启动直接沿用（`src/config.ts`、`src/cli/repl.ts`、`tests/theme.test.ts`）
 - 实现可插拔终端配色与图标主题系统（`src/cli/theme.ts`、`themes/*.yml`）：支持 24-bit TrueColor（`#RRGGBB`）与自定义 icons，内置 `tokyo-night`（默认）、`catppuccin`、`dracula`、`minimal` 4 套主题，支持三层自动发现（内置 / `~/.forkagent/themes/` / 项目 `themes/`）；`forkagent.yml` 新增 `ui.theme`，CLI 新增 `--themes` / `--theme`，REPL 新增 `/themes`（带色板预览）与 `/theme <Tab>` 热切换，升级圆角卡片启动横幅（`tests/theme.test.ts`）
 - 实现零依赖流式终端 Markdown 渲染器与代码块/表格一键复制（`src/cli/markdown.ts`、`src/cli/repl.ts`、`src/cli/commands.ts`）：边流式输出边渲染标题/粗体/行内代码/列表/引用；代码块带 `📋` icon、语言标签、行号与边框；表格带 `📊` icon 与中英文宽字符对齐的 Unicode 框线；自动编号缓存至 `CopyBuffer`，支持 `/copy [编号]`（含 `Tab` 上下键选择）一键写入系统剪贴板（`tests/markdown.test.ts`）

@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
+import { formatCompactionBoundaryMessage } from "../agent/compactor.ts";
 import type { Message } from "../llm/types.ts";
 
 /**
@@ -45,9 +46,27 @@ export interface SessionBranchLabelRecord {
   createdAt: string;
 }
 
+/**
+ * 无损压缩边界节点（append-only）：
+ * 挂在当前 HEAD 下并推进 HEAD，不删除任何更早历史节点。
+ * 回溯活跃分支时遇到该节点即停止向上遍历，改用 summary + keptMessages 组装轻量上下文。
+ */
+export interface SessionCompactionNode {
+  type: "compaction";
+  id: string;
+  parentId: string | null;
+  createdAt: string;
+  summary: string;
+  compactedCount: number;
+  keptMessages: Message[];
+}
+
+export type SessionTreeNode = SessionMessageNode | SessionCompactionNode;
+
 export type SessionRecord =
   | SessionMetaRecord
   | SessionMessageNode
+  | SessionCompactionNode
   | SessionBranchLabelRecord;
 
 export interface SessionSummary {
@@ -82,7 +101,7 @@ export class SessionTree {
   /** 当前指针（类似 Git 的 HEAD）：新消息会挂在这个节点下面 */
   public headId: string | null = null;
 
-  private readonly nodes = new Map<string, SessionMessageNode>();
+  private readonly nodes = new Map<string, SessionTreeNode>();
   private readonly children = new Map<string | null, string[]>();
   private readonly labels = new Map<string, string[]>();
 
@@ -141,7 +160,7 @@ export class SessionTree {
     for (const rec of records) {
       if (rec.type === "session_meta") {
         if (rec.title) tree.title = rec.title;
-      } else if (rec.type === "message") {
+      } else if (rec.type === "message" || rec.type === "compaction") {
         tree.indexNode(rec);
         tree.headId = rec.id;
       } else if (rec.type === "branch_label") {
@@ -249,7 +268,7 @@ export class SessionTree {
     appendFileSync(this.filePath, `${JSON.stringify(record)}\n`, "utf-8");
   }
 
-  private indexNode(node: SessionMessageNode): void {
+  private indexNode(node: SessionTreeNode): void {
     this.nodes.set(node.id, node);
     const siblings = this.children.get(node.parentId) ?? [];
     siblings.push(node.id);
@@ -274,6 +293,29 @@ export class SessionTree {
       parentId: this.headId,
       createdAt: new Date().toISOString(),
       message,
+    };
+    this.indexNode(node);
+    this.headId = node.id;
+    this.writeRecord(node);
+    return node;
+  }
+
+  /**
+   * 追加一个无损压缩边界节点并推进 HEAD（原历史节点完好保留，随时可 /checkout 回溯）
+   */
+  appendCompaction(params: {
+    summary: string;
+    compactedCount: number;
+    keptMessages: Message[];
+  }): SessionCompactionNode {
+    const node: SessionCompactionNode = {
+      type: "compaction",
+      id: shortId(),
+      parentId: this.headId,
+      createdAt: new Date().toISOString(),
+      summary: params.summary,
+      compactedCount: params.compactedCount,
+      keptMessages: params.keptMessages,
     };
     this.indexNode(node);
     this.headId = node.id;
@@ -316,8 +358,8 @@ export class SessionTree {
    * 核心分叉操作：将 HEAD 切到目标分叉点（默认当前 HEAD），并可选打上分支标签。
    * 之后继续对话就会从该节点长出一条全新分支，原分支完整保留！
    */
-  fork(target?: string, label?: string): { node: SessionMessageNode | null; label?: string } {
-    let baseNode: SessionMessageNode | null = null;
+  fork(target?: string, label?: string): { node: SessionTreeNode | null; label?: string } {
+    let baseNode: SessionTreeNode | null = null;
     if (target) {
       baseNode = this.resolveNode(target);
       this.headId = baseNode.id;
@@ -334,7 +376,7 @@ export class SessionTree {
   /**
    * 切换到任意历史节点（支持短 ID 前缀、标签名，或 "root" 回到空根）
    */
-  checkout(target: string): SessionMessageNode | null {
+  checkout(target: string): SessionTreeNode | null {
     if (target === "root" || target === "/") {
       this.headId = null;
       return null;
@@ -347,7 +389,7 @@ export class SessionTree {
   /**
    * 按 ID 精确匹配 / ID 前缀 / 标签名定位节点
    */
-  resolveNode(target: string): SessionMessageNode {
+  resolveNode(target: string): SessionTreeNode {
     const exact = this.nodes.get(target);
     if (exact) return exact;
 
@@ -374,20 +416,42 @@ export class SessionTree {
   }
 
   /**
-   * 从当前 HEAD 沿 parentId 回溯到根，组装发给 LLM 的线性 Message[]。
+   * 从当前 HEAD 沿 parentId 回溯到根（或最近的 compaction 边界节点），组装发给 LLM 的线性 Message[]。
    * systemPrompt 始终动态拼在最前，这样热更新 forkagent.yml 后立即生效。
    */
   getActiveMessages(systemPrompt: string): Message[] {
-    const chain: Message[] = [];
+    const afterCompaction: Message[] = [];
+    let compactionPrefix: Message[] | null = null;
     let cursor = this.headId;
+
     while (cursor) {
       const node = this.nodes.get(cursor);
       if (!node) break;
-      chain.push(node.message);
+
+      if (node.type === "compaction") {
+        compactionPrefix = [
+          {
+            role: "user",
+            content: formatCompactionBoundaryMessage(
+              node.summary,
+              node.compactedCount,
+            ),
+          },
+          ...node.keptMessages,
+        ];
+        break;
+      }
+
+      afterCompaction.push(node.message);
       cursor = node.parentId;
     }
-    chain.reverse();
-    return [{ role: "system", content: systemPrompt }, ...chain];
+
+    afterCompaction.reverse();
+    return [
+      { role: "system", content: systemPrompt },
+      ...(compactionPrefix ?? []),
+      ...afterCompaction,
+    ];
   }
 
   getNodeCount(): number {
@@ -428,7 +492,7 @@ export class SessionTree {
       const tagList = this.labels.get(node.id);
       const tagText =
         tagList && tagList.length > 0 ? ` [${tagList.join(", ")}]` : "";
-      const summary = summarizeMessage(node.message);
+      const summary = summarizeNode(node);
 
       lines.push(
         `${prefix}${connector}[${node.id}]${headMark}${tagText} ${summary}`,
@@ -449,7 +513,12 @@ export class SessionTree {
   }
 }
 
-function summarizeMessage(msg: Message): string {
+function summarizeNode(node: SessionTreeNode): string {
+  if (node.type === "compaction") {
+    const preview = node.summary.replace(/\s+/g, " ").trim().slice(0, 42);
+    return `🗜️ compaction(-${node.compactedCount} msgs, keep=${node.keptMessages.length}): ${preview}`;
+  }
+  const msg = node.message;
   if (msg.role === "assistant" && msg.toolCalls && msg.toolCalls.length > 0) {
     const calls = msg.toolCalls.map((c) => c.name).join(",");
     const text = msg.content.replace(/\s+/g, " ").trim().slice(0, 30);
