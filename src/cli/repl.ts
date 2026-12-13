@@ -483,7 +483,10 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       ? `${pc.muted}@${session.headId}${pc.reset}`
       : "";
     const debugTag = debugMode ? `${pc.warning}[DEBUG] ${pc.reset}` : "";
-    const budget = analyzeContextBudget(activeMessages, config.contextMaxTokens);
+    const statusBudget = analyzeContextBudget(
+      activeMessages,
+      config.contextMaxTokens,
+    );
     const gitBranch = readGitBranchFast(config.cwd);
     const runningSubagents =
       opts.plugins
@@ -499,8 +502,8 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           {
             model: currentModel,
             fastModel: currentFastModel,
-            contextUsedTokens: budget.totalTokens,
-            contextMaxTokens: budget.maxTokens,
+            contextUsedTokens: statusBudget.totalTokens,
+            contextMaxTokens: statusBudget.maxTokens,
             compactThreshold: config.contextCompactThreshold,
             gitBranch,
             promptName: config.promptName,
