@@ -115,6 +115,8 @@ import {
 import {
   DEFAULT_USER_NAME,
   getDefaultPreferencesPath,
+  loadUserPreferences,
+  recordRecentCommand,
   saveUserPreferences,
 } from "../config/preferences.ts";
 import { defaultProtocolRegistry } from "../llm/protocols/registry.ts";
@@ -662,6 +664,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   let activeSkills: SkillMeta[] = [];
   const copyBuffer = new CopyBuffer();
   const recentImages: ImageAttachment[] = [];
+  let recentCommands: string[] = loadUserPreferences().recentCommands ?? [];
 
   // 如果是恢复的历史会话，自动在终端回放之前的对话内容（同时把历史中的代码块/表格加入 CopyBuffer）
   if (session.getNodeCount() > 0) {
@@ -839,6 +842,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         getCheckoutTargets: () => session.listCheckoutCandidates(),
         getSnapshots: () => snapshotManager.list(),
         getProviders: () => Object.values(config.providers),
+        getRecentCommands: () => recentCommands,
         getCwd: () => config.cwd,
       },
     });
@@ -1390,6 +1394,10 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           `${ANSI.dim}${foundPat.icon} [单次范式执行: ${foundPat.label}]${ANSI.reset}`,
         );
       } else {
+        const firstCmd = trimmed.split(/\s+/)[0]?.toLowerCase() ?? "";
+        if (firstCmd.startsWith("/") && firstCmd !== "/exit" && firstCmd !== "/quit") {
+          recentCommands = recordRecentCommand(firstCmd);
+        }
         const shouldExit = await handleSlashCommand(trimmed, {
           getClient: () => client,
           getConfig: () => config,

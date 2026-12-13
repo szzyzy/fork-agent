@@ -8,6 +8,8 @@ export const DEFAULT_USER_NAME = "you";
 export interface UserPreferences {
   theme?: string;
   userName?: string;
+  /** 最近使用过的斜杠命令（MRU 倒序，最多保留 12 条，输入 `/` 时优先置顶） */
+  recentCommands?: string[];
 }
 
 export function getDefaultPreferencesPath(): string {
@@ -22,6 +24,13 @@ export function loadUserPreferences(filePath = getDefaultPreferencesPath()): Use
   try {
     const parsed = parseYaml(readFileSync(filePath, "utf-8"));
     const rawUserName = parsed.user_name ?? parsed.userName;
+    const rawRecent = parsed.recent_commands ?? parsed.recentCommands;
+    const recentCommands = Array.isArray(rawRecent)
+      ? rawRecent
+          .filter((x): x is string => typeof x === "string" && x.trim().startsWith("/"))
+          .map((x) => x.trim().toLowerCase())
+          .slice(0, 12)
+      : undefined;
     return {
       theme:
         typeof parsed.theme === "string" && parsed.theme.trim()
@@ -31,6 +40,7 @@ export function loadUserPreferences(filePath = getDefaultPreferencesPath()): Use
         typeof rawUserName === "string" && rawUserName.trim()
           ? rawUserName.trim()
           : undefined,
+      recentCommands: recentCommands?.length ? recentCommands : undefined,
     };
   } catch {
     return {};
@@ -56,8 +66,34 @@ export function saveUserPreferences(
   if (next.userName) {
     lines.push(`user_name: ${JSON.stringify(next.userName)}`);
   }
+  if (next.recentCommands && next.recentCommands.length > 0) {
+    lines.push(
+      `recent_commands: [${next.recentCommands.slice(0, 12).map((c) => JSON.stringify(c)).join(", ")}]`,
+    );
+  }
 
   mkdirSync(dirname(filePath), { recursive: true });
   writeFileSync(filePath, `${lines.join("\n")}\n`, "utf-8");
+  return next;
+}
+
+/**
+ * 记录一次最近使用的斜杠命令（MRU 置顶去重，最多保留 12 条，持久化到 ~/.forkagent/preferences.yml）
+ */
+export function recordRecentCommand(
+  cmd: string,
+  filePath = getDefaultPreferencesPath(),
+): string[] {
+  const normalized = cmd.trim().toLowerCase();
+  if (!normalized.startsWith("/") || normalized === "/exit" || normalized === "/quit") {
+    return loadUserPreferences(filePath).recentCommands ?? [];
+  }
+  const current = loadUserPreferences(filePath).recentCommands ?? [];
+  const next = [normalized, ...current.filter((c) => c !== normalized)].slice(0, 12);
+  try {
+    saveUserPreferences({ recentCommands: next }, filePath);
+  } catch {
+    // 忽略只读环境持久化失败
+  }
   return next;
 }

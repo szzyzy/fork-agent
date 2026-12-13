@@ -62,8 +62,27 @@ export interface CompletionContext {
   getCheckoutTargets?: () => Array<{ value: string; label: string; desc: string }>;
   getSnapshots?: () => SnapshotEntry[];
   getProviders?: () => ProviderConfig[];
+  /** 最近使用过的斜杠命令列表（MRU 顺序，输入 `/` 时优先置顶展示） */
+  getRecentCommands?: () => string[];
   getCwd?: () => string;
 }
+
+/** 面向新用户的默认高频精选命令顺序（输入 `/` 时紧跟最近使用之后置顶展示） */
+export const POPULAR_SLASH_COMMANDS: readonly string[] = [
+  "/plan",
+  "/model",
+  "/provider",
+  "/goal",
+  "/pattern",
+  "/undo",
+  "/diff",
+  "/subagent",
+  "/skill",
+  "/resume",
+  "/sessions",
+  "/compact",
+  "/help",
+];
 
 export interface CompletionResult {
   /** 传给 readline completer 的替换候选列表 */
@@ -1041,11 +1060,44 @@ export function computeSlashCompletions(
         submitOnEnter: true,
       }));
 
-    const candidates = [...builtinMatches, ...pluginCmdMatches, ...skillMatches];
+    const allCandidates = [...builtinMatches, ...pluginCmdMatches, ...skillMatches];
+
+    // 智能排序：最近使用 (🕒 MRU) 优先置顶 → 常用精选命令 (★) → 其余全部命令（仍可上下滚动或继续打字筛选）
+    const recentList = (ctx.getRecentCommands ? ctx.getRecentCommands() : []).map((c) =>
+      c.trim().toLowerCase(),
+    );
+    const recentRank = new Map<string, number>();
+    recentList.forEach((cmdName, idx) => {
+      if (!recentRank.has(cmdName)) recentRank.set(cmdName, idx);
+    });
+    const popularRank = new Map<string, number>();
+    POPULAR_SLASH_COMMANDS.forEach((cmdName, idx) => {
+      popularRank.set(cmdName, idx);
+    });
+
+    const isBareSlash = lower === "/";
+    const ranked = allCandidates
+      .map((cand, originalIdx) => {
+        const key = cand.value.trim().toLowerCase();
+        const rIdx = recentRank.get(key);
+        const pIdx = popularRank.get(key);
+        const tier = rIdx !== undefined ? 0 : pIdx !== undefined ? 1 : 2;
+        const subRank = rIdx !== undefined ? rIdx : pIdx !== undefined ? pIdx : originalIdx;
+        const decorated: CompletionCandidate =
+          isBareSlash && rIdx !== undefined
+            ? { ...cand, desc: `🕒 最近 · ${cand.desc}` }
+            : isBareSlash && pIdx !== undefined && pIdx < 6
+              ? { ...cand, desc: `★ 常用 · ${cand.desc}` }
+              : cand;
+        return { cand: decorated, tier, subRank, originalIdx };
+      })
+      .sort((a, b) => a.tier - b.tier || a.subRank - b.subRank || a.originalIdx - b.originalIdx)
+      .map((x) => x.cand);
+
     return {
-      completions: candidates.map((c) => c.value),
+      completions: ranked.map((c) => c.value),
       substring: line,
-      candidates,
+      candidates: ranked,
     };
   }
 

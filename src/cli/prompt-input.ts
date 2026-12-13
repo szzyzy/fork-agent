@@ -53,6 +53,21 @@ export interface ResolvedInteractiveInput {
 }
 
 /**
+ * 纯函数：判断本次输入字符后是否应自动弹出交互式补全菜单（免按 Tab）：
+ * - 行首输入 `/` -> 立即弹出「最近使用 + 常用命令」
+ * - 词边界输入 `$` 或 `@` -> 立即弹出技能 / 子代理候选
+ */
+export function shouldAutoOpenMenuOnInsert(
+  lineBeforeCursor: string,
+  inserted: string,
+): boolean {
+  if (inserted === "/" && lineBeforeCursor === "/") return true;
+  if (inserted === "$" && /(?:^|\s)\$$/.test(lineBeforeCursor)) return true;
+  if (inserted === "@" && /(?:^|\s)@$/.test(lineBeforeCursor)) return true;
+  return false;
+}
+
+/**
  * 估算字符串在终端里的显示列宽（处理中英文宽字符，剥离 ANSI 转义序列）
  */
 export function terminalWidth(text: string): number {
@@ -522,7 +537,15 @@ export async function readInteractiveInput(
       const inserted = [...normalized];
       chars.splice(cursor, 0, ...inserted);
       cursor += inserted.length;
-      if (menuOpen) refreshMenu(false);
+      const prefixText = chars.slice(0, cursor).join("");
+      const currentLinePrefix = prefixText.includes("\n")
+        ? prefixText.slice(prefixText.lastIndexOf("\n") + 1)
+        : prefixText;
+      if (menuOpen) {
+        refreshMenu(false);
+      } else if (shouldAutoOpenMenuOnInsert(currentLinePrefix, normalized)) {
+        refreshMenu(true);
+      }
       render();
     };
 

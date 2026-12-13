@@ -1,13 +1,21 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   computeSlashCompletions,
   resolveSlashCommandHelp,
 } from "../src/cli/commands.ts";
+import { shouldAutoOpenMenuOnInsert } from "../src/cli/prompt-input.ts";
 import {
   CommandRegistry,
   type CommandNode,
   resolveCommandTreeCompletions,
 } from "../src/command/tree.ts";
+import {
+  loadUserPreferences,
+  recordRecentCommand,
+} from "../src/config/preferences.ts";
 import type { PluginCommandSpec } from "../src/plugin/kernel.ts";
 
 describe("去中心化命令注册中心与无限级递归补全/子帮助 (CommandRegistry)", () => {
@@ -160,5 +168,40 @@ describe("去中心化命令注册中心与无限级递归补全/子帮助 (Comm
     expect(provHelp).toContain("/provider add");
     expect(provHelp).toContain("--api <协议>");
     expect(provHelp).toContain("--model <模型ID>");
+  });
+
+  test("输入 `/` 自动弹出菜单并按「🕒 最近使用 → ★ 常用精选 → 其余命令」智能排序", () => {
+    // 1. 自动弹菜单触发条件
+    expect(shouldAutoOpenMenuOnInsert("/", "/")).toBe(true);
+    expect(shouldAutoOpenMenuOnInsert("src/", "/")).toBe(false);
+    expect(shouldAutoOpenMenuOnInsert("$", "$")).toBe(true);
+    expect(shouldAutoOpenMenuOnInsert("帮我用 @", "@")).toBe(true);
+    expect(shouldAutoOpenMenuOnInsert("a@b", "@")).toBe(false);
+
+    // 2. MRU 最近命令持久化
+    const dir = mkdtempSync(join(tmpdir(), "forkagent-recent-cmd-"));
+    try {
+      const prefFile = join(dir, "preferences.yml");
+      recordRecentCommand("/theme", prefFile);
+      recordRecentCommand("/provider", prefFile);
+      recordRecentCommand("/theme", prefFile); // 去重并置顶
+      const loaded = loadUserPreferences(prefFile);
+      expect(loaded.recentCommands).toEqual(["/theme", "/provider"]);
+
+      // 3. 裸 `/` 排序：最近使用置顶带 🕒，紧接常用精选带 ★
+      const res = computeSlashCompletions("/", {
+        getPromptProfiles: () => [],
+        getSkills: () => [],
+        getCachedModels: () => [],
+        getRecentCommands: () => loaded.recentCommands ?? [],
+      });
+      expect(res.candidates[0]?.value.trim()).toBe("/theme");
+      expect(res.candidates[0]?.desc).toContain("🕒 最近");
+      expect(res.candidates[1]?.value.trim()).toBe("/provider");
+      expect(res.candidates[2]?.value.trim()).toBe("/plan");
+      expect(res.candidates[2]?.desc).toContain("★ 常用");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
