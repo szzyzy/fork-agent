@@ -454,6 +454,115 @@ export class SessionTree {
     ];
   }
 
+  /**
+   * 按 ID 前缀删除指定会话文件，返回被删除的会话摘要；未命中返回 null
+   */
+  static deleteSession(
+    sessionsDir: string,
+    idPrefix: string,
+  ): SessionSummary | null {
+    const hit = SessionTree.findSession(sessionsDir, idPrefix);
+    if (!hit) return null;
+    try {
+      unlinkSync(hit.filePath);
+      return hit;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 列出当前会话所有可 checkout / fork 的候选目标（书签标签优先 + 最近节点倒序）
+   */
+  listCheckoutCandidates(
+    limit = 20,
+  ): Array<{ value: string; label: string; desc: string }> {
+    const out: Array<{ value: string; label: string; desc: string }> = [];
+    const seen = new Set<string>();
+
+    // 1. 已贴标签的书签优先展示
+    for (const [nodeId, tagList] of this.labels.entries()) {
+      const node = this.nodes.get(nodeId);
+      const summary = node ? summarizeNode(node) : "";
+      for (const tag of tagList) {
+        if (seen.has(tag)) continue;
+        seen.add(tag);
+        out.push({
+          value: tag,
+          label: `🏷 ${tag}`,
+          desc: `-> [${nodeId}] ${summary}`,
+        });
+      }
+    }
+
+    // 2. 最近节点（倒序，方便快速回溯最近几步）
+    const allNodes = Array.from(this.nodes.values()).reverse();
+    for (const node of allNodes) {
+      if (out.length >= limit) break;
+      const headTag = node.id === this.headId ? " *HEAD*" : "";
+      const tags = this.labels.get(node.id);
+      const tagStr = tags && tags.length > 0 ? ` [${tags.join(",")}]` : "";
+      out.push({
+        value: node.id,
+        label: `${node.id}${headTag}`,
+        desc: `${summarizeNode(node)}${tagStr}`,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * 将当前活跃分支导出为可读 Markdown 文档（跳过 system prompt，保留完整问答与工具摘要）
+   */
+  exportBranchMarkdown(): string {
+    const active = this.getActiveMessages("");
+    const header = [
+      `# ${this.title || `ForkAgent 会话 ${this.sessionId}`}`,
+      "",
+      `- **Session ID**: \`${this.sessionId}\``,
+      `- **HEAD**: \`${this.headId ?? "root"}\``,
+      `- **工作目录**: \`${this.cwd}\``,
+      `- **导出时间**: ${new Date().toISOString()}`,
+      "",
+      "---",
+      "",
+    ];
+
+    const body: string[] = [];
+    for (const m of active) {
+      if (m.role === "system") continue;
+      if (m.role === "user") {
+        body.push("## 👤 User", "", m.content.trim(), "");
+      } else if (m.role === "assistant") {
+        body.push("## ✦ ForkAgent", "");
+        if (m.content.trim()) {
+          body.push(m.content.trim(), "");
+        }
+        if (m.toolCalls && m.toolCalls.length > 0) {
+          const calls = m.toolCalls.map((c) => `\`${c.name}\``).join(", ");
+          body.push(`> ⚙ 调用工具: ${calls}`, "");
+        }
+      } else if (m.role === "tool") {
+        const preview = m.content.trim().slice(0, 600);
+        body.push(
+          `<details><summary>工具结果: ${m.name}</summary>`,
+          "",
+          "```text",
+          preview + (m.content.trim().length > 600 ? "\n...(已截断)" : ""),
+          "```",
+          "",
+          "</details>",
+          "",
+        );
+      }
+    }
+
+    if (body.length === 0) {
+      body.push("*(当前分支暂无对话内容)*", "");
+    }
+    return [...header, ...body].join("\n");
+  }
+
   getNodeCount(): number {
     return this.nodes.size;
   }

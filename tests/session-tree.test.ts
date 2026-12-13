@@ -113,4 +113,24 @@ describe("SessionTree (树形 JSONL 会话与 /fork 分叉)", () => {
     const listed = SessionTree.listSessions(sessionsDir);
     expect(listed.map((s) => s.sessionId)).toEqual([recent.sessionId]);
   });
+
+  test("listCheckoutCandidates 优先返回书签与最近节点、exportBranchMarkdown 导出纯净对话、deleteSession 安全删除", () => {
+    const s1 = SessionTree.create(sessionsDir, "/tmp/demo", "会话生命周期测试");
+    const u1 = s1.appendMessage({ role: "user", content: "你好 ForkAgent" });
+    s1.addLabel(u1.id, "起点");
+    s1.appendMessage({ role: "assistant", content: "你好！有什么可以帮你？" });
+
+    const candidates = s1.listCheckoutCandidates();
+    expect(candidates[0]?.value).toBe("起点");
+    expect(candidates.some((c) => c.value === u1.id)).toBe(true);
+
+    const md = s1.exportBranchMarkdown();
+    expect(md).toContain("# 会话生命周期测试");
+    expect(md).toContain("你好 ForkAgent");
+    expect(md).toContain("你好！有什么可以帮你？");
+
+    const deleted = SessionTree.deleteSession(sessionsDir, s1.sessionId);
+    expect(deleted?.sessionId).toBe(s1.sessionId);
+    expect(existsSync(s1.filePath)).toBe(false);
+  });
 });

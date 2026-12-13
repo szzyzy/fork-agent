@@ -50,6 +50,11 @@ export class CopyBuffer {
     return [...this.blocks];
   }
 
+  clear(): void {
+    this.blocks.length = 0;
+    this.nextId = 1;
+  }
+
   peekNextId(): number {
     return this.nextId;
   }

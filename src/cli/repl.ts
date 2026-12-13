@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import process, { stdin as input, stdout as output } from "node:process";
 import { compactHistoryWithFastModel } from "../agent/compactor.ts";
 import {
@@ -701,6 +701,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         getWorkflows: () => discoverWorkflows(config.cwd),
         getPlans: () =>
           listPlans(join(config.cwd, ".forkagent", "plans"), config.planRetentionDays),
+        getCheckoutTargets: () => session.listCheckoutCandidates(),
         getCwd: () => config.cwd,
       },
     });
@@ -1733,10 +1734,71 @@ async function handleSlashCommand(
     case "/clear":
       session.checkout("root");
       ctx.deactivateSkill();
+      ctx.clearCurrentPlanFile();
+      ctx.recentImages.length = 0;
+      ctx.copyBuffer.clear();
       console.log(
-        `${ANSI.yellow}HEAD 已回到 root（新分支从空上下文开始，已卸载当前粘性技能，原分支仍保留在 /tree 中）。${ANSI.reset}\n`,
+        `${ANSI.yellow}HEAD 已回到 root（新分支从空上下文开始，已清理粘性技能/待办方案/图片与复制缓存，原分支仍保留在 /tree 中）。${ANSI.reset}\n`,
       );
       return false;
+
+    case "/new": {
+      const prevSession = session;
+      const wasEmpty = prevSession.getNodeCount() === 0;
+      if (wasEmpty) {
+        prevSession.deleteIfEmpty();
+      }
+      const cfg = ctx.getConfig();
+      const fresh = SessionTree.create(ctx.sessionsDir, cfg.cwd, arg || "");
+      ctx.setSession(fresh);
+      ctx.deactivateSkill();
+      ctx.clearCurrentPlanFile();
+      ctx.recentImages.length = 0;
+      ctx.copyBuffer.clear();
+      const prevHint = wasEmpty
+        ? "旧空会话已自动清理"
+        : `旧会话 ${prevSession.sessionId} 已保存`;
+      console.log(
+        `${ANSI.green}✨ 已开启全新独立会话 ${fresh.sessionId}${fresh.title ? ` (${fresh.title})` : ""}${ANSI.reset} ${ANSI.dim}(${prevHint})${ANSI.reset}\n`,
+      );
+      return false;
+    }
+
+    case "/rename": {
+      if (!arg) {
+        console.log(
+          `${ANSI.dim}当前会话标题: ${session.title || "(未命名)"}（用法: /rename <新标题>）${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      session.setTitle(arg);
+      console.log(
+        `${ANSI.green}已将会话 ${session.sessionId} 重命名为: ${session.title}${ANSI.reset}\n`,
+      );
+      return false;
+    }
+
+    case "/export": {
+      const cfg = ctx.getConfig();
+      const defaultPath = join(
+        cfg.cwd,
+        ".forkagent",
+        "exports",
+        `session-${session.sessionId}.md`,
+      );
+      const outPath = arg ? resolve(cfg.cwd, arg) : defaultPath;
+      try {
+        mkdirSync(dirname(outPath), { recursive: true });
+        writeFileSync(outPath, session.exportBranchMarkdown(), "utf-8");
+        console.log(
+          `${ANSI.green}📄 已导出当前活跃分支到:${ANSI.reset} ${ANSI.cyan}${outPath}${ANSI.reset}\n`,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`${ANSI.red}[导出失败] ${msg}${ANSI.reset}\n`);
+      }
+      return false;
+    }
 
     case "/tree":
       console.log(
@@ -1815,6 +1877,35 @@ async function handleSlashCommand(
     }
 
     case "/sessions": {
+      const sub = rest[0]?.toLowerCase();
+      if (sub === "rm" || sub === "delete" || sub === "del") {
+        const targetId = rest[1]?.trim();
+        if (!targetId) {
+          console.log(`${ANSI.yellow}用法: /sessions rm <id前缀>${ANSI.reset}\n`);
+          return false;
+        }
+        const hit = SessionTree.findSession(ctx.sessionsDir, targetId);
+        if (!hit) {
+          console.log(
+            `${ANSI.yellow}未找到匹配的会话: ${targetId}${ANSI.reset}\n`,
+          );
+          return false;
+        }
+        if (hit.sessionId === session.sessionId) {
+          console.log(
+            `${ANSI.yellow}不能删除当前正在使用的会话，请先用 /new 或 /s 切换后再删除。${ANSI.reset}\n`,
+          );
+          return false;
+        }
+        const removed = SessionTree.deleteSession(ctx.sessionsDir, hit.sessionId);
+        console.log(
+          removed
+            ? `${ANSI.green}已删除历史会话 ${removed.sessionId} (${removed.title})${ANSI.reset}\n`
+            : `${ANSI.red}删除会话失败: ${targetId}${ANSI.reset}\n`,
+        );
+        return false;
+      }
+
       const list = SessionTree.listSessions(ctx.sessionsDir);
       if (list.length === 0) {
         console.log(`${ANSI.dim}暂无历史会话。${ANSI.reset}\n`);
@@ -1845,9 +1936,14 @@ async function handleSlashCommand(
         return false;
       }
       const loaded = SessionTree.load(found.filePath);
+      if (loaded.sessionId !== session.sessionId && session.getNodeCount() === 0) {
+        session.deleteIfEmpty();
+      }
       ctx.setSession(loaded);
       ctx.deactivateSkill();
       ctx.clearCurrentPlanFile();
+      ctx.recentImages.length = 0;
+      ctx.copyBuffer.clear();
       console.log(
         `${ANSI.green}已切换到会话 ${loaded.sessionId}${loaded.title ? ` (${loaded.title})` : ""}${ANSI.reset} ${ANSI.dim}(nodes=${loaded.getNodeCount()}, HEAD=${loaded.headId ?? "root"})${ANSI.reset}\n`,
       );

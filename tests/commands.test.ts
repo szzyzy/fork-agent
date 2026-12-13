@@ -104,6 +104,26 @@ describe("Slash 命令自动补全与 desc 说明", () => {
 
     const goalShowRes = computeSlashCompletions("/goal sh", mockCtx);
     expect(goalShowRes.completions).toEqual(["show "]);
+
+    // /checkout、/fork 节点与标签补全 + /sessions rm 会话补全
+    const coRes = computeSlashCompletions("/checkout ", {
+      ...mockCtx,
+      getCheckoutTargets: () => [
+        { value: "v1", label: "🏷 v1", desc: "-> [abc12345] user: hello" },
+      ],
+    });
+    expect(coRes.completions).toEqual(["v1", "root"]);
+
+    const forkRes = computeSlashCompletions("/fork v", {
+      ...mockCtx,
+      getCheckoutTargets: () => [
+        { value: "v1", label: "🏷 v1", desc: "-> [abc12345] user: hello" },
+      ],
+    });
+    expect(forkRes.completions).toEqual(["v1"]);
+
+    const rmSessRes = computeSlashCompletions("/sessions rm 2026", mockCtx);
+    expect(rmSessRes.completions).toEqual(["20261213-132501-a1b2"]);
   });
 
   test("所有命令均具备非空 desc，且 formatHelpText 完整覆盖", () => {

@@ -60,9 +60,31 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
   },
   {
     name: "/sessions",
-    usage: "/sessions",
-    desc: "列出 .forkagent/sessions/ 下历史会话",
+    usage: "/sessions [rm <id>]",
+    desc: "查看最近历史会话，或用 rm <id前缀> 删除废弃会话",
     group: "session",
+    takesArgs: true,
+  },
+  {
+    name: "/new",
+    usage: "/new [标题]",
+    desc: "保存当前会话并原地开启全新独立会话（生成新 sessionId）",
+    group: "session",
+    takesArgs: true,
+  },
+  {
+    name: "/rename",
+    usage: "/rename <新标题>",
+    desc: "重命名当前会话标题（便于 /sessions 与 -s 检索）",
+    group: "session",
+    takesArgs: true,
+  },
+  {
+    name: "/export",
+    usage: "/export [文件路径.md]",
+    desc: "将当前活跃分支完整对话导出为 Markdown 文档",
+    group: "session",
+    takesArgs: true,
   },
   {
     name: "/resume",
@@ -277,6 +299,7 @@ export interface CompletionContext {
   getPatterns?: () => AgentPattern[];
   getWorkflows?: () => WorkflowDef[];
   getPlans?: () => PlanRecord[];
+  getCheckoutTargets?: () => Array<{ value: string; label: string; desc: string }>;
   getCwd?: () => string;
 }
 
@@ -500,13 +523,43 @@ export function computeSlashCompletions(
     );
   }
 
-  if (cmd === "/checkout" || cmd === "/co") {
-    return matchArg([
-      {
+  if (cmd === "/checkout" || cmd === "/co" || cmd === "/fork") {
+    const targets = ctx.getCheckoutTargets ? ctx.getCheckoutTargets() : [];
+    const items: CompletionCandidate[] = targets.map((t) => ({
+      value: t.value,
+      label: t.label,
+      desc: t.desc,
+      submitOnEnter: cmd !== "/fork",
+    }));
+    if (cmd !== "/fork") {
+      items.push({
         value: "root",
         label: "root",
         desc: "回到空根开启干净分支",
         submitOnEnter: true,
+      });
+    }
+    return matchArg(items);
+  }
+
+  if (cmd === "/sessions") {
+    if (prevToken === "rm" || prevToken === "delete" || prevToken === "del") {
+      const sessions = ctx.getSessions ? ctx.getSessions() : [];
+      return matchArg(
+        sessions.map((s) => ({
+          value: s.sessionId,
+          label: s.sessionId,
+          desc: `${s.title} · ${formatRelativeTime(s.updatedAt)} · ${s.nodeCount}节点`,
+          submitOnEnter: true,
+        })),
+      );
+    }
+    return matchArg([
+      {
+        value: "rm ",
+        label: "rm <id前缀>",
+        desc: "删除指定的历史会话文件",
+        submitOnEnter: false,
       },
     ]);
   }
