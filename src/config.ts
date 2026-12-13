@@ -10,6 +10,10 @@ import {
   resolvePromptTemplatePath,
 } from "./agent/prompt.ts";
 import {
+  shouldUseSkillRouter,
+  type SkillRouterMode,
+} from "./agent/skill-router.ts";
+import {
   discoverSkills,
   formatSkillsIndex,
   type SkillMeta,
@@ -34,10 +38,16 @@ export interface AppConfig {
   agentsMdFiles: string[];
   /** 合并后的 AGENTS.md 文本块（热切换 Prompt 预设时继续保留） */
   agentsMdContent?: string;
-  /** 自动发现的 Skills 列表（渐进式披露，只注入索引） */
+  /** 自动发现的 Skills 列表 */
   skills: SkillMeta[];
-  /** 渲染后的 Skills 索引文本块（热切换 Prompt 预设时继续保留） */
+  /** 静态模式下的 Skills 索引文本块（小脑路由激活时为 undefined，避免撑爆 System Prompt） */
   skillsIndex?: string;
+  /** 小脑技能路由模式 */
+  skillRouterMode: SkillRouterMode;
+  /** auto 模式下触发小脑路由的技能数阈值 */
+  skillRouterThreshold: number;
+  /** 每轮最多装配的技能数 */
+  skillMaxSelected: number;
   /** 附加自定义指令（热切换 Prompt 预设时继续保留） */
   extraInstructions?: string;
   /** 实际加载到的 YAML 配置文件路径（方便 /config 排查） */
@@ -56,6 +66,9 @@ const DEFAULT_BASE_URL = "http://127.0.0.1:3425/v1";
 const DEFAULT_MODEL = "auto/deepseek-v4.1-flash";
 const DEFAULT_FAST_MODEL = "auto/deepseek-v4.1-flash";
 const DEFAULT_MAX_STEPS = 15;
+const DEFAULT_SKILL_ROUTER_MODE: SkillRouterMode = "auto";
+const DEFAULT_SKILL_ROUTER_THRESHOLD = 15;
+const DEFAULT_SKILL_MAX_SELECTED = 3;
 
 interface YamlConfigShape {
   llm?: {
@@ -70,6 +83,11 @@ interface YamlConfigShape {
     system_prompt_file?: string;
     system_prompt?: string;
     extra_instructions?: string;
+  };
+  skills?: {
+    router?: SkillRouterMode;
+    router_threshold?: number;
+    max_selected?: number;
   };
 }
 
@@ -88,11 +106,17 @@ function asNumber(val: YamlValue | undefined): number | undefined {
   return typeof val === "number" && Number.isFinite(val) ? val : undefined;
 }
 
+function asRouterMode(val: YamlValue | undefined): SkillRouterMode | undefined {
+  if (val === "auto" || val === "always" || val === "off") return val;
+  return undefined;
+}
+
 function readYamlFile(filePath: string): YamlConfigShape {
   const text = readFileSync(filePath, "utf-8");
   const parsed = parseYaml(text);
   const llmObj = asObject(parsed.llm);
   const agentObj = asObject(parsed.agent);
+  const skillsObj = asObject(parsed.skills);
 
   return {
     llm: {
@@ -107,6 +131,11 @@ function readYamlFile(filePath: string): YamlConfigShape {
       system_prompt_file: asString(agentObj.system_prompt_file),
       system_prompt: asString(agentObj.system_prompt),
       extra_instructions: asString(agentObj.extra_instructions),
+    },
+    skills: {
+      router: asRouterMode(skillsObj.router),
+      router_threshold: asNumber(skillsObj.router_threshold),
+      max_selected: asNumber(skillsObj.max_selected),
     },
   };
 }
@@ -130,6 +159,12 @@ function mergeYamlConfigs(
       system_prompt: override.agent?.system_prompt ?? base.agent?.system_prompt,
       extra_instructions:
         override.agent?.extra_instructions ?? base.agent?.extra_instructions,
+    },
+    skills: {
+      router: override.skills?.router ?? base.skills?.router,
+      router_threshold:
+        override.skills?.router_threshold ?? base.skills?.router_threshold,
+      max_selected: override.skills?.max_selected ?? base.skills?.max_selected,
     },
   };
 }
@@ -245,7 +280,19 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
   const agentsMdContent = formatAgentsMdBlock(discoveredAgents);
 
   const skills = discoverSkills(cwd);
-  const skillsIndex = formatSkillsIndex(skills);
+  const skillRouterMode = yamlCfg.skills?.router ?? DEFAULT_SKILL_ROUTER_MODE;
+  const skillRouterThreshold =
+    yamlCfg.skills?.router_threshold ?? DEFAULT_SKILL_ROUTER_THRESHOLD;
+  const skillMaxSelected =
+    yamlCfg.skills?.max_selected ?? DEFAULT_SKILL_MAX_SELECTED;
+
+  // 当小脑路由激活时，不再往 System Prompt 塞全量技能清单，改由每轮小脑动态装配到尾部（省 Token + 保 Prompt Cache）
+  const useRouter = shouldUseSkillRouter(
+    skills.length,
+    skillRouterMode,
+    skillRouterThreshold,
+  );
+  const skillsIndex = useRouter ? undefined : formatSkillsIndex(skills);
 
   const systemPrompt =
     process.env.LLM_SYSTEM_PROMPT ||
@@ -272,6 +319,9 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     agentsMdContent,
     skills,
     skillsIndex,
+    skillRouterMode,
+    skillRouterThreshold,
+    skillMaxSelected,
     extraInstructions,
     configFiles,
   };

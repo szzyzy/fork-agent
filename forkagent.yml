@@ -31,3 +31,12 @@ agent:
   # 如需完全跳过 Markdown 模板直接内联写死 System Prompt，可取消下方注释：
   # system_prompt: |
   #   你是一个极简终端助手。
+
+skills:
+  # 小脑技能路由模式：
+  #   auto   — 技能数 <= router_threshold 时静态全量注入索引，超过阈值自动切换为「本地粗筛 + 小脑精准装配」
+  #   always — 始终由小脑动态装配（适合提前体验或测试小脑路由）
+  #   off    — 始终静态全量注入索引
+  router: auto
+  router_threshold: 15
+  max_selected: 3

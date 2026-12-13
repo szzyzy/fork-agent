@@ -8,6 +8,12 @@ import {
   resolvePromptTemplatePath,
 } from "../agent/prompt.ts";
 import {
+  formatAssembledSkillsForTurn,
+  routeSkillsWithFastModel,
+  shouldUseSkillRouter,
+} from "../agent/skill-router.ts";
+import type { SkillMeta } from "../agent/skills.ts";
+import {
   getConfigFingerprint,
   loadConfig,
   type AppConfig,
@@ -184,6 +190,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   );
 
   let cachedModels: ModelInfo[] = [];
+  let pinnedSkills: SkillMeta[] = [];
 
   /** 检测 YAML 配置文件是否变更，若变更则无感热更新（保留当前对话树） */
   function autoReloadIfChanged(): void {
@@ -282,6 +289,18 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           setCachedModels: (list) => {
             cachedModels = list;
           },
+          pinSkill: (name: string) => {
+            const hit = config.skills.find((s) => s.name === name);
+            if (!hit) {
+              throw new Error(
+                `未找到技能 "${name}"，输入 /skills 查看可用列表。`,
+              );
+            }
+            if (!pinnedSkills.some((s) => s.name === hit.name)) {
+              pinnedSkills.push(hit);
+            }
+            return hit;
+          },
           switchPrompt: (spec: string) => {
             const resolved = resolvePromptTemplatePath(config.cwd, spec);
             if (!existsSync(resolved.filePath)) {
@@ -314,10 +333,44 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         continue;
       }
 
-      // 从当前 HEAD 回溯组装活跃分支上下文，执行本轮 AgentLoop
+      // 从当前 HEAD 回溯组装活跃分支上下文
       const activeMessages = session.getActiveMessages(config.systemPrompt);
       const checkpointLen = activeMessages.length;
-      activeMessages.push({ role: "user", content: trimmed });
+
+      // 小脑技能路由装配（或手动 /skill 挂载）：保 Prompt Cache，装配在当前 user 消息前
+      const assembledSkills: SkillMeta[] = [...pinnedSkills];
+      pinnedSkills = [];
+
+      const useRouter = shouldUseSkillRouter(
+        config.skills.length,
+        config.skillRouterMode,
+        config.skillRouterThreshold,
+      );
+      if (useRouter) {
+        const routed = await routeSkillsWithFastModel({
+          client,
+          fastModel: currentFastModel,
+          skills: config.skills,
+          userQuery: trimmed,
+          maxSelected: config.skillMaxSelected,
+        });
+        for (const s of routed.selected) {
+          if (!assembledSkills.some((x) => x.name === s.name)) {
+            assembledSkills.push(s);
+          }
+        }
+        if (routed.selected.length > 0) {
+          console.log(
+            `${ANSI.dim}🧠 [小脑装配技能] ${routed.selected.map((s) => s.name).join(", ")} (候选=${routed.candidateCount}, ${routed.durationMs}ms)${ANSI.reset}`,
+          );
+        }
+      }
+
+      const llmUserContent = formatAssembledSkillsForTurn(
+        assembledSkills,
+        trimmed,
+      );
+      activeMessages.push({ role: "user", content: llmUserContent });
 
       try {
         await runAgentTurn({
@@ -330,8 +383,11 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           showMeta: true,
         });
 
-        // 将本轮新产生的 user / assistant / tool 节点按序持久化到树形 JSONL
+        // 持久化到树形 JSONL 时保留干净的原始用户输入（不把临时装配块写进历史树）
         const newMessages = activeMessages.slice(checkpointLen);
+        if (newMessages[0]?.role === "user") {
+          newMessages[0] = { role: "user", content: trimmed };
+        }
         for (const msg of newMessages) {
           session.appendMessage(msg);
         }
@@ -375,6 +431,7 @@ async function handleSlashCommand(
     setFastModel: (m: string) => void;
     getCachedModels: () => ModelInfo[];
     setCachedModels: (list: ModelInfo[]) => void;
+    pinSkill: (name: string) => SkillMeta;
     switchPrompt: (spec: string) => { name: string; filePath: string };
   },
 ): Promise<boolean> {
@@ -618,6 +675,25 @@ async function handleSlashCommand(
       return false;
     }
 
+    case "/skill": {
+      if (!arg) {
+        console.log(
+          `${ANSI.yellow}用法: /skill <技能名>（为下一轮对话强制装配指定技能正文，先用 /skills 查看列表）${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      try {
+        const hit = ctx.pinSkill(arg);
+        console.log(
+          `${ANSI.green}已为下一轮对话挂载技能 [${hit.name}]${ANSI.reset} ${ANSI.dim}(${hit.filePath})${ANSI.reset}\n`,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`${ANSI.red}[错误] ${msg}${ANSI.reset}\n`);
+      }
+      return false;
+    }
+
     case "/skills": {
       const cfg = ctx.getConfig();
       if (cfg.skills.length === 0) {
@@ -650,6 +726,12 @@ async function handleSlashCommand(
         cfg.skills.length > 0
           ? cfg.skills.map((s) => s.name).join(", ")
           : "(无)";
+      const routerActive = shouldUseSkillRouter(
+        cfg.skills.length,
+        cfg.skillRouterMode,
+        cfg.skillRouterThreshold,
+      );
+      const routerState = `${cfg.skillRouterMode} (阈值=${cfg.skillRouterThreshold}, 当前=${routerActive ? "小脑动态装配" : "静态全量索引"})`;
       console.log(
         [
           `${ANSI.dim}当前生效配置:${ANSI.reset}`,
@@ -657,6 +739,7 @@ async function handleSlashCommand(
           `  Prompt预设: ${cfg.promptName} (${cfg.promptTemplateFile})`,
           `  AGENTS.md:  ${agentsText}`,
           `  Skills:     ${skillsText}`,
+          `  Skill路由:  ${routerState}`,
           `  Endpoint:   ${cfg.baseUrl}`,
           `  大脑模型:   ${ctx.getModel()}`,
           `  小脑模型:   ${ctx.getFastModel()}`,
@@ -718,6 +801,7 @@ async function handleSlashCommand(
           "  /prompts               列出 prompts/*.md 全部可用角色预设",
           "  /prompt [名称|序号]    热切换当前会话的 System Prompt 预设",
           "  /skills                列出已自动发现的 Skills（渐进式披露索引）",
+          "  /skill <name>          为下一轮对话手动强制挂载指定技能",
           "  /config                查看当前生效配置（修改 forkagent.yml 或 prompts/*.md 保存即自动生效）",
           "  /models                从 Magpie/网关动态拉取可用模型列表",
           "  /model [id|序号]       查看或切换大脑模型",

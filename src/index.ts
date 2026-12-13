@@ -1,5 +1,10 @@
 import { join } from "node:path";
 import { listPromptProfiles } from "./agent/prompt.ts";
+import {
+  formatAssembledSkillsForTurn,
+  routeSkillsWithFastModel,
+  shouldUseSkillRouter,
+} from "./agent/skill-router.ts";
 import { loadConfig } from "./config.ts";
 import { OpenAICompatClient } from "./llm/openai-client.ts";
 import { SessionTree } from "./session/tree.ts";
@@ -166,12 +171,39 @@ async function main(): Promise<void> {
       console.error("错误: -p / --print 需要提供提示词内容。");
       process.exit(1);
     }
+
+    let userContent = args.printPrompt;
+    if (
+      shouldUseSkillRouter(
+        config.skills.length,
+        config.skillRouterMode,
+        config.skillRouterThreshold,
+      )
+    ) {
+      const routed = await routeSkillsWithFastModel({
+        client,
+        fastModel: config.fastModel,
+        skills: config.skills,
+        userQuery: args.printPrompt,
+        maxSelected: config.skillMaxSelected,
+      });
+      if (routed.selected.length > 0) {
+        console.log(
+          `\x1b[2m🧠 [小脑装配技能] ${routed.selected.map((s) => s.name).join(", ")} (${routed.durationMs}ms)\x1b[0m`,
+        );
+        userContent = formatAssembledSkillsForTurn(
+          routed.selected,
+          args.printPrompt,
+        );
+      }
+    }
+
     await runAgentTurn({
       client,
       model: config.model,
       messages: [
         { role: "system", content: config.systemPrompt },
-        { role: "user", content: args.printPrompt },
+        { role: "user", content: userContent },
       ],
       tools,
       cwd: config.cwd,
