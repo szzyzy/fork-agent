@@ -1,6 +1,11 @@
 # Changelog
 
 ## [2026-12-13]
+### 优化（入口表驱动重构）
+- **重构 `src/index.ts`（735 → 45 行），彻底消除 28 分支 `if/else` 参数解析链与 16 分支 `main()` 瀑布**（`src/index.ts`、`src/cli/args.ts`、`src/cli/entry-commands.ts`、`src/cli/bootstrap.ts`、`tests/cli-args.test.ts`）：
+  - `src/cli/args.ts`：声明式 `FLAG_SPECS` 规格表 + `Map` 查表解析 `parseArgs`（新增参数只需追加 1 条规格）
+  - `src/cli/entry-commands.ts`：轻量只读/工具命令注册表 `EARLY_COMMANDS`（`--version` / `--init` / `--upgrade` / `--doc` / `--patterns` / `--themes` / `--prompts` / `--skills` / `--sessions` / `--models` 等）
+  - `src/cli/bootstrap.ts`：统一运行时装配 `bootstrapRuntime` + 声明式运行模式分发 `MODE_RUNNERS`（`--rpc` / `--serve` / `-p` / 交互式 REPL）
 ### 修复（全量 TypeScript 静态扫描清雷）
 - 修复 **6 处隐藏运行时隐患**（`src/cli/repl.ts`、`src/cli/turn-runner.ts`、`src/cli/interaction-cli.ts`、`src/cli/slash-handlers/config.ts`）：
   - 补回 `repl.ts` 中 `/mode ask` 审批提示漏导入的 `formatToolArgsPreview`、`type AgentPattern` 与 `/goal` 轮末漏声明的 `added`
