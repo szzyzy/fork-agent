@@ -1,12 +1,38 @@
-# ForkAgent 项目规范（AGENTS.md）
+# ForkAgent 项目规范与二开指南（AGENTS.md）
 
-本文件会被 ForkAgent 启动时自动发现并注入 System Prompt（修改保存即自动热更新）。
+本文件会被 ForkAgent 启动时自动发现并注入 System Prompt（修改保存即自动热更新），同时作为人类贡献者与 AI 协作二开的统一依据。
 
-## 工程原则
-- **技术栈**：Bun + TypeScript，核心能力坚持**零第三方运行时依赖**，重在手写吃透底层原理（SSE、Tool Loop、YAML 解析、树形 JSONL、MCP 等）。
-- **无环分层**：`llm/`（协议层） → `tools/`（工具层） / `session/`（会话层） → `agent/`（引擎层） → `cli/`（表现层），禁止反向依赖。
-- **验证命令**：修改代码后务必运行 `bun test` 确保全部单元测试通过。
+## 1. 工程原则与分层架构
+- **技术栈**：Bun + TypeScript，核心能力坚持**零第三方运行时依赖**，手写透明可控的底层模块（SSE、Tool Loop、YAML 解析、树形 JSONL、MCP、语义索引、工作区快照、文档服务、自升级引擎等）。
+- **严格无环分层**（禁止反向依赖）：
+  - `llm/`（协议层）→ `tools/` / `session/` / `snapshot/`（基础能力层）→ `agent/` / `plugin/`（引擎与插件内核层）→ `cli/` / `rpc/`（表现与接入层）。
+- **核心正交解耦约定**：
+  - 权限边界（`/mode`）、角色人设（`/prompt`）、单轮执行范式（`/pattern`）、多轮持久验收目标（`/goal`）保持正交独立，**不将 `/pattern` 与 `/goal` 强耦合嵌套**，各自解决不同形态任务。
 
-## 协作与 Git 约定
-- 每个独立功能或阶段完成后使用**中文**提交 `git commit`，阶段里程碑打 `stage-N` 标签。
+## 2. 二次开发扩展点（按推荐优先级）
+优先通过扩展点增量接入，尽量少改动核心循环：
+1. **Mini-Cordis 插件（最推荐）**：放 `plugins/*.ts` 或 `~/.forkagent/plugins/*.ts`，用 `definePlugin` 声明，通过 `ctx.registerTool` / `registerHook` / `registerCommand` / `registerPattern` / `provide` 挂载能力；开发期用 `/plugin reload <名>` 绕过 ESM 缓存秒级热重载，详见 `docs/PLUGIN_DEV.md`。
+2. **自定义执行范式（Agent Pattern）**：内置位于 `src/agent/patterns/`（`react` / `plan-execute` / `reflexion` / `workflow`），外部通过 `ctx.registerPattern()` 注册，实现 `AgentPattern.run(): AsyncGenerator<PatternEvent>` 即可天然复用 REPL 流式渲染、工具展示、`/debug` Hook 与 `Ctrl+C` 中断。
+3. **确定性 YAML 工作流**：在 `workflows/*.yml` 或 `.forkagent/workflows/*.yml` 声明 `tool` / `shell` / `gate` / `llm` 节点，零幻觉直调工具，可用 `--pattern workflow -p "<名>"` 无头运行。
+4. **Skills / Prompts / Themes / Hooks 热扩展**：
+   - `skills/<name>/SKILL.md`（Frontmatter 支持 `allowed_tools`、`verify`、`max_rounds`、`done_criteria`、`pattern`）；
+   - `prompts/<name>.md`、`themes/<name>.yml`、`hooks/*.ts`（`defineHook`），均免重启热发现。
+5. **外部生态接入**：MCP 服务器（stdio / Streamable HTTP）与外部 CLI Subagent（`claude`/`codex`/`gemini`/自定义）统一在 `forkagent.yml` 配置，详见 `docs/MCP_GUIDE.md`、`docs/SUBAGENT_GUIDE.md`、`docs/RPC_GUIDE.md`。
+
+## 3. 验证与质量门禁（改完必做）
+- **单元测试**：每次修改后务必运行 `bun test` 确保全部用例通过；新增模块或修复 Bug 须同步补齐 `tests/*.test.ts`。
+- **CLI 端到端冒烟**：凡修改 `src/cli/repl.ts`、`src/cli/commands.ts` 或 `src/index.ts`，除 `bun test` 外**必须实际执行被改动的 CLI 参数或斜杠命令**（例如 `printf '/help\n/pattern\n/exit\n' | bun run src/index.ts`），防止漏导入或运行时 `ReferenceError`。
+- **文档同步**：新增命令/参数须同步补齐 `src/cli/commands.ts` Tab 补全、`README.md` / `docs/USER_GUIDE.md`（本地可通过 `npm run start -- --doc` 实时预览）。
+
+## 4. 开源发布与升级规范（GitHub Releases）
+- **升级源解析顺序**：`FORKAGENT_GITHUB_REPO` 环境变量 > `forkagent.yml` 的 `update.github_repo` > 自动识别 `git remote origin` 的 `github.com/<owner>/<repo>` > 回退标准 Git 分支升级。
+- **标准发版流程**：
+  1. 更新 `package.json` 的 `version`（SemVer）并核对 `CHANGELOG.md`；
+  2. 运行 `bun test` 全绿（可选 `bun run build` 本地验证单文件编译）；
+  3. 中文提交后打标签并推送：`git tag vX.Y.Z && git push origin main --tags`；
+  4. `.github/workflows/release.yml` 自动跑测试并跨平台编译发布 macOS（arm64/x64）、Linux（x64）、Windows（x64）单文件二进制至 GitHub Releases，客户端通过 `--upgrade` / `/upgrade` 即可原子升级与一键 `rollback`。
+- **升级兼容红线**：任何升级改动不得破坏已有 `~/.forkagent/`（偏好、升级状态）与 `.forkagent/`（树形 JSONL 会话、长期记忆、Plan、Goal、快照）磁盘格式，新增字段一律提供向后兼容默认值。
+
+## 5. 协作与 Git 约定
+- 每个独立功能或阶段完成后使用**中文**提交 `git commit`，阶段里程碑打 `stage-N` 标签，正式发版打 `vX.Y.Z` 标签。
 - 每次代码变更同步更新根目录 `CHANGELOG.md`（按日期倒序，分新增/优化/修复）。

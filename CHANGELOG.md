@@ -20,6 +20,7 @@
   - 抽象统一 `AgentPattern` + `PatternRegistry` 接口，内置 4 大经典工作模式：`react`（默认 ReAct 循环）、`plan-execute`（Planner 拆结构化步骤 → Executor 逐项推进 → 遇错自动 Re-plan）、`reflexion`（Actor 执行 → Critic 打分批判 → 提炼反思记忆迭代优化）、`workflow`（基于零依赖 YAML 的确定性流水线，`tool`/`shell`/`gate` 节点零 LLM 幻觉直调 + 条件分支 `when` + `{{steps.<id>.output}}` 插值 + 可选 `llm` 汇总节点，内置 `workflows/repo-check.yml`）
   - 支持 `/pattern <name>` 会话级切换（底部状态栏同步显示范式徽章）、`/pattern <name> <任务>` 单次执行、Tab 自动补全（含工作流名），`SKILL.md` frontmatter 支持可选 `pattern:` 字段，且 `PluginKernel` 暴露 `ctx.registerPattern()` 供外部插件热注册自定义范式（如 ToT/Debate）
 ### 优化与修复
+- 完善 **`AGENTS.md` 项目规范与二开/发版指南**：补齐无环分层、5 类二开扩展点（Plugin/Pattern/Workflow/Skill/MCP）、CLI 端到端冒烟门禁、GitHub Releases 标准发版流程与升级数据兼容红线
 - **Chat / Session 内部命令全闭环升级**（`src/session/tree.ts`、`src/cli/repl.ts`、`src/cli/commands.ts`、`src/cli/markdown.ts`）：
   - 新增 `/new [标题]`（原地开启全新独立会话并自动清理旧空会话）、`/rename <新标题>`（会话重命名）、`/sessions rm <id>`（删除废弃历史会话，禁止误删当前会话）、`/export [路径.md]`（导出当前活跃分支为纯净 Markdown）
   - `/checkout`（`/co`）与 `/fork` 补齐当前会话书签标签 + 最近节点 ID（带消息预览）二级 Tab 补全，告别肉眼抄 8 位节点 ID
