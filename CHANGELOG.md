@@ -2,10 +2,10 @@
 
 ## [2026-12-13]
 ### 修复（追加）
-- 修复 **底栏上下文用量轮末「缩水」失真与跨会话/分支/压缩窗口同步**（`src/session/tree.ts`、`src/cli/repl.ts`、`tests/usage-window.test.ts`）：
+- 修复 **底栏上下文用量轮末「缩水」失真与跨会话/分支/压缩窗口同步**（`src/session/tree.ts`、`src/cli/repl.ts`、`tests/usage-window.test.ts`、`docs/USER_GUIDE.md`）：
   - **执行中不再跨步累加**：`onUsageUpdate` 语义从「跨步累加 prompt+completion」改为「最近一步真实窗口占用」，修复多步 Tool Loop 底栏虚高数倍；非 TTY 下同样记录供 `/usage`、`/context` 与持久化复用
   - **SessionTree 持久化真实 `windowTokens`**：`SessionMessageNode` 向后兼容新增可选字段 `windowTokens`（落盘在每轮最后一条 `assistant` 节点），`SessionTree.getHeadWindowTokens()` 在 `-s` / `/resume` / `/checkout` / `/fork` 时直接精准还原 API 实测窗口值，旧会话自动回退本地估算（含 `toolDefinitions` Schema）
-  - **补齐 `/clear`、`/compact`、自动压缩与 `/usage`、`/context` 统一口径**：`/clear`、`/compact`、自动压缩均同步清空 `lastReportedWindowTokens` 回退重算；`/usage reset` 仅清零累计计费统计不破坏窗口占用；`/usage` 与 `/context` 统一优先展示 API 实测值并附本地明细估算
+  - **补齐 `/clear`、`/compact`、自动压缩与 `/usage`、`/context` 统一口径**：`/clear`、`/compact`、自动压缩均同步清空 `lastReportedWindowTokens` 回退重算；`/usage reset` 仅清零累计计费统计不破坏窗口占用；`/usage` 与 `/context` 统一优先展示 API 实测值并附本地明细估算；同步在 `docs/USER_GUIDE.md` 补全 `/usage`、`/clear` vs `/new` vs `/compact` 选型表与 4 个典型实战示例
 ### 优化
 - 重构 **AgentLoop 防死循环双层护栏（Loop Guard）并调整默认步数硬顶**（`src/agent/loop.ts`、`src/config.ts`、`forkagent.yml`、`src/subagent/runner.ts`、`src/agent/patterns/plan-execute.ts`、`src/agent/patterns/reflexion.ts`、`src/cli/repl.ts`、`tests/agent-loop.test.ts`、`tests/yaml.test.ts`、`docs/USER_GUIDE.md`）：
   - **两层正交护栏**：将「防死循环」与「单轮步数硬顶」解耦——内置 `doom_loop`（相同 `tool + args` 近窗重复 ≥3 次立即熔断）、`error_streak`（连续 5 步工具全报错熔断）与基于信息增益的 `no_progress`（连续 6 步既无成功写入、又无任何新的非空工具输出时自动收尾，正常多步只读调研/核对/编码绝不误杀，真卡死时 3~6 步快速止损）
