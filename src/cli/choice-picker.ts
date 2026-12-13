@@ -20,6 +20,10 @@ export interface InteractiveChoiceOptions {
   question: string;
   options: ChoiceOption[];
   allowCustom?: boolean;
+  /** 初始高亮项下标（如当前已选模型/主题） */
+  initialIndex?: number;
+  /** 可视区最多展示条数（超出自动滚动，默认 12，防止长模型列表撑爆终端） */
+  maxVisible?: number;
 }
 
 export interface InteractiveChoiceResult {
@@ -83,7 +87,15 @@ export async function promptInteractiveChoice(
   ];
 
   return new Promise<InteractiveChoiceResult>((resolve) => {
-    let selected = 0;
+    const maxVisible = Math.max(4, opts.maxVisible ?? 12);
+    let selected =
+      typeof opts.initialIndex === "number" &&
+      opts.initialIndex >= 0 &&
+      opts.initialIndex < allItems.length
+        ? opts.initialIndex
+        : 0;
+    let windowStart = 0;
+    let visibleCount = Math.min(allItems.length, maxVisible);
     let inCustomInput = false;
     let customChars: string[] = [];
     let customCursor = 0;
@@ -96,6 +108,13 @@ export async function promptInteractiveChoice(
       const ic = theme.icons;
       const maxCols = Math.max(44, (output.columns || 100) - 4);
 
+      visibleCount = Math.min(allItems.length, maxVisible);
+      if (selected < windowStart) windowStart = selected;
+      if (selected >= windowStart + visibleCount) {
+        windowStart = selected - visibleCount + 1;
+      }
+      windowStart = Math.max(0, Math.min(windowStart, allItems.length - visibleCount));
+
       let buf = "";
       if (renderedLines > 0) {
         buf += `\x1b[${renderedLines}A`;
@@ -103,18 +122,25 @@ export async function promptInteractiveChoice(
       buf += `\r${CLEAR_TO_END}`;
 
       const lines: string[] = [];
+      const pageHint =
+        allItems.length > visibleCount
+          ? ` ${c.muted}(${selected + 1}/${allItems.length})${c.reset}`
+          : "";
       lines.push(
-        `${c.primary}╭─ ❓ ${c.bold}${opts.question}${c.reset}`,
+        `${c.primary}╭─ ❓ ${c.bold}${opts.question}${c.reset}${pageHint}`,
       );
 
-      for (let i = 0; i < allItems.length; i++) {
+      for (let offset = 0; offset < visibleCount; offset++) {
+        const i = windowStart + offset;
         const item = allItems[i]!;
         const isSel = i === selected && !inCustomInput;
-        const letter = item.isCustom
+        const prefixNum = item.isCustom
           ? ""
-          : `${String.fromCharCode(65 + i)}. `;
+          : allItems.length <= 26
+            ? `${String.fromCharCode(65 + i)}. `
+            : `${i + 1}. `;
         const descPart = item.description ? ` — ${item.description}` : "";
-        const rawText = `${letter}${item.label}${descPart}`;
+        const rawText = `${prefixNum}${item.label}${descPart}`;
         const clipped =
           terminalWidth(rawText) > maxCols - 8
             ? `${rawText.slice(0, Math.max(16, Math.floor((maxCols - 10) * 0.7)))}…`
@@ -212,10 +238,10 @@ export async function promptInteractiveChoice(
     const onData = (chunk: Buffer | string) => {
       const s = typeof chunk === "string" ? chunk : chunk.toString("utf-8");
 
-      // 1. 接收 DSR 光标位置报告：此时光标位于最后一行（footer），首选项位于 footerRow - allItems.length
+      // 1. 接收 DSR 光标位置报告：此时光标位于最后一行（footer），首选项位于 footerRow - visibleCount
       const posReport = parseCursorPositionReport(s);
       if (posReport) {
-        firstOptionRow = posReport.row - allItems.length;
+        firstOptionRow = posReport.row - visibleCount;
         return;
       }
 
@@ -223,14 +249,17 @@ export async function promptInteractiveChoice(
       const mouse = parseSgrMouseEvent(s);
       if (mouse) {
         if (mouse.pressed && mouse.button === 0 && !inCustomInput) {
-          const hit = resolveChoiceIndexFromClick(
+          const hitOffset = resolveChoiceIndexFromClick(
             mouse.row,
             firstOptionRow,
-            allItems.length,
+            visibleCount,
           );
-          if (hit !== null) {
-            selected = hit;
-            confirmIndex(hit);
+          if (hitOffset !== null) {
+            const actualIdx = windowStart + hitOffset;
+            if (actualIdx >= 0 && actualIdx < allItems.length) {
+              selected = actualIdx;
+              confirmIndex(actualIdx);
+            }
           }
         }
         return;

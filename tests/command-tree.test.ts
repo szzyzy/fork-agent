@@ -179,10 +179,23 @@ describe("去中心化命令注册中心与无限级递归补全/子帮助 (Comm
   test("输入 `/` 自动弹出菜单并按「🕒 最近使用 → ★ 常用精选 → 其余命令」智能排序", () => {
     // 1. 自动弹菜单触发条件
     expect(shouldAutoOpenMenuOnInsert("/", "/")).toBe(true);
+    expect(shouldAutoOpenMenuOnInsert("/model ", " ")).toBe(true);
+    expect(shouldAutoOpenMenuOnInsert("hello ", " ")).toBe(false);
     expect(shouldAutoOpenMenuOnInsert("src/", "/")).toBe(false);
     expect(shouldAutoOpenMenuOnInsert("$", "$")).toBe(true);
     expect(shouldAutoOpenMenuOnInsert("帮我用 @", "@")).toBe(true);
     expect(shouldAutoOpenMenuOnInsert("a@b", "@")).toBe(false);
+
+    // 1b. 子命令/参数支持子串模糊匹配（如 `/model glm` 直接命中 `auto/glm-5.4`）
+    const glmComp = computeSlashCompletions("/model glm", {
+      getPromptProfiles: () => [],
+      getSkills: () => [],
+      getCachedModels: () => [
+        { id: "auto/deepseek-v4.1-flash", label: "DeepSeek" },
+        { id: "auto/glm-5.4", label: "GLM 5.4" },
+      ],
+    });
+    expect(glmComp.completions).toEqual(["auto/glm-5.4"]);
 
     // 2. MRU 最近命令持久化
     const dir = mkdtempSync(join(tmpdir(), "forkagent-recent-cmd-"));

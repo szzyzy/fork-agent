@@ -237,7 +237,8 @@ function filterCandidates(
 ): CommandCompletionCandidate[] {
   const lower = currentToken.toLowerCase();
   const seen = new Set<string>();
-  const out: CommandCompletionCandidate[] = [];
+  const prefixMatches: CommandCompletionCandidate[] = [];
+  const subMatches: CommandCompletionCandidate[] = [];
   for (const item of items) {
     const key = `${item.value}\0${item.label}`;
     if (seen.has(key)) continue;
@@ -245,10 +246,14 @@ function filterCandidates(
     const matchLabel = item.label.trim().toLowerCase();
     if (!lower || matchVal.startsWith(lower) || matchLabel.startsWith(lower)) {
       seen.add(key);
-      out.push(item);
+      prefixMatches.push(item);
+    } else if (matchVal.includes(lower) || matchLabel.includes(lower)) {
+      // 支持子串匹配（如 `/model glm` 直接命中 `auto/glm-5.4`）
+      seen.add(key);
+      subMatches.push(item);
     }
   }
-  return out;
+  return [...prefixMatches, ...subMatches];
 }
 
 function subcommandToCandidate(sub: CommandNode): CommandCompletionCandidate {

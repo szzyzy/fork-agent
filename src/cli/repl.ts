@@ -586,6 +586,35 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   console.log();
 
   let cachedModels: ModelInfo[] = [];
+  const getEffectiveModelsList = (): ModelInfo[] => {
+    const seen = new Set<string>();
+    const out: ModelInfo[] = [];
+    const pushIfNew = (m: ModelInfo) => {
+      if (!m.id || seen.has(m.id)) return;
+      seen.add(m.id);
+      out.push(m);
+    };
+    for (const m of cachedModels) pushIfNew(m);
+    if (currentModel) pushIfNew({ id: currentModel, label: "当前大脑模型" });
+    if (currentFastModel) pushIfNew({ id: currentFastModel, label: "当前小脑模型" });
+    const provList = Object.values(config.providers);
+    const multi = provList.length > 1;
+    for (const p of provList) {
+      if (p.defaultModel) {
+        pushIfNew({
+          id: multi ? `${p.name}/${p.defaultModel}` : p.defaultModel,
+          label: `[${p.name} · ${p.api}] 默认大脑`,
+        });
+      }
+      if (p.fastModel) {
+        pushIfNew({
+          id: multi ? `${p.name}/${p.fastModel}` : p.fastModel,
+          label: `[${p.name} · ${p.api}] 默认小脑`,
+        });
+      }
+    }
+    return out;
+  };
   const prefetchGatewayModels = () => {
     if (!config.llmConfigured || !client.listModels) return;
     void client
@@ -832,7 +861,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       completionCtx: {
         getPromptProfiles: () => listPromptProfiles(config.cwd),
         getSkills: () => config.skills,
-        getCachedModels: () => cachedModels,
+        getCachedModels: () => getEffectiveModelsList(),
         getSessions: () => SessionTree.listSessions(opts.sessionsDir),
         getCopyableBlocks: () => copyBuffer.list(),
         getThemes: () => listThemes(config.cwd),
@@ -1435,7 +1464,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           setFastModel: (m) => {
             currentFastModel = m;
           },
-          getCachedModels: () => cachedModels,
+          getCachedModels: () => getEffectiveModelsList(),
           setCachedModels: (list) => {
             cachedModels = list;
           },
@@ -2189,107 +2218,152 @@ async function handleSlashCommand(
       return false;
     }
 
-    case "/models": {
-      const client = ctx.getClient();
-      if (!client.listModels) {
-        console.log(`${ANSI.yellow}当前客户端不支持列出模型。${ANSI.reset}\n`);
-        return false;
-      }
-      try {
-        const models = await client.listModels();
-        ctx.setCachedModels(models);
-        if (models.length === 0) {
-          console.log(`${ANSI.yellow}网关未返回可用模型。${ANSI.reset}\n`);
-          return false;
-        }
-        console.log(
-          `${ANSI.dim}可用模型 (${models.length})，可用 /model <序号|id> 切换:${ANSI.reset}`,
-        );
-        for (const [i, m] of models.entries()) {
-          const currentMark =
-            m.id === ctx.getModel() ? `${ANSI.green}*${ANSI.reset}` : " ";
-          const flags = [
-            m.supportsTools ? "tools" : "",
-            m.supportsReasoning ? "reasoning" : "",
-          ]
-            .filter(Boolean)
-            .join(",");
-          const extra = m.label ? ` (${m.label})` : "";
-          const flagText = flags ? ` [${flags}]` : "";
-          console.log(
-            ` ${currentMark} [${i + 1}] ${ANSI.cyan}${m.id}${ANSI.reset}${ANSI.dim}${extra}${flagText}${ANSI.reset}`,
-          );
-        }
-        console.log();
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.error(`${ANSI.red}[错误] ${msg}${ANSI.reset}\n`);
-      }
-      return false;
-    }
-
+    case "/models":
     case "/model":
-      if (!arg) {
-        console.log(
-          `${ANSI.dim}当前大脑模型: ${ctx.getModel()}（用 /model <ID|序号> 切换，/models 拉取全部模型）${ANSI.reset}\n`,
-        );
-      } else {
+    case "/fast-model": {
+      const isFast = cmd === "/fast-model";
+      const roleLabel = isFast ? "小脑模型" : "大脑模型";
+      const currentVal = isFast ? ctx.getFastModel() : ctx.getModel();
+
+      if (arg && cmd !== "/models") {
         const idx = /^\d+$/.test(arg) ? Number(arg) - 1 : -1;
         const cached = ctx.getCachedModels();
         const resolved =
           idx >= 0 && idx < cached.length ? cached[idx]!.id : arg;
-        ctx.setModel(resolved);
+        if (isFast) ctx.setFastModel(resolved);
+        else ctx.setModel(resolved);
         console.log(
-          `${ANSI.yellow}已切换大脑模型为: ${resolved}${ANSI.reset} ${ANSI.dim}（仅本会话生效）${ANSI.reset}\n`,
+          `${ANSI.yellow}已切换${roleLabel}为: ${resolved}${ANSI.reset} ${ANSI.dim}（仅本会话生效）${ANSI.reset}\n`,
         );
-      }
-      return false;
-
-    case "/fast-model":
-      if (!arg) {
-        console.log(
-          `${ANSI.dim}当前小脑模型: ${ctx.getFastModel()}${ANSI.reset}\n`,
-        );
-      } else {
-        const idx = /^\d+$/.test(arg) ? Number(arg) - 1 : -1;
-        const cached = ctx.getCachedModels();
-        const resolved =
-          idx >= 0 && idx < cached.length ? cached[idx]!.id : arg;
-        ctx.setFastModel(resolved);
-        console.log(
-          `${ANSI.yellow}已切换小脑模型为: ${resolved}${ANSI.reset} ${ANSI.dim}（仅本会话生效）${ANSI.reset}\n`,
-        );
-      }
-      return false;
-
-    case "/prompts": {
-      const cfg = ctx.getConfig();
-      const profiles = listPromptProfiles(cfg.cwd);
-      if (profiles.length === 0) {
-        console.log(`${ANSI.yellow}未找到任何 prompts/*.md 预设。${ANSI.reset}\n`);
         return false;
       }
-      console.log(
-        `${ANSI.dim}可用 Prompt 预设 (${profiles.length})，用 /prompt <名称|序号> 切换:${ANSI.reset}`,
-      );
-      for (const [i, p] of profiles.entries()) {
-        const mark =
-          p.name === cfg.promptName ? `${ANSI.green}*${ANSI.reset}` : " ";
-        const src = p.source === "project" ? " [project]" : "";
+
+      // 无参或 /models：拉取最新网关模型列表，在 TTY 中弹出支持 ↑/↓ 方向键与鼠标点击的交互选择卡片
+      const client = ctx.getClient();
+      let models: ModelInfo[] = ctx.getCachedModels();
+      if (client.listModels) {
+        try {
+          const fresh = await client.listModels();
+          if (fresh.length > 0) {
+            ctx.setCachedModels(fresh);
+            models = fresh;
+          }
+        } catch (err) {
+          if (models.length === 0) {
+            const msg = err instanceof Error ? err.message : String(err);
+            console.error(`${ANSI.red}[错误] ${msg}${ANSI.reset}\n`);
+            return false;
+          }
+        }
+      }
+
+      if (models.length === 0) {
         console.log(
-          ` ${mark} [${i + 1}] ${ANSI.cyan}${p.name}${ANSI.reset}${ANSI.dim} — ${p.summary}${src}${ANSI.reset}`,
+          `${ANSI.yellow}当前${roleLabel}: ${currentVal}（网关未返回可用模型列表，可直接输入 \`${cmd} <模型ID>\` 切换）。${ANSI.reset}\n`,
+        );
+        return false;
+      }
+
+      if (input.isTTY && output.isTTY) {
+        const curIdx = Math.max(
+          0,
+          models.findIndex((m) => m.id === currentVal),
+        );
+        const pick = await promptInteractiveChoice({
+          question: `选择${roleLabel}（当前: ${currentVal} · 共 ${models.length} 个可用）：`,
+          options: models.map((m) => {
+            const isCur = m.id === currentVal;
+            const flags = [
+              isCur ? "✓ 当前" : "",
+              m.label ?? "",
+              m.contextWindow ? `${Math.round(m.contextWindow / 1000)}k` : "",
+              m.supportsTools ? "tools" : "",
+              m.supportsReasoning ? "reasoning" : "",
+            ]
+              .filter(Boolean)
+              .join(" · ");
+            return {
+              label: m.id,
+              description: flags || undefined,
+            };
+          }),
+          initialIndex: curIdx,
+          maxVisible: 12,
+          allowCustom: true,
+        });
+        if (!pick.cancelled) {
+          const chosen = pick.isCustom
+            ? pick.answer.trim()
+            : models[pick.selectedIndex ?? 0]?.id;
+          if (chosen) {
+            if (isFast) ctx.setFastModel(chosen);
+            else ctx.setModel(chosen);
+            console.log(
+              `${ANSI.yellow}已切换${roleLabel}为: ${chosen}${ANSI.reset} ${ANSI.dim}（仅本会话生效）${ANSI.reset}\n`,
+            );
+          }
+        }
+        return false;
+      }
+
+      console.log(
+        `${ANSI.dim}可用模型 (${models.length})，当前${roleLabel}: ${currentVal}，可用 ${cmd} <序号|id> 切换:${ANSI.reset}`,
+      );
+      for (const [i, m] of models.entries()) {
+        const currentMark =
+          m.id === currentVal ? `${ANSI.green}*${ANSI.reset}` : " ";
+        const flags = [
+          m.supportsTools ? "tools" : "",
+          m.supportsReasoning ? "reasoning" : "",
+        ]
+          .filter(Boolean)
+          .join(",");
+        const extra = m.label ? ` (${m.label})` : "";
+        const flagText = flags ? ` [${flags}]` : "";
+        console.log(
+          ` ${currentMark} [${i + 1}] ${ANSI.cyan}${m.id}${ANSI.reset}${ANSI.dim}${extra}${flagText}${ANSI.reset}`,
         );
       }
       console.log();
       return false;
     }
 
+    case "/prompts":
     case "/prompt": {
       const cfg = ctx.getConfig();
-      if (!arg) {
-        const profiles = listPromptProfiles(cfg.cwd);
+      const profiles = listPromptProfiles(cfg.cwd);
+      if (!arg || cmd === "/prompts") {
+        if (profiles.length === 0) {
+          console.log(`${ANSI.yellow}未找到任何 prompts/*.md 预设。${ANSI.reset}\n`);
+          return false;
+        }
+        if (input.isTTY && output.isTTY) {
+          const curIdx = Math.max(
+            0,
+            profiles.findIndex((p) => p.name === cfg.promptName),
+          );
+          const pick = await promptInteractiveChoice({
+            question: `选择 System Prompt 预设（当前: ${cfg.promptName}）：`,
+            options: profiles.map((p) => ({
+              label: p.name,
+              description: `${p.name === cfg.promptName ? "✓ 当前 · " : ""}${p.summary}${p.source === "project" ? " [project]" : ""}`,
+            })),
+            initialIndex: curIdx,
+            allowCustom: false,
+          });
+          if (!pick.cancelled && pick.selectedIndex !== undefined) {
+            const chosen = profiles[pick.selectedIndex];
+            if (chosen) {
+              const resolved = ctx.switchPrompt(chosen.name);
+              console.log(
+                `${ANSI.green}已切换 System Prompt 预设为 [${resolved.name}]${ANSI.reset} ${ANSI.dim}(${resolved.filePath}，仅本会话生效)${ANSI.reset}\n`,
+              );
+            }
+          }
+          return false;
+        }
         console.log(
-          `${ANSI.dim}当前 Prompt 预设: ${cfg.promptName}（用 /prompt <名称|序号> 切换，仅本会话生效）:${ANSI.reset}`,
+          `${ANSI.dim}可用 Prompt 预设 (${profiles.length})，当前: ${cfg.promptName}，用 /prompt <名称|序号> 切换:${ANSI.reset}`,
         );
         for (const [i, p] of profiles.entries()) {
           const mark =
@@ -2303,7 +2377,6 @@ async function handleSlashCommand(
         return false;
       }
       try {
-        const profiles = listPromptProfiles(cfg.cwd);
         const idx = /^\d+$/.test(arg) ? Number(arg) - 1 : -1;
         const target =
           idx >= 0 && idx < profiles.length ? profiles[idx]!.name : arg;
@@ -2429,27 +2502,36 @@ async function handleSlashCommand(
       return false;
     }
 
-    case "/themes": {
-      const cfg = ctx.getConfig();
-      const themes = listThemes(cfg.cwd);
-      console.log(
-        `${ANSI.dim}可用配色主题 (${themes.length})，用 /theme <名称|序号> 或 /theme <Tab> 热切换:${ANSI.reset}`,
-      );
-      for (const [i, t] of themes.entries()) {
-        const mark =
-          t.name === cfg.themeName ? `${ANSI.green}*${ANSI.reset}` : " ";
-        console.log(
-          ` ${mark} [${i + 1}] ${t.swatches} ${ANSI.cyan}${t.name}${ANSI.reset} ${ANSI.dim}[${t.source}] — ${t.description}${ANSI.reset}`,
-        );
-      }
-      console.log();
-      return false;
-    }
-
+    case "/themes":
     case "/theme": {
       const cfg = ctx.getConfig();
-      if (!arg) {
-        const themes = listThemes(cfg.cwd);
+      const themes = listThemes(cfg.cwd);
+      if (!arg || cmd === "/themes") {
+        if (input.isTTY && output.isTTY && themes.length > 0) {
+          const curIdx = Math.max(
+            0,
+            themes.findIndex((t) => t.name === cfg.themeName),
+          );
+          const pick = await promptInteractiveChoice({
+            question: `选择终端配色主题（当前: ${cfg.themeName}，全局自动记忆）：`,
+            options: themes.map((t) => ({
+              label: `${t.swatches} ${t.name}`,
+              description: `${t.name === cfg.themeName ? "✓ 当前 · " : ""}[${t.source}] ${t.description}`,
+            })),
+            initialIndex: curIdx,
+            allowCustom: false,
+          });
+          if (!pick.cancelled && pick.selectedIndex !== undefined) {
+            const chosen = themes[pick.selectedIndex];
+            if (chosen) {
+              const nextTheme = ctx.switchTheme(chosen.name);
+              console.log(
+                `${ANSI.green}已切换并全局记住主题 [${nextTheme.name}]${ANSI.reset} ${ANSI.dim}— ${nextTheme.description} (已写入 ${getDefaultPreferencesPath()})${ANSI.reset}\n`,
+              );
+            }
+          }
+          return false;
+        }
         console.log(
           `${ANSI.dim}可用配色主题 (${themes.length})，用 /theme <名称|序号> 热切换并全局记住:${ANSI.reset}`,
         );
@@ -2464,7 +2546,6 @@ async function handleSlashCommand(
         return false;
       }
       try {
-        const themes = listThemes(cfg.cwd);
         const idx = /^\d+$/.test(arg) ? Number(arg) - 1 : -1;
         const target =
           idx >= 0 && idx < themes.length ? themes[idx]!.name : arg;
