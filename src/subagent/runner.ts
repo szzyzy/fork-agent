@@ -747,3 +747,50 @@ export function formatSubagentResult(res: SubagentRunResult): string {
   }
   return lines.filter((l) => l !== undefined).join("\n").trim();
 }
+
+/**
+ * 提取用户句子中行内点名的 `@subagent`（如 "@researcher 分析架构" 或 "@reviewer @claude 双视角审代码"）
+ * 仅匹配位于行首或空白后的 `@名称`（不会误伤邮箱地址 foo@bar.com），且只返回有效存在的子代理名。
+ */
+export function extractInlineSubagentMentions(
+  input: string,
+  validNames: string[],
+): string[] {
+  if (!input.includes("@") || validNames.length === 0) return [];
+  const lowerMap = new Map(validNames.map((n) => [n.toLowerCase(), n]));
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const regex = /(?:^|\s)@([a-zA-Z0-9_-]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = regex.exec(input)) !== null) {
+    const canonical = lowerMap.get(m[1]!.toLowerCase());
+    if (canonical && !seen.has(canonical)) {
+      seen.add(canonical);
+      found.push(canonical);
+    }
+  }
+  return found;
+}
+
+/**
+ * 将行内 `@subagent` 点名包装为明确的委派指令，确保主代理 100% 精准调度指定子代理并汇总结果
+ */
+export function formatSubagentDirectiveForTurn(
+  agents: string[],
+  userPrompt: string,
+): string {
+  if (agents.length === 0) return userPrompt;
+  if (agents.length === 1) {
+    return (
+      `[系统路由指令] 用户已通过 @${agents[0]} 明确指定使用子代理 "${agents[0]}" 完成本任务。` +
+      `请调用 delegate_subagent(agent="${agents[0]}", ...) 将任务委派给它（若涉及修改代码请开启 worktree: true），然后向用户汇报汇总结果。\n\n` +
+      userPrompt
+    );
+  }
+  const list = agents.map((a) => `"${a}"`).join(", ");
+  return (
+    `[系统路由指令] 用户已通过 ${agents.map((a) => `@${a}`).join(" ")} 明确指定并发使用 ${agents.length} 个子代理 (${list})。` +
+    `请调用 parallel_subagents 同时派发这 ${agents.length} 个子代理（写代码任务分别开启 worktree: true），最后整合各方结果回复用户。\n\n` +
+    userPrompt
+  );
+}

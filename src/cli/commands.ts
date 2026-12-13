@@ -3,6 +3,7 @@ import type { SkillMeta } from "../agent/skills.ts";
 import type { ModelInfo } from "../llm/types.ts";
 import type { PluginCommandSpec, PluginSummary } from "../plugin/kernel.ts";
 import type { SessionSummary } from "../session/tree.ts";
+import type { SubagentStatus } from "../subagent/types.ts";
 import type { CopyableBlock } from "./markdown.ts";
 import { formatRelativeTime } from "./session-picker.ts";
 import type { ThemeInfo } from "./theme.ts";
@@ -238,6 +239,7 @@ export interface CompletionContext {
   getThemes?: () => ThemeInfo[];
   getPlugins?: () => PluginSummary[];
   getPluginCommands?: () => PluginCommandSpec[];
+  getSubagents?: () => SubagentStatus[];
 }
 
 export interface CompletionResult {
@@ -274,6 +276,30 @@ export function computeSlashCompletions(
       // 句子里插技能名后通常还要继续写任务，不自动提交
       submitOnEnter: false,
     }));
+    return {
+      completions: candidates.map((c) => c.value),
+      substring: token,
+      candidates,
+    };
+  }
+
+  // 1b. 支持句子任意位置的 `@subagent` 行内子代理点名补全（如 "@researcher " 或 "用 @coder @claude "）
+  const atMatch = line.match(/(?:^|\s)(@[a-zA-Z0-9_-]*)$/);
+  if (atMatch && ctx.getSubagents) {
+    const token = atMatch[1]!;
+    const prefix = token.slice(1).toLowerCase();
+    const matchedAgents = ctx
+      .getSubagents()
+      .filter((s) => !s.profile.disabled && s.profile.name.toLowerCase().startsWith(prefix));
+    const candidates: CompletionCandidate[] = matchedAgents.map((s) => {
+      const mark = s.available ? "✓" : "✗";
+      return {
+        value: `@${s.profile.name} `,
+        label: `@${s.profile.name}`,
+        desc: `[${s.profile.backend} ${mark}] ${s.profile.description}`,
+        submitOnEnter: false,
+      };
+    });
     return {
       completions: candidates.map((c) => c.value),
       substring: token,
@@ -523,7 +549,36 @@ export function computeSlashCompletions(
   }
 
   if (cmd === "/subagent") {
+    const agentCandidates: CompletionCandidate[] = (
+      ctx.getSubagents ? ctx.getSubagents() : []
+    ).map((s) => {
+      const mark = s.profile.disabled ? "⏸" : s.available ? "✓" : "✗";
+      return {
+        value: `${s.profile.name} `,
+        label: `${s.profile.name}`,
+        desc: `[${s.profile.backend} ${mark}] ${s.profile.description}`,
+        submitOnEnter: false,
+      };
+    });
+
+    if (
+      prevToken === "run" ||
+      prevToken === "show" ||
+      prevToken === "enable" ||
+      prevToken === "disable" ||
+      prevToken === "remove"
+    ) {
+      return matchArg(
+        agentCandidates.map((c) => ({
+          ...c,
+          value: prevToken === "run" ? c.value : c.label,
+          submitOnEnter: prevToken !== "run",
+        })),
+      );
+    }
+
     return matchArg([
+      ...agentCandidates,
       {
         value: "list",
         label: "list",

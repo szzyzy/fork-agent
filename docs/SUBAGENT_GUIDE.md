@@ -68,18 +68,19 @@ subagents:
 
 ---
 
-## 3. 主代理自动调度与混合并发
+## 3. 主代理自动调度、自然语言拆任务与 `@subagent` 点名
 
-挂载插件后，主代理会自动获得两个工具：
+挂载插件后，主代理会自动获得 `delegate_subagent` 与 `parallel_subagents`，并在 `prompts/*.md` 中内置了多代理分治准则。支持 3 种自然触发方式：
 
-1. **`delegate_subagent`**：单任务委派，参数 `{ agent, task, context?, worktree? }`。
-2. **`parallel_subagents`**：多子代理并行扇出，参数 `{ tasks: [{ agent, task, context?, worktree? }, ...] }`。
-
-你可以直接用自然语言让主代理编排混合团队，例如：
-> “并行派 `researcher` 梳理 `src/session/` 的数据流，同时派 `claude` 从安全角度审查 `src/mcp/`，最后把两边结论汇总给我。”
-
-或者并行写代码：
-> “用 `parallel_subagents` 分别开启 `worktree: true`，派 `coder` 实现模块 A、派 `codex` 实现模块 B，互不干扰。”
+1. **自然语言直接说数量或意图**：
+   - *“帮我开 3 个子任务来做 XXX”* → 主脑严格拆分为 **恰好 3 个** 互不重叠的子任务调用 `parallel_subagents` 并发执行并汇总。
+   - *“用子任务来做 XXX”* → 主脑自动调用 `delegate_subagent`（调研选 `researcher`、写代码选 `coder`+`worktree: true`、审查选 `reviewer`）。
+2. **行内 `@subagent` 精准点名（支持 `@` 交互式 Tab 补全）**：
+   - 单点委派：`@researcher 帮我梳理 src/session/ 的数据流`
+   - 多点自动并行：`@reviewer @claude 分别从架构和安全角度审一下 src/mcp/`
+3. **终端快捷直达（零主脑开销）**：
+   - `/subagent researcher 分析 src/mcp/`（可省略 `run`，敲 `/subagent ` + Tab 直接选角色！）
+   - `/subagent coder --bg --worktree 给 xxx 补单测`
 
 ---
 

@@ -8,6 +8,11 @@ import {
 import type { ContextHook, HookManager } from "../agent/hooks.ts";
 import { runAgentLoop } from "../agent/loop.ts";
 import type { PluginKernel } from "../plugin/kernel.ts";
+import {
+  extractInlineSubagentMentions,
+  formatSubagentDirectiveForTurn,
+  type SubagentManager,
+} from "../subagent/runner.ts";
 import { formatHelpText } from "./commands.ts";
 import { createStepDebuggerHook } from "./debugger.ts";
 import {
@@ -431,6 +436,9 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         getThemes: () => listThemes(config.cwd),
         getPlugins: () => opts.plugins.list(),
         getPluginCommands: () => opts.plugins.listCommands(),
+        getSubagents: () =>
+          opts.plugins.getService<SubagentManager>("subagent")?.listStatuses() ??
+          [],
       },
     });
     if (line === null) {
@@ -684,10 +692,33 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       }
     }
 
-    const llmUserContent = formatAssembledSkillsForTurn(
+    let llmUserContent = formatAssembledSkillsForTurn(
       activeSkills,
       effectivePrompt,
     );
+
+    // 4. 行内 `@subagent` 点名路由（如 "@researcher 分析架构" 或 "@reviewer @claude 双视角审代码"）
+    const subagentMgr = opts.plugins.getService<SubagentManager>("subagent");
+    if (subagentMgr) {
+      const enabledNames = subagentMgr
+        .listStatuses()
+        .filter((s) => !s.profile.disabled)
+        .map((s) => s.profile.name);
+      const mentionedAgents = extractInlineSubagentMentions(
+        effectivePrompt,
+        enabledNames,
+      );
+      if (mentionedAgents.length > 0) {
+        console.log(
+          `${ANSI.dim}🤖 [行内指定子代理] ${mentionedAgents.join(", ")}${mentionedAgents.length > 1 ? " (并行)" : ""}${ANSI.reset}`,
+        );
+        llmUserContent = formatSubagentDirectiveForTurn(
+          mentionedAgents,
+          llmUserContent,
+        );
+      }
+    }
+
     activeMessages.push({ role: "user", content: llmUserContent });
 
     const turnAbort = new AbortController();

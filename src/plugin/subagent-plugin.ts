@@ -809,15 +809,17 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
             return;
           }
 
-          if (sub === "run") {
-            const rawAfterRun = trimmed.replace(/^run\s+/, "").trim();
-            const firstSpace = rawAfterRun.indexOf(" ");
-            if (firstSpace < 0) {
-              console.log("用法: /subagent run <name> [--bg] [--worktree] <任务描述>");
+          const executeRunShorthand = async (
+            agent: string,
+            rawTask: string,
+          ): Promise<void> => {
+            let task = rawTask.trim();
+            if (!task) {
+              console.log(
+                `用法: /subagent ${agent} [--bg] [--worktree] <任务描述>`,
+              );
               return;
             }
-            const agent = rawAfterRun.slice(0, firstSpace).trim();
-            let task = rawAfterRun.slice(firstSpace + 1).trim();
             let worktree: boolean | undefined;
             let background = false;
 
@@ -832,13 +834,18 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
             }
 
             if (background) {
-              const job = manager.startBackground({ agent, task, worktree }, (doneJob) => {
-                const dur = formatDuration((doneJob.endedAt ?? Date.now()) - doneJob.startedAt);
-                const icon = doneJob.status === "done" ? "✓" : "✗";
-                console.log(
-                  `\n${icon} [后台 Subagent 完成] ${doneJob.runId} (${doneJob.agent}, ${dur}) — 输入 /subagent logs ${doneJob.runId} 查看完整输出`,
-                );
-              });
+              const job = manager.startBackground(
+                { agent, task, worktree },
+                (doneJob) => {
+                  const dur = formatDuration(
+                    (doneJob.endedAt ?? Date.now()) - doneJob.startedAt,
+                  );
+                  const icon = doneJob.status === "done" ? "✓" : "✗";
+                  console.log(
+                    `\n${icon} [后台 Subagent 完成] ${doneJob.runId} (${doneJob.agent}, ${dur}) — 输入 /subagent logs ${doneJob.runId} 查看完整输出`,
+                  );
+                },
+              );
               console.log(
                 `\n🚀 已后台启动子代理 [${agent}] (runId=${job.runId})，可用 /subagent jobs / logs ${job.runId} / stop ${job.runId} 管理。\n`,
               );
@@ -850,11 +857,30 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
             );
             const res = await manager.run({ agent, task, worktree });
             console.log(`\n${formatSubagentResult(res)}\n`);
+          };
+
+          if (sub === "run") {
+            const rawAfterRun = trimmed.replace(/^run\s+/, "").trim();
+            const firstSpace = rawAfterRun.indexOf(" ");
+            if (firstSpace < 0) {
+              console.log("用法: /subagent run <name> [--bg] [--worktree] <任务描述>");
+              return;
+            }
+            const agent = rawAfterRun.slice(0, firstSpace).trim();
+            const rawTask = rawAfterRun.slice(firstSpace + 1).trim();
+            await executeRunShorthand(agent, rawTask);
+            return;
+          }
+
+          // 快捷直达：/subagent <角色名> [--bg] [--worktree] <任务描述>（免输 run）
+          if (manager.get(sub)) {
+            const rawTask = trimmed.slice(sub.length).trim();
+            await executeRunShorthand(sub, rawTask);
             return;
           }
 
           console.log(
-            "用法: /subagent [list|scan|show|add|enable|disable|remove|run|jobs|logs|stop|worktrees|clean]",
+            "用法: /subagent <角色名> [--bg] [--worktree] <任务> | /subagent [list|scan|show|add|enable|disable|remove|run|jobs|logs|stop|worktrees|clean]",
           );
         },
       });

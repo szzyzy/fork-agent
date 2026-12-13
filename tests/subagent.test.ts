@@ -8,7 +8,12 @@ import { loadConfig } from "../src/config.ts";
 import type { ChatStreamParams, LLMClient, StreamEvent } from "../src/llm/types.ts";
 import { PluginKernel } from "../src/plugin/kernel.ts";
 import { createSubagentPlugin } from "../src/plugin/subagent-plugin.ts";
-import { SubagentManager } from "../src/subagent/runner.ts";
+import { computeSlashCompletions } from "../src/cli/commands.ts";
+import {
+  extractInlineSubagentMentions,
+  formatSubagentDirectiveForTurn,
+  SubagentManager,
+} from "../src/subagent/runner.ts";
 import { createBuiltinRegistry } from "../src/tools/builtin.ts";
 
 /**
@@ -467,5 +472,60 @@ if (arg === "--help") {
     await Bun.sleep(80);
     const updated = manager.getJob(job.runId)!;
     expect(updated.status).toBe("aborted");
+  });
+
+  test("行内 @subagent 点名解析、强制路由指令与 @ / /subagent Tab 补全", () => {
+    const valid = ["researcher", "coder", "reviewer", "claude"];
+
+    // 单个点名（忽略邮箱地址 foo@claude.com）
+    expect(
+      extractInlineSubagentMentions(
+        "请联系 foo@claude.com 并让 @researcher 分析结构",
+        valid,
+      ),
+    ).toEqual(["researcher"]);
+
+    // 多个点名去重 -> 生成 parallel_subagents 指令
+    const multi = extractInlineSubagentMentions(
+      "@reviewer @claude @reviewer 分别审一下 src/mcp/",
+      valid,
+    );
+    expect(multi).toEqual(["reviewer", "claude"]);
+    const directive = formatSubagentDirectiveForTurn(multi, "审代码");
+    expect(directive).toContain("parallel_subagents");
+    expect(directive).toContain('"reviewer", "claude"');
+
+    // @ 行内补全与 /subagent 角色补全
+    const compCtx = {
+      getPromptProfiles: () => [],
+      getSkills: () => [],
+      getCachedModels: () => [],
+      getSubagents: () => [
+        {
+          profile: {
+            name: "researcher",
+            description: "调研员",
+            backend: "native" as const,
+            source: "builtin" as const,
+          },
+          available: true,
+        },
+        {
+          profile: {
+            name: "claude",
+            description: "Claude Code",
+            backend: "cli" as const,
+            source: "builtin" as const,
+          },
+          available: true,
+        },
+      ],
+    };
+
+    const atComp = computeSlashCompletions("帮我用 @re", compCtx);
+    expect(atComp.completions).toEqual(["@researcher "]);
+
+    const subComp = computeSlashCompletions("/subagent cla", compCtx);
+    expect(subComp.completions).toEqual(["claude "]);
   });
 });
