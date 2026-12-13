@@ -62,6 +62,11 @@ hooks:
   # 自定义扩展可放 hooks/*.ts（export default defineHook({...})），如需禁用可填名称列表：
   # disabled: [bash-guard]
 
+plugins:
+  # Mini-Cordis 插件扩展目录：plugins/*.ts 或 plugins/<name>/index.ts（全局放 ~/.forkagent/plugins/）
+  # 二次开发文档见 docs/PLUGIN_DEV.md；如需禁用指定插件可填名称列表：
+  # disabled: [core-guardrails]
+
 ui:
   # 终端配色与图标主题（自动发现 themes/<name>.yml，内置 tokyo-night / catppuccin / dracula / minimal）
   # 也可在 ~/.forkagent/themes/ 或当前项目 themes/ 下放自定义 .yml 主题，修改保存自动热更新

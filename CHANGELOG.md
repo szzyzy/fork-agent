@@ -2,6 +2,10 @@
 
 ## [2026-12-13]
 ### 新增
+- 借鉴 DSH（DeepSeek Harness / Cordis）实现 **Mini-Cordis 零依赖插件微内核**（`src/plugin/kernel.ts`、`src/plugin/builtin-plugins.ts`）：
+  - 支持可逆副作用（`ctx.registerTool` / `registerHook` / `registerCommand` / `onDispose`）、`setup()` 异常原子回滚、LIFO 逆序零残留卸载与退出自动清理
+  - 内置护栏收编为标准插件 `core-guardrails`，自动发现 `plugins/*.ts` / `plugins/<name>/index.ts` 与全局 `~/.forkagent/plugins/`，`forkagent.yml` 新增 `plugins.disabled`，REPL 新增 `/plugins` 与 `/plugin <on|off> <name>` 热拔插，插件命令自动接入 `/` Tab 补全与 `/help`
+  - 编写完整二次开发指南 `docs/PLUGIN_DEV.md`（选型表、架构原理、5 分钟完整示例、API 速查与单测范式）并附单元测试（`tests/plugin-kernel.test.ts`）
 - 实现**可插拔上下文 Hook 管道系统**（`src/agent/hooks.ts`、`src/agent/builtin-hooks.ts`）：
   - 统一 `beforeModel` / `beforeTool` / `afterTool` / `afterTurn` 4 个生命周期钩子点，内置异常隔离保护与 `defineHook()` 辅助，`/debug` 单步调试无缝统一为标准 Hook
   - 内置 3 个开箱即用上下文 Hook：`bash-guard`（拦截 `rm -rf /`、`git push --force` 等高危命令）、`secret-redactor`（自动脱敏 `sk-`/`ghp_`/`AKIA`/`.env` 密钥）、`tool-output-spiller`（统一保护所有工具的超大输出落盘）

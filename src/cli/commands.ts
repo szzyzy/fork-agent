@@ -1,6 +1,7 @@
 import type { PromptProfileInfo } from "../agent/prompt.ts";
 import type { SkillMeta } from "../agent/skills.ts";
 import type { ModelInfo } from "../llm/types.ts";
+import type { PluginCommandSpec, PluginSummary } from "../plugin/kernel.ts";
 import type { SessionSummary } from "../session/tree.ts";
 import type { CopyableBlock } from "./markdown.ts";
 import { formatRelativeTime } from "./session-picker.ts";
@@ -154,6 +155,19 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     group: "general",
   },
   {
+    name: "/plugins",
+    usage: "/plugins",
+    desc: "查看全部已加载插件及其注册的工具/Hook/命令（Mini-Cordis）",
+    group: "general",
+  },
+  {
+    name: "/plugin",
+    usage: "/plugin <on|off> <名称>",
+    desc: "运行时热启用或可逆卸载指定插件（零残留）",
+    group: "general",
+    takesArgs: true,
+  },
+  {
     name: "/history",
     usage: "/history",
     desc: "查看当前活跃分支发给 LLM 的完整 messages",
@@ -222,6 +236,8 @@ export interface CompletionContext {
   getSessions?: () => SessionSummary[];
   getCopyableBlocks?: () => CopyableBlock[];
   getThemes?: () => ThemeInfo[];
+  getPlugins?: () => PluginSummary[];
+  getPluginCommands?: () => PluginCommandSpec[];
 }
 
 export interface CompletionResult {
@@ -282,6 +298,20 @@ export function computeSlashCompletions(
     }));
 
     const builtinNames = new Set(SLASH_COMMANDS.map((c) => c.name.toLowerCase()));
+    const pluginCmdMatches: CompletionCandidate[] = (
+      ctx.getPluginCommands ? ctx.getPluginCommands() : []
+    )
+      .filter((c) => {
+        const key = c.name.toLowerCase();
+        return !builtinNames.has(key) && key.startsWith(lower);
+      })
+      .map((c) => ({
+        value: `${c.name} `,
+        label: c.usage ?? c.name,
+        desc: `[plugin] ${c.desc}`,
+        submitOnEnter: !c.takesArgs,
+      }));
+
     const skillMatches: CompletionCandidate[] = ctx
       .getSkills()
       .filter((s) => {
@@ -295,7 +325,7 @@ export function computeSlashCompletions(
         submitOnEnter: true,
       }));
 
-    const candidates = [...builtinMatches, ...skillMatches];
+    const candidates = [...builtinMatches, ...pluginCmdMatches, ...skillMatches];
     return {
       completions: candidates.map((c) => c.value),
       substring: line,
@@ -458,13 +488,41 @@ export function computeSlashCompletions(
     ]);
   }
 
+  if (cmd === "/plugin") {
+    if (prevToken === "on" || prevToken === "off") {
+      const plugins = ctx.getPlugins ? ctx.getPlugins() : [];
+      return matchArg(
+        plugins.map((p) => ({
+          value: p.name,
+          label: p.name,
+          desc: `${p.enabled ? "[ON]" : "[OFF]"} ${p.description}`,
+          submitOnEnter: true,
+        })),
+      );
+    }
+    return matchArg([
+      {
+        value: "off ",
+        label: "off <插件名>",
+        desc: "运行时可逆卸载指定插件",
+        submitOnEnter: false,
+      },
+      {
+        value: "on ",
+        label: "on <插件名>",
+        desc: "运行时重新挂载指定插件",
+        submitOnEnter: false,
+      },
+    ]);
+  }
+
   return { completions: [], substring: currentToken, candidates: [] };
 }
 
 /**
- * 从统一命令注册表生成 /help 分组说明文本
+ * 从统一命令注册表生成 /help 分组说明文本（含插件动态注册的命令）
  */
-export function formatHelpText(): string {
+export function formatHelpText(pluginCommands: PluginCommandSpec[] = []): string {
   const groups: Array<{ key: SlashCommandSpec["group"]; title: string }> = [
     { key: "session", title: "树形会话与分叉（Stage 3）：" },
     { key: "skill", title: "Prompt 预设与 Skills：" },
@@ -477,6 +535,13 @@ export function formatHelpText(): string {
     lines.push(g.title);
     for (const c of SLASH_COMMANDS.filter((x) => x.group === g.key)) {
       lines.push(`  ${c.usage.padEnd(28)} ${c.desc}`);
+    }
+    lines.push("");
+  }
+  if (pluginCommands.length > 0) {
+    lines.push("插件扩展命令：");
+    for (const c of pluginCommands) {
+      lines.push(`  ${(c.usage ?? c.name).padEnd(28)} ${c.desc}`);
     }
     lines.push("");
   }

@@ -1,6 +1,5 @@
 import { existsSync } from "node:fs";
 import process, { stdout as output } from "node:process";
-import { createDefaultHookManager } from "../agent/builtin-hooks.ts";
 import { compactHistoryWithFastModel } from "../agent/compactor.ts";
 import {
   analyzeContextBudget,
@@ -8,6 +7,7 @@ import {
 } from "../agent/context.ts";
 import type { ContextHook, HookManager } from "../agent/hooks.ts";
 import { runAgentLoop } from "../agent/loop.ts";
+import type { PluginKernel } from "../plugin/kernel.ts";
 import { formatHelpText } from "./commands.ts";
 import { createStepDebuggerHook } from "./debugger.ts";
 import {
@@ -269,6 +269,7 @@ export interface StartReplOptions {
   config: AppConfig;
   tools: ToolRegistry;
   hooks: HookManager;
+  plugins: PluginKernel;
   customHooks?: ContextHook[];
   session: SessionTree;
   sessionsDir: string;
@@ -358,10 +359,12 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         baseUrl: next.baseUrl,
         clientName: next.clientName,
       });
-      hookManager = createDefaultHookManager({
-        disabled: next.disabledHooks,
-        customHooks: opts.customHooks,
-      });
+      const disabledHookSet = new Set(
+        next.disabledHooks.map((n) => n.toLowerCase()),
+      );
+      for (const h of hookManager.list()) {
+        hookManager.setEnabled(h.name, !disabledHookSet.has(h.name.toLowerCase()));
+      }
       cachedModels = [];
       try {
         setActiveTheme(loadTheme(next.cwd, next.themeName));
@@ -393,7 +396,8 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
 
   const inputHistory: string[] = [];
 
-  const printSessionExitSummary = () => {
+  const printSessionExitSummary = async () => {
+    await opts.plugins.disposeAll();
     if (session.getNodeCount() === 0) {
       session.deleteIfEmpty();
       console.log("Bye!");
@@ -424,10 +428,12 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         getSessions: () => SessionTree.listSessions(opts.sessionsDir),
         getCopyableBlocks: () => copyBuffer.list(),
         getThemes: () => listThemes(config.cwd),
+        getPlugins: () => opts.plugins.list(),
+        getPluginCommands: () => opts.plugins.listCommands(),
       },
     });
     if (line === null) {
-      printSessionExitSummary();
+      await printSessionExitSummary();
       break;
     }
 
@@ -487,6 +493,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
             debugMode = v;
           },
           getHooks: () => hookManager,
+          plugins: opts.plugins,
           copyBuffer,
           getActiveSkills: () => activeSkills,
           activateSkill: (name: string) => {
@@ -572,7 +579,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           },
         });
         if (shouldExit) {
-          printSessionExitSummary();
+          await printSessionExitSummary();
           break;
         }
         continue;
@@ -780,6 +787,7 @@ async function handleSlashCommand(
     getDebugMode: () => boolean;
     setDebugMode: (v: boolean) => void;
     getHooks: () => HookManager;
+    plugins: PluginKernel;
     copyBuffer: CopyBuffer;
     getActiveSkills: () => SkillMeta[];
     activateSkill: (name: string) => SkillMeta;
@@ -1233,6 +1241,60 @@ async function handleSlashCommand(
       return false;
     }
 
+    case "/plugins": {
+      const list = ctx.plugins.list();
+      console.log(
+        `${ANSI.dim}已加载插件 (${list.length}，Mini-Cordis 可逆生命周期，二开指南见 docs/PLUGIN_DEV.md):${ANSI.reset}`,
+      );
+      for (const p of list) {
+        const badge = p.enabled
+          ? `${ANSI.green}ON ${ANSI.reset}`
+          : `${ANSI.red}OFF${ANSI.reset}`;
+        const caps = [
+          p.tools.length > 0 ? `tools:${p.tools.join(",")}` : "",
+          p.hooks.length > 0 ? `hooks:${p.hooks.join(",")}` : "",
+          p.commands.length > 0 ? `cmds:${p.commands.join(",")}` : "",
+        ]
+          .filter(Boolean)
+          .join(" | ");
+        console.log(
+          `  [${badge}] ${ANSI.cyan}${p.name}@${p.version}${ANSI.reset} ${ANSI.dim}[${p.source}] — ${p.description}${caps ? ` (${caps})` : ""}${ANSI.reset}`,
+        );
+      }
+      console.log();
+      return false;
+    }
+
+    case "/plugin": {
+      const action = rest[0]?.toLowerCase();
+      const target = rest[1]?.trim();
+      if ((action !== "on" && action !== "off") || !target) {
+        console.log(
+          `${ANSI.yellow}用法: /plugin <on|off> <插件名>（输入 /plugins 查看全部插件，支持 Tab 补全）${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      try {
+        if (action === "off") {
+          const ok = await ctx.plugins.unmount(target);
+          console.log(
+            ok
+              ? `${ANSI.yellow}已可逆卸载插件 [${target}]（其注册的工具/Hook/命令已全部清理）。${ANSI.reset}\n`
+              : `${ANSI.dim}插件 [${target}] 未处于挂载状态或不存在。${ANSI.reset}\n`,
+          );
+        } else {
+          await ctx.plugins.mount(target);
+          console.log(
+            `${ANSI.green}已重新挂载插件 [${target}]。${ANSI.reset}\n`,
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`${ANSI.red}[插件操作失败] ${msg}${ANSI.reset}\n`);
+      }
+      return false;
+    }
+
     case "/hooks": {
       const list = ctx.getHooks().list();
       console.log(
@@ -1389,13 +1451,24 @@ async function handleSlashCommand(
     }
 
     case "/help":
-      console.log(`${formatHelpText()}\n`);
+      console.log(`${formatHelpText(ctx.plugins.listCommands())}\n`);
       return false;
 
-    default:
+    default: {
+      const pluginCmd = ctx.plugins.getCommand(cmd!);
+      if (pluginCmd) {
+        try {
+          await pluginCmd.execute(arg);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.error(`${ANSI.red}[插件命令 ${cmd} 异常] ${msg}${ANSI.reset}\n`);
+        }
+        return false;
+      }
       console.log(
         `${ANSI.yellow}未知命令: ${cmd}，输入 /help 查看可用命令。${ANSI.reset}\n`,
       );
       return false;
+    }
   }
 }

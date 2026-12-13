@@ -52,6 +52,10 @@ export class ToolRegistry {
     return this;
   }
 
+  unregister(name: string): boolean {
+    return this.tools.delete(name);
+  }
+
   get(name: string): Tool | undefined {
     return this.tools.get(name);
   }

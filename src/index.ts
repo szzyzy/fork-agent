@@ -1,7 +1,8 @@
 import { join } from "node:path";
-import { createDefaultHookManager } from "./agent/builtin-hooks.ts";
-import { discoverCustomHooks } from "./agent/hooks.ts";
+import { discoverCustomHooks, HookManager } from "./agent/hooks.ts";
 import { listPromptProfiles } from "./agent/prompt.ts";
+import { createCoreGuardrailsPlugin } from "./plugin/builtin-plugins.ts";
+import { discoverPlugins, PluginKernel } from "./plugin/kernel.ts";
 import {
   extractInlineSkillMentions,
   formatAssembledSkillsForTurn,
@@ -246,11 +247,32 @@ async function main(): Promise<void> {
   }
 
   const tools = createBuiltinRegistry();
+  const hooks = new HookManager();
   const customHooks = await discoverCustomHooks(config.cwd);
-  const hooks = createDefaultHookManager({
-    disabled: config.disabledHooks,
-    customHooks,
-  });
+  const disabledHookSet = new Set(
+    config.disabledHooks.map((n) => n.toLowerCase()),
+  );
+  for (const h of customHooks) {
+    hooks.use({ ...h, enabled: !disabledHookSet.has(h.name.toLowerCase()) });
+  }
+
+  // 启动 Mini-Cordis 插件内核：先挂内置 core-guardrails 插件，再挂自动发现的 plugins/*.ts
+  const plugins = new PluginKernel({ cwd: config.cwd, tools, hooks });
+  const disabledPluginSet = new Set(
+    config.disabledPlugins.map((n) => n.toLowerCase()),
+  );
+  const allPlugins = [
+    createCoreGuardrailsPlugin(config.disabledHooks),
+    ...(await discoverPlugins(config.cwd)),
+  ];
+  for (const p of allPlugins) {
+    try {
+      await plugins.register(p, !disabledPluginSet.has(p.name.toLowerCase()));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`[Plugin:${p.name}] 启动挂载失败（已原子回滚）: ${msg}`);
+    }
+  }
 
   if (args.printPrompt !== null) {
     if (!args.printPrompt.trim()) {
@@ -296,18 +318,22 @@ async function main(): Promise<void> {
       }
     }
 
-    await runAgentTurn({
-      client,
-      model: config.model,
-      messages: [
-        { role: "system", content: config.systemPrompt },
-        { role: "user", content: userContent },
-      ],
-      tools,
-      hooks,
-      cwd: config.cwd,
-      maxSteps: config.maxSteps,
-    });
+    try {
+      await runAgentTurn({
+        client,
+        model: config.model,
+        messages: [
+          { role: "system", content: config.systemPrompt },
+          { role: "user", content: userContent },
+        ],
+        tools,
+        hooks,
+        cwd: config.cwd,
+        maxSteps: config.maxSteps,
+      });
+    } finally {
+      await plugins.disposeAll();
+    }
     return;
   }
 
@@ -345,6 +371,7 @@ async function main(): Promise<void> {
     config,
     tools,
     hooks,
+    plugins,
     customHooks,
     session,
     sessionsDir,

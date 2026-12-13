@@ -1,0 +1,32 @@
+import {
+  bashGuardHook,
+  secretRedactorHook,
+  toolOutputSpillerHook,
+} from "../agent/builtin-hooks.ts";
+import { definePlugin, type ForkPlugin } from "./kernel.ts";
+
+/**
+ * 内置核心安全与上下文护栏插件（Dogfooding：以标准插件方式挂载，支持 /plugin off core-guardrails 运行时热卸载）
+ */
+export function createCoreGuardrailsPlugin(disabledHooks: string[] = []): ForkPlugin {
+  const disabledSet = new Set(disabledHooks.map((n) => n.trim().toLowerCase()));
+
+  return definePlugin({
+    name: "core-guardrails",
+    version: "0.3.0",
+    description: "内置安全与上下文护栏包（bash-guard / secret-redactor / tool-output-spiller）",
+    source: "builtin",
+    setup(ctx) {
+      for (const hook of [
+        bashGuardHook,
+        secretRedactorHook,
+        toolOutputSpillerHook,
+      ]) {
+        ctx.registerHook({
+          ...hook,
+          enabled: !disabledSet.has(hook.name.toLowerCase()),
+        });
+      }
+    },
+  });
+}

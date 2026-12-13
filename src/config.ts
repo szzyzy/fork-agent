@@ -64,6 +64,8 @@ export interface AppConfig {
   contextKeepRecent: number;
   /** 被禁用的上下文 Hook 名称列表 */
   disabledHooks: string[];
+  /** 被禁用的插件名称列表 */
+  disabledPlugins: string[];
   /** 终端 UI 主题名（如 tokyo-night / catppuccin / dracula / minimal） */
   themeName: string;
   /** 当前主题 YAML 文件路径（用于自动热更新） */
@@ -128,6 +130,9 @@ interface YamlConfigShape {
   hooks?: {
     disabled?: string[];
   };
+  plugins?: {
+    disabled?: string[];
+  };
   ui?: {
     theme?: string;
   };
@@ -169,6 +174,7 @@ function readYamlFile(filePath: string): YamlConfigShape {
   const sessionObj = asObject(parsed.session);
   const contextObj = asObject(parsed.context);
   const hooksObj = asObject(parsed.hooks);
+  const pluginsObj = asObject(parsed.plugins);
   const uiObj = asObject(parsed.ui);
 
   return {
@@ -202,6 +208,9 @@ function readYamlFile(filePath: string): YamlConfigShape {
     },
     hooks: {
       disabled: asStringArray(hooksObj.disabled),
+    },
+    plugins: {
+      disabled: asStringArray(pluginsObj.disabled),
     },
     ui: {
       theme: asString(uiObj.theme),
@@ -251,6 +260,9 @@ function mergeYamlConfigs(
     },
     hooks: {
       disabled: override.hooks?.disabled ?? base.hooks?.disabled,
+    },
+    plugins: {
+      disabled: override.plugins?.disabled ?? base.plugins?.disabled,
     },
     ui: {
       theme: override.ui?.theme ?? base.ui?.theme,
@@ -392,6 +404,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
   const contextKeepRecent =
     yamlCfg.context?.keep_recent_messages ?? DEFAULT_CONTEXT_KEEP_RECENT;
   const disabledHooks = yamlCfg.hooks?.disabled ?? [];
+  const disabledPlugins = yamlCfg.plugins?.disabled ?? [];
   const userPrefs = loadUserPreferences();
   // 主题优先级：CLI --theme > 环境变量 > forkagent.local.yml > 全局偏好 ~/.forkagent/preferences.yml > forkagent.yml > 默认
   const themeSpec =
@@ -460,6 +473,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     contextCompactThreshold,
     contextKeepRecent,
     disabledHooks,
+    disabledPlugins,
     themeName,
     themeFile,
     extraInstructions,

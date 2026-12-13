@@ -105,6 +105,13 @@ export class HookManager {
     return this;
   }
 
+  unregister(name: string): boolean {
+    const idx = this.hooks.findIndex((h) => h.name === name);
+    if (idx === -1) return false;
+    this.hooks.splice(idx, 1);
+    return true;
+  }
+
   setEnabled(name: string, enabled: boolean): boolean {
     const target = this.hooks.find((h) => h.name === name);
     if (!target) return false;
