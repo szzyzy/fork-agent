@@ -15,6 +15,7 @@ import {
 } from "../subagent/runner.ts";
 import { formatHelpText } from "./commands.ts";
 import { createStepDebuggerHook } from "./debugger.ts";
+import { appendInputHistory, loadInputHistory } from "./input-history.ts";
 import {
   CopyBuffer,
   copyToClipboard,
@@ -400,7 +401,8 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     }
   }
 
-  const inputHistory: string[] = [];
+  // 从当前项目/目录加载持久化输入历史（按整条输入存储，保留多行内容）
+  const inputHistory: string[] = loadInputHistory(config.cwd);
 
   const printSessionExitSummary = async () => {
     await opts.plugins.disposeAll();
@@ -449,9 +451,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     const trimmed = line.trim();
     if (!trimmed) continue;
 
-    if (inputHistory[inputHistory.length - 1] !== trimmed) {
-      inputHistory.push(trimmed);
-    }
+    appendInputHistory(config.cwd, trimmed, inputHistory);
 
     autoReloadIfChanged();
 

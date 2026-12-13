@@ -9,6 +9,9 @@
   - 扩展 `forkagent.yml` 支持 `subagents:` 自定义/覆盖配置，新增完整指南 `docs/SUBAGENT_GUIDE.md` 与端到端单元测试（`tests/subagent.test.ts`）
   - 补齐 **AI 自助对接 (`manage_subagent`) 与 CLI 全生命周期管理**：支持 `scan` 扫描本机 AI CLI、`probe` 探测 `--help`、`upsert` 持久化写入项目 `.forkagent/subagents.yml` / 全局 `~/.forkagent/subagents.yml` 并热生效、`test` 连通性自检；支持 `--bg` 后台异步运行、`/subagent jobs` / `logs <runId>` / `stop <runId>`、`add`/`show`/`enable`/`disable`/`remove` 及 `/` 二级 Tab 自动补全（`src/subagent/store.ts`）
   - 强化 **Subagent 触发与交互体验**：`prompts/*.md` 写入多代理拆解准则（响应“开 N 个子任务来做”“用子任务来做”）、支持 `/subagent <角色名> <任务>` 免 `run` 快捷直达、支持句子内 `@subagent` 精准点名与 `@` 交互式 Tab 补全（单 `@` 委派、多 `@` 自动并发）
+- 升级 **多行终端输入框与按项目持久化输入历史**（`src/cli/prompt-input.ts`、`src/cli/input-history.ts`、`src/cli/repl.ts`）：
+  - 支持 `Shift+Enter`（开启 Kitty 键盘协议与 xterm modifyOtherKeys）、`Alt+Enter`、`Ctrl+J` 与行尾 `\`+`Enter` 插入换行而不发送，纯 `Enter` 发出整段多行内容；开启 Bracketed Paste 粘贴多行代码/日志不误提交
+  - 新增按当前项目/目录独立的 JSONL 输入历史（`.forkagent/input-history.jsonl`），按「整条提交」存储并完整保留多行内容；`↑`/`↓` 在多行内自动移动，到达首行/末行时翻阅整条历史并支持回车即发出
 - 完善远期 MCP 支持（`src/mcp/types.ts`、`src/mcp/http-client.ts`、`src/plugin/mcp-plugin.ts`、`docs/MCP_GUIDE.md`）：
   - 新增零依赖 **Streamable HTTP 远程 MCP 客户端**，同时兼容 `2025-03-26` 有状态（自动维护 `Mcp-Session-Id`）与 `2026-07-28` 无状态（`stateless: true`），复用手写 `parseSSEStream` 支持 `application/json` 与 `text/event-stream` 双响应
   - 统一支持 `structuredContent` 解析、MCP `resources/list` + `resources/read`（自动注册 `mcp_<server>_read_resource` 工具）及 `headers`/`env` 的 `${ENV_VAR}` 安全环境变量展开

@@ -8,6 +8,12 @@ import {
 import { getActiveTheme } from "./theme.ts";
 
 const CLEAR_TO_END = "\x1b[J";
+const ENABLE_BRACKETED_PASTE = "\x1b[?2004h";
+const DISABLE_BRACKETED_PASTE = "\x1b[?2004l";
+const ENABLE_KITTY_KEYBOARD = "\x1b[>1u";
+const DISABLE_KITTY_KEYBOARD = "\x1b[<u";
+const PASTE_START = "\x1b[200~";
+const PASTE_END = "\x1b[201~";
 
 const MAX_VISIBLE_MENU_ITEMS = 8;
 
@@ -30,6 +36,92 @@ export function terminalWidth(text: string): number {
     width += isWide ? 2 : 1;
   }
   return width;
+}
+
+/**
+ * 纯函数：识别主流终端的「换行不发送」按键序列
+ * - Kitty / CSI-u (iTerm2 / Ghostty / Kitty / WezTerm / VS Code / Warp / Cursor): \x1b[13;2u
+ * - xterm modifyOtherKeys: \x1b[27;2;13~
+ * - Alt/Option+Enter: \x1b\r 或 \x1b\n
+ * - Ctrl+J (全终端通用兜底): \n (0x0a，注意 raw mode 下纯 Enter 为 \r 0x0d)
+ */
+export function isNewlineKeySequence(seq: string): boolean {
+  return (
+    seq === "\x1b[13;2u" ||
+    seq === "\x1b[27;2;13~" ||
+    seq === "\x1b\r" ||
+    seq === "\x1b\n" ||
+    seq === "\n"
+  );
+}
+
+/**
+ * 纯函数：识别纯 Enter 提交键（含开启 Kitty 键盘协议后的 \x1b[13u）
+ */
+export function isSubmitKeySequence(seq: string): boolean {
+  return seq === "\r" || seq === "\x1b[13u";
+}
+
+export interface MultilineCursorInfo {
+  lines: string[];
+  lineStarts: number[];
+  row: number;
+  col: number;
+}
+
+/**
+ * 纯函数：计算多行字符数组中的逻辑行列表与当前光标的 (row, col)
+ */
+export function getMultilineCursorInfo(
+  chars: string[],
+  cursor: number,
+): MultilineCursorInfo {
+  const lines: string[] = [];
+  const lineStarts: number[] = [0];
+  let current = "";
+  let row = 0;
+  let col = 0;
+
+  for (let i = 0; i < chars.length; i++) {
+    if (i === cursor) {
+      row = lines.length;
+      col = [...current].length;
+    }
+    const ch = chars[i]!;
+    if (ch === "\n") {
+      lines.push(current);
+      current = "";
+      lineStarts.push(i + 1);
+    } else {
+      current += ch;
+    }
+  }
+  if (cursor >= chars.length) {
+    row = lines.length;
+    col = [...current].length;
+  }
+  lines.push(current);
+
+  return { lines, lineStarts, row, col };
+}
+
+/**
+ * 纯函数：在多行输入内部上下移动光标。
+ * 若已在第 0 行按 ↑ 或已在最后一行按 ↓，返回 null（交给上层翻阅整条输入历史）。
+ */
+export function moveCursorVertical(
+  chars: string[],
+  cursor: number,
+  delta: -1 | 1,
+): number | null {
+  const info = getMultilineCursorInfo(chars, cursor);
+  const targetRow = info.row + delta;
+  if (targetRow < 0 || targetRow >= info.lines.length) {
+    return null;
+  }
+  const targetLineLen = [...info.lines[targetRow]!].length;
+  const targetCol = Math.min(info.col, targetLineLen);
+  return info.lineStarts[targetRow]! + targetCol;
 }
 
 /**
@@ -66,9 +158,11 @@ export interface InteractivePromptOptions {
 }
 
 /**
- * 零依赖交互式终端输入器（mini pi-tui）：
- * - TTY 模式下接管原始按键流，支持 Tab 弹出带 desc 的补全菜单 + ↑/↓ 选择 + Enter 确认 + Esc 取消
- * - 支持历史记录（菜单关闭时 ↑/↓ 翻历史）、中文/UTF-8 输入、←/→ 光标移动、Ctrl+C/D
+ * 零依赖交互式多行终端输入器（mini pi-tui）：
+ * - 支持 Shift+Enter / Alt+Enter / Ctrl+J / 行尾 `\`+Enter 换行，纯 Enter 提交整段多行文本
+ * - 开启 Bracketed Paste：粘贴多行代码/日志自动保留换行，不会提前触发发送
+ * - 菜单关闭时 ↑/↓ 在多行内移动，到达首行/末行时按「整条输入」翻阅当前项目持久化历史，回车即发出
+ * - Tab 弹出带 desc 的交互式补全菜单（支持 `/`、`$`、`@`）+ ↑/↓ 选择 + Enter 确认 + Esc 关闭
  * - 非 TTY（管道/脚本）自动降级为标准 readline/promises
  */
 export async function readInteractiveLine(
@@ -95,18 +189,28 @@ export async function readInteractiveLine(
     let menuCandidates: CompletionCandidate[] = [];
     let menuSubstring = "";
     let menuIndex = 0;
-    let renderedMenuLines = 0;
+    let lastCursorVisualRow = 0;
+    let lastInputVisualRows = 1;
 
-    const getLine = () => chars.join("");
+    // Bracketed Paste 状态缓冲
+    let inPaste = false;
+    let pasteBuffer = "";
 
-    const setLine = (text: string) => {
-      chars = [...text];
-      cursor = chars.length;
+    const getText = () => chars.join("");
+
+    const setText = (text: string, cursorAtStart = false) => {
+      chars = [...text.replace(/\r\n/g, "\n").replace(/\r/g, "\n")];
+      cursor = cursorAtStart ? 0 : chars.length;
     };
 
     const refreshMenu = (autoOpen = false) => {
-      const line = getLine();
-      const res = computeSlashCompletions(line, opts.completionCtx);
+      const text = getText();
+      // 补全基于光标之前的文本（或在单行末尾）
+      const prefixText = chars.slice(0, cursor).join("");
+      const lineForComp = prefixText.includes("\n")
+        ? prefixText.slice(prefixText.lastIndexOf("\n") + 1)
+        : text;
+      const res = computeSlashCompletions(lineForComp, opts.completionCtx);
       menuCandidates = res.candidates;
       menuSubstring = res.substring;
       if (menuCandidates.length === 0) {
@@ -121,15 +225,53 @@ export async function readInteractiveLine(
     const render = () => {
       const theme = getActiveTheme();
       const c = theme.colors;
-      const line = getLine();
+      const termCols = Math.max(20, output.columns || 100);
+      const info = getMultilineCursorInfo(chars, cursor);
+
       const promptCols = terminalWidth(opts.prompt);
-      const beforeCursorCols = terminalWidth(chars.slice(0, cursor).join(""));
+      const contPrompt = `${c.muted}  │ ${c.reset}`;
+      const contCols = terminalWidth(contPrompt);
 
-      // 1. 回到行首重绘提示符 + 当前输入 + 清除下方旧菜单
-      let buf = `\r${opts.prompt}${line}${CLEAR_TO_END}`;
+      // 1. 先将光标精确拉回整个输入块的第 0 行行首，清除旧内容与旧菜单
+      let buf = "";
+      if (lastCursorVisualRow > 0) {
+        buf += `\x1b[${lastCursorVisualRow}A`;
+      }
+      buf += `\r${CLEAR_TO_END}`;
 
-      // 2. 若补全菜单展开，在输入行下方渲染高亮列表 + desc
-      renderedMenuLines = 0;
+      // 2. 逐行渲染多行输入，并计算每一行在终端宽度下的物理行数与光标物理位置
+      let totalInputVisualRows = 0;
+      let cursorVisualRow = 0;
+      let cursorVisualCol = 0;
+
+      for (let i = 0; i < info.lines.length; i++) {
+        const lineText = info.lines[i]!;
+        const prefix = i === 0 ? opts.prompt : contPrompt;
+        const prefixCols = i === 0 ? promptCols : contCols;
+
+        if (i > 0) buf += "\n";
+        buf += `${prefix}${lineText}`;
+
+        const lineVisualWidth = prefixCols + terminalWidth(lineText);
+        const wrappedRows = Math.max(
+          1,
+          Math.ceil(Math.max(1, lineVisualWidth) / termCols),
+        );
+
+        if (i === info.row) {
+          const lineChars = [...lineText];
+          const beforeColWidth =
+            prefixCols + terminalWidth(lineChars.slice(0, info.col).join(""));
+          cursorVisualRow =
+            totalInputVisualRows + Math.floor(beforeColWidth / termCols);
+          cursorVisualCol = beforeColWidth % termCols;
+        }
+
+        totalInputVisualRows += wrappedRows;
+      }
+
+      // 3. 若补全菜单展开，在输入块下方渲染高亮列表 + desc
+      let renderedMenuLines = 0;
       if (menuOpen && menuCandidates.length > 0) {
         const total = menuCandidates.length;
         const visibleCount = Math.min(total, MAX_VISIBLE_MENU_ITEMS);
@@ -142,7 +284,7 @@ export async function readInteractiveLine(
         );
         const slice = menuCandidates.slice(start, start + visibleCount);
 
-        const maxCols = Math.max(40, (output.columns || 100) - 2);
+        const maxCols = Math.max(40, termCols - 2);
         buf += `\n${c.muted}  ↑/↓ 选择 · Enter 确认 · Tab 补全 · Esc 关闭 (${menuIndex + 1}/${total})${c.reset}`;
         renderedMenuLines++;
 
@@ -164,26 +306,36 @@ export async function readInteractiveLine(
           }
           renderedMenuLines++;
         }
-
-        // 光标移回输入行
-        buf += `\x1b[${renderedMenuLines}A`;
       }
 
-      // 3. 精确定位光标到输入行的正确列
-      const targetCol = promptCols + beforeCursorCols;
-      buf += `\r`;
-      if (targetCol > 0) {
-        buf += `\x1b[${targetCol}C`;
+      // 4. 将光标从底部精确移回目标逻辑光标位置
+      const bottomVisualRow = totalInputVisualRows - 1 + renderedMenuLines;
+      const moveUp = bottomVisualRow - cursorVisualRow;
+      if (moveUp > 0) {
+        buf += `\x1b[${moveUp}A`;
+      }
+      buf += "\r";
+      if (cursorVisualCol > 0) {
+        buf += `\x1b[${cursorVisualCol}C`;
       }
 
+      lastCursorVisualRow = cursorVisualRow;
+      lastInputVisualRows = totalInputVisualRows;
       output.write(buf);
     };
 
     const cleanupAndResolve = (result: string | null) => {
-      // 清除下方菜单残留并换行
       menuOpen = false;
       render();
-      output.write("\n");
+      // 光标移到多行输入的最后一行末尾后再换行，完整保留本次输入在终端屏幕上
+      const moveDown = lastInputVisualRows - 1 - lastCursorVisualRow;
+      let tail = "";
+      if (moveDown > 0) {
+        tail += `\x1b[${moveDown}B`;
+      }
+      tail += `\n${DISABLE_KITTY_KEYBOARD}${DISABLE_BRACKETED_PASTE}`;
+      output.write(tail);
+
       input.off("data", onData);
       if (input.isTTY) {
         input.setRawMode(false);
@@ -196,32 +348,65 @@ export async function readInteractiveLine(
       const selected = menuCandidates[menuIndex];
       if (!selected) return;
 
-      const nextLine = applyCompletionToLine(
-        getLine(),
+      const beforeCursor = chars.slice(0, cursor).join("");
+      const afterCursor = chars.slice(cursor).join("");
+      const nextBefore = applyCompletionToLine(
+        beforeCursor,
         menuSubstring,
         selected,
       );
-      setLine(nextLine);
+      chars = [...nextBefore, ...afterCursor];
+      cursor = [...nextBefore].length;
       menuOpen = false;
       menuIndex = 0;
 
-      if (trigger === "enter" && selected.submitOnEnter) {
-        cleanupAndResolve(nextLine.trim());
+      if (trigger === "enter" && selected.submitOnEnter && !afterCursor.trim()) {
+        cleanupAndResolve(getText().trim());
         return;
       }
 
-      // 若刚选完一个带参数的命令（如 `/prompt `），顺手看看是否有二级参数候选可立即展示
       refreshMenu(true);
+      render();
+    };
+
+    const insertText = (raw: string) => {
+      const normalized = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      const inserted = [...normalized];
+      chars.splice(cursor, 0, ...inserted);
+      cursor += inserted.length;
+      if (menuOpen) refreshMenu(false);
       render();
     };
 
     const onData = (chunk: Buffer | string) => {
       const s = typeof chunk === "string" ? chunk : chunk.toString("utf-8");
 
-      // Ctrl+C -> 清空当前行或退出
+      // 优先处理 Bracketed Paste（支持多行粘贴不误提交）
+      if (inPaste || s.includes(PASTE_START)) {
+        let work = s;
+        if (!inPaste) {
+          const idx = work.indexOf(PASTE_START);
+          inPaste = true;
+          pasteBuffer = "";
+          work = work.slice(idx + PASTE_START.length);
+        }
+        const endIdx = work.indexOf(PASTE_END);
+        if (endIdx >= 0) {
+          pasteBuffer += work.slice(0, endIdx);
+          inPaste = false;
+          const pasted = pasteBuffer;
+          pasteBuffer = "";
+          insertText(pasted);
+        } else {
+          pasteBuffer += work;
+        }
+        return;
+      }
+
+      // Ctrl+C -> 清空当前输入或退出
       if (s === "\x03") {
         if (chars.length > 0 || menuOpen) {
-          setLine("");
+          setText("");
           menuOpen = false;
           render();
         } else {
@@ -230,7 +415,7 @@ export async function readInteractiveLine(
         return;
       }
 
-      // Ctrl+D -> 空行时退出 REPL
+      // Ctrl+D -> 空输入时退出 REPL
       if (s === "\x04") {
         if (chars.length === 0) {
           cleanupAndResolve(null);
@@ -238,8 +423,8 @@ export async function readInteractiveLine(
         return;
       }
 
-      // Esc（单独按键，非方向键转义序列）-> 关闭菜单
-      if (s === "\x1b") {
+      // Esc（单独按键）-> 关闭菜单
+      if (s === "\x1b" || s === "\x1b[27u") {
         if (menuOpen) {
           menuOpen = false;
           render();
@@ -248,7 +433,7 @@ export async function readInteractiveLine(
       }
 
       // Tab -> 展开菜单 / 唯一项直接补全 / 菜单已开时确认当前项
-      if (s === "\t") {
+      if (s === "\t" || s === "\x1b[9u") {
         if (!menuOpen) {
           refreshMenu(true);
           if (menuCandidates.length === 1) {
@@ -262,41 +447,70 @@ export async function readInteractiveLine(
         return;
       }
 
-      // Enter (\r 或 \n)
-      if (s === "\r" || s === "\n") {
+      // Shift+Enter / Alt+Enter / Ctrl+J -> 插入换行符进入下一行（不发送！）
+      if (isNewlineKeySequence(s)) {
+        menuOpen = false;
+        insertText("\n");
+        return;
+      }
+
+      // 纯 Enter -> 菜单确认 或 提交整段输入（若行尾为 `\` 则视为续行兜底）
+      if (isSubmitKeySequence(s)) {
         if (menuOpen && menuCandidates.length > 0) {
           acceptSelection("enter");
           return;
         }
-        cleanupAndResolve(getLine());
+        if (cursor > 0 && chars[cursor - 1] === "\\") {
+          chars.splice(cursor - 1, 1, "\n");
+          render();
+          return;
+        }
+        cleanupAndResolve(getText());
         return;
       }
 
-      // 方向键
+      // 方向键 ↑
       if (s === "\x1b[A") {
-        // Up
         if (menuOpen && menuCandidates.length > 0) {
           menuIndex = moveMenuSelection(menuIndex, -1, menuCandidates.length);
           render();
-        } else if (opts.history.length > 0 && historyIdx > 0) {
+          return;
+        }
+        // 多行内部先上移一行；若已在第 1 行则呼出上一条整条历史
+        const moved = moveCursorVertical(chars, cursor, -1);
+        if (moved !== null) {
+          cursor = moved;
+          render();
+          return;
+        }
+        if (opts.history.length > 0 && historyIdx > 0) {
           if (historyIdx === opts.history.length) {
-            draftBeforeHistory = getLine();
+            draftBeforeHistory = getText();
           }
           historyIdx--;
-          setLine(opts.history[historyIdx]!);
+          setText(opts.history[historyIdx]!);
           render();
         }
         return;
       }
 
+      // 方向键 ↓
       if (s === "\x1b[B") {
-        // Down
         if (menuOpen && menuCandidates.length > 0) {
           menuIndex = moveMenuSelection(menuIndex, 1, menuCandidates.length);
           render();
-        } else if (historyIdx < opts.history.length) {
+          return;
+        }
+        // 多行内部先下移一行；若已在最后一行则呼出下一条历史或恢复草稿
+        const moved = moveCursorVertical(chars, cursor, 1);
+        if (moved !== null) {
+          cursor = moved;
+          render();
+          return;
+        }
+        if (historyIdx < opts.history.length) {
           historyIdx++;
-          setLine(
+          setText(
             historyIdx === opts.history.length
               ? draftBeforeHistory
               : opts.history[historyIdx]!,
@@ -306,8 +520,8 @@ export async function readInteractiveLine(
         return;
       }
 
+      // 方向键 ←
       if (s === "\x1b[D") {
-        // Left
         if (cursor > 0) {
           cursor--;
           render();
@@ -315,8 +529,8 @@ export async function readInteractiveLine(
         return;
       }
 
+      // 方向键 →
       if (s === "\x1b[C") {
-        // Right
         if (cursor < chars.length) {
           cursor++;
           render();
@@ -324,16 +538,27 @@ export async function readInteractiveLine(
         return;
       }
 
-      // Home / Ctrl+A
+      // Home / Ctrl+A -> 当前逻辑行首
       if (s === "\x1b[H" || s === "\x01") {
-        cursor = 0;
+        const info = getMultilineCursorInfo(chars, cursor);
+        cursor = info.lineStarts[info.row]!;
         render();
         return;
       }
 
-      // End / Ctrl+E
+      // End / Ctrl+E -> 当前逻辑行尾
       if (s === "\x1b[F" || s === "\x05") {
-        cursor = chars.length;
+        const info = getMultilineCursorInfo(chars, cursor);
+        cursor =
+          info.lineStarts[info.row]! + [...info.lines[info.row]!].length;
+        render();
+        return;
+      }
+
+      // Ctrl+U -> 清空当前整段输入
+      if (s === "\x15") {
+        setText("");
+        menuOpen = false;
         render();
         return;
       }
@@ -364,20 +589,13 @@ export async function readInteractiveLine(
         return;
       }
 
-      // 普通文本输入（支持中文 IME 与粘贴多字符）
-      const inserted = [...s.replace(/\r?\n/g, " ")];
-      chars.splice(cursor, 0, ...inserted);
-      cursor += inserted.length;
-
-      // 菜单已开时随输入实时过滤
-      if (menuOpen) {
-        refreshMenu(false);
-      }
-      render();
+      // 普通文本输入（支持中文 IME 与直接粘贴的多行文本）
+      insertText(s);
     };
 
     input.setRawMode(true);
     input.resume();
+    output.write(`${ENABLE_BRACKETED_PASTE}${ENABLE_KITTY_KEYBOARD}`);
     input.on("data", onData);
     render();
   });

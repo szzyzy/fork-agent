@@ -1,6 +1,17 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  appendInputHistory,
+  loadInputHistory,
+} from "../src/cli/input-history.ts";
 import {
   applyCompletionToLine,
+  getMultilineCursorInfo,
+  isNewlineKeySequence,
+  isSubmitKeySequence,
+  moveCursorVertical,
   moveMenuSelection,
   terminalWidth,
 } from "../src/cli/prompt-input.ts";
@@ -33,5 +44,63 @@ describe("交互式补全菜单辅助函数 (↑/↓ + Enter)", () => {
   test("terminalWidth 准确计算中英文混合宽度并忽略 ANSI 颜色码", () => {
     expect(terminalWidth("you> ")).toBe(5);
     expect(terminalWidth("\x1b[32myou>\x1b[0m 你好")).toBe(9);
+  });
+
+  test("多行快捷键识别：Shift+Enter / Alt+Enter / Ctrl+J 换行，纯 Enter 提交", () => {
+    expect(isNewlineKeySequence("\x1b[13;2u")).toBe(true); // Kitty / CSI-u Shift+Enter
+    expect(isNewlineKeySequence("\x1b[27;2;13~")).toBe(true); // xterm Shift+Enter
+    expect(isNewlineKeySequence("\x1b\r")).toBe(true); // Alt+Enter
+    expect(isNewlineKeySequence("\n")).toBe(true); // Ctrl+J
+    expect(isNewlineKeySequence("\r")).toBe(false);
+
+    expect(isSubmitKeySequence("\r")).toBe(true);
+    expect(isSubmitKeySequence("\x1b[13u")).toBe(true);
+    expect(isSubmitKeySequence("\x1b[13;2u")).toBe(false);
+  });
+
+  test("多行光标垂直移动：行内先移动，首行按 ↑ 与末行按 ↓ 返回 null 交给历史导航", () => {
+    const chars = [..."第一行\n第二行很长\n第三"];
+    // 光标在第二行第 4 列 ("第二行很|长") -> index = 4 + 4 = 8
+    const info = getMultilineCursorInfo(chars, 8);
+    expect(info.row).toBe(1);
+    expect(info.col).toBe(4);
+
+    // 上移到第一行，列自动夹紧到第一行末尾 (len=3)
+    const upPos = moveCursorVertical(chars, 8, -1);
+    expect(upPos).toBe(3);
+
+    // 已在第一行再按 ↑ -> 返回 null（触发上一条历史记录）
+    expect(moveCursorVertical(chars, 3, -1)).toBeNull();
+
+    // 从第二行下移到第三行，列夹紧到第三行末尾 (len=2)
+    const downPos = moveCursorVertical(chars, 8, 1);
+    expect(downPos).toBe(12);
+
+    // 已在最后一行再按 ↓ -> 返回 null（触发下一条历史记录）
+    expect(moveCursorVertical(chars, 12, 1)).toBeNull();
+  });
+
+  test("按项目目录持久化输入历史（整条多行存储、连续去重、重启可恢复）", async () => {
+    const dirA = await mkdtemp(join(tmpdir(), "forkagent-hist-a-"));
+    const dirB = await mkdtemp(join(tmpdir(), "forkagent-hist-b-"));
+    try {
+      const memA: string[] = [];
+      appendInputHistory(dirA, "单行问题", memA);
+      appendInputHistory(dirA, "单行问题", memA); // 连续重复跳过
+      appendInputHistory(dirA, "第一行指令\n第二行补充\n第三行约束", memA);
+
+      // 重新从磁盘加载（模拟重启 CLI）
+      const reloadedA = loadInputHistory(dirA);
+      expect(reloadedA).toEqual([
+        "单行问题",
+        "第一行指令\n第二行补充\n第三行约束",
+      ]);
+
+      // 不同项目目录彼此隔离
+      expect(loadInputHistory(dirB)).toEqual([]);
+    } finally {
+      await rm(dirA, { recursive: true, force: true });
+      await rm(dirB, { recursive: true, force: true });
+    }
   });
 });
