@@ -140,6 +140,7 @@ export async function startRepl(
   tools: ToolRegistry,
 ): Promise<void> {
   let currentModel = config.model;
+  let currentFastModel = config.fastModel;
   const messages: Message[] = [
     { role: "system", content: config.systemPrompt },
   ];
@@ -148,13 +149,13 @@ export async function startRepl(
     `${ANSI.cyan}ForkAgent v0.2 (Stage 2: Agent Loop + 4 Core Tools)${ANSI.reset}`,
   );
   console.log(
-    `${ANSI.dim}Model: ${currentModel} | Endpoint: ${config.baseUrl} | CWD: ${config.cwd}${ANSI.reset}`,
+    `${ANSI.dim}Brain: ${currentModel} | Fast: ${currentFastModel} | Endpoint: ${config.baseUrl}${ANSI.reset}`,
   );
   console.log(
-    `${ANSI.dim}Tools: ${tools.list().map((t) => t.definition.name).join(", ")}${ANSI.reset}`,
+    `${ANSI.dim}CWD: ${config.cwd} | Tools: ${tools.list().map((t) => t.definition.name).join(", ")}${ANSI.reset}`,
   );
   console.log(
-    `${ANSI.dim}输入任务开始对话；内置命令: /help /models /model <id|序号> /tools /clear /history /exit${ANSI.reset}\n`,
+    `${ANSI.dim}输入任务开始对话；内置命令: /help /models /model /fast-model /tools /clear /history /exit${ANSI.reset}\n`,
   );
 
   let cachedModels: ModelInfo[] = [];
@@ -180,6 +181,10 @@ export async function startRepl(
           getModel: () => currentModel,
           setModel: (m) => {
             currentModel = m;
+          },
+          getFastModel: () => currentFastModel,
+          setFastModel: (m) => {
+            currentFastModel = m;
           },
           getCachedModels: () => cachedModels,
           setCachedModels: (list) => {
@@ -225,6 +230,8 @@ async function handleSlashCommand(
     tools: ToolRegistry;
     getModel: () => string;
     setModel: (m: string) => void;
+    getFastModel: () => string;
+    setFastModel: (m: string) => void;
     getCachedModels: () => ModelInfo[];
     setCachedModels: (list: ModelInfo[]) => void;
     systemPrompt: string;
@@ -281,14 +288,27 @@ async function handleSlashCommand(
 
     case "/model":
       if (!arg) {
-        console.log(`${ANSI.dim}当前模型: ${ctx.getModel()}${ANSI.reset}\n`);
+        console.log(`${ANSI.dim}当前大脑模型: ${ctx.getModel()}${ANSI.reset}\n`);
       } else {
         const idx = /^\d+$/.test(arg) ? Number(arg) - 1 : -1;
         const cached = ctx.getCachedModels();
         const resolved =
           idx >= 0 && idx < cached.length ? cached[idx]!.id : arg;
         ctx.setModel(resolved);
-        console.log(`${ANSI.yellow}已切换模型为: ${resolved}${ANSI.reset}\n`);
+        console.log(`${ANSI.yellow}已切换大脑模型为: ${resolved}${ANSI.reset}\n`);
+      }
+      return false;
+
+    case "/fast-model":
+      if (!arg) {
+        console.log(`${ANSI.dim}当前小脑模型: ${ctx.getFastModel()}${ANSI.reset}\n`);
+      } else {
+        const idx = /^\d+$/.test(arg) ? Number(arg) - 1 : -1;
+        const cached = ctx.getCachedModels();
+        const resolved =
+          idx >= 0 && idx < cached.length ? cached[idx]!.id : arg;
+        ctx.setFastModel(resolved);
+        console.log(`${ANSI.yellow}已切换小脑模型为: ${resolved}${ANSI.reset}\n`);
       }
       return false;
 
@@ -327,8 +347,9 @@ async function handleSlashCommand(
         [
           "内置命令：",
           "  /help             查看帮助",
-          "  /models           从 Magpie/网关动态拉取可用模型列表",
-          "  /model [id|序号]  查看或切换当前模型",
+          "  /models              从 Magpie/网关动态拉取可用模型列表",
+          "  /model [id|序号]     查看或切换大脑模型（主循环推理/工具编排）",
+          "  /fast-model [id|序号] 查看或切换小脑模型（后台命名/压缩/记忆提炼）",
           "  /tools            查看已注册工具列表",
           "  /clear            清空对话上下文",
           "  /history          查看当前发送给 LLM 的完整 messages（含 tool 调用）",

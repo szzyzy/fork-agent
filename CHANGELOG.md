@@ -1,5 +1,11 @@
 # Changelog
 
+## [2026-12-13]
+### 新增
+- 拆分结构化 System Prompt 组装模块（`src/agent/prompt.ts`）：采用静态前缀（保 Prompt Cache）+ 动态环境尾部，补全正反成对工具边界约束，抑制同会话重复调工具
+- 引入大脑/小脑双模型配置（`model` + `fastModel`）与小脑补全封装 `completeText`（`src/llm/complete.ts`、`src/config.ts`），CLI/REPL 新增 `--fast-model` 与 `/fast-model` 命令
+- 新增 System Prompt 单元测试（`tests/prompt.test.ts`）
+
 ## [2026-12-12]
 ### 新增
 - 默认适配本地 Magpie 网关（`http://127.0.0.1:3425/v1`，默认模型 `auto/deepseek-v4.1-flash`），新增 `--models` CLI 参数与 REPL `/models` 动态模型发现及序号切换（`src/config.ts`、`src/llm/openai-client.ts`、`src/cli/repl.ts`、`src/index.ts`）

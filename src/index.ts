@@ -6,6 +6,7 @@ import { runAgentTurn, startRepl } from "./cli/repl.ts";
 interface CliArgs {
   printPrompt: string | null;
   model?: string;
+  fastModel?: string;
   listModels: boolean;
   help: boolean;
 }
@@ -25,6 +26,9 @@ function parseArgs(argv: string[]): CliArgs {
     } else if (arg === "-m" || arg === "--model") {
       result.model = argv[i + 1];
       i++;
+    } else if (arg === "--fast-model") {
+      result.fastModel = argv[i + 1];
+      i++;
     }
   }
 
@@ -37,14 +41,16 @@ function printUsage(): void {
 用法:
   bun run src/index.ts                   启动交互式 Agent REPL（默认直连本地 Magpie :3425）
   bun run src/index.ts -p "你的任务"      单次执行模式（Print Mode，完整支持工具调用）
-  bun run src/index.ts -m <model>        临时覆盖模型名称（如 auto/glm-5.4）
+  bun run src/index.ts -m <model>        指定大脑模型（如 auto/glm-5.4）
+  bun run src/index.ts --fast-model <m>  指定小脑模型（如 auto/deepseek-v4.1-flash）
   bun run src/index.ts --models          列出 Magpie / 网关当前可用模型
   bun run src/index.ts --help            显示帮助
 
 环境变量（可选，默认直连本地 Magpie http://127.0.0.1:3425/v1）:
   LLM_API_KEY   / OPENAI_API_KEY         API 密钥（本地网关默认 magpie）
   LLM_BASE_URL  / OPENAI_BASE_URL        兼容接口地址（默认 http://127.0.0.1:3425/v1）
-  LLM_MODEL     / OPENAI_MODEL           模型名称（默认 auto/deepseek-v4.1-flash）
+  LLM_MODEL     / OPENAI_MODEL           大脑模型（默认 auto/deepseek-v4.1-flash）
+  LLM_FAST_MODEL                         小脑模型（默认 auto/deepseek-v4.1-flash）
   LLM_MAX_STEPS                          单轮最大工具循环步数（默认 15）`);
 }
 
@@ -55,7 +61,10 @@ async function main(): Promise<void> {
     return;
   }
 
-  const config = loadConfig({ model: args.model });
+  const config = loadConfig({
+    model: args.model,
+    fastModel: args.fastModel,
+  });
   const client = new OpenAICompatClient({
     apiKey: config.apiKey,
     baseUrl: config.baseUrl,
