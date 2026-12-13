@@ -1,8 +1,12 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { analyzeContextBudget } from "../agent/context.ts";
 import type { HookManager } from "../agent/hooks.ts";
 import { runAgentLoop } from "../agent/loop.ts";
+import {
+  appendTurnMessagesWithWindowTokens,
+  maybeAutoCompact,
+  resolveContextWindowInfo,
+} from "../agent/session-runtime.ts";
 import {
   createDefaultPatternRegistry,
   type PatternRegistry,
@@ -16,6 +20,8 @@ import {
 import type { AppConfig } from "../config.ts";
 import {
   DEFAULT_USER_NAME,
+  loadModelContextCache,
+  saveModelContextCache,
   saveUserPreferences,
 } from "../config/preferences.ts";
 import { EMBEDDED_VERSION } from "../embedded-assets.ts";
@@ -104,6 +110,8 @@ export class RpcEngine {
   private currentUserName: string;
   private currentSystemPrompt: string;
   private cachedModels: ModelInfo[] = [];
+  private modelContextCache: Record<string, number> = loadModelContextCache();
+  private lastReportedWindowTokens = 0;
   private readonly patterns: PatternRegistry;
   private readonly snapshots: SnapshotManager;
 
@@ -122,12 +130,21 @@ export class RpcEngine {
     this.snapshots =
       opts.snapshots ?? new SnapshotManager({ cwd: opts.config.cwd });
     this.snapshots.setSessionId(this.session.sessionId);
+    this.lastReportedWindowTokens = this.session.getHeadWindowTokens();
+  }
+
+  private syncWindowTokensFromSession(): void {
+    this.lastReportedWindowTokens = this.session.getHeadWindowTokens();
   }
 
   private getEffectiveContextMaxTokens(): number {
     const meta = this.cachedModels.find((m) => m.id === this.currentModel);
     if (meta?.contextWindow && meta.contextWindow > 1000) {
       return meta.contextWindow;
+    }
+    const cached = this.modelContextCache[this.currentModel];
+    if (cached && cached > 1000) {
+      return cached;
     }
     return this.opts.config.contextMaxTokens;
   }
@@ -177,10 +194,12 @@ export class RpcEngine {
    * 获取系统与当前会话状态快照
    */
   getInfo() {
-    const activeMessages = this.session.getActiveMessages(
-      this.currentSystemPrompt,
-    );
-    const budget = analyzeContextBudget(activeMessages);
+    const win = resolveContextWindowInfo({
+      session: this.session,
+      systemPrompt: this.currentSystemPrompt,
+      toolDefinitions: this.opts.tools.definitions(),
+      lastReportedWindowTokens: this.lastReportedWindowTokens,
+    });
     const maxTokens = this.getEffectiveContextMaxTokens();
     return {
       name: "ForkAgent",
@@ -195,11 +214,12 @@ export class RpcEngine {
       headId: this.session.headId,
       nodeCount: this.session.getNodeCount(),
       context: {
-        usedTokens: budget.totalTokens,
+        usedTokens: win.tokens,
+        source: win.source,
         maxTokens,
         ratio:
           maxTokens > 0
-            ? Number((budget.totalTokens / maxTokens).toFixed(3))
+            ? Number((win.tokens / maxTokens).toFixed(3))
             : 0,
       },
       tools: this.opts.tools.definitions().map((d) => ({
@@ -239,6 +259,7 @@ export class RpcEngine {
         throw new Error(`未找到会话: ${params.sessionId}`);
       }
       this.session = SessionTree.load(found.filePath);
+      this.syncWindowTokensFromSession();
     }
 
     if (this.activeAbort) {
@@ -248,9 +269,21 @@ export class RpcEngine {
     const model = params.model?.trim() || this.currentModel;
     const maxSteps = params.maxSteps ?? this.opts.config.maxSteps;
 
-    const activeMessages: Message[] = this.session.getActiveMessages(
-      this.currentSystemPrompt,
-    );
+    const compactRes = await maybeAutoCompact({
+      session: this.session,
+      client: this.opts.client,
+      fastModel: this.opts.config.fastModel,
+      systemPrompt: this.currentSystemPrompt,
+      toolDefinitions: this.opts.tools.definitions(),
+      lastReportedWindowTokens: this.lastReportedWindowTokens,
+      maxTokens: this.getEffectiveContextMaxTokens(),
+      compactThreshold: this.opts.config.contextCompactThreshold,
+      keepRecentMessages: this.opts.config.contextKeepRecent,
+    });
+    if (compactRes.compacted) {
+      this.syncWindowTokensFromSession();
+    }
+    const activeMessages: Message[] = compactRes.activeMessages;
     const userMsg: Message = {
       role: "user",
       content: prompt,
@@ -273,6 +306,7 @@ export class RpcEngine {
     let promptTokens = 0;
     let completionTokens = 0;
     let totalTokens = 0;
+    let lastWindowTokens = 0;
     let hasUsage = false;
 
     try {
@@ -309,6 +343,11 @@ export class RpcEngine {
           promptTokens += event.usage.promptTokens;
           completionTokens += event.usage.completionTokens;
           totalTokens += event.usage.totalTokens;
+          lastWindowTokens =
+            event.usage.promptTokens + event.usage.completionTokens;
+          if (lastWindowTokens > 0) {
+            this.lastReportedWindowTokens = lastWindowTokens;
+          }
         } else if (event.type === "done") {
           steps = event.steps;
           finishReason = event.finishReason;
@@ -326,9 +365,11 @@ export class RpcEngine {
           ? { images: persistedImages }
           : {}),
       });
-      for (const msg of activeMessages.slice(prevLen)) {
-        this.session.appendMessage(msg);
-      }
+      appendTurnMessagesWithWindowTokens(
+        this.session,
+        activeMessages.slice(prevLen),
+        lastWindowTokens,
+      );
       if (isFirstMessage && prompt) {
         const autoTitle = prompt.replace(/\s+/g, " ").slice(0, 28);
         this.session.setTitle(autoTitle);
@@ -385,7 +426,10 @@ export class RpcEngine {
           if (this.opts.client.listModels) {
             try {
               const list = await this.opts.client.listModels();
-              if (list.length > 0) this.cachedModels = list;
+              if (list.length > 0) {
+                this.cachedModels = list;
+                this.modelContextCache = saveModelContextCache(list);
+              }
             } catch {
               // 网关暂不可用时返回已有缓存
             }
@@ -530,6 +574,7 @@ export class RpcEngine {
             this.opts.sessionsDir,
             this.opts.config.cwd,
           );
+          this.syncWindowTokensFromSession();
           return {
             jsonrpc: "2.0",
             id,
@@ -549,6 +594,7 @@ export class RpcEngine {
             throw new Error(`未找到会话: ${sid}`);
           }
           this.session = SessionTree.load(found.filePath);
+          this.syncWindowTokensFromSession();
           return {
             jsonrpc: "2.0",
             id,
@@ -582,6 +628,7 @@ export class RpcEngine {
           const label =
             typeof params.label === "string" ? params.label.trim() : undefined;
           const forked = this.session.fork(target, label);
+          this.syncWindowTokensFromSession();
           return {
             jsonrpc: "2.0",
             id,
@@ -631,6 +678,7 @@ export class RpcEngine {
             typeof params.target === "string" ? params.target.trim() : "";
           if (!target) throw new Error("session.checkout 必须提供 target 参数");
           this.session.checkout(target);
+          this.syncWindowTokensFromSession();
           return {
             jsonrpc: "2.0",
             id,

@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
-import { formatCompactionBoundaryMessage } from "../agent/compactor.ts";
+import { formatCompactionBoundaryMessage } from "./compaction-format.ts";
 import type { Message } from "../llm/types.ts";
 
 /**

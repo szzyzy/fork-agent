@@ -1,6 +1,12 @@
 # Changelog
 
 ## [2026-12-13]
+### 优化（架构重构与多端统一）
+- **拆分 `src/cli/repl.ts` 巨石文件（3,883 → 1,858 行）并统一 CLI / `/goal` / RPC 运行时口径**（`src/agent/session-runtime.ts`、`src/cli/turn-runner.ts`、`src/cli/slash-handlers/{types,session,config,extensions,index}.ts`、`src/rpc/engine.ts`、`src/tools/output-spill.ts`、`src/session/compaction-format.ts`、`src/config/preferences.ts`、`tests/usage-window.test.ts`）：
+  - **统一共享运行时内核**：新增 `src/agent/session-runtime.ts`（`resolveContextWindowInfo` / `maybeAutoCompact` / `appendTurnMessagesWithWindowTokens`），CLI 主循环、`/goal` 多轮循环与 `RpcEngine`（Web UI / JSON-RPC）共用同一套窗口实测口径与自动压缩逻辑（顺带修复 `/goal` 自动压缩漏传 `keptMessages` 与漏同步窗口、以及 `RpcEngine` 未持久化/未还原 `windowTokens` 的缺口）
+  - **模块化拆解 `repl.ts`**：抽离终端执行渲染器 `src/cli/turn-runner.ts` 与按领域拆分的斜杠命令处理器 `src/cli/slash-handlers/`（`session` / `config` / `extensions`），对外导出保持 100% 兼容
+  - **恢复严格无环分层**：将 `spillLargeToolOutput` 下沉至 `src/tools/output-spill.ts`、`formatCompactionBoundaryMessage` 下沉至 `src/session/compaction-format.ts`（原路径保留 re-export），彻底消除 `tools/` 与 `session/` 对 `agent/` 的反向依赖
+  - **消除启动首帧上限闪烁（`64k → 1000k`）**：新增 `~/.forkagent/model-context-cache.json` 本地模型 `contextWindow` 缓存，REPL / RPC 启动首帧直接命中真实上限
 ### 修复（追加）
 - 修复 **底栏上下文用量轮末「缩水」失真与跨会话/分支/压缩窗口同步**（`src/session/tree.ts`、`src/cli/repl.ts`、`tests/usage-window.test.ts`、`docs/USER_GUIDE.md`）：
   - **执行中不再跨步累加**：`onUsageUpdate` 语义从「跨步累加 prompt+completion」改为「最近一步真实窗口占用」，修复多步 Tool Loop 底栏虚高数倍；非 TTY 下同样记录供 `/usage`、`/context` 与持久化复用

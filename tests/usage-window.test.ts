@@ -3,6 +3,14 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runAgentTurn } from "../src/cli/repl.ts";
+import {
+  maybeAutoCompact,
+  resolveContextWindowInfo,
+} from "../src/agent/session-runtime.ts";
+import {
+  loadModelContextCache,
+  saveModelContextCache,
+} from "../src/config/preferences.ts";
 import { SessionTree } from "../src/session/tree.ts";
 import type {
   LLMClient,
@@ -123,6 +131,88 @@ describe("SessionTree windowTokens 持久化与分支/压缩还原", () => {
       expect(reloaded.getHeadWindowTokens()).toBe(28_900);
       reloaded.checkout("root");
       expect(reloaded.getHeadWindowTokens()).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("session-runtime 统一窗口口径与自动压缩 & modelContextCache", () => {
+  test("resolveContextWindowInfo 优先 API 实测，回退含 toolDefinitions 估算；maybeAutoCompact 按实测触发", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "fa-rt-win-"));
+    try {
+      const tree = SessionTree.create(dir, dir, "rt-test");
+      const tools = createBuiltinRegistry().list().map((t) => t.definition);
+
+      // 初始无实测值 -> 回退含 toolDefinitions 的本地估算
+      const est = resolveContextWindowInfo({
+        session: tree,
+        systemPrompt: "SYS",
+        toolDefinitions: tools,
+        lastReportedWindowTokens: 0,
+      });
+      expect(est.source).toBe("estimate");
+      expect(est.tokens).toBeGreaterThan(500);
+
+      // 写入多轮消息并在最后一条记录真实 windowTokens = 90_000
+      for (let i = 1; i <= 5; i++) {
+        tree.appendMessage({ role: "user", content: `第 ${i} 轮问题` });
+        tree.appendMessage(
+          { role: "assistant", content: `第 ${i} 轮回答` },
+          i === 5 ? { windowTokens: 90_000 } : undefined,
+        );
+      }
+
+      const apiInfo = resolveContextWindowInfo({
+        session: tree,
+        systemPrompt: "SYS",
+        toolDefinitions: tools,
+        lastReportedWindowTokens: 0,
+      });
+      expect(apiInfo).toEqual({ tokens: 90_000, source: "api" });
+
+      // 即使本地估算远小于 75_000，按 API 实测 90_000 >= 75_000 仍应触发自动压缩
+      const compactLLM: LLMClient = {
+        async *streamChat() {
+          yield { type: "text_delta", text: "### 压缩摘要\n- 保留核心结论" };
+          yield { type: "done", finishReason: "stop" };
+        },
+      };
+      const res = await maybeAutoCompact({
+        session: tree,
+        client: compactLLM,
+        fastModel: "mock-fast",
+        systemPrompt: "SYS",
+        toolDefinitions: tools,
+        lastReportedWindowTokens: 90_000,
+        maxTokens: 100_000,
+        compactThreshold: 0.75,
+        keepRecentMessages: 4,
+      });
+      expect(res.compacted).toBe(true);
+      // 压缩后 HEAD 为 compaction 节点，getHeadWindowTokens 归零
+      expect(tree.getHeadWindowTokens()).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("saveModelContextCache / loadModelContextCache 持久化有效 contextWindow 并忽略无效值", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "fa-mcache-"));
+    const cacheFile = join(dir, "model-context-cache.json");
+    try {
+      expect(loadModelContextCache(cacheFile)).toEqual({});
+      saveModelContextCache(
+        [
+          { id: "auto/glm-5.4", contextWindow: 1_000_000 },
+          { id: "tiny/invalid", contextWindow: 500 },
+          { id: "no-window" },
+        ],
+        cacheFile,
+      );
+      expect(loadModelContextCache(cacheFile)).toEqual({
+        "auto/glm-5.4": 1_000_000,
+      });
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

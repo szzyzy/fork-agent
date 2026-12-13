@@ -1,6 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { spillLargeToolOutput } from "../agent/context.ts";
+import { spillLargeToolOutput } from "./output-spill.ts";
 import {
   createCodeOutlineTool,
   createFindReferencesTool,

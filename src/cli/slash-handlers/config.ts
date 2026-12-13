@@ -1,0 +1,587 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import type { PermissionMode } from "../../agent/permission.ts";
+import { listPromptProfiles } from "../../agent/prompt.ts";
+import {
+  getGlobalProviderFilePath,
+  maskApiKey,
+} from "../../config.ts";
+import { getDefaultPreferencesPath } from "../../config/preferences.ts";
+import { defaultProtocolRegistry } from "../../llm/protocols/registry.ts";
+import {
+  getGlobalProviderConfigPath,
+  persistModelSelection,
+  removeProviderFromConfigFile,
+  runInitWizard,
+  setDefaultProviderInConfigFile,
+  upsertProviderInConfigFile,
+  type ModelSaveScope,
+} from "../init-wizard.ts";
+import { runCommandSelector } from "../selector-engine.ts";
+import { listThemes } from "../theme.ts";
+import { ANSI } from "../turn-runner.ts";
+import {
+  applyUpgrade,
+  checkForUpdates,
+  rollbackUpgrade,
+} from "../updater.ts";
+import type { ParsedSlashInput, SlashCommandContext } from "./types.ts";
+
+/**
+ * 模型、提供商、主题、角色、权限模式、意图门禁、调试与自升级相关斜杠命令；未命中返回 null。
+ */
+export async function handleConfigSlashCommand(
+  parsed: ParsedSlashInput,
+  ctx: SlashCommandContext,
+): Promise<boolean | null> {
+  const { cmd, rest, arg } = parsed;
+  const session = ctx.getSession();
+  void session;
+
+  switch (cmd) {
+    case "/models":
+    case "/model":
+    case "/fast-model": {
+      const isFast = cmd === "/fast-model";
+      const roleLabel = isFast ? "小脑模型" : "大脑模型";
+      const currentVal = isFast ? ctx.getFastModel() : ctx.getModel();
+
+      // 解析作用域标志：默认 global（全局记住），-s/--session 仅本会话，-l/--local 仅当前项目
+      let scope: ModelSaveScope = "global";
+      const rawTokens = arg ? arg.split(/\s+/).filter(Boolean) : [];
+      const modelArgTokens: string[] = [];
+      for (const tok of rawTokens) {
+        const lower = tok.toLowerCase();
+        if (lower === "-s" || lower === "--session") {
+          scope = "session";
+        } else if (lower === "-l" || lower === "--local") {
+          scope = "local";
+        } else {
+          modelArgTokens.push(tok);
+        }
+      }
+      const cleanArg = modelArgTokens.join(" ").trim();
+
+      // 无参或 /models 时主动拉取最新网关模型清单（有参直接走本地缓存 + 透传）
+      let models: ModelInfo[] = ctx.getCachedModels();
+      if (!cleanArg || cmd === "/models") {
+        const client = ctx.getClient();
+        if (client.listModels) {
+          try {
+            const fresh = await client.listModels();
+            if (fresh.length > 0) {
+              ctx.setCachedModels(fresh);
+              models = fresh;
+            }
+          } catch (err) {
+            if (models.length === 0) {
+              const msg = err instanceof Error ? err.message : String(err);
+              console.error(`${ANSI.red}[错误] ${msg}${ANSI.reset}\n`);
+              return false;
+            }
+          }
+        }
+      }
+
+      const scopeTitle =
+        scope === "session" ? "仅本会话" : scope === "local" ? "当前项目" : "全局记住";
+
+      await runCommandSelector({
+        title: `选择${roleLabel}（当前: ${currentVal} · ${scopeTitle}）`,
+        arg: cmd === "/models" ? "" : cleanArg,
+        usageHint: `${cmd} [-s|-l] <ID|序号>`,
+        emptyMessage: `当前${roleLabel}: ${currentVal}（网关未返回可用模型列表，可直接输入 \`${cmd} <模型ID>\` 切换）。`,
+        allowCustom: true,
+        searchable: true,
+        items: models.map((m) => ({
+          id: m.id,
+          isCurrent: m.id === currentVal,
+          description: [
+            m.label ?? "",
+            m.contextWindow ? `${Math.round(m.contextWindow / 1000)}k` : "",
+            m.supportsTools ? "tools" : "",
+            m.supportsReasoning ? "reasoning" : "",
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        })),
+        onSelect: ({ id }) => {
+          if (isFast) ctx.setFastModel(id);
+          else ctx.setModel(id);
+
+          const cfg = ctx.getConfig();
+          const saved = persistModelSelection(
+            cfg.cwd,
+            isFast ? { fastModel: id } : { model: id },
+            scope,
+          );
+          if (saved.savedPaths.length > 0) {
+            ctx.refreshFingerprint();
+          }
+
+          const scopeNote =
+            scope === "session"
+              ? "仅本会话临时生效（子代理已同步）"
+              : scope === "local"
+                ? "仅当前项目生效，已写入 forkagent.local.yml（新会话与子代理已同步）"
+                : saved.syncedLocal
+                  ? "已全局记住 ~/.forkagent/provider.yml 并同步当前项目 forkagent.local.yml（新会话与子代理已同步）"
+                  : "已全局记住 ~/.forkagent/provider.yml（新会话与子代理已同步）";
+
+          console.log(
+            `${ANSI.yellow}已切换${roleLabel}为: ${id}${ANSI.reset} ${ANSI.dim}（${scopeNote}）${ANSI.reset}\n`,
+          );
+        },
+      });
+      return false;
+    }
+
+    case "/prompts":
+    case "/prompt": {
+      const cfg = ctx.getConfig();
+      const profiles = listPromptProfiles(cfg.cwd);
+      await runCommandSelector({
+        title: `选择 System Prompt 预设（当前: ${cfg.promptName}）`,
+        arg: cmd === "/prompts" ? "" : arg,
+        usageHint: "/prompt <名称|序号>",
+        emptyMessage: "未找到任何 prompts/*.md 预设。",
+        items: profiles.map((p) => ({
+          id: p.name,
+          isCurrent: p.name === cfg.promptName,
+          description: `${p.summary}${p.source === "project" ? " [project]" : ""}`,
+        })),
+        onSelect: ({ id }) => {
+          try {
+            const resolved = ctx.switchPrompt(id);
+            console.log(
+              `${ANSI.green}已切换 System Prompt 预设为 [${resolved.name}]${ANSI.reset} ${ANSI.dim}(${resolved.filePath}，仅本会话生效)${ANSI.reset}\n`,
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            console.error(`${ANSI.red}[错误] ${msg}${ANSI.reset}\n`);
+          }
+        },
+      });
+      return false;
+    }
+
+    case "/themes":
+    case "/theme": {
+      const cfg = ctx.getConfig();
+      const themes = listThemes(cfg.cwd);
+      await runCommandSelector({
+        title: `选择终端配色主题（当前: ${cfg.themeName}，全局自动记忆）`,
+        arg: cmd === "/themes" ? "" : arg,
+        usageHint: "/theme <名称|序号>",
+        items: themes.map((t) => ({
+          id: t.name,
+          label: `${t.swatches} ${t.name}`,
+          isCurrent: t.name === cfg.themeName,
+          description: `[${t.source}] ${t.description}`,
+        })),
+        onSelect: ({ id }) => {
+          try {
+            const nextTheme = ctx.switchTheme(id);
+            console.log(
+              `${ANSI.green}已切换并全局记住主题 [${nextTheme.name}]${ANSI.reset} ${ANSI.dim}— ${nextTheme.description} (已写入 ${getDefaultPreferencesPath()})${ANSI.reset}\n`,
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            console.error(`${ANSI.red}[错误] ${msg}${ANSI.reset}\n`);
+          }
+        },
+      });
+      return false;
+    }
+
+    case "/name":
+    case "/user":
+    case "/whoami": {
+      const cfg = ctx.getConfig();
+      if (!arg) {
+        console.log(
+          `${ANSI.dim}当前你的显示称呼: ${ANSI.cyan}${cfg.userName}${ANSI.reset} ${ANSI.dim}（用法: /name <新称呼> 修改并全局记住所有会话，/name reset 恢复默认 you）${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      const nextName = ctx.switchUserName(arg);
+      console.log(
+        `${ANSI.green}✓ 已切换并全局记住你的称呼为 [${nextName}]${ANSI.reset} ${ANSI.dim}(已写入 ${getDefaultPreferencesPath()}，所有项目与历史/新建会话自动生效)${ANSI.reset}\n`,
+      );
+      return false;
+    }
+
+    case "/init": {
+      const res = await runInitWizard({ cwd: ctx.getConfig().cwd });
+      if (res.saved) {
+        ctx.refreshConfigNow();
+        console.log(
+          `${ANSI.green}✓ 已热加载新配置（当前模型: ${ctx.getModel()} · 网关: ${ctx.getConfig().baseUrl}）${ANSI.reset}\n`,
+        );
+      }
+      return false;
+    }
+
+    case "/provider":
+    case "/providers": {
+      const cfg = ctx.getConfig();
+      const providerFile = getGlobalProviderConfigPath();
+      const parts = arg.trim().split(/\s+/).filter(Boolean);
+      const sub = (parts[0] ?? "list").toLowerCase();
+
+      if (sub === "protocols" || sub === "proto") {
+        const statuses = defaultProtocolRegistry.listStatuses(cfg.cwd);
+        console.log(
+          `${ANSI.dim}协议适配器状态（核心零负担，其余协议仅在真正配置并调用时按需懒加载）:${ANSI.reset}`,
+        );
+        for (const s of statuses) {
+          const badge =
+            s.state === "loaded"
+              ? `${ANSI.green}● 已加载${ANSI.reset}`
+              : `${ANSI.dim}○ 按需待加载${ANSI.reset}`;
+          const srcLabel =
+            s.source === "builtin"
+              ? "内置核心"
+              : s.source === "lazy-builtin"
+                ? "内置按需模块"
+                : `外部扩展 (${s.filePath})`;
+          console.log(`  ${s.name.padEnd(12)} ${badge}  [${srcLabel}]  ${s.description}`);
+        }
+        console.log(
+          `${ANSI.dim}  自定义扩展: 将协议脚本放入 ~/.forkagent/protocols/<协议名>.ts 即可按需自动加载。${ANSI.reset}\n`,
+        );
+        return false;
+      }
+
+      if (sub === "add") {
+        if (parts.length === 1) {
+          const wiz = await runInitWizard({ cwd: cfg.cwd });
+          if (wiz.saved) {
+            ctx.reloadConfig();
+            console.log(
+              `${ANSI.green}✓ 已热加载新提供商（当前大脑: ${ctx.getModel()} · 默认提供商: ${ctx.getConfig().defaultProvider}）${ANSI.reset}\n`,
+            );
+          }
+          return false;
+        }
+        // 快捷命令行：/provider add <name> <baseUrl> [apiKey] [--api openai|anthropic|gemini] [--model m]
+        const name = parts[1]!;
+        const baseUrl = parts[2];
+        if (!baseUrl) {
+          console.log(
+            `${ANSI.yellow}用法: /provider add [<名称> <BaseURL> [ApiKey] [--api openai|anthropic|gemini] [--model <模型>]]${ANSI.reset}\n`,
+          );
+          return false;
+        }
+        let api = "openai";
+        let apiKey = "";
+        let model: string | undefined;
+        let fastModel: string | undefined;
+        for (let i = 3; i < parts.length; i++) {
+          const tok = parts[i]!;
+          if (tok === "--api" && parts[i + 1]) {
+            api = parts[++i]!;
+          } else if (tok === "--model" && parts[i + 1]) {
+            model = parts[++i]!;
+          } else if (tok === "--fast-model" && parts[i + 1]) {
+            fastModel = parts[++i]!;
+          } else if (!apiKey && !tok.startsWith("--")) {
+            apiKey = tok;
+          }
+        }
+        const saved = upsertProviderInConfigFile(providerFile, {
+          name,
+          api,
+          baseUrl,
+          apiKey: apiKey || "local",
+          model,
+          fastModel,
+          setAsDefault: false,
+        });
+        ctx.reloadConfig();
+        console.log(
+          `${ANSI.green}✓ 已保存提供商 [${name}] (${api}) 到 ${saved}，使用 \`/provider use ${name}\` 设为默认或 \`/model ${name}/<模型>\` 直接调用。${ANSI.reset}\n`,
+        );
+        return false;
+      }
+
+      if (sub === "use") {
+        const provList = Object.values(cfg.providers);
+        await runCommandSelector({
+          title: `选择默认模型提供商（当前: ${cfg.defaultProvider}）`,
+          arg: parts[1] ?? "",
+          usageHint: "/provider use <提供商名称>",
+          emptyMessage: "暂无已配置提供商，可用 /provider add 新增。",
+          items: provList.map((p) => ({
+            id: p.name,
+            isCurrent: p.name === cfg.defaultProvider,
+            description: `[${p.api}] ${p.baseUrl}`,
+          })),
+          onSelect: ({ id }) => {
+            if (setDefaultProviderInConfigFile(providerFile, id)) {
+              ctx.reloadConfig();
+              console.log(
+                `${ANSI.green}✓ 已切换默认提供商为 [${id}]（当前大脑: ${ctx.getModel()} · 小脑: ${ctx.getFastModel()}）${ANSI.reset}\n`,
+              );
+              return;
+            }
+            const p = cfg.providers[id];
+            if (p) {
+              if (p.defaultModel) ctx.setModel(`${id}/${p.defaultModel}`);
+              if (p.fastModel) ctx.setFastModel(`${id}/${p.fastModel}`);
+              console.log(
+                `${ANSI.green}✓ 已在当前会话切换至 [${id}]（来源非 provider.yml，仅本会话生效）${ANSI.reset}\n`,
+              );
+            }
+          },
+        });
+        return false;
+      }
+
+      if (sub === "rm" || sub === "remove" || sub === "del") {
+        const target = (parts[1] ?? "").toLowerCase();
+        if (!target) {
+          console.log(`${ANSI.yellow}用法: /provider rm <提供商名称>${ANSI.reset}\n`);
+          return false;
+        }
+        if (removeProviderFromConfigFile(providerFile, target)) {
+          ctx.reloadConfig();
+          console.log(`${ANSI.green}✓ 已从 ${providerFile} 移除提供商 [${target}]${ANSI.reset}\n`);
+        } else {
+          console.log(`${ANSI.yellow}在 ${providerFile} 中未找到提供商 "${target}"。${ANSI.reset}\n`);
+        }
+        return false;
+      }
+
+      // list (默认)
+      const list = Object.values(cfg.providers);
+      console.log(
+        `${ANSI.dim}已配置模型提供商 (${list.length} · 独立文件: ${providerFile}):${ANSI.reset}`,
+      );
+      for (const p of list) {
+        const isDef = p.name === cfg.defaultProvider;
+        const mark = isDef ? `${ANSI.green}*${ANSI.reset}` : " ";
+        const modelInfo = p.defaultModel ? ` · 默认模型=${p.defaultModel}` : "";
+        console.log(
+          ` ${mark} ${ANSI.cyan}${p.name}${ANSI.reset}  [${p.api}]  ${p.baseUrl}  (Key: ${maskApiKey(p.apiKey)})${modelInfo}`,
+        );
+      }
+      console.log(
+        `${ANSI.dim}  跨厂商混搭示例: /model anthropic/claude-sonnet-4-20250514 · /fast-model ollama/qwen2.5-coder:7b${ANSI.reset}`,
+      );
+      console.log(
+        `${ANSI.dim}  管理命令: /provider add | /provider use <名> | /provider rm <名> | /provider protocols${ANSI.reset}\n`,
+      );
+      return false;
+    }
+
+    case "/config": {
+      const cfg = ctx.getConfig();
+      const files =
+        cfg.configFiles.length > 0
+          ? cfg.configFiles.join(", ")
+          : "(未加载 YAML 文件，使用内置默认/环境变量)";
+      const agentsText =
+        cfg.agentsMdFiles.length > 0
+          ? cfg.agentsMdFiles.join(", ")
+          : "(未发现)";
+      const skillsText =
+        cfg.skills.length > 0
+          ? cfg.skills.map((s) => s.name).join(", ")
+          : "(无)";
+      const routerActive = shouldUseSkillRouter(
+        cfg.skills.length,
+        cfg.skillRouterMode,
+        cfg.skillRouterThreshold,
+      );
+      const routerState = `${cfg.skillRouterMode} (阈值=${cfg.skillRouterThreshold}, 当前=${routerActive ? "小脑动态装配" : "静态全量索引"})`;
+      const wfs = discoverWorkflows(cfg.cwd);
+      const wfText = wfs.length > 0 ? wfs.map((w) => w.name).join(", ") : "(无)";
+      const llmStatus = cfg.llmConfigured
+        ? `${ANSI.green}✓ 已就绪${ANSI.reset} (来源: ${cfg.llmSource}, Key: ${maskApiKey(cfg.apiKey)})`
+        : `${ANSI.yellow}⚠ 未配置 (${cfg.llmMissingReason ?? "输入 /init 快速配置"})${ANSI.reset}`;
+      const providersSummary = Object.values(cfg.providers)
+        .map((p) => `${p.name}(${p.api})${p.name === cfg.defaultProvider ? "*" : ""}`)
+        .join(", ");
+      console.log(
+        [
+          `${ANSI.dim}当前生效配置与运行态:${ANSI.reset}`,
+          `  配置文件:   ${files}`,
+          `  模型状态:   ${llmStatus}`,
+          `  提供商列表: ${providersSummary || "(无)"} (独立配置: ${getGlobalProviderFilePath()})`,
+          `  用户称呼:   ${cfg.userName} (全局记忆，用 /name <新称呼> 修改)`,
+          `  配色主题:   ${cfg.themeName}${cfg.themeFile ? ` (${cfg.themeFile})` : ""}`,
+          `  Prompt预设: ${cfg.promptName} (${cfg.promptTemplateFile})`,
+          `  权限模式:   ${ctx.getPermissionMode()}`,
+          `  执行范式:   ${ctx.getActivePattern()}`,
+          `  单步调试:   ${ctx.getDebugMode() ? "开启" : "关闭"}`,
+          `  AGENTS.md:  ${agentsText}`,
+          `  Skills:     ${skillsText}`,
+          `  工作流:     ${wfText}`,
+          `  Skill路由:  ${routerState}`,
+          `  Endpoint:   ${cfg.baseUrl}`,
+          `  大脑模型:   ${ctx.getModel()}`,
+          `  小脑模型:   ${ctx.getFastModel()}`,
+          `  最大步数:   ${cfg.maxSteps}`,
+          `  工作目录:   ${cfg.cwd}`,
+          `  会话文件:   ${session.filePath}`,
+          "",
+        ].join("\n"),
+      );
+      return false;
+    }
+
+    case "/upgrade":
+    case "/update": {
+      const sub = (rest[0] ?? "check").toLowerCase();
+      const autoStash = rest.includes("--stash");
+      const githubRepo = ctx.getConfig().updateGithubRepo;
+      if (sub === "rollback") {
+        const res = await rollbackUpgrade();
+        console.log(
+          res.ok
+            ? `${ANSI.green}✓ ${res.message}${ANSI.reset}\n`
+            : `${ANSI.red}[回退失败] ${res.message}${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      if (sub === "apply") {
+        console.log(`${ANSI.dim}⬆ 正在拉取远端更新并执行安全升级...${ANSI.reset}`);
+        const res = await applyUpgrade({ autoStash, githubRepo });
+        if (!res.ok) {
+          console.log(`${ANSI.red}[升级失败] ${res.message}${ANSI.reset}\n`);
+          return false;
+        }
+        console.log(`${ANSI.green}✓ ${res.message}${ANSI.reset}`);
+        if (res.commits && res.commits.length > 0) {
+          for (const c of res.commits) console.log(`  ${ANSI.dim}- ${c}${ANSI.reset}`);
+        }
+        console.log();
+        return false;
+      }
+      console.log(`${ANSI.dim}🔍 正在检查 ForkAgent 更新...${ANSI.reset}`);
+      const res = await checkForUpdates({ githubRepo });
+      if (res.error) {
+        console.log(`${ANSI.yellow}[检查更新失败] ${res.error}${ANSI.reset}\n`);
+        return false;
+      }
+      if (!res.hasUpdate) {
+        console.log(
+          `${ANSI.green}✓ 当前已是最新版本${ANSI.reset} ${ANSI.dim}(v${res.currentVersion}${res.currentCommit ? ` @ ${res.currentCommit}` : ""}${res.aheadCount > 0 ? `，本地领先 ${res.aheadCount} 个提交` : ""})${ANSI.reset}\n`,
+        );
+      } else if (res.mode === "github" || res.mode === "release") {
+        console.log(
+          `${ANSI.yellow}⬆ GitHub 发现新版本: ${res.latestVersion}（当前 v${res.currentVersion}）${ANSI.reset}`,
+        );
+        if (res.releaseUrl) console.log(`  ${ANSI.dim}Release: ${res.releaseUrl}${ANSI.reset}`);
+        for (const c of res.commits) console.log(`  - ${c}`);
+        console.log(`${ANSI.dim}输入 /upgrade apply 立即升级${ANSI.reset}\n`);
+      } else {
+        console.log(
+          `${ANSI.yellow}⬆ 发现更新：落后远端 ${res.behindCount} 个提交 (${res.currentCommit ?? "?"} → ${res.latestCommit ?? "latest"})${ANSI.reset}`,
+        );
+        for (const c of res.commits) console.log(`  - ${c}`);
+        console.log(
+          `${ANSI.dim}输入 /upgrade apply 立即升级（本地有改动可加 --stash）${ANSI.reset}\n`,
+        );
+      }
+      return false;
+    }
+
+    case "/gate": {
+      const cfg = ctx.getConfig();
+      const sub = arg.trim().toLowerCase();
+      const modeDesc: Record<"auto" | "off" | "strict", string> = {
+        auto: "智能分档（明确直放 / 模糊 1 题澄清 / 高模糊或高风险建议 /grill-me）",
+        off: "已关闭（直接放行所有需求）",
+        strict: "严格对齐（所有非琐碎首轮输入至少 1 题澄清，高风险升 /grill-me）",
+      };
+      if (!sub || sub === "status") {
+        console.log(
+          `${ANSI.cyan}🔍 意图清晰度门禁（Intent Gate）${ANSI.reset} 当前模式：${ANSI.green}[${cfg.intentGateMode}]${ANSI.reset} ${ANSI.dim}— ${modeDesc[cfg.intentGateMode]}${ANSI.reset}`,
+        );
+        console.log(
+          `${ANSI.dim}用法：/gate [status|on|off|strict]（仅本会话生效；持久化请配置 forkagent.yml 的 agent.intent_gate）${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      if (sub === "on" || sub === "auto") {
+        cfg.intentGateMode = "auto";
+        console.log(
+          `${ANSI.green}已切换意图门禁为 [auto]${ANSI.reset} ${ANSI.dim}— ${modeDesc.auto}${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      if (sub === "off") {
+        cfg.intentGateMode = "off";
+        console.log(
+          `${ANSI.yellow}已关闭意图门禁 [off]${ANSI.reset} ${ANSI.dim}— ${modeDesc.off}${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      if (sub === "strict") {
+        cfg.intentGateMode = "strict";
+        console.log(
+          `${ANSI.yellow}已切换意图门禁为 [strict]${ANSI.reset} ${ANSI.dim}— ${modeDesc.strict}${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      console.log(
+        `${ANSI.yellow}未知参数 "${arg}"，可选：status | on | off | strict${ANSI.reset}\n`,
+      );
+      return false;
+    }
+
+    case "/mode": {
+      const cur = ctx.getPermissionMode();
+      await runCommandSelector({
+        title: `选择权限模式（当前: ${cur}）`,
+        arg,
+        usageHint: "/mode <auto|plan|ask>",
+        items: [
+          {
+            id: "auto",
+            isCurrent: cur === "auto",
+            description: "自动执行模式（默认，仍受 bash-guard 高危黑名单保护）",
+          },
+          {
+            id: "plan",
+            isCurrent: cur === "plan",
+            description: "只读规划模式（拦截 write/edit 与写操作 bash）",
+          },
+          {
+            id: "ask",
+            isCurrent: cur === "ask",
+            description: "交互审批模式（写文件与写命令执行前询问 [y/a/n]）",
+          },
+        ],
+        onSelect: ({ id, item }) => {
+          ctx.setPermissionMode(id as PermissionMode);
+          console.log(
+            `${ANSI.green}已切换权限模式为 [${id}]${ANSI.reset} ${ANSI.dim}— ${item?.description ?? ""}${ANSI.reset}\n`,
+          );
+        },
+      });
+      return false;
+    }
+
+    case "/debug": {
+      const next =
+        arg === "on"
+          ? true
+          : arg === "off"
+            ? false
+            : !ctx.getDebugMode();
+      ctx.setDebugMode(next);
+      console.log(
+        next
+          ? `${ANSI.yellow}🐞 已开启单步上下文调试模式${ANSI.reset} ${ANSI.dim}（每步发给 LLM 和工具执行前后都会暂停，按 Enter/n 下一步 / m 展开上下文 / c 放行本轮 / q 中止）${ANSI.reset}\n`
+          : `${ANSI.green}已关闭单步调试模式，恢复自动连续执行。${ANSI.reset}\n`,
+      );
+      return false;
+    }
+
+    default:
+      return null;
+  }
+}

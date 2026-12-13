@@ -1,0 +1,65 @@
+import type { HookManager } from "../../agent/hooks.ts";
+import type { PermissionMode } from "../../agent/permission.ts";
+import type { SkillMeta } from "../../agent/skills.ts";
+import type { AppConfig } from "../../config.ts";
+import type { ImageAttachment, LLMClient, ModelInfo } from "../../llm/types.ts";
+import type { PluginKernel } from "../../plugin/kernel.ts";
+import type { SessionTree } from "../../session/tree.ts";
+import type { SnapshotManager } from "../../snapshot/manager.ts";
+import type { ToolRegistry } from "../../tools/types.ts";
+import type { CopyBuffer } from "../markdown.ts";
+import type { Theme } from "../theme.ts";
+
+export interface SlashCommandContext {
+  getClient: () => LLMClient;
+  getConfig: () => AppConfig;
+  getSession: () => SessionTree;
+  setSession: (s: SessionTree) => void;
+  sessionsDir: string;
+  tools: ToolRegistry;
+  getModel: () => string;
+  setModel: (m: string) => void;
+  getFastModel: () => string;
+  setFastModel: (m: string) => void;
+  refreshFingerprint: () => void;
+  getCachedModels: () => ModelInfo[];
+  setCachedModels: (list: ModelInfo[]) => void;
+  getDebugMode: () => boolean;
+  setDebugMode: (v: boolean) => void;
+  getPermissionMode: () => PermissionMode;
+  setPermissionMode: (m: PermissionMode) => void;
+  getCurrentPlanFile: () => string | null;
+  clearCurrentPlanFile: () => void;
+  getActivePattern: () => string;
+  getEffectiveContextMaxTokens: () => number;
+  getSessionUsage: () => {
+    turns: number;
+    steps: number;
+    toolCalls: number;
+    promptTokens: number;
+    completionTokens: number;
+    durationMs: number;
+  };
+  resetSessionUsage: () => void;
+  syncWindowTokensFromSession: () => void;
+  getContextWindowInfo: () => { tokens: number; source: "api" | "estimate" };
+  snapshots: SnapshotManager;
+  getHooks: () => HookManager;
+  plugins: PluginKernel;
+  copyBuffer: CopyBuffer;
+  recentImages: ImageAttachment[];
+  getActiveSkills: () => SkillMeta[];
+  getActiveSkillSources: () => Map<string, "manual" | "inline" | "router" | "slash">;
+  activateSkill: (name: string) => SkillMeta;
+  deactivateSkill: (name?: string) => number;
+  refreshConfigNow: () => void;
+  switchTheme: (spec: string) => Theme;
+  switchUserName: (spec: string) => string;
+  switchPrompt: (spec: string) => { name: string; filePath: string };
+}
+
+export interface ParsedSlashInput {
+  cmd: string | undefined;
+  rest: string[];
+  arg: string;
+}
