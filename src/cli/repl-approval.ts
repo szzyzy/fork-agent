@@ -1,8 +1,10 @@
 import { stdin as input, stdout as output } from "node:process";
-import type {
-  ApprovalDecision,
-  ApprovalPromptContext,
-  DeniedOverrideDecision,
+import { createInterface } from "node:readline";
+import {
+  buildScopedRuleFromInput,
+  type ApprovalDecision,
+  type ApprovalPromptContext,
+  type DeniedOverrideDecision,
 } from "../agent/permission.ts";
 import type { BottomDock } from "./bottom-dock.ts";
 import { renderToolDiffPreview } from "./diff-render.ts";
@@ -36,6 +38,44 @@ function readSingleDecisionKey(): Promise<string> {
   });
 }
 
+/**
+ * 打开可编辑单行输入框并预填当前路径/命令，用户可直接退格删改（如把 xxx/xx1 改为 xxx）后按 Enter 确认
+ */
+function promptEditableScope(
+  toolName: string,
+  defaultScope: string,
+): Promise<string | null> {
+  return new Promise<string | null>((resolve) => {
+    const rl = createInterface({
+      input,
+      output,
+      terminal: true,
+    });
+    let settled = false;
+    const finish = (val: string | null) => {
+      if (settled) return;
+      settled = true;
+      rl.close();
+      input.pause();
+      resolve(val);
+    };
+    rl.on("SIGINT", () => {
+      output.write("\n");
+      finish(null);
+    });
+    rl.question(
+      `${ANSI.cyan}✎ 编辑同意放行的范围 [${toolName}]（如改 xxx/xx1 为 xxx，留空取消）: ${ANSI.reset}`,
+      (answer) => {
+        const trimmed = answer.trim();
+        finish(trimmed || null);
+      },
+    );
+    if (defaultScope) {
+      rl.write(defaultScope);
+    }
+  });
+}
+
 function withApprovalActivity<T>(
   cb: ToolApprovalCallbacks,
   label: string,
@@ -55,7 +95,7 @@ function withApprovalActivity<T>(
 }
 
 /**
- * 创建交互式工具执行审批提示函数（/mode ask 时使用；支持 同意/本会话放行/跳过/结束本轮）
+ * 创建交互式工具执行审批提示函数（/mode ask 时使用；支持 同意/自定义范围放行/本会话放行/跳过/结束本轮）
  */
 export function createToolApprovalPrompter(
   cb: ToolApprovalCallbacks,
@@ -63,7 +103,7 @@ export function createToolApprovalPrompter(
   call: { name: string; arguments: string },
   ctx?: ApprovalPromptContext,
 ) => Promise<ApprovalDecision> {
-  return (call) => {
+  return (call, ctx) => {
     if (!input.isTTY) return Promise.resolve("allow_once");
     return withApprovalActivity(cb, `等待审批 [${call.name}]`, async () => {
       const diffPreview = renderToolDiffPreview(call.name, call.arguments, {
@@ -74,17 +114,32 @@ export function createToolApprovalPrompter(
         output.write(`\n${diffPreview}\n`);
         output.write(
           `${ANSI.yellow}🛡 [审批] 允许执行 [${call.name}] 应用上述变更 ?${ANSI.reset} ` +
-            `${ANSI.dim}(y 同意一次 / a 本会话放行 / s 跳过 / q 结束本轮)${ANSI.reset} `,
+            `${ANSI.dim}(y 同意一次 / p 改范围放行 / a 本会话放行 / s 跳过 / q 结束本轮)${ANSI.reset} `,
         );
       } else {
         const preview = formatToolArgsPreview(call.arguments);
         output.write(
           `\n${ANSI.yellow}🛡 [审批] 允许执行 [${call.name}] ${preview} ?${ANSI.reset} ` +
-            `${ANSI.dim}(y 同意一次 / a 本会话放行 / s 跳过 / q 结束本轮)${ANSI.reset} `,
+            `${ANSI.dim}(y 同意一次 / p 改范围放行 / a 本会话放行 / s 跳过 / q 结束本轮)${ANSI.reset} `,
         );
       }
 
       const key = await readSingleDecisionKey();
+      if (key === "p" || key === "m") {
+        output.write("\n");
+        const edited = await promptEditableScope(
+          call.name,
+          ctx?.normalizedTarget ?? "",
+        );
+        if (!edited) {
+          output.write(`${ANSI.yellow}→ 已取消范围编辑，跳过此操作${ANSI.reset}\n`);
+          return "skip";
+        }
+        const rule = buildScopedRuleFromInput(call.name, edited, cb.getCwd?.());
+        output.write(`${ANSI.green}→ 已同意并放行范围: ${rule}${ANSI.reset}\n`);
+        return { action: "allow_scope", rule };
+      }
+
       const decisionMap: Record<string, () => ApprovalDecision> = {
         a: () => {
           output.write(`${ANSI.green}→ 本会话自动放行 ${call.name}${ANSI.reset}\n`);
@@ -117,7 +172,7 @@ export function createToolApprovalPrompter(
 
 /**
  * 创建权限拦截（deny 规则命中）后的人工判定弹窗：
- * 由用户决定：同意放行一次 / 跳过此操作 / 结束本轮执行。
+ * 由用户决定：同意放行一次 / 修改同意路径范围（本会话覆盖放行）/ 跳过此操作 / 结束本轮执行。
  * 非 TTY 环境下保持安全兜底，自动返回 "skip"（不放行）。
  */
 export function createDeniedOverridePrompter(
@@ -147,10 +202,27 @@ export function createDeniedOverridePrompter(
       }
       output.write(
         `${ANSI.yellow}请人工判定:${ANSI.reset} ` +
-          `${ANSI.dim}(y 同意放行一次 / s 跳过此操作 / q 结束本轮)${ANSI.reset} `,
+          `${ANSI.dim}(y 同意一次 / p 改范围放行 / s 跳过 / q 结束本轮)${ANSI.reset} `,
       );
 
       const key = await readSingleDecisionKey();
+      if (key === "p" || key === "m") {
+        output.write("\n");
+        const edited = await promptEditableScope(
+          call.name,
+          ctx.normalizedTarget ?? "",
+        );
+        if (!edited) {
+          output.write(`${ANSI.yellow}→ 已取消范围编辑，保持拦截并跳过${ANSI.reset}\n`);
+          return "skip";
+        }
+        const rule = buildScopedRuleFromInput(call.name, edited, cb.getCwd?.());
+        output.write(
+          `${ANSI.green}→ 人工覆盖：本会话放行范围 ${rule}${ANSI.reset}\n`,
+        );
+        return { action: "allow_scope", rule };
+      }
+
       const decisionMap: Record<string, () => DeniedOverrideDecision> = {
         y: () => {
           output.write(`${ANSI.green}→ 人工覆盖：同意放行一次${ANSI.reset}\n`);
@@ -175,20 +247,32 @@ export function createDeniedOverridePrompter(
 
 /**
  * `@file` / `@dir/` 预装载命中 deny 规则时的人工判定弹窗：
- * 同意本次装载 / 跳过该文件 / 结束取消本轮发送。
+ * 同意本次装载 / 修改同意路径范围（本会话覆盖放行）/ 跳过该文件 / 结束取消本轮发送。
  */
 export async function promptAtRefOverride(
   displayPath: string,
   matchedRule?: string,
+  cwd?: string,
 ): Promise<DeniedOverrideDecision> {
   if (!input.isTTY) return "skip";
   const ruleTag = matchedRule ? ` (${matchedRule})` : "";
   output.write(
     `${ANSI.red}⛔ [权限拦截] @${displayPath} 命中拒绝规则${ruleTag}${ANSI.reset}\n` +
       `${ANSI.yellow}请人工判定:${ANSI.reset} ` +
-      `${ANSI.dim}(y 同意装载本次 / s 跳过该引用 / q 结束取消发送)${ANSI.reset} `,
+      `${ANSI.dim}(y 同意本次 / p 改范围放行 / s 跳过 / q 结束取消发送)${ANSI.reset} `,
   );
   const key = await readSingleDecisionKey();
+  if (key === "p" || key === "m") {
+    output.write("\n");
+    const edited = await promptEditableScope("read", displayPath);
+    if (!edited) {
+      output.write(`${ANSI.yellow}→ 已取消范围编辑，跳过 @${displayPath}${ANSI.reset}\n`);
+      return "skip";
+    }
+    const rule = buildScopedRuleFromInput("read", edited, cwd);
+    output.write(`${ANSI.green}→ 人工覆盖：本会话放行读取范围 ${rule}${ANSI.reset}\n`);
+    return { action: "allow_scope", rule };
+  }
   if (key === "y") {
     output.write(`${ANSI.green}→ 同意本次装载 @${displayPath}${ANSI.reset}\n`);
     return "allow_once";

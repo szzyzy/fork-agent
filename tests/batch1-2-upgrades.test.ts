@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   analyzeProjectPath,
+  buildScopedRuleFromInput,
   buildSyntheticToolCall,
   createPermissionHook,
   matchPermissionRule,
@@ -457,6 +458,53 @@ describe("Batch 1-2: 声明式权限规则与 /permissions", () => {
       cwd: "/tmp",
     });
     expect(askAbortRes?.abort).toBe(true);
+  });
+
+  test("人工修改同意路径范围：把 xxx/xx1 放宽为 xxx 后，xxx 以下全部直接放行", async () => {
+    expect(buildScopedRuleFromInput("write", "xxx")).toBe("write(xxx/*)");
+    expect(buildScopedRuleFromInput("write", "xxx/")).toBe("write(xxx/*)");
+    expect(buildScopedRuleFromInput("write", "xxx/a.ts")).toBe("write(xxx/a.ts)");
+    expect(buildScopedRuleFromInput("bash", "bun test")).toBe("bash(bun test*)");
+
+    let deniedPromptCount = 0;
+    const hook = createPermissionHook({
+      getMode: () => "ask",
+      getRules: () => ({ allow: [], deny: ["write(xxx/*)"] }),
+      onDenied: async () => {
+        deniedPromptCount++;
+        // 用户把被拦截的 xxx/xx1 修改为 xxx，放行 xxx 以下全部路径
+        return {
+          action: "allow_scope",
+          rule: buildScopedRuleFromInput("write", "xxx"),
+        };
+      },
+    });
+
+    // 首次 xxx/xx1 触发人工判定并放宽到 write(xxx/*)
+    const r1 = await hook.beforeTool!({
+      call: buildSyntheticToolCall("write", "xxx/xx1"),
+      step: 1,
+      cwd: "/tmp",
+    });
+    expect(r1).toBeUndefined();
+    expect(deniedPromptCount).toBe(1);
+    expect(hook.getOverrideRules()).toEqual(["write(xxx/*)"]);
+
+    // 后续 xxx/xx2 与 xxx/sub/xx3 直接放行，不再重复弹窗
+    const r2 = await hook.beforeTool!({
+      call: buildSyntheticToolCall("write", "xxx/xx2"),
+      step: 2,
+      cwd: "/tmp",
+    });
+    const r3 = await hook.beforeTool!({
+      call: buildSyntheticToolCall("write", "xxx/sub/xx3"),
+      step: 3,
+      cwd: "/tmp",
+    });
+    expect(r2).toBeUndefined();
+    expect(r3).toBeUndefined();
+    expect(deniedPromptCount).toBe(1);
+    expect(hook.check(buildSyntheticToolCall("write", "xxx/xx2")).source).toBe("user_override");
   });
 });
 

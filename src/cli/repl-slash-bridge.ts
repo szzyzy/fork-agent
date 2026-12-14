@@ -103,6 +103,7 @@ export function buildSlashCommandContext(
     },
     getPermissionSummary: () => ({
       rules: state.permissionHook.getRules(),
+      overrideRules: state.permissionHook.getOverrideRules(),
       sessionAllowed: state.permissionHook.getSessionApprovals(),
       resetSessionApprovals: () => state.permissionHook.resetSessionApprovals(),
       resetRuntimeRules: () => state.permissionHook.resetRuntimeRules(),

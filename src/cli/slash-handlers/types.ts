@@ -43,6 +43,7 @@ export interface SlashCommandContext {
   setPermissionMode: (m: PermissionMode) => void;
   getPermissionSummary?: () => {
     rules: PermissionRulesConfig;
+    overrideRules: string[];
     sessionAllowed: string[];
     resetSessionApprovals: () => void;
     resetRuntimeRules: () => void;

@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, resolve } from "node:path";
 import type { ToolCall } from "../llm/types.ts";
 import { defineHook, type ContextHook } from "./hooks.ts";
 import {
@@ -32,9 +32,14 @@ export type ApprovalDecision =
   | "allow_session"
   | "skip"
   | "deny"
-  | "abort";
+  | "abort"
+  | { action: "allow_scope"; rule: string };
 
-export type DeniedOverrideDecision = "allow_once" | "skip" | "abort";
+export type DeniedOverrideDecision =
+  | "allow_once"
+  | "skip"
+  | "abort"
+  | { action: "allow_scope"; rule: string };
 
 export interface ApprovalPromptContext {
   kind: "ask" | "deny_rule";
@@ -54,6 +59,7 @@ export interface PermissionRulesConfig {
 export type PermissionCheckAction = "allow" | "deny" | "ask";
 
 export type PermissionCheckSource =
+  | "user_override"
   | "deny_rule"
   | "plan_mode"
   | "readonly_tool"
@@ -71,6 +77,53 @@ export interface PermissionCheckResult {
   normalizedTarget?: string;
   reason: string;
   elapsedMs: number;
+}
+
+/**
+ * 将用户在人工确认弹窗中编辑的范围输入转为标准权限规则：
+ * - 例如工具为 write，用户把 `xxx/xx1` 改成 `xxx` 或 `xxx/` -> 自动生成 `write(xxx/*)`
+ * - 用户输入带扩展名的单文件 `xxx/a.ts` -> 生成 `write(xxx/a.ts)`
+ * - 用户已输入完整规则如 `write(xxx/*)` -> 原样保留
+ * - bash 工具用户输入 `bun test` -> 自动生成 `bash(bun test*)`
+ */
+export function buildScopedRuleFromInput(
+  toolName: string,
+  userInput: string,
+  cwd?: string,
+): string {
+  const tool = toolName.trim();
+  const raw = userInput.trim();
+  if (!raw) return tool;
+  if (/^(?:\*|[a-zA-Z0-9_.-]+)\(.*\)$/.test(raw)) return raw;
+
+  if (tool === "bash") {
+    return raw.includes("*") ? `bash(${raw})` : `bash(${raw}*)`;
+  }
+
+  const cleaned = raw.replace(/^\.\//, "");
+  if (cleaned.includes("*") || cleaned.includes("?")) {
+    return `${tool}(${cleaned})`;
+  }
+  if (cleaned.endsWith("/")) {
+    return `${tool}(${cleaned}*)`;
+  }
+  // 检测磁盘上是否为目录，或路径末尾无扩展名（如把 xxx/xx1 改成 xxx）-> 自动按目录前缀放行 xxx/*
+  if (cwd) {
+    const abs = isAbsolute(cleaned) ? cleaned : resolve(cwd, cleaned);
+    try {
+      if (existsSync(abs) && statSync(abs).isDirectory()) {
+        return `${tool}(${cleaned}/*)`;
+      }
+    } catch {
+      // 忽略
+    }
+  }
+  const base = cleaned.slice(cleaned.lastIndexOf("/") + 1);
+  const looksLikeFileWithExt = /\.[a-zA-Z0-9]{1,10}$/.test(base) && !base.startsWith(".");
+  if (!looksLikeFileWithExt) {
+    return `${tool}(${cleaned}/*)`;
+  }
+  return `${tool}(${cleaned})`;
 }
 
 /** 构造用于 /permissions check|test 的标准 ToolCall */
@@ -279,6 +332,8 @@ export function createPermissionHook(
   getRules: () => PermissionRulesConfig;
   addRule: (kind: "allow" | "deny", rule: string) => { added: boolean; rule: string };
   removeRule: (rule: string) => { removedFrom: Array<"allow" | "deny"> };
+  addOverrideRule: (rule: string) => { added: boolean; rule: string };
+  getOverrideRules: () => string[];
   check: (call: ToolCall, modeOverride?: PermissionMode) => PermissionCheckResult;
   getStats: () => PermissionEngineStats;
   getRecentDecisions: (limit?: number) => PermissionDecisionRecord[];
@@ -311,6 +366,10 @@ export function createPermissionHook(
             normalizedTarget: verdict.normalizedTarget,
           });
           if (override === "allow_once") return;
+          if (typeof override === "object" && override.action === "allow_scope") {
+            engine.addOverrideRule(override.rule);
+            return;
+          }
           if (override === "abort") {
             return {
               abort: true,
@@ -345,6 +404,10 @@ export function createPermissionHook(
       if (decision === "allow_once") {
         return;
       }
+      if (typeof decision === "object" && decision.action === "allow_scope") {
+        engine.addRule("allow", decision.rule);
+        return;
+      }
       if (decision === "abort") {
         return {
           abort: true,
@@ -367,6 +430,8 @@ export function createPermissionHook(
     getRules: () => engine.getRules(),
     addRule: (kind, rule) => engine.addRule(kind, rule),
     removeRule: (rule) => engine.removeRule(rule),
+    addOverrideRule: (rule) => engine.addOverrideRule(rule),
+    getOverrideRules: () => engine.getOverrideRules(),
     check: (call, modeOverride) =>
       engine.evaluate(call, { modeOverride, recordAudit: false }),
     getStats: () => engine.getStats(),

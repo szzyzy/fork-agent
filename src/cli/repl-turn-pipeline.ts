@@ -428,16 +428,24 @@ export async function executeReplUserTurn(
     });
     if (atRes.rejected.length > 0) {
       const overriddenPaths = new Set<string>();
+      let addedOverrideRule = false;
       for (const rej of atRes.rejected) {
-        const decision = await promptAtRefOverride(rej.displayPath, rej.matchedRule);
+        const decision = await promptAtRefOverride(
+          rej.displayPath,
+          rej.matchedRule,
+          state.config.cwd,
+        );
         if (decision === "abort") {
           return;
         }
         if (decision === "allow_once") {
           overriddenPaths.add(rej.raw);
+        } else if (typeof decision === "object" && decision.action === "allow_scope") {
+          state.permissionHook.addOverrideRule(decision.rule);
+          addedOverrideRule = true;
         }
       }
-      if (overriddenPaths.size > 0) {
+      if (overriddenPaths.size > 0 || addedOverrideRule) {
         atRes = resolveInlineAtReferences(effectivePrompt, {
           cwd: state.config.cwd,
           excludeNames: enabledSubagentNames,

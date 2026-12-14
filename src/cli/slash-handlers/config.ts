@@ -702,6 +702,12 @@ export async function handleConfigSlashCommand(
         console.log(
           `  ${ANSI.yellow}本会话临时放行${ANSI.reset}: ${sessionAllowed.length > 0 ? sessionAllowed.join(", ") : `${ANSI.dim}(无)${ANSI.reset}`}`,
         );
+        const overrides = summary?.overrideRules ?? [];
+        if (overrides.length > 0) {
+          console.log(
+            `  ${ANSI.cyan}本会话范围覆盖 (${overrides.length})${ANSI.reset}: ${overrides.join(", ")}`,
+          );
+        }
         console.log(
           `${ANSI.dim}子命令: allow | deny | remove | check <工具> [目标] | report [--tool write|edit|read] | log [N] | reset [--all]${ANSI.reset}\n`,
         );

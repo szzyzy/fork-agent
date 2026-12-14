@@ -234,6 +234,8 @@ export class PermissionEngine {
   private readonly runtimeDenyAdd = new Set<string>();
   private readonly runtimeRemovedAllow = new Set<string>();
   private readonly runtimeRemovedDeny = new Set<string>();
+  /** 本会话人工覆盖放行规则（优先级高于 deny，用于拦截弹窗中用户把 xxx/xx1 放宽为 xxx/*） */
+  private readonly runtimeOverrides = new Set<string>();
   private runtimeVersion = 0;
 
   private cachedConfigRef: PermissionRulesConfig | undefined;
@@ -243,6 +245,7 @@ export class PermissionEngine {
   private cachedRules: PermissionRulesConfig = { allow: [], deny: [] };
   private cachedAllowIndex: CompiledRuleIndex = { byTool: new Map(), wildcard: [] };
   private cachedDenyIndex: CompiledRuleIndex = { byTool: new Map(), wildcard: [] };
+  private cachedOverrideIndex: CompiledRuleIndex = { byTool: new Map(), wildcard: [] };
 
   private readonly auditLog: PermissionDecisionRecord[] = [];
   private decisionCounts = { total: 0, accepted: 0, rejected: 0, asked: 0 };
@@ -257,6 +260,7 @@ export class PermissionEngine {
     rules: PermissionRulesConfig;
     allowIndex: CompiledRuleIndex;
     denyIndex: CompiledRuleIndex;
+    overrideIndex: CompiledRuleIndex;
   } {
     const raw = this.getRulesFn?.();
     const sig =
@@ -272,6 +276,7 @@ export class PermissionEngine {
         rules: this.cachedRules,
         allowIndex: this.cachedAllowIndex,
         denyIndex: this.cachedDenyIndex,
+        overrideIndex: this.cachedOverrideIndex,
       };
     }
 
@@ -294,11 +299,13 @@ export class PermissionEngine {
     this.cachedRules = { allow: [...allowSet], deny: [...denySet] };
     this.cachedAllowIndex = buildRuleIndex(this.cachedRules.allow);
     this.cachedDenyIndex = buildRuleIndex(this.cachedRules.deny);
+    this.cachedOverrideIndex = buildRuleIndex([...this.runtimeOverrides]);
     this.cachedCompileMs = Number((performance.now() - t0).toFixed(3));
     return {
       rules: this.cachedRules,
       allowIndex: this.cachedAllowIndex,
       denyIndex: this.cachedDenyIndex,
+      overrideIndex: this.cachedOverrideIndex,
     };
   }
 
@@ -324,7 +331,23 @@ export class PermissionEngine {
     this.runtimeDenyAdd.clear();
     this.runtimeRemovedAllow.clear();
     this.runtimeRemovedDeny.clear();
+    this.runtimeOverrides.clear();
     this.runtimeVersion++;
+  }
+
+  /** 添加本会话人工覆盖放行规则（优先级高于 deny 规则，同时加入 allow 列表） */
+  addOverrideRule(rule: string): { added: boolean; rule: string } {
+    const normalized = rule.trim();
+    const existed = this.runtimeOverrides.has(normalized);
+    this.runtimeOverrides.add(normalized);
+    this.runtimeRemovedAllow.delete(normalized);
+    this.runtimeAllowAdd.add(normalized);
+    this.runtimeVersion++;
+    return { added: !existed, rule: normalized };
+  }
+
+  getOverrideRules(): string[] {
+    return [...this.runtimeOverrides];
   }
 
   addRule(kind: "allow" | "deny", rule: string): { added: boolean; rule: string } {
@@ -388,7 +411,7 @@ export class PermissionEngine {
     opts?: { modeOverride?: PermissionMode; recordAudit?: boolean },
   ): PermissionCheckResult {
     const t0 = performance.now();
-    const { allowIndex, denyIndex } = this.ensureCompiled();
+    const { allowIndex, denyIndex, overrideIndex } = this.ensureCompiled();
     const extracted = extractRawTarget(call);
     const pathInfo = extracted.isPathTool
       ? analyzeProjectPath(extracted.raw, this.cwd)
@@ -440,6 +463,16 @@ export class PermissionEngine {
         elapsedMs,
       };
     };
+
+    const matchedOverride = findMatchedRule(overrideIndex, call.name, matchTargets);
+    if (matchedOverride) {
+      return finalize(
+        "allow",
+        "user_override",
+        `命中本会话人工授权范围 "${matchedOverride}"，覆盖拦截直接放行。`,
+        matchedOverride,
+      );
+    }
 
     const matchedDeny = findMatchedRule(denyIndex, call.name, matchTargets);
     if (matchedDeny) {
