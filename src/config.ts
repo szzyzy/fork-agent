@@ -47,6 +47,7 @@ import {
   type ReasoningEffortSetting,
 } from "./llm/types.ts";
 import { UserProfileStore } from "./memory/profile-store.ts";
+import type { PermissionRulesConfig } from "./agent/permission.ts";
 import type { MemoryConfig, MemoryProviderKind } from "./memory/types.ts";
 import type { McpServerConfig } from "./mcp/types.ts";
 import type { SubagentConfigEntry } from "./subagent/types.ts";
@@ -119,6 +120,8 @@ export interface AppConfig {
   contextKeepRecent: number;
   /** 被禁用的上下文 Hook 名称列表 */
   disabledHooks: string[];
+  /** 声明式工具权限规则（forkagent.yml 的 permissions.allow / permissions.deny） */
+  permissions: PermissionRulesConfig;
   /** 被禁用的插件名称列表 */
   disabledPlugins: string[];
   /** 插件专属配置映射（来自 forkagent.yml 的 plugins.<name> 对象，透传给 ctx.config） */
@@ -236,6 +239,10 @@ interface YamlConfigShape {
   };
   hooks?: {
     disabled?: string[];
+  };
+  permissions?: {
+    allow?: string[];
+    deny?: string[];
   };
   plugins?: {
     disabled?: string[];
@@ -1142,6 +1149,14 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     contextCompactThreshold,
     contextKeepRecent,
     disabledHooks,
+    permissions: {
+      allow: Array.isArray(yamlCfg.permissions?.allow)
+        ? yamlCfg.permissions.allow.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+        : [],
+      deny: Array.isArray(yamlCfg.permissions?.deny)
+        ? yamlCfg.permissions.deny.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+        : [],
+    },
     disabledPlugins,
     pluginConfigs,
     mcpServers,

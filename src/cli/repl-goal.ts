@@ -30,13 +30,14 @@ import { extractInlineSkillMentions } from "../agent/skill-router.ts";
 import { parseSkillFrontmatter } from "../agent/skills.ts";
 import { TraceRecorder } from "../agent/trace.ts";
 import type { AppConfig } from "../config.ts";
-import type { LLMClient, ReasoningEffort } from "../llm/types.ts";
+import type { LLMClient, ReasoningEffort, TokenUsage } from "../llm/types.ts";
 import type { SessionTree } from "../session/tree.ts";
 import type { ToolRegistry } from "../tools/types.ts";
 import type { CopyBuffer } from "./markdown.ts";
 import type { AiActivityInfo } from "./status-bar.ts";
 import { getActiveTheme as T } from "./theme.ts";
 import { ANSI, runAgentTurn, type RunTurnResult } from "./turn-runner.ts";
+import { sendDesktopNotification } from "./desktop-notify.ts";
 
 export interface ReplGoalHandlerContext {
   config: AppConfig;
@@ -59,7 +60,10 @@ export interface ReplGoalHandlerContext {
   bindTurnActivity: (
     prefix?: string,
   ) => ((activity: AiActivityInfo | null) => void) | undefined;
-  bindTurnUsageUpdates: () => (windowTokens: number) => void;
+  bindTurnUsageUpdates: () => (
+    windowTokens: number,
+    usage?: TokenUsage,
+  ) => void;
 }
 
 /**
@@ -490,9 +494,26 @@ export async function handleReplGoalCommand(
     console.log(
       `${ANSI.green}🏁 [Goal 目标已彻底达成]${ANSI.reset} ${ANSI.dim}共 ${completedRounds} 轮 · ${totalGoalSteps} 步 · ${elapsedSec}s（记录保留 ${DEFAULT_GOAL_DONE_RETENTION_HOURS}h 后自动清理）${ANSI.reset}\n`,
     );
-  } else if (completedRounds >= effectiveMaxRounds && finalStatus !== "failed") {
+    sendDesktopNotification({
+      title: "ForkAgent /goal 已达成",
+      body: `${parsedGoal.goal.slice(0, 80)}（${completedRounds} 轮 · ${elapsedSec}s）`,
+    });
+    return;
+  }
+  if (finalStatus === "failed") {
+    sendDesktopNotification({
+      title: "ForkAgent /goal 异常中止",
+      body: `${parsedGoal.goal.slice(0, 80)}（${elapsedSec}s）`,
+    });
+    return;
+  }
+  if (completedRounds >= effectiveMaxRounds) {
     console.log(
       `${ANSI.yellow}⚠ [Goal 达到最大轮次上限 (${effectiveMaxRounds})]${ANSI.reset} ${ANSI.dim}共 ${totalGoalSteps} 步 · ${elapsedSec}s，可增大 --max-rounds 继续推进。${ANSI.reset}\n`,
     );
+    sendDesktopNotification({
+      title: "ForkAgent /goal 达到轮次上限",
+      body: `${parsedGoal.goal.slice(0, 80)}（${completedRounds} 轮 · ${elapsedSec}s）`,
+    });
   }
 }

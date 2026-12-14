@@ -116,6 +116,8 @@ export interface TraceSummary {
   escalationCount: number;
   totalPromptTokens: number;
   totalCompletionTokens: number;
+  lastPromptTokens: number;
+  lastCompletionTokens: number;
   totalCachedInputTokens: number;
   cacheHitRate: number;
   cacheSavedUsd: number;
@@ -454,6 +456,8 @@ export function summarizeTrace(
     escalationCount: 0,
     totalPromptTokens: 0,
     totalCompletionTokens: 0,
+    lastPromptTokens: 0,
+    lastCompletionTokens: 0,
     totalCachedInputTokens: 0,
     cacheHitRate: 0,
     cacheSavedUsd: 0,
@@ -512,6 +516,8 @@ export function summarizeTrace(
         case "usage":
           summary.totalPromptTokens += rec.promptTokens;
           summary.totalCompletionTokens += rec.completionTokens;
+          summary.lastPromptTokens = rec.promptTokens;
+          summary.lastCompletionTokens = rec.completionTokens;
           if (typeof rec.cachedInputTokens === "number") {
             summary.totalCachedInputTokens += rec.cachedInputTokens;
           }

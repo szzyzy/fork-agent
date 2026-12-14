@@ -68,6 +68,67 @@ function ensureQualityColumns(db: Database): void {
   }
 }
 
+function ensureFts5(db: Database): boolean {
+  try {
+    const existed = db
+      .query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='memories_fts'",
+      )
+      .get();
+    db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+        content,
+        tags,
+        content='memories',
+        content_rowid='id',
+        tokenize='unicode61'
+      );
+      CREATE TRIGGER IF NOT EXISTS memories_fts_ai AFTER INSERT ON memories BEGIN
+        INSERT INTO memories_fts(rowid, content, tags) VALUES (new.id, new.content, new.tags);
+      END;
+      CREATE TRIGGER IF NOT EXISTS memories_fts_ad AFTER DELETE ON memories BEGIN
+        INSERT INTO memories_fts(memories_fts, rowid, content, tags) VALUES ('delete', old.id, old.content, old.tags);
+      END;
+      CREATE TRIGGER IF NOT EXISTS memories_fts_au AFTER UPDATE ON memories BEGIN
+        INSERT INTO memories_fts(memories_fts, rowid, content, tags) VALUES ('delete', old.id, old.content, old.tags);
+        INSERT INTO memories_fts(rowid, content, tags) VALUES (new.id, new.content, new.tags);
+      END;
+    `);
+    if (!existed) {
+      db.exec("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')");
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 将自然语言 query 规整为安全的 FTS5 MATCH 表达式（英文支持前缀匹配，剥离保留符号） */
+export function buildFts5Query(raw: string): string {
+  const tokens = raw
+    .replace(/["'`*():^~+\-\\]/g, " ")
+    .split(/[\s,，。！？；;、/|]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2)
+    .slice(0, 8);
+  if (tokens.length === 0) return "";
+  return tokens
+    .map((tok) => {
+      const safe = tok.replace(/"/g, "");
+      if (/^[a-zA-Z0-9_.-]+$/.test(safe)) return `"${safe}"*`;
+      return `"${safe}"`;
+    })
+    .join(" OR ");
+}
+
+function extractSearchTerms(raw: string): string[] {
+  const parts = raw
+    .split(/[\s,，。！？；;、/|]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2);
+  return parts.length > 0 ? parts.slice(0, 6) : [raw.trim()].filter(Boolean);
+}
+
 function openMemoryDb(dbPath: string): Database {
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new Database(dbPath);
@@ -88,6 +149,7 @@ function openMemoryDb(dbPath: string): Database {
     CREATE INDEX IF NOT EXISTS idx_memories_updated ON memories(pinned DESC, updated_at DESC);
   `);
   ensureQualityColumns(db);
+  ensureFts5(db);
   return db;
 }
 
@@ -240,14 +302,63 @@ export class MemoryStore {
         return rows.map((r) => rowToItem(r, s));
       }
 
-      // 拆词做多关键词模糊匹配（支持中英文）
-      const like = `%${trimmed}%`;
-      const rows = db
-        .query<RawRow, [string, string, number]>(
-          "SELECT * FROM memories WHERE content LIKE ? OR tags LIKE ? ORDER BY pinned DESC, updated_at DESC LIMIT ?",
-        )
-        .all(like, like, limit);
-      return rows.map((r) => rowToItem(r, s));
+      // 1) 优先走 SQLite FTS5 BM25 全文检索（英文词干/前缀精准排序）
+      const seenIds = new Set<number>();
+      const collected: Array<{ item: MemoryItem; relevance: number }> = [];
+      const ftsExpr = buildFts5Query(trimmed);
+      if (ftsExpr) {
+        try {
+          const ftsRows = db
+            .query<RawRow & { bm25_score?: number }, [string, number]>(
+              `SELECT m.*, bm25(memories_fts) AS bm25_score
+               FROM memories_fts f
+               JOIN memories m ON m.id = f.rowid
+               WHERE memories_fts MATCH ?
+               ORDER BY bm25_score ASC, m.pinned DESC, m.updated_at DESC
+               LIMIT ?`,
+            )
+            .all(ftsExpr, limit);
+          for (const r of ftsRows) {
+            seenIds.add(r.id);
+            // bm25 为负数，越接近负无穷越相关，转为正向加成
+            const rel = typeof r.bm25_score === "number" ? Math.min(2.0, Math.abs(r.bm25_score) * 0.1 + 0.5) : 0.5;
+            collected.push({ item: rowToItem(r, s), relevance: rel });
+          }
+        } catch {
+          // FTS5 不可用或表达式异常时安全回退 LIKE
+        }
+      }
+
+      // 2) 补充多词 LIKE 召回（兼容中文连续子串与特殊符号）
+      if (collected.length < limit) {
+        const terms = extractSearchTerms(trimmed);
+        const clauses = terms.map(() => "(content LIKE ? OR tags LIKE ?)").join(" OR ");
+        const params: Array<string | number> = [];
+        for (const t of terms) {
+          const like = `%${t}%`;
+          params.push(like, like);
+        }
+        params.push(limit);
+        const likeRows = db
+          .query<RawRow, Array<string | number>>(
+            `SELECT * FROM memories WHERE ${clauses} ORDER BY pinned DESC, updated_at DESC LIMIT ?`,
+          )
+          .all(...params);
+        for (const r of likeRows) {
+          if (seenIds.has(r.id)) continue;
+          seenIds.add(r.id);
+          collected.push({ item: rowToItem(r, s), relevance: 0.25 });
+        }
+      }
+
+      collected.sort((a, b) => {
+        if (a.item.pinned !== b.item.pinned) return a.item.pinned ? -1 : 1;
+        const scoreA = a.relevance + a.item.confidence + (a.item.verified ? 0.2 : 0);
+        const scoreB = b.relevance + b.item.confidence + (b.item.verified ? 0.2 : 0);
+        if (Math.abs(scoreA - scoreB) > 0.001) return scoreB - scoreA;
+        return b.item.updatedAt.localeCompare(a.item.updatedAt);
+      });
+      return collected.slice(0, limit).map((x) => x.item);
     };
 
     const combined: MemoryItem[] = [];
@@ -315,12 +426,20 @@ export class MemoryStore {
     const scopes: MemoryScope[] =
       scope === "all" ? ["project", "global"] : [scope];
     for (const s of scopes) {
-      const res = this.getDb(s)
-        .query(
-          "DELETE FROM memories WHERE pinned = 0 AND confidence < ? AND fail_count >= ?",
+      const db = this.getDb(s);
+      // 先统计待删行数，避免 FTS5 AFTER DELETE 触发器导致 sqlite res.changes 被放大
+      const countRow = db
+        .query<{ cnt: number }, [number, number]>(
+          "SELECT COUNT(*) AS cnt FROM memories WHERE pinned = 0 AND confidence < ? AND fail_count >= ?",
         )
-        .run(minConfidence, minFails);
-      removed += res.changes;
+        .get(minConfidence, minFails);
+      const count = countRow?.cnt ?? 0;
+      if (count > 0) {
+        db.query(
+          "DELETE FROM memories WHERE pinned = 0 AND confidence < ? AND fail_count >= ?",
+        ).run(minConfidence, minFails);
+        removed += count;
+      }
     }
     return removed;
   }

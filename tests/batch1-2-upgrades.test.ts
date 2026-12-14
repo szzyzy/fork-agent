@@ -1,0 +1,265 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  createPermissionHook,
+  matchPermissionRule,
+} from "../src/agent/permission.ts";
+import { computeSlashCompletions, SLASH_COMMANDS } from "../src/cli/commands.ts";
+import { buildNotificationCommand } from "../src/cli/desktop-notify.ts";
+import { computeLineDiff, renderToolDiffPreview } from "../src/cli/diff-render.ts";
+import { buildFts5Query, MemoryStore } from "../src/memory/store.ts";
+import { SessionTree } from "../src/session/tree.ts";
+import { SnapshotManager } from "../src/snapshot/manager.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("Batch 1-2: /rewind 会话↔快照节点对齐", () => {
+  test("SnapshotManager 自动绑定 nodeId 并支持沿祖先链查找与手改漂移检测", async () => {
+    const dir = makeTempDir("forkagent-rewind-");
+    const sessionsDir = join(dir, ".forkagent", "sessions");
+    const session = SessionTree.create(sessionsDir);
+    const snapMgr = new SnapshotManager({ cwd: dir, sessionId: session.sessionId });
+    snapMgr.setNodeIdProvider(() => session.headId);
+
+    writeFileSync(join(dir, "app.ts"), "export const v = 1;\n", "utf-8");
+    const n1 = session.appendMessage({ role: "user", content: "v1" });
+    const s1 = await snapMgr.captureIfChanged({ tool: "write", step: 1 });
+    expect(s1).not.toBeNull();
+    expect(s1!.trigger.nodeId).toBe(n1.id);
+
+    writeFileSync(join(dir, "app.ts"), "export const v = 2;\n", "utf-8");
+    const n2 = session.appendMessage({ role: "assistant", content: "updated v2" });
+    const s2 = await snapMgr.captureIfChanged({ tool: "edit", step: 2 });
+    expect(s2).not.toBeNull();
+    expect(s2!.trigger.nodeId).toBe(n2.id);
+
+    // n3 是纯聊天节点（无新快照），沿祖先链应定位到 s2
+    const n3 = session.appendMessage({ role: "user", content: "just chatting" });
+    const chain3 = session.getAncestorIds(n3.id);
+    expect(chain3).toEqual([n3.id, n2.id, n1.id]);
+    expect(snapMgr.findForNodeChain(chain3, session.sessionId)?.id).toBe(s2!.id);
+    expect(snapMgr.findForNodeChain(session.getAncestorIds(n1.id), session.sessionId)?.id).toBe(s1!.id);
+    expect(snapMgr.findEarliestForSession(session.sessionId)?.id).toBe(s1!.id);
+
+    // 未手改时 drift 为 false，手改后 drift 为 true
+    expect(await snapMgr.hasUncommittedDrift()).toBe(false);
+    writeFileSync(join(dir, "app.ts"), "export const v = 999;\n", "utf-8");
+    expect(await snapMgr.hasUncommittedDrift()).toBe(true);
+  });
+});
+
+describe("Batch 1-2: 审批与编辑内联 Diff 渲染", () => {
+  test("edit 工具生成包含增删行与统计的彩色 diff 预览", () => {
+    const ops = computeLineDiff("a\nb\nc", "a\nB\nc\nd");
+    expect(ops.some((o) => o.kind === "del" && o.line === "b")).toBe(true);
+    expect(ops.some((o) => o.kind === "add" && o.line === "B")).toBe(true);
+    expect(ops.some((o) => o.kind === "add" && o.line === "d")).toBe(true);
+
+    const preview = renderToolDiffPreview(
+      "edit",
+      JSON.stringify({
+        path: "src/demo.ts",
+        old_string: "const x = 1;\nconst y = 2;",
+        new_string: "const x = 1;\nconst y = 42;",
+      }),
+    );
+    expect(preview).not.toBeNull();
+    expect(preview!).toContain("src/demo.ts");
+    expect(preview!).toContain("+1");
+    expect(preview!).toContain("-1");
+    expect(preview!).toContain("const y = 42;");
+  });
+
+  test("write 工具区分新文件与覆盖文件，非写工具返回 null", () => {
+    const dir = makeTempDir("forkagent-diff-");
+    const newPreview = renderToolDiffPreview(
+      "write",
+      JSON.stringify({ path: "fresh.ts", content: "line1\nline2\n" }),
+      { cwd: dir },
+    );
+    expect(newPreview).toContain("(新文件)");
+    expect(newPreview).toContain("line1");
+
+    writeFileSync(join(dir, "exist.ts"), "old line\n", "utf-8");
+    const overwritePreview = renderToolDiffPreview(
+      "write",
+      JSON.stringify({ path: "exist.ts", content: "new line\n" }),
+      { cwd: dir },
+    );
+    expect(overwritePreview).not.toContain("(新文件)");
+    expect(overwritePreview).toContain("- old line");
+    expect(overwritePreview).toContain("+ new line");
+
+    expect(renderToolDiffPreview("read", JSON.stringify({ path: "exist.ts" }))).toBeNull();
+  });
+});
+
+describe("Batch 1-2: MemoryStore FTS5 全文检索与中英文兼容", () => {
+  test("支持英文前缀 FTS5 检索、中文多词检索与删除同步", () => {
+    const dir = makeTempDir("forkagent-fts5-");
+    const store = new MemoryStore({
+      cwd: dir,
+      projectDbPath: join(dir, "project.db"),
+      globalDbPath: join(dir, "global.db"),
+    });
+
+    expect(buildFts5Query("SQLite FTS5")).toContain('"SQLite"*');
+
+    const m1 = store.write({
+      scope: "project",
+      category: "decision",
+      content: "Architecture uses Bun SQLite FTS5 virtual table for fast recall",
+      tags: ["sqlite", "memory"],
+    });
+    store.write({
+      scope: "project",
+      category: "pitfall",
+      content: "部署生产环境前必须执行数据库迁移脚本",
+      tags: ["deploy", "db"],
+    });
+
+    // 英文前缀检索
+    const hitEn = store.search("Architect", { scope: "project" });
+    expect(hitEn.length).toBe(1);
+    expect(hitEn[0]!.id).toBe(m1.item.id);
+
+    // 中文子串检索
+    const hitZh = store.search("数据库迁移", { scope: "project" });
+    expect(hitZh.length).toBe(1);
+    expect(hitZh[0]!.content).toContain("数据库迁移");
+
+    // 删除后 FTS5 触发器同步清理，不再命中
+    expect(store.forget(m1.item.id, "project")).toBe(true);
+    expect(store.search("Architect", { scope: "project" })).toHaveLength(0);
+    store.close();
+  });
+});
+
+describe("Batch 1-2: 声明式权限规则与 /permissions", () => {
+  test("matchPermissionRule 支持工具名与参数 glob 通配", () => {
+    expect(
+      matchPermissionRule("bash(bun test*)", {
+        id: "1",
+        name: "bash",
+        arguments: JSON.stringify({ command: "bun test tests/a.test.ts" }),
+      }),
+    ).toBe(true);
+    expect(
+      matchPermissionRule("bash(bun test*)", {
+        id: "2",
+        name: "bash",
+        arguments: JSON.stringify({ command: "rm -rf /tmp/x" }),
+      }),
+    ).toBe(false);
+    expect(
+      matchPermissionRule("write(docs/*)", {
+        id: "3",
+        name: "write",
+        arguments: JSON.stringify({ path: "docs/guide.md", content: "hi" }),
+      }),
+    ).toBe(true);
+  });
+
+  test("deny 最高优先级（auto 模式下也拦截），allow 在 ask 模式下免弹窗放行", async () => {
+    let askCalled = 0;
+    let mode: "auto" | "ask" | "plan" = "auto";
+    const hook = createPermissionHook({
+      getMode: () => mode,
+      getRules: () => ({
+        allow: ["bash(bun test*)"],
+        deny: ["bash(*curl*|*sh*)", "write(.env*)"],
+      }),
+      askApproval: async () => {
+        askCalled++;
+        return "allow_session";
+      },
+    });
+
+    // auto 模式下命中 deny 依然拦截
+    const denyRes = await hook.beforeTool!({
+      call: {
+        id: "c1",
+        name: "write",
+        arguments: JSON.stringify({ path: ".env.local", content: "SECRET=1" }),
+      },
+      step: 1,
+      cwd: "/tmp",
+    });
+    expect(denyRes?.block).toBe(true);
+
+    // ask 模式下命中 allow 自动放行不弹窗
+    mode = "ask";
+    const allowRes = await hook.beforeTool!({
+      call: {
+        id: "c2",
+        name: "bash",
+        arguments: JSON.stringify({ command: "bun test" }),
+      },
+      step: 2,
+      cwd: "/tmp",
+    });
+    expect(allowRes).toBeUndefined();
+    expect(askCalled).toBe(0);
+
+    // ask 模式下未命中规则走审批，allow_session 被记录
+    await hook.beforeTool!({
+      call: {
+        id: "c3",
+        name: "edit",
+        arguments: JSON.stringify({ path: "src/a.ts" }),
+      },
+      step: 3,
+      cwd: "/tmp",
+    });
+    expect(askCalled).toBe(1);
+    expect(hook.getSessionApprovals()).toEqual(["edit"]);
+  });
+});
+
+describe("Batch 1-2: @file 补全、命令注册与跨平台桌面通知", () => {
+  test("@file 补全能扫描工作区文件并忽略 node_modules/.git", () => {
+    const dir = makeTempDir("forkagent-atfile-");
+    mkdirSync(join(dir, "src"), { recursive: true });
+    mkdirSync(join(dir, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(join(dir, "src", "index.ts"), "export {};\n", "utf-8");
+    writeFileSync(join(dir, "README.md"), "# hi\n", "utf-8");
+    writeFileSync(join(dir, "node_modules", "pkg", "x.js"), "", "utf-8");
+
+    const res = computeSlashCompletions("帮我看看 @src/", {
+      getSkills: () => [],
+      getCwd: () => dir,
+    });
+    expect(res.candidates.some((c) => c.label === "@src/index.ts")).toBe(true);
+    expect(res.candidates.some((c) => c.label.includes("node_modules"))).toBe(false);
+
+    const names = SLASH_COMMANDS.map((c) => c.name);
+    expect(names).toContain("/rewind");
+    expect(names).toContain("/permissions");
+  });
+
+  test("buildNotificationCommand 按平台生成安全命令", () => {
+    const macCmd = buildNotificationCommand("ForkAgent", '完成 "构建"', "darwin");
+    expect(macCmd?.[0]).toBe("osascript");
+    expect(macCmd?.[2]).toContain('\\"构建\\"');
+
+    const linuxCmd = buildNotificationCommand("ForkAgent", "Done", "linux");
+    expect(linuxCmd).toEqual(["notify-send", "ForkAgent", "Done"]);
+
+    expect(buildNotificationCommand("ForkAgent", "Done", "win32")).toBeNull();
+  });
+});

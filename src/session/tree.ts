@@ -630,6 +630,21 @@ export class SessionTree {
   }
 
   /**
+   * 返回从指定节点沿 parentId 向上直到根的节点 ID 链（含自身，最近在前）
+   */
+  getAncestorIds(nodeId: string | null): string[] {
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    let cursor = nodeId;
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor);
+      ids.push(cursor);
+      cursor = this.nodes.get(cursor)?.parentId ?? null;
+    }
+    return ids;
+  }
+
+  /**
    * 按 ID 精确匹配 / ID 前缀 / 标签名定位节点
    */
   resolveNode(target: string): SessionTreeNode {

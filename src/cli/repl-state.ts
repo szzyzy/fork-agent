@@ -21,6 +21,7 @@ import {
   type PermissionMode,
 } from "../agent/permission.ts";
 import { resolveContextWindowInfo } from "../agent/session-runtime.ts";
+import { summarizeTrace } from "../agent/trace.ts";
 import type { SkillMeta } from "../agent/skills.ts";
 import {
   createLLMClientFromConfig,
@@ -49,6 +50,7 @@ import type {
   LLMClient,
   ModelInfo,
   ReasoningEffortSetting,
+  TokenUsage,
 } from "../llm/types.ts";
 import type { PluginKernel } from "../plugin/kernel.ts";
 import type { MemoryService } from "../plugin/memory-plugin.ts";
@@ -149,7 +151,13 @@ export class ReplSessionState {
     toolCalls: 0,
     promptTokens: 0,
     completionTokens: 0,
+    lastPromptTokens: 0,
+    lastCompletionTokens: 0,
     durationMs: 0,
+  };
+  private readonly inFlightUsage = {
+    promptTokens: 0,
+    completionTokens: 0,
   };
 
   private readonly unsubFastHealth: () => void;
@@ -191,6 +199,7 @@ export class ReplSessionState {
     this.snapshotManager =
       opts.snapshots ?? new SnapshotManager({ cwd: this.config.cwd });
     this.snapshotManager.setSessionId(this.session.sessionId);
+    this.snapshotManager.setNodeIdProvider(() => this.session.headId);
     this.activePatternName =
       opts.initialPattern && this.patternRegistry.has(opts.initialPattern)
         ? opts.initialPattern
@@ -202,10 +211,12 @@ export class ReplSessionState {
         this.currentAiActivity = next;
       },
       getBottomDock: () => this.bottomDock,
+      getCwd: () => this.config.cwd,
     });
     this.permissionHook = createPermissionHook({
       getMode: () => this.permissionMode,
       askApproval: askToolApproval,
+      getRules: () => this.config.permissions,
     });
     this.hookManager.use(this.permissionHook);
 
@@ -230,6 +241,7 @@ export class ReplSessionState {
     this.inputHistory = loadInputHistory(this.config.cwd);
     this.cachedGitBranch = readGitBranchFast(this.config.cwd);
     this.lastReportedWindowTokens = this.session.getHeadWindowTokens();
+    this.hydrateSessionUsageFromTrace();
 
     this.bottomDock = new BottomDock({
       renderLine: (cols) => this.renderCurrentStatusBar(cols),
@@ -273,6 +285,50 @@ export class ReplSessionState {
     );
   }
 
+  hydrateSessionUsageFromTrace(): void {
+    const summary = summarizeTrace(
+      join(this.tracesDir, `${this.session.sessionId}.jsonl`),
+      this.config.pricing,
+    );
+    this.sessionUsage.turns = summary.turns;
+    this.sessionUsage.steps = summary.totalSteps;
+    this.sessionUsage.toolCalls = summary.totalToolCalls;
+    this.sessionUsage.promptTokens = summary.totalPromptTokens;
+    this.sessionUsage.completionTokens = summary.totalCompletionTokens;
+    this.sessionUsage.lastPromptTokens = summary.lastPromptTokens;
+    this.sessionUsage.lastCompletionTokens = summary.lastCompletionTokens;
+    this.sessionUsage.durationMs = summary.totalDurationMs;
+    this.inFlightUsage.promptTokens = 0;
+    this.inFlightUsage.completionTokens = 0;
+  }
+
+  resetSessionUsage(): void {
+    this.sessionUsage.turns = 0;
+    this.sessionUsage.steps = 0;
+    this.sessionUsage.toolCalls = 0;
+    this.sessionUsage.promptTokens = 0;
+    this.sessionUsage.completionTokens = 0;
+    this.sessionUsage.lastPromptTokens = 0;
+    this.sessionUsage.lastCompletionTokens = 0;
+    this.sessionUsage.durationMs = 0;
+    this.inFlightUsage.promptTokens = 0;
+    this.inFlightUsage.completionTokens = 0;
+    this.bottomDock.refresh();
+  }
+
+  flushInFlightUsage(): void {
+    if (
+      this.inFlightUsage.promptTokens === 0 &&
+      this.inFlightUsage.completionTokens === 0
+    ) {
+      return;
+    }
+    this.sessionUsage.promptTokens += this.inFlightUsage.promptTokens;
+    this.sessionUsage.completionTokens += this.inFlightUsage.completionTokens;
+    this.inFlightUsage.promptTokens = 0;
+    this.inFlightUsage.completionTokens = 0;
+  }
+
   recordTurnUsage(u: {
     steps: number;
     toolCalls: number;
@@ -280,16 +336,31 @@ export class ReplSessionState {
     completionTokens: number;
     durationMs: number;
     lastWindowTokens: number;
+    lastPromptTokens?: number;
+    lastCompletionTokens?: number;
   }): void {
+    this.inFlightUsage.promptTokens = 0;
+    this.inFlightUsage.completionTokens = 0;
     this.sessionUsage.turns += 1;
     this.sessionUsage.steps += u.steps;
     this.sessionUsage.toolCalls += u.toolCalls;
     this.sessionUsage.promptTokens += u.promptTokens;
     this.sessionUsage.completionTokens += u.completionTokens;
+    if (
+      (u.lastPromptTokens && u.lastPromptTokens > 0) ||
+      (u.lastCompletionTokens && u.lastCompletionTokens > 0)
+    ) {
+      this.sessionUsage.lastPromptTokens = u.lastPromptTokens ?? 0;
+      this.sessionUsage.lastCompletionTokens = u.lastCompletionTokens ?? 0;
+    } else if (u.promptTokens > 0 || u.completionTokens > 0) {
+      this.sessionUsage.lastPromptTokens = u.promptTokens;
+      this.sessionUsage.lastCompletionTokens = u.completionTokens;
+    }
     this.sessionUsage.durationMs += u.durationMs;
     if (u.lastWindowTokens > 0) {
       this.lastReportedWindowTokens = u.lastWindowTokens;
     }
+    this.bottomDock.refresh();
   }
 
   getEffectiveModelsList(): ModelInfo[] {
@@ -467,6 +538,8 @@ export class ReplSessionState {
     );
     this.fastModelHealth.reset();
     this.syncSubagentRuntime();
+    this.hydrateSessionUsageFromTrace();
+    this.bottomDock.refresh();
   }
 
   applyFreshConfig(): void {
@@ -643,6 +716,15 @@ export class ReplSessionState {
         contextUsedTokens: this.cachedContextUsedTokens,
         contextMaxTokens: this.getEffectiveContextMaxTokens(),
         compactThreshold: this.config.contextCompactThreshold,
+        tokenUsage: {
+          lastPromptTokens: this.sessionUsage.lastPromptTokens,
+          lastCompletionTokens: this.sessionUsage.lastCompletionTokens,
+          totalPromptTokens:
+            this.sessionUsage.promptTokens + this.inFlightUsage.promptTokens,
+          totalCompletionTokens:
+            this.sessionUsage.completionTokens +
+            this.inFlightUsage.completionTokens,
+        },
         gitBranch: this.cachedGitBranch,
         promptName: this.config.promptName,
         themeName: this.config.themeName,
@@ -682,10 +764,23 @@ export class ReplSessionState {
   }
 
   bindTurnUsageUpdates() {
-    return (windowTokens: number) => {
+    this.inFlightUsage.promptTokens = 0;
+    this.inFlightUsage.completionTokens = 0;
+    return (windowTokens: number, usage?: TokenUsage) => {
+      let changed = false;
       if (windowTokens > 0) {
         this.lastReportedWindowTokens = windowTokens;
         this.cachedContextUsedTokens = windowTokens;
+        changed = true;
+      }
+      if (usage && (usage.promptTokens > 0 || usage.completionTokens > 0)) {
+        this.sessionUsage.lastPromptTokens = usage.promptTokens;
+        this.sessionUsage.lastCompletionTokens = usage.completionTokens;
+        this.inFlightUsage.promptTokens += usage.promptTokens;
+        this.inFlightUsage.completionTokens += usage.completionTokens;
+        changed = true;
+      }
+      if (changed) {
         this.bottomDock.refresh();
       }
     };

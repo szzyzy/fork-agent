@@ -237,6 +237,41 @@ const SESSION_COMMANDS: CommandNode[] = [
     ],
   },
   {
+    name: "/rewind",
+    usage: "/rewind <id|label|root> [--force]",
+    desc: "对话节点 + 工作区文件快照同步回溯（检测手改防覆盖）",
+    group: "session",
+    takesArgs: true,
+    options: [
+      {
+        name: "--force",
+        short: "-f",
+        desc: "强制丢弃未归档的手工修改并还原快照",
+      },
+    ],
+    args: [
+      {
+        name: "目标节点",
+        desc: "节点 ID、书签标签或 root",
+        required: true,
+        complete: (ctx) => [
+          ...(getHostCtx(ctx).getCheckoutTargets?.() ?? []).map((t) => ({
+            value: t.value,
+            label: t.label,
+            desc: t.desc,
+            submitOnEnter: true,
+          })),
+          {
+            value: "root",
+            label: "root",
+            desc: "回到空根并尝试还原初始基线快照",
+            submitOnEnter: true,
+          },
+        ],
+      },
+    ],
+  },
+  {
     name: "/label",
     usage: "/label <name>",
     desc: "给当前 HEAD 节点贴书签标签",
@@ -825,6 +860,20 @@ const GENERAL_COMMANDS: CommandNode[] = [
     ],
   },
   {
+    name: "/permissions",
+    usage: "/permissions [reset]",
+    desc: "查看当前权限模式、forkagent.yml 声明式 allow/deny 规则与本会话临时放行列表",
+    group: "general",
+    subcommands: [
+      {
+        name: "reset",
+        usage: "/permissions reset",
+        desc: "清空本会话临时放行的工具记录",
+        aliases: ["clear"],
+      },
+    ],
+  },
+  {
     name: "/plan",
     usage: "/plan [on|off|list|reject|clean|/grill-me|<任务>]",
     desc: "进入只读 Plan 规划模式（支持 /plan /grill-me 先拷问需求，确认后 /proceed 一键执行）",
@@ -1185,28 +1234,54 @@ export function computeSlashCompletions(
     };
   }
 
-  // 1b. 行内 `@subagent` 子代理点名补全
-  const atMatch = line.match(/(?:^|\s)(@[a-zA-Z0-9_-]*)$/);
-  if (atMatch && ctx.getSubagents) {
+  // 1b. 行内 `@subagent` / `@file` 引用补全（子代理优先，其次匹配工作区相对路径文件）
+  const atMatch = line.match(/(?:^|\s)(@[a-zA-Z0-9_./-]*)$/);
+  if (atMatch) {
     const token = atMatch[1]!;
     const prefix = token.slice(1).toLowerCase();
-    const matchedAgents = ctx
-      .getSubagents()
-      .filter((s) => !s.profile.disabled && s.profile.name.toLowerCase().startsWith(prefix));
-    const candidates: CompletionCandidate[] = matchedAgents.map((s) => {
-      const mark = s.available ? "✓" : "✗";
+    const candidates: CompletionCandidate[] = [];
+    if (ctx.getSubagents && !prefix.includes("/")) {
+      const matchedAgents = ctx
+        .getSubagents()
+        .filter((s) => !s.profile.disabled && s.profile.name.toLowerCase().startsWith(prefix));
+      for (const s of matchedAgents) {
+        const mark = s.available ? "✓" : "✗";
+        candidates.push({
+          value: `@${s.profile.name} `,
+          label: `@${s.profile.name}`,
+          desc: `[${s.profile.backend} ${mark}] ${s.profile.description}`,
+          submitOnEnter: false,
+        });
+      }
+    }
+    if (ctx.getCwd) {
+      const files = getCachedWorkspaceFiles(ctx.getCwd());
+      const starts: string[] = [];
+      const contains: string[] = [];
+      for (const rel of files) {
+        const lower = rel.toLowerCase();
+        if (!prefix || lower.startsWith(prefix)) {
+          starts.push(rel);
+        } else if (lower.includes(prefix)) {
+          contains.push(rel);
+        }
+      }
+      for (const rel of [...starts, ...contains].slice(0, 15)) {
+        candidates.push({
+          value: `@${rel} `,
+          label: `@${rel}`,
+          desc: "工作区文件引用",
+          submitOnEnter: false,
+        });
+      }
+    }
+    if (candidates.length > 0) {
       return {
-        value: `@${s.profile.name} `,
-        label: `@${s.profile.name}`,
-        desc: `[${s.profile.backend} ${mark}] ${s.profile.description}`,
-        submitOnEnter: false,
+        completions: candidates.map((c) => c.value),
+        substring: token,
+        candidates,
       };
-    });
-    return {
-      completions: candidates.map((c) => c.value),
-      substring: token,
-      candidates,
-    };
+    }
   }
 
   // 1c. 通用文件路径补全（跳过行首 `/命令`）
@@ -1295,6 +1370,57 @@ export function computeSlashCompletions(
 }
 
 const IGNORED_PATH_NAMES = new Set(["node_modules", ".git", ".DS_Store"]);
+const IGNORED_AT_FILE_DIRS = new Set([
+  "node_modules",
+  ".git",
+  ".forkagent",
+  "dist",
+  "build",
+  "coverage",
+  ".next",
+  ".turbo",
+]);
+const WORKSPACE_FILE_CACHE_TTL_MS = 5_000;
+const MAX_WORKSPACE_FILES_SCAN = 800;
+let workspaceFileCache: { cwd: string; ts: number; files: string[] } | null = null;
+
+/** 扫描当前工作区文件列表（带 5s TTL 缓存与上限保护，供 @file 交互补全） */
+export function getCachedWorkspaceFiles(cwd: string): string[] {
+  const now = Date.now();
+  if (
+    workspaceFileCache &&
+    workspaceFileCache.cwd === cwd &&
+    now - workspaceFileCache.ts < WORKSPACE_FILE_CACHE_TTL_MS
+  ) {
+    return workspaceFileCache.files;
+  }
+  const files: string[] = [];
+  const walk = (dir: string, relPrefix: string, depth: number): void => {
+    if (depth > 5 || files.length >= MAX_WORKSPACE_FILES_SCAN) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (files.length >= MAX_WORKSPACE_FILES_SCAN) break;
+      if (IGNORED_AT_FILE_DIRS.has(entry.name) || entry.name === ".DS_Store") {
+        continue;
+      }
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        walk(join(dir, entry.name), rel, depth + 1);
+      } else if (entry.isFile()) {
+        files.push(rel);
+      }
+    }
+  };
+  walk(cwd, "", 0);
+  files.sort((a, b) => a.localeCompare(b));
+  workspaceFileCache = { cwd, ts: now, files };
+  return files;
+}
 const IMAGE_EXT_REGEX = /\.(png|jpe?g|webp|gif)$/i;
 
 /**

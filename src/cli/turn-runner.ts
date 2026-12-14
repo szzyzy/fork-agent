@@ -9,8 +9,14 @@ import {
   formatUsd,
   type ModelPricing,
 } from "../llm/pricing.ts";
-import type { LLMClient, Message, ReasoningEffort } from "../llm/types.ts";
+import type {
+  LLMClient,
+  Message,
+  ReasoningEffort,
+  TokenUsage,
+} from "../llm/types.ts";
 import type { ToolRegistry } from "../tools/types.ts";
+import { renderToolDiffPreview } from "./diff-render.ts";
 import {
   type CopyBuffer,
   renderMarkdownText,
@@ -142,10 +148,10 @@ export async function runAgentTurn(options: {
   /** 可选：将 AI 实时过程状态同步到底部融合状态栏（传入时自动接管原行内 Spinner） */
   onActivityChange?: (activity: AiActivityInfo | null) => void;
   /**
-   * 可选：每步 usage 事件后回传**最近一步**的真实窗口占用 Token（供底栏执行期间实时刷新上下文进度条）。
+   * 可选：每步 usage 事件后回传**最近一步**的真实窗口占用 Token 与单步输入/输出 Token（供底栏实时刷新上下文与 Token 统计）。
    * 每步的 prompt_tokens 本身已包含 system+全部历史+工具 schema，跨步累加会虚高数倍。
    */
-  onUsageUpdate?: (windowTokens: number) => void;
+  onUsageUpdate?: (windowTokens: number, usage?: TokenUsage) => void;
   /** 可选：外部已封装好的事件流（如 executeRoutedTurnStream，传入时由上游负责 trace 记账） */
   eventStream?: AsyncGenerator<PatternEvent>;
   /** 可选：旁路结构化事件 Trace 记录器（写入 .forkagent/traces/<session>.jsonl） */
@@ -156,6 +162,10 @@ export async function runAgentTurn(options: {
   promptTokens: number;
   completionTokens: number;
   cachedInputTokens: number;
+  /** 本轮最近一步 API 真实回传的输入 Token */
+  lastPromptTokens: number;
+  /** 本轮最近一步 API 真实回传的输出 Token */
+  lastCompletionTokens: number;
   /** 本轮最近一步 API 真实回传的窗口占用（prompt+completion），无 usage 事件时为 0 */
   lastWindowTokens: number;
   durationMs: number;
@@ -174,8 +184,11 @@ export async function runAgentTurn(options: {
   let totalCachedInput = 0;
   let totalCacheCreationInput = 0;
   let hasUsage = false;
+  let lastPromptTokens = 0;
+  let lastCompletionTokens = 0;
   let lastWindowTokens = 0;
   let steps = 0;
+  const pendingToolDiffs = new Map<string, string>();
   let toolCalls = 0;
   let hadToolError = false;
   let assistantText = "";
@@ -323,6 +336,12 @@ export async function runAgentTurn(options: {
           output.write(
             `${ANSI.magenta}${T().icons.tool} [${event.call.name}]${ANSI.reset} ${ANSI.dim}${formatToolArgsPreview(event.call.arguments)}${ANSI.reset}\n`,
           );
+          const preDiff = renderToolDiffPreview(
+            event.call.name,
+            event.call.arguments,
+            { maxLines: 24 },
+          );
+          if (preDiff) pendingToolDiffs.set(event.call.id, preDiff);
           break;
 
         case "tool_call_end": {
@@ -336,6 +355,11 @@ export async function runAgentTurn(options: {
           output.write(
             `  ${badge} ${ANSI.dim}(${event.durationMs}ms) ${preview}${ANSI.reset}\n`,
           );
+          const diffBlock = pendingToolDiffs.get(event.call.id);
+          pendingToolDiffs.delete(event.call.id);
+          if (diffBlock && !event.result.isError) {
+            output.write(`${diffBlock}\n`);
+          }
           break;
         }
 
@@ -354,10 +378,12 @@ export async function runAgentTurn(options: {
           totalCompletion += event.usage.completionTokens;
           totalCachedInput += event.usage.cachedInputTokens ?? 0;
           totalCacheCreationInput += event.usage.cacheCreationInputTokens ?? 0;
+          lastPromptTokens = event.usage.promptTokens;
+          lastCompletionTokens = event.usage.completionTokens;
           // 底栏实时窗口占用 = 最近一步 prompt+completion（不跨步累加，否则多步 Tool Loop 会虚高数倍）
           lastWindowTokens =
             event.usage.promptTokens + event.usage.completionTokens;
-          options.onUsageUpdate?.(lastWindowTokens);
+          options.onUsageUpdate?.(lastWindowTokens, event.usage);
           break;
 
         case "done":
@@ -442,6 +468,8 @@ export async function runAgentTurn(options: {
     promptTokens: totalPrompt,
     completionTokens: totalCompletion,
     cachedInputTokens: totalCachedInput,
+    lastPromptTokens,
+    lastCompletionTokens,
     lastWindowTokens,
     durationMs: Math.round(performance.now() - turnStart),
     hadToolError,

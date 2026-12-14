@@ -11,7 +11,11 @@ import {
   type DockOutputStream,
 } from "../src/cli/bottom-dock.ts";
 import { terminalWidth } from "../src/cli/prompt-input.ts";
-import { AI_SPINNER_FRAMES, renderStatusBar } from "../src/cli/status-bar.ts";
+import {
+  AI_SPINNER_FRAMES,
+  formatTokenCompact,
+  renderStatusBar,
+} from "../src/cli/status-bar.ts";
 
 class MockTtyStream implements DockOutputStream {
   isTTY: boolean;
@@ -227,5 +231,37 @@ describe("renderStatusBar 单行融合 AI 实时过程状态", () => {
     expect(later).toContain("30k/64k");
     expect(later).toContain("47%");
     expect(later).not.toContain("8k/64k");
+  });
+
+  test("状态栏在上下文后紧跟显示最后一次输入>输出 token 与会话总输入>输出 token", () => {
+    const out = renderStatusBar(
+      {
+        model: "gemini-2.5-pro",
+        contextUsedTokens: 12000,
+        contextMaxTokens: 128000,
+        tokenUsage: {
+          lastPromptTokens: 3502,
+          lastCompletionTokens: 420,
+          totalPromptTokens: 45200,
+          totalCompletionTokens: 8900,
+        },
+        gitBranch: "main",
+      },
+      160,
+    );
+    const plain = stripAnsi(out);
+    expect(plain).toContain("3.5k>420 | 总:45.2k>8.9k");
+    // 严格位于上下文百分比之后、Git 分支之前
+    const ctxIdx = plain.indexOf("9%");
+    const tokIdx = plain.indexOf("3.5k>420 | 总:45.2k>8.9k");
+    const gitIdx = plain.indexOf("⎇ main");
+    expect(ctxIdx).toBeGreaterThan(-1);
+    expect(tokIdx).toBeGreaterThan(ctxIdx);
+    expect(gitIdx).toBeGreaterThan(tokIdx);
+    expect(terminalWidth(out)).toBeLessThanOrEqual(160);
+
+    // 百万级累计 Token 自动缩写为 M
+    expect(formatTokenCompact(1_250_000)).toBe("1.3M");
+    expect(formatTokenCompact(2_000_000)).toBe("2M");
   });
 });

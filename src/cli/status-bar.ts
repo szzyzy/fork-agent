@@ -30,12 +30,25 @@ export interface AiActivityInfo {
   showAbortHint?: boolean;
 }
 
+export interface StatusBarTokenUsage {
+  /** 最后一次 LLM 请求的输入 Token */
+  lastPromptTokens: number;
+  /** 最后一次 LLM 请求的输出 Token */
+  lastCompletionTokens: number;
+  /** 当前会话累计输入 Token */
+  totalPromptTokens: number;
+  /** 当前会话累计输出 Token */
+  totalCompletionTokens: number;
+}
+
 export interface StatusBarInfo {
   model: string;
   fastModel?: string;
   contextUsedTokens: number;
   contextMaxTokens: number;
   compactThreshold?: number;
+  /** 当前会话 Token 用量（紧跟上下文之后展示：最后一次 输入>输出 | 总:输入>输出） */
+  tokenUsage?: StatusBarTokenUsage;
   gitBranch?: string | null;
   promptName?: string;
   themeName?: string;
@@ -100,6 +113,11 @@ export function readGitBranchFast(cwd: string): string | null {
 export function formatTokenCompact(tokens: number): string {
   if (!Number.isFinite(tokens) || tokens <= 0) return "0";
   if (tokens < 1000) return String(Math.round(tokens));
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000;
+    if (m >= 100) return `${Math.round(m)}M`;
+    return m % 1 === 0 ? `${m.toFixed(0)}M` : `${m.toFixed(1)}M`;
+  }
   const k = tokens / 1000;
   if (k >= 100) return `${Math.round(k)}k`;
   return k % 1 === 0 ? `${k.toFixed(0)}k` : `${k.toFixed(1)}k`;
@@ -181,6 +199,18 @@ export function renderStatusBar(info: StatusBarInfo, maxCols = 100): string {
   segments.push(
     `${bg}${ctxColor}${ic.context} ${usedStr}/${maxStr} [${makeMiniBar(ratio)}] ${pct}%${fg}`,
   );
+
+  // 3.5 当前会话 Token 用量（最后一次 输入>输出 | 总:输入>输出）
+  if (info.tokenUsage) {
+    const tu = info.tokenUsage;
+    const lastIn = formatTokenCompact(tu.lastPromptTokens);
+    const lastOut = formatTokenCompact(tu.lastCompletionTokens);
+    const totalIn = formatTokenCompact(tu.totalPromptTokens);
+    const totalOut = formatTokenCompact(tu.totalCompletionTokens);
+    segments.push(
+      `${bg}${fg}${lastIn}${c.muted}>${fg}${lastOut} ${c.muted}| 总:${fg}${totalIn}${c.muted}>${fg}${totalOut}`,
+    );
+  }
 
   // 4. Git 分支
   if (info.gitBranch) {

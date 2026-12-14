@@ -5,7 +5,55 @@ export type PermissionMode = "auto" | "plan" | "ask";
 
 export type ApprovalDecision = "allow_once" | "allow_session" | "deny";
 
+export interface PermissionRulesConfig {
+  /** 允许规则列表（ask 模式下免审批自动放行），支持 `tool` 或 `tool(glob*)` */
+  allow: string[];
+  /** 拒绝规则列表（最高优先级，auto/ask/plan 模式下均拦截），支持 `tool` 或 `tool(glob*)` */
+  deny: string[];
+}
+
 const WRITE_TOOL_NAMES = new Set(["write", "edit", "bash"]);
+
+const TOOL_TARGET_EXTRACTORS: Record<string, (args: Record<string, unknown>) => string> = {
+  bash: (a) => (typeof a.command === "string" ? a.command.trim() : ""),
+  write: (a) => (typeof a.path === "string" ? a.path.trim() : ""),
+  edit: (a) => (typeof a.path === "string" ? a.path.trim() : ""),
+  read: (a) => (typeof a.path === "string" ? a.path.trim() : ""),
+};
+
+function globMatchSimple(pattern: string, text: string): boolean {
+  const escaped = pattern
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*/g, ".*")
+    .replace(/\?/g, ".");
+  return new RegExp(`^${escaped}$`, "i").test(text);
+}
+
+/**
+ * 解析并匹配单条声明式权限规则：
+ * - `write` / `bash` -> 匹配对应工具的任意调用
+ * - `bash(bun test*)` / `write(docs/*)` -> 匹配工具名 + 目标参数 glob
+ */
+export function matchPermissionRule(rule: string, call: ToolCall): boolean {
+  const trimmed = rule.trim();
+  if (!trimmed) return false;
+  const m = trimmed.match(/^([a-zA-Z0-9_.-]+)(?:\((.*)\))?$/);
+  if (!m) return false;
+  const ruleTool = m[1]!;
+  const pattern = m[2]?.trim();
+  if (ruleTool !== "*" && ruleTool !== call.name) return false;
+  if (!pattern || pattern === "*") return true;
+
+  let target = call.arguments || "";
+  try {
+    const parsed = JSON.parse(call.arguments || "{}") as Record<string, unknown>;
+    const extractor = TOOL_TARGET_EXTRACTORS[call.name];
+    if (extractor) target = extractor(parsed);
+  } catch {
+    // 非 JSON 参数直接回退原始字符串匹配
+  }
+  return globMatchSimple(pattern, target);
+}
 
 /**
  * 在 Plan 只读模式下允许的只读 bash 命令白名单前缀（且禁止出现输出重定向 > / >> 或破坏性管道）
@@ -63,24 +111,46 @@ export function isReadOnlyBashCommand(command: string): boolean {
 export interface PermissionHookOptions {
   getMode: () => PermissionMode;
   askApproval?: (call: ToolCall) => Promise<ApprovalDecision>;
+  getRules?: () => PermissionRulesConfig | undefined;
 }
 
 /**
  * 权限审批与只读 Plan 模式 Hook（挂载于 HookManager 的 beforeTool 生命周期）：
- * - auto：默认模式，不拦截正常写工具（仍受 bash-guard 高危黑名单保护）
+ * - deny 规则：最高优先级，在任何模式下命中均直接拦截
+ * - auto：默认模式，不拦截正常写工具（仍受 bash-guard 高危黑名单与 deny 规则保护）
  * - plan：只读规划模式，放行 read / grep / glob 及只读 bash，硬拦截 write / edit / 写操作 bash
- * - ask：交互审批模式，执行写工具前弹窗询问 [y] 放行一次 / [a] 本会话放行该工具 / [n] 拒绝
+ * - ask：交互审批模式，命中 allow 规则或本会话已放行时自动放行，否则弹窗询问 [y/a/n]
  */
 export function createPermissionHook(
   options: PermissionHookOptions,
-): ContextHook & { resetSessionApprovals: () => void } {
+): ContextHook & {
+  resetSessionApprovals: () => void;
+  getSessionApprovals: () => string[];
+  getRules: () => PermissionRulesConfig;
+} {
   const sessionAllowed = new Set<string>();
+  const readRules = (): PermissionRulesConfig => {
+    const raw = options.getRules?.();
+    return {
+      allow: raw?.allow ?? [],
+      deny: raw?.deny ?? [],
+    };
+  };
 
   const hook = defineHook({
     name: "permission-guard",
-    description: "权限模式与只读 Plan 护栏（auto / plan / ask）",
+    description: "权限模式、声明式 allow/deny 规则与只读 Plan 护栏",
     source: "builtin",
     async beforeTool({ call }) {
+      const rules = readRules();
+      const matchedDeny = rules.deny.find((r) => matchPermissionRule(r, call));
+      if (matchedDeny) {
+        return {
+          block: true,
+          reason: `[权限规则拒绝] 工具 "${call.name}" 命中了 forkagent.yml 的 deny 规则 "${matchedDeny}"，已拦截。`,
+        };
+      }
+
       const mode = options.getMode();
       if (mode === "auto") return;
 
@@ -112,7 +182,10 @@ export function createPermissionHook(
         };
       }
 
-      // mode === "ask"
+      // mode === "ask"：先检查声明式 allow 规则与本会话临时放行
+      if (rules.allow.some((r) => matchPermissionRule(r, call))) {
+        return;
+      }
       if (sessionAllowed.has(call.name)) {
         return;
       }
@@ -142,5 +215,7 @@ export function createPermissionHook(
   return {
     ...hook,
     resetSessionApprovals: () => sessionAllowed.clear(),
+    getSessionApprovals: () => [...sessionAllowed],
+    getRules: readRules,
   };
 }

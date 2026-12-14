@@ -28,6 +28,7 @@ import type { SkillMeta } from "../agent/skills.ts";
 import { TraceRecorder } from "../agent/trace.ts";
 import type { ImageAttachment } from "../llm/types.ts";
 import { generateShortTitle } from "../session/namer.ts";
+import type { MemoryService } from "../plugin/memory-plugin.ts";
 import {
   extractInlineSubagentMentions,
   formatSubagentDirectiveForTurn,
@@ -39,6 +40,10 @@ import {
   formatBytesCompact,
 } from "./clipboard.ts";
 import { createStepDebuggerHook } from "./debugger.ts";
+import {
+  LONG_TURN_NOTIFY_THRESHOLD_MS,
+  sendDesktopNotification,
+} from "./desktop-notify.ts";
 import { runInitWizard } from "./init-wizard.ts";
 import {
   detectInlineImageProtocol,
@@ -345,6 +350,38 @@ export async function executeReplUserTurn(
     effectivePrompt,
   );
 
+  // 每轮基于用户 query 自动召回 Top-K 高相关长期记忆（只读注入，不污染持久化历史）
+  if (trimmed.length >= 4 && !isDeterministicWorkflowTurn) {
+    const memorySvc = state.opts.plugins.getService<MemoryService>("memory");
+    if (memorySvc?.provider) {
+      try {
+        const recalled = await memorySvc.provider.recall({
+          query: trimmed,
+          scope: "all",
+          limit: 4,
+        });
+        const qualified = recalled.filter(
+          (m) => (m.confidence ?? 1) >= 0.35 && m.content.trim().length > 0,
+        );
+        if (qualified.length > 0) {
+          const lines: string[] = [];
+          let totalChars = 0;
+          for (const item of qualified.slice(0, 3)) {
+            const line = `- [${item.scope}/${item.category}] ${item.content.trim()}`;
+            if (totalChars + line.length > 750) break;
+            lines.push(line);
+            totalChars += line.length;
+          }
+          if (lines.length > 0) {
+            llmUserContent = `<auto_recalled_memory>\n以下是系统根据当前提问自动检索到的历史长期记忆（仅供参考，如与当前代码/指令冲突以现状为准）：\n${lines.join("\n")}\n</auto_recalled_memory>\n\n${llmUserContent}`;
+          }
+        }
+      } catch {
+        // 自动召回失败静默降级，不阻塞主对话
+      }
+    }
+  }
+
   // 行内 `@subagent` 点名路由
   const subagentMgr = state.opts.plugins.getService<SubagentManager>("subagent");
   if (subagentMgr) {
@@ -530,6 +567,14 @@ export async function executeReplUserTurn(
       cwd: state.config.cwd,
     });
 
+    if (turnSummary.durationMs >= LONG_TURN_NOTIFY_THRESHOLD_MS) {
+      const sec = (turnSummary.durationMs / 1000).toFixed(1);
+      sendDesktopNotification({
+        title: "ForkAgent 任务完成",
+        body: `本轮已完成（${turnSummary.steps} 步 · ${sec}s）`,
+      });
+    }
+
     if (state.permissionMode === "plan") {
       const lastAssistant = [...newMessages]
         .reverse()
@@ -643,6 +688,7 @@ export async function executeReplUserTurn(
     await state.reportRuntimeError(err, "turn", trimmed.slice(0, 120));
   } finally {
     process.off("SIGINT", onTurnSigint);
+    state.flushInFlightUsage();
     state.currentAiActivity = null;
     state.bottomDock.stopAutoRefresh(true);
   }

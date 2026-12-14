@@ -1,6 +1,7 @@
 import { stdin as input, stdout as output } from "node:process";
 import type { ApprovalDecision } from "../agent/permission.ts";
 import type { BottomDock } from "./bottom-dock.ts";
+import { renderToolDiffPreview } from "./diff-render.ts";
 import type { AiActivityInfo } from "./status-bar.ts";
 import { ANSI, formatToolArgsPreview } from "./turn-runner.ts";
 
@@ -8,6 +9,7 @@ export interface ToolApprovalCallbacks {
   getActivity: () => AiActivityInfo | null;
   setActivity: (next: AiActivityInfo | null) => void;
   getBottomDock: () => BottomDock | null;
+  getCwd?: () => string;
 }
 
 /**
@@ -25,10 +27,21 @@ export function createToolApprovalPrompter(
       showAbortHint: false,
     });
     cb.getBottomDock()?.refresh();
-    const preview = formatToolArgsPreview(call.arguments);
-    output.write(
-      `\n${ANSI.yellow}🛡 [审批] 允许执行 [${call.name}] ${preview} ?${ANSI.reset} ${ANSI.dim}(y 放行一次 / a 本会话放行 / n 拒绝)${ANSI.reset} `,
-    );
+    const diffPreview = renderToolDiffPreview(call.name, call.arguments, {
+      cwd: cb.getCwd?.(),
+      maxLines: 24,
+    });
+    if (diffPreview) {
+      output.write(`\n${diffPreview}\n`);
+      output.write(
+        `${ANSI.yellow}🛡 [审批] 允许执行 [${call.name}] 应用上述变更 ?${ANSI.reset} ${ANSI.dim}(y 放行一次 / a 本会话放行 / n 拒绝)${ANSI.reset} `,
+      );
+    } else {
+      const preview = formatToolArgsPreview(call.arguments);
+      output.write(
+        `\n${ANSI.yellow}🛡 [审批] 允许执行 [${call.name}] ${preview} ?${ANSI.reset} ${ANSI.dim}(y 放行一次 / a 本会话放行 / n 拒绝)${ANSI.reset} `,
+      );
+    }
     return new Promise<ApprovalDecision>((resolve) => {
       const wasRaw = input.isRaw;
       input.setRawMode(true);

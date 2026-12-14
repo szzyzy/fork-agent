@@ -136,6 +136,70 @@ export class SnapshotManager {
     this.sessionId = sessionId;
   }
 
+  /** 动态绑定当前会话 HEAD 节点回调，供每次快照自动关联会话节点 */
+  setNodeIdProvider(provider: () => string | null): void {
+    this.nodeId = provider;
+  }
+
+  /**
+   * 按节点祖先链（从目标节点到根）查找最近一条关联的工作区快照。
+   * 若提供 sessionId，则仅在同会话快照中匹配，避免跨会话串台。
+   */
+  findForNodeChain(
+    nodeIds: string[],
+    sessionId?: string,
+  ): SnapshotEntry | null {
+    this.ensureLoaded();
+    if (nodeIds.length === 0) return null;
+    const targetSid = sessionId ?? this.sessionId;
+    const byNode = new Map<string, SnapshotEntry>();
+    for (const entry of this.entries) {
+      if (targetSid && entry.trigger.sessionId && entry.trigger.sessionId !== targetSid) {
+        continue;
+      }
+      const nid = entry.trigger.nodeId;
+      if (!nid) continue;
+      const prev = byNode.get(nid);
+      if (!prev || entry.createdAt >= prev.createdAt) {
+        byNode.set(nid, entry);
+      }
+    }
+    for (const nid of nodeIds) {
+      const hit = byNode.get(nid);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  /** 查找指定会话最早的一条基线快照（用于 /rewind root 还原初始状态） */
+  findEarliestForSession(sessionId?: string): SnapshotEntry | null {
+    this.ensureLoaded();
+    const targetSid = sessionId ?? this.sessionId;
+    let earliest: SnapshotEntry | null = null;
+    for (const entry of this.entries) {
+      if (targetSid && entry.trigger.sessionId && entry.trigger.sessionId !== targetSid) {
+        continue;
+      }
+      if (!earliest || entry.createdAt < earliest.createdAt) {
+        earliest = entry;
+      }
+    }
+    return earliest;
+  }
+
+  /** 检测当前实时工作区相对 head 快照是否存在未归档的手工改动 */
+  async hasUncommittedDrift(): Promise<boolean> {
+    this.ensureLoaded();
+    const head = this.head();
+    if (!head) return false;
+    try {
+      const d = await this.diff(head.id, null);
+      return d.totalFiles > 0;
+    } catch {
+      return false;
+    }
+  }
+
   /** 最近一次异常（供 /snapshots 诊断展示，绝不影响主循环） */
   get error(): string | null {
     return this.lastError;

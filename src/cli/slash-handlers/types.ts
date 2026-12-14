@@ -1,5 +1,5 @@
 import type { HookManager } from "../../agent/hooks.ts";
-import type { PermissionMode } from "../../agent/permission.ts";
+import type { PermissionMode, PermissionRulesConfig } from "../../agent/permission.ts";
 import type { SkillMeta } from "../../agent/skills.ts";
 import type { AppConfig } from "../../config.ts";
 import type {
@@ -33,6 +33,11 @@ export interface SlashCommandContext {
   setDebugMode: (v: boolean) => void;
   getPermissionMode: () => PermissionMode;
   setPermissionMode: (m: PermissionMode) => void;
+  getPermissionSummary?: () => {
+    rules: PermissionRulesConfig;
+    sessionAllowed: string[];
+    resetSessionApprovals: () => void;
+  };
   getReasoningEffort: () => ReasoningEffortSetting;
   setReasoningEffort: (level: ReasoningEffortSetting, persist?: boolean) => void;
   /** 读取指定模型（默认当前大脑模型）从 /v1/models 或缓存获取的真实固定思考级别列表 */

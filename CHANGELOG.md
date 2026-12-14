@@ -1,6 +1,24 @@
 # Changelog
 
 ## [2026-12-14]
+### 新增（v0.2.0 核心闭环与体验升级）
+- **会话↔快照对齐回溯 `/rewind`**（`src/snapshot/manager.ts`、`src/session/tree.ts`、`src/cli/{repl-state,commands}.ts`、`src/cli/slash-handlers/session.ts`）：
+  - `SnapshotManager` 绑定当前会话 `headId` 回调，每次文件快照自动关联对话节点；新增 `findForNodeChain`、`findEarliestForSession` 与 `hasUncommittedDrift`；
+  - 新增 `/rewind <id|label|root> [--force]` 命令，实现对话树节点与工作区文件快照同步回溯，并自动检测未归档手改防误覆盖。
+- **审批与编辑内联彩色 Diff**（`src/cli/{diff-render,repl-approval,turn-runner}.ts`）：
+  - 新增零依赖行级 LCS Diff 渲染器，`/mode ask` 审批 `edit`/`write` 时直接展示彩色 diff 预览；工具执行成功后在结果下方输出简洁内联 diff。
+- **记忆 SQLite FTS5 全文检索与每轮自动召回**（`src/memory/store.ts`、`src/cli/repl-turn-pipeline.ts`）：
+  - `MemoryStore` 自动初始化 `memories_fts`（`unicode61`）与增删改同步触发器，英文走 BM25 精准排序、中文多词自动互补召回，不支持 FTS5 时无缝降级 `LIKE`；
+  - 每轮对话自动召回 Top-K 高置信度长期记忆以 `<auto_recalled_memory>` 只读块注入上下文（不污染持久化会话历史）。
+- **声明式权限规则 `permissions` 与 `/permissions` 命令**（`src/agent/permission.ts`、`src/config.ts`、`src/cli/slash-handlers/config.ts`、`src/cli/commands.ts`）：
+  - `forkagent.yml` 新增 `permissions.allow` / `permissions.deny` 表驱动规则（支持 `tool` 与 `tool(glob*)` 语法，`deny` 最高优先级在 `auto` 模式下同样生效）；新增 `/permissions [reset]` 查看与重置本会话临时放行。
+- **`@file` 工作区文件补全与长任务系统通知**（`src/cli/{commands,desktop-notify,repl-turn-pipeline,repl-goal}.ts`）：
+  - 扩展行内 `@` 补全同时支持 `@subagent` 与工作区 `@file` 路径模糊补全（5s TTL 缓存，自动忽略 `.git`/`node_modules`/`dist`）；
+  - 新增零依赖跨平台桌面通知（macOS `osascript` / Linux `notify-send`，CI/测试/非 TTY 自动静默），单轮耗时 ≥ 15s 或 `/goal` 结束时自动提醒。
+### 新增
+- **底部状态栏新增实时 Token 用量展示**（`src/cli/{status-bar,turn-runner,repl-state,repl-slash-bridge,repl-turn-pipeline,repl-goal}.ts`、`src/cli/slash-handlers/session.ts`、`src/agent/trace.ts`）：
+  - 在底部状态栏上下文进度条之后紧跟展示 `<最后一次输入>><最后一次输出> | 总:<累计输入>><累计输出>`（支持 `k` / `M` 紧凑缩写），每步 LLM 响应实时刷新且支持中途中断不丢账；
+  - 恢复历史会话（`-s` / `/resume`）时自动从 `.forkagent/traces/<sessionId>.jsonl` 还原最后一次与累计输入/输出 Token，`/new` 与 `/usage reset` 同步清零并刷新底栏。
 ### 修复与加固（10 轮底层子系统深度审计：协议流式容错、工具安全、MCP/Subagent 生命周期、快照与持久化闭环）
 - **LLM 协议层与流式容错**（`src/llm/openai-client.ts`、`src/llm/protocols/{anthropic,gemini}.ts`）：
   - **修复 Gemini 并发工具调用 400**：`toGeminiPayload` 将连续 `role: "tool"` 合并至同一条 `user` 消息的 `parts` 数组，满足 Gemini `functionResponse` 数量对齐约束；

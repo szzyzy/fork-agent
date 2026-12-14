@@ -649,6 +649,35 @@ export async function handleConfigSlashCommand(
       return false;
     }
 
+    case "/permissions": {
+      const sub = rest[0]?.toLowerCase();
+      const summary = ctx.getPermissionSummary?.();
+      if (sub === "reset" || sub === "clear") {
+        summary?.resetSessionApprovals();
+        console.log(`${ANSI.green}已清空本会话临时放行的工具记录。${ANSI.reset}\n`);
+        return false;
+      }
+      const mode = ctx.getPermissionMode();
+      const rules = summary?.rules ?? ctx.getConfig().permissions;
+      const sessionAllowed = summary?.sessionAllowed ?? [];
+      console.log(
+        `\n${ANSI.cyan}🛡 权限策略概览${ANSI.reset} ${ANSI.dim}(当前模式: ${mode})${ANSI.reset}`,
+      );
+      console.log(
+        `  ${ANSI.green}allow (${rules.allow.length})${ANSI.reset}: ${rules.allow.length > 0 ? rules.allow.join(", ") : `${ANSI.dim}(无)${ANSI.reset}`}`,
+      );
+      console.log(
+        `  ${ANSI.red}deny  (${rules.deny.length})${ANSI.reset}: ${rules.deny.length > 0 ? rules.deny.join(", ") : `${ANSI.dim}(无)${ANSI.reset}`}`,
+      );
+      console.log(
+        `  ${ANSI.yellow}本会话临时放行${ANSI.reset}: ${sessionAllowed.length > 0 ? sessionAllowed.join(", ") : `${ANSI.dim}(无)${ANSI.reset}`}`,
+      );
+      console.log(
+        `${ANSI.dim}提示: 可在 forkagent.yml 中配置 permissions.allow / permissions.deny（如 bash(bun test*)、write(docs/*)），或 /permissions reset 清空临时放行。${ANSI.reset}\n`,
+      );
+      return false;
+    }
+
     case "/mode": {
       const cur = ctx.getPermissionMode();
       await runCommandSelector({

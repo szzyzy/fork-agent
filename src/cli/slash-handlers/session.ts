@@ -177,6 +177,54 @@ export async function handleSessionSlashCommand(
       return false;
     }
 
+    case "/rewind": {
+      const force = rest.includes("--force") || rest.includes("-f");
+      const targetArg = rest.find((t) => t !== "--force" && t !== "-f")?.trim();
+      if (!targetArg) {
+        console.log(
+          `${ANSI.yellow}用法: /rewind <节点ID前缀|分支标签|root> [--force]（同步回溯对话节点与工作区文件快照）${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      try {
+        const isRoot = targetArg === "root";
+        const targetNode = isRoot ? null : session.resolveNode(targetArg);
+        const snap = isRoot
+          ? ctx.snapshots.findEarliestForSession(session.sessionId)
+          : ctx.snapshots.findForNodeChain(
+              session.getAncestorIds(targetNode!.id),
+              session.sessionId,
+            );
+        if (!force && snap && (await ctx.snapshots.hasUncommittedDrift())) {
+          console.log(
+            `${ANSI.yellow}⚠ 检测到工作区存在未归档的手工修改（可用 /diff 查看）。为防止覆盖，已取消回溯。${ANSI.reset}`,
+          );
+          console.log(
+            `${ANSI.dim}如确认丢弃当前手改并同步还原，请执行: /rewind ${targetArg} --force${ANSI.reset}\n`,
+          );
+          return false;
+        }
+        session.checkout(targetArg);
+        ctx.syncWindowTokensFromSession();
+        const nodeDesc = targetNode ? `[${targetNode.id}]` : "root";
+        if (!snap) {
+          console.log(
+            `${ANSI.green}已切换对话 HEAD 到 ${nodeDesc}${ANSI.reset}${ANSI.dim}（该节点无关联工作区快照，文件未变动）${ANSI.reset}\n`,
+          );
+          return false;
+        }
+        const restored = await ctx.snapshots.restore(snap.id);
+        console.log(
+          `${ANSI.green}⏪ 已同步回溯至节点 ${nodeDesc} + 快照 [${snap.id}]${ANSI.reset} ` +
+            `${ANSI.dim}(还原 ${restored.restored} 个文件，移除 ${restored.removed} 个新增文件)${ANSI.reset}\n`,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`${ANSI.red}[错误] ${msg}${ANSI.reset}\n`);
+      }
+      return false;
+    }
+
     case "/label": {
       if (!arg) {
         console.log(`${ANSI.yellow}用法: /label <标签名>（给当前 HEAD 贴书签）${ANSI.reset}\n`);
@@ -290,7 +338,6 @@ export async function handleSessionSlashCommand(
       ctx.deactivateSkill();
       await ctx.plugins.getService<McpService>("mcp")?.resetToDefaults();
       ctx.clearCurrentPlanFile();
-      ctx.resetSessionUsage();
       ctx.syncWindowTokensFromSession();
       ctx.recentImages.length = 0;
       ctx.copyBuffer.clear();

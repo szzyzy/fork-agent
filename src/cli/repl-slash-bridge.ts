@@ -101,6 +101,11 @@ export function buildSlashCommandContext(
       state.permissionMode = m;
       state.permissionHook.resetSessionApprovals();
     },
+    getPermissionSummary: () => ({
+      rules: state.permissionHook.getRules(),
+      sessionAllowed: state.permissionHook.getSessionApprovals(),
+      resetSessionApprovals: () => state.permissionHook.resetSessionApprovals(),
+    }),
     getReasoningEffort: () => state.getCurrentReasoningEffort(),
     setReasoningEffort: (level, persist = true) => {
       if (persist) {
@@ -131,12 +136,7 @@ export function buildSlashCommandContext(
     getEffectiveContextMaxTokens: () => state.getEffectiveContextMaxTokens(),
     getSessionUsage: () => state.sessionUsage,
     resetSessionUsage: () => {
-      state.sessionUsage.turns = 0;
-      state.sessionUsage.steps = 0;
-      state.sessionUsage.toolCalls = 0;
-      state.sessionUsage.promptTokens = 0;
-      state.sessionUsage.completionTokens = 0;
-      state.sessionUsage.durationMs = 0;
+      state.resetSessionUsage();
     },
     syncWindowTokensFromSession: () => state.syncWindowTokensFromSession(),
     getContextWindowInfo: () => state.getContextWindowInfo(),

@@ -57,6 +57,7 @@ describe("runAgentTurn onUsageUpdate 窗口占用语义", () => {
   test("每步回传最近一步真实窗口占用（prompt+completion），而非跨步累加", async () => {
     const workDir = await mkdtemp(join(tmpdir(), "fa-usage-"));
     const updates: number[] = [];
+    const stepPairs: Array<[number, number]> = [];
     let summary: Awaited<ReturnType<typeof runAgentTurn>>;
     try {
       summary = await runAgentTurn({
@@ -69,7 +70,12 @@ describe("runAgentTurn onUsageUpdate 窗口占用语义", () => {
         tools: createBuiltinRegistry(),
         cwd: workDir,
         maxSteps: 5,
-        onUsageUpdate: (windowTokens) => updates.push(windowTokens),
+        onUsageUpdate: (windowTokens, usage) => {
+          updates.push(windowTokens);
+          if (usage) {
+            stepPairs.push([usage.promptTokens, usage.completionTokens]);
+          }
+        },
       });
     } finally {
       await rm(workDir, { recursive: true, force: true });
@@ -77,7 +83,13 @@ describe("runAgentTurn onUsageUpdate 窗口占用语义", () => {
 
     // 语义修正：回传的是每步真实窗口值，绝不累加（累加则会错出 62k）
     expect(updates).toEqual([30_000, 32_000]);
+    expect(stepPairs).toEqual([
+      [29_000, 1_000],
+      [31_000, 1_000],
+    ]);
     expect(summary.lastWindowTokens).toBe(32_000);
+    expect(summary.lastPromptTokens).toBe(31_000);
+    expect(summary.lastCompletionTokens).toBe(1_000);
     // 累计计费口径仍为跨步总和
     expect(summary.promptTokens).toBe(60_000);
     expect(summary.completionTokens).toBe(2_000);
