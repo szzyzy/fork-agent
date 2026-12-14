@@ -24,15 +24,38 @@ const CATEGORY_TO_TOPIC: Record<MemoryCategory, string> = {
   pitfall: "pitfall",
 };
 
-function parseJsonSafe(raw: string): Record<string, unknown> | null {
+function parseJsonValue(raw: string): unknown {
   try {
-    const parsed = JSON.parse(raw) as unknown;
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
+    return JSON.parse(raw) as unknown;
   } catch {
     return null;
   }
+}
+
+function parseJsonSafe(raw: string): Record<string, unknown> | null {
+  const parsed = parseJsonValue(raw);
+  return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)
+    : null;
+}
+
+function parseTagsField(raw: unknown): string[] {
+  if (Array.isArray(raw)) return raw.map(String);
+  if (typeof raw === "string" && raw.trim().startsWith("[")) {
+    const arr = parseJsonValue(raw);
+    if (Array.isArray(arr)) return arr.map(String);
+  }
+  return [];
+}
+
+function mapCategory(raw: unknown, topic: unknown): MemoryCategory {
+  const val = String(raw ?? topic ?? "").toLowerCase();
+  if (val === "preference" || val === "convention" || val === "profile") {
+    return "preference";
+  }
+  if (val === "decision") return "decision";
+  if (val === "pitfall") return "pitfall";
+  return "fact";
 }
 
 /**
@@ -66,23 +89,22 @@ export class McpMemoryProvider implements MemoryProvider {
       },
     );
     if (res.isError) return [];
-    const parsed = parseJsonSafe(res.output);
-    const items = Array.isArray(parsed?.results)
-      ? (parsed.results as Array<Record<string, unknown>>)
-      : Array.isArray(parsed?.memories)
-        ? (parsed.memories as Array<Record<string, unknown>>)
+    const parsed = parseJsonValue(res.output);
+    const items = Array.isArray(parsed)
+      ? (parsed as Array<Record<string, unknown>>)
+      : parsed && typeof parsed === "object"
+        ? Array.isArray((parsed as Record<string, unknown>).results)
+          ? ((parsed as Record<string, unknown>).results as Array<Record<string, unknown>>)
+          : Array.isArray((parsed as Record<string, unknown>).memories)
+            ? ((parsed as Record<string, unknown>).memories as Array<Record<string, unknown>>)
+            : []
         : [];
     return items.map((r, idx) => ({
       id: String(r.id ?? idx + 1),
       scope: r.scope === "global" ? "global" : "project",
-      category:
-        r.category === "preference" ||
-        r.category === "decision" ||
-        r.category === "pitfall"
-          ? r.category
-          : "fact",
+      category: mapCategory(r.category, r.topic),
       content: String(r.content ?? r.text ?? "").trim(),
-      tags: Array.isArray(r.tags) ? r.tags.map(String) : [],
+      tags: parseTagsField(r.tags),
       pinned: Boolean(r.pinned),
     }));
   }

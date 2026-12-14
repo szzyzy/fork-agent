@@ -501,18 +501,28 @@ export function createMemoryPlugin(
               return;
             }
             const dir = options.sessionsDir;
-            const snippet = dir ? collectRecentSessionSnippets(dir, 5) : "";
-            if (!snippet) {
-              console.log("近期暂无足够的历史会话样本可供蒸馏，可先用 /profile add 手动补充。\n");
+            const sessionSnippet = dir ? collectRecentSessionSnippets(dir, 5) : "";
+            const memoryBlock = await provider
+              .formatContextBlock({ limit: 20 })
+              .catch(() => undefined);
+            const combined = [
+              memoryBlock ? `跨端共享长期记忆：\n${memoryBlock}` : "",
+              sessionSnippet ? `近期会话用户发言：\n${sessionSnippet}` : "",
+            ]
+              .filter(Boolean)
+              .join("\n\n");
+            if (!combined) {
+              console.log("近期暂无足够的历史会话或长期记忆样本可供蒸馏，可先用 /profile add 手动补充。\n");
               return;
             }
-            console.log("🧠 正在由小脑从最近会话提炼你的个人画像...");
+            console.log(`🧠 正在由小脑结合 ${provider.name} 与近期会话提炼你的个人画像...`);
             const updated = await distillProfileWithFastModel({
               client: options.client,
               fastModel: options.fastModel,
               existingProfile: profileStore.readRaw(),
-              conversationText: snippet,
+              conversationText: combined.slice(0, 3500),
               userName: options.userName,
+              timeoutMs: 30_000,
             });
             if (!updated) {
               console.log("近期对话中未发现需要新增或更新的长期画像信息。\n");
