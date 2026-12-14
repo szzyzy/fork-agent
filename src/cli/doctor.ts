@@ -1,7 +1,9 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { discoverWorkflows } from "../agent/patterns/workflow.ts";
+import { resolveModelTuning } from "../agent/model-adapter.ts";
 import type { AppConfig } from "../config.ts";
+import { getModelProfile } from "../config/model-profiles.ts";
 import { getForkAgentHome } from "../embedded-assets.ts";
 import type { FastModelHealthSnapshot } from "../llm/health.ts";
 import { SnapshotManager } from "../snapshot/manager.ts";
@@ -116,6 +118,35 @@ export function runDoctorChecks(
         ...(config.llmConfigured
           ? {}
           : { hint: "运行 `forkagent --init` 或配置 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL" }),
+      };
+    },
+    () => {
+      const mainProfile = getModelProfile(effModel);
+      const fastProfile = getModelProfile(effFastModel);
+      if (fastProfile && !fastProfile.l1.strictJson) {
+        return {
+          id: "model-profile",
+          label: "模型能力档案",
+          status: "warn",
+          detail: `小脑 ${effFastModel} 实测纯 JSON 输出偏弱（已自动偏向 0ms 规则快路径）`,
+          hint: "建议切换更稳定的小脑模型，或运行 /model-detection --force 复测",
+        };
+      }
+      if (!mainProfile) {
+        return {
+          id: "model-profile",
+          label: "模型能力档案",
+          status: "pass",
+          detail: `${effModel} 尚未探测（按默认策略运行）`,
+          hint: "运行 /model-detection 探测后可按模型自动调优",
+        };
+      }
+      const tuningCount = resolveModelTuning(mainProfile).appliedReasons.length;
+      return {
+        id: "model-profile",
+        label: "模型能力档案",
+        status: "pass",
+        detail: `${mainProfile.key} [${mainProfile.depth.toUpperCase()}] · tools=${mainProfile.l1.toolCalling} · 自动调优=${tuningCount}项`,
       };
     },
     () => ({

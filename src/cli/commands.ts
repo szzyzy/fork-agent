@@ -551,6 +551,50 @@ const MODEL_COMMANDS: CommandNode[] = [
     ],
   },
   {
+    name: "/model-detection",
+    usage: "/model-detection [show|list|reset] [模型ID] [--deep] [--force]",
+    desc: "探测模型真实能力并持久化档案（按模型跨厂商复用，自动调优运行参数，重复探测需确认）",
+    group: "model",
+    takesArgs: true,
+    options: [
+      { flag: "--deep", aliases: ["-d"], desc: "追加 L2 Agent 实战行为探针（抗工具惯性/报错自纠/局部编辑）" },
+      { flag: "--force", aliases: ["-f"], desc: "已有档案时跳过确认直接重新探测覆盖" },
+    ],
+    subcommands: [
+      {
+        name: "show",
+        desc: "查看当前或指定模型的完整能力档案与生效自动调优",
+        args: [
+          {
+            name: "模型ID",
+            complete: (ctx) => buildModelCandidates(ctx, "model"),
+          },
+        ],
+      },
+      {
+        name: "list",
+        desc: "列出所有已探测并持久化的模型能力档案",
+      },
+      {
+        name: "reset",
+        desc: "删除指定模型的能力档案并恢复默认运行策略",
+        args: [
+          {
+            name: "模型ID",
+            complete: (ctx) => buildModelCandidates(ctx, "model"),
+          },
+        ],
+      },
+    ],
+    args: [
+      {
+        name: "模型ID",
+        desc: "省略时探测当前大脑模型",
+        complete: (ctx) => buildModelCandidates(ctx, "model"),
+      },
+    ],
+  },
+  {
     name: "/provider",
     usage: "/provider [list|add|use <名>|rm <名>|protocols]",
     desc: "管理多模型提供商与按需加载协议（独立存于 ~/.forkagent/provider.yml，别名 /providers）",

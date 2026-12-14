@@ -2,6 +2,11 @@
 
 ## [2026-12-14]
 ### 新增（v0.2.0 核心闭环与体验升级）
+- **模型能力主动探测与自适应调优闭环 `/model-detection`**（`src/llm/model-probe.ts`、`src/config/model-profiles.ts`、`src/agent/model-adapter.ts`、`src/agent/{model-router,routed-turn}.ts`、`src/cli/slash-handlers/{model-detection,config,index}.ts`、`src/cli/{commands,doctor,repl-state,repl-turn-pipeline}.ts`）：
+  - **按模型主键持久化（跨提供商复用）**：剥离厂商/网关前缀归一化为纯模型名落盘 `~/.forkagent/model-profiles.json`，同一模型切换提供商 0ms 复用，无需重复探测；
+  - **分层并发探针引擎**：L0 元数据先验（0 token）+ L1 协议硬能力快测（工具调用/Schema 遵循、并行工具、思考流与 `none` 关闭开关、严格纯 JSON、32×32 PNG 视觉输入）+ `--deep` 可选 L2 Agent 实战行为探针（抗工具惯性、工具报错自纠、局部精准编辑）；
+  - **运行态内核自动调优**：按实测档案自动关闭无工具模型 `tools` 下发、屏蔽不支持/拒收的 `reasoning_effort`、小脑 JSON 不稳时走 0ms 规则快路径、拦截无视觉模型贴图、小窗口（≤32k）提前至 65% 压缩并按需注入临时 System Prompt 约束（不污染会话历史）；
+  - **重复探测确认与切模提示**：切到未探测模型时打印一行非阻塞提示；重复执行 `/model-detection` 展示旧档案摘要并交互确认（已有 L1 执行 `--deep` 支持仅补跑 L2，非交互或 `--force` 可控）；配套 `show` / `list` / `reset` 子命令、Tab 补全与 `/config`、`/doctor` 联动展示。
 - **4 层自适应感知管线与持久化自学成长引擎**（`src/agent/{adaptive-learner,meta-intent,model-router,routed-turn,intent-gate,skill-router,skills}.ts`、`src/cli/{commands,repl,repl-state,repl-turn-pipeline,repl-slash-bridge}.ts`、`src/cli/slash-handlers/extensions.ts`）：
   - **L0 0ms 本地元意图直答**：首轮空问「帮我看看用什么技能来做」「有哪些技能」时 0 token 直接弹出按历史热度排序的交互式技能选择卡片，不再空转大脑深度思考；
   - **L1 轻上下文 Intent Gate + L2 无工具极速档 (`toolFilter: "none"`)**：澄清选项直接感知当前可用技能，纯概念问答/翻译/元咨询直传空工具集消灭“机械调工具惯性”；

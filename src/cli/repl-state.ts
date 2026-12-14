@@ -42,6 +42,11 @@ import {
   saveModelContextCache,
   type CachedModelCapabilities,
 } from "../config/preferences.ts";
+import { getModelProfile } from "../config/model-profiles.ts";
+import {
+  mergeCapabilityWithProfile,
+  resolveModelTuning,
+} from "../agent/model-adapter.ts";
 import {
   FastModelHealthTracker,
   HealthObservingLLMClient,
@@ -436,6 +441,15 @@ export class ReplSessionState {
         };
       }
     }
+    for (const id of [this.currentModel, this.currentFastModel]) {
+      const profile = getModelProfile(id);
+      if (profile) {
+        const mergedCap = mergeCapabilityWithProfile(merged[id], profile);
+        if (mergedCap) {
+          merged[id] = { ...(merged[id] ?? {}), ...mergedCap };
+        }
+      }
+    }
     return merged;
   }
 
@@ -684,11 +698,22 @@ export class ReplSessionState {
     if (meta?.contextWindow && meta.contextWindow > 1000) {
       return meta.contextWindow;
     }
+    const profiled = getModelProfile(this.currentModel)?.l0.contextWindow;
+    if (profiled && profiled > 1000) {
+      return profiled;
+    }
     const cached = this.modelContextCache[this.currentModel];
     if (cached && cached > 1000) {
       return cached;
     }
     return this.config.contextMaxTokens;
+  }
+
+  getEffectiveCompactThreshold(): number {
+    const configured = this.config.contextCompactThreshold;
+    if (Math.abs(configured - 0.75) > 0.001) return configured;
+    const tuning = resolveModelTuning(getModelProfile(this.currentModel));
+    return tuning.compactThresholdOverride ?? configured;
   }
 
   syncWindowTokensFromSession(): void {

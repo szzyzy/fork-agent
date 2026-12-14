@@ -1,5 +1,6 @@
 import { FallbackLLMClient, type FallbackEventInfo } from "../llm/fallback-client.ts";
 import { isFastModelFatallyUnhealthy } from "../llm/health.ts";
+import type { ModelProfile } from "../llm/model-probe.ts";
 import type { ModelPricing } from "../llm/pricing.ts";
 import {
   getModelSupportedReasoningLevels,
@@ -15,6 +16,12 @@ import type { AdaptiveLearner } from "./adaptive-learner.ts";
 import type { BudgetGuard } from "./budget-guard.ts";
 import type { HookManager } from "./hooks.ts";
 import { runAgentLoop } from "./loop.ts";
+import {
+  applyModelPromptHints,
+  lookupModelProfile,
+  mergeCapabilityWithProfile,
+  resolveModelTuning,
+} from "./model-adapter.ts";
 import {
   classifyRoute,
   resolveRouteDecision,
@@ -43,6 +50,8 @@ export interface PrepareRoutedTurnOptions {
     string,
     Pick<ModelInfo, "supportsReasoning" | "reasoningLevels">
   >;
+  /** 可选：实测模型档案映射（按纯模型名索引；省略时自动读取本地持久化档案） */
+  modelProfiles?: Record<string, ModelProfile>;
   budgetGuard?: BudgetGuard;
   tools: ToolRegistry;
   /** 可选：激活技能声明的 allowed_tools 白名单（硬裁剪） */
@@ -72,13 +81,19 @@ export async function prepareRoutedTurn(
   const effectiveFastModel = fastModelBroken
     ? options.mainModel
     : options.fastModel;
+  const fastTuning = resolveModelTuning(
+    lookupModelProfile(effectiveFastModel, options.modelProfiles),
+  );
   const classification = await classifyRoute({
     userQuery: options.userQuery,
     routing: options.routing,
     client: options.client,
     fastModel: effectiveFastModel,
     hasImages: options.hasImages,
-    rulesOnly: options.rulesOnly || fastModelBroken,
+    rulesOnly:
+      options.rulesOnly ||
+      fastModelBroken ||
+      fastTuning.preferRulesOverFastClassifier,
     adaptiveLearner: options.adaptiveLearner,
   });
   const decision = resolveRouteDecision({
@@ -90,6 +105,7 @@ export async function prepareRoutedTurn(
     reasoningOverride: options.reasoningEffort,
     modelReasoning: options.modelReasoning,
     modelCapabilities: options.modelCapabilities,
+    modelProfiles: options.modelProfiles,
   });
 
   let turnTools = options.tools;
@@ -122,6 +138,8 @@ export interface ExecuteRoutedTurnOptions {
     string,
     Pick<ModelInfo, "supportsReasoning" | "reasoningLevels">
   >;
+  /** 可选：实测模型档案映射（按纯模型名索引；省略时自动读取本地持久化档案） */
+  modelProfiles?: Record<string, ModelProfile>;
   messages: Message[];
   /** 全量工具注册表（升档至慢车道时恢复完整工具集） */
   fullTools: ToolRegistry;
@@ -164,19 +182,29 @@ export async function* executeRoutedTurnStream(
         })
       : options.client;
 
-  const createStream = (
+  const createStream = async function* (
     model: string,
     tools: ToolRegistry,
     reasoningEffort: ReasoningEffort | undefined,
     maxSteps: number,
     fallbacks: string[],
-  ): AsyncGenerator<PatternEvent> => {
+  ): AsyncGenerator<PatternEvent> {
+    const tuning = resolveModelTuning(lookupModelProfile(model, options.modelProfiles));
+    const origFirst = options.messages[0];
+    let swappedSystem = false;
+    if (tuning.systemPromptHints.length > 0 && origFirst?.role === "system") {
+      const hinted = applyModelPromptHints(options.messages, tuning.systemPromptHints);
+      if (hinted !== options.messages && hinted[0]?.role === "system") {
+        options.messages[0] = hinted[0];
+        swappedSystem = true;
+      }
+    }
     const ctx = {
       client: wrapClient(fallbacks),
       model,
       fastModel: options.fastModel,
       messages: options.messages,
-      tools,
+      tools: tuning.disableTools ? tools.filter(() => false) : tools,
       cwd: options.cwd,
       maxSteps,
       maxTurnTokens: options.maxTurnTokens,
@@ -185,7 +213,14 @@ export async function* executeRoutedTurnStream(
       signal: options.signal,
       patternArgs: options.patternArgs,
     };
-    return options.pattern ? options.pattern.run(ctx) : runAgentLoop(ctx);
+    const stream = options.pattern ? options.pattern.run(ctx) : runAgentLoop(ctx);
+    try {
+      yield* stream;
+    } finally {
+      if (swappedSystem && origFirst) {
+        options.messages[0] = origFirst;
+      }
+    }
   };
 
   const canEscalate =
@@ -204,7 +239,11 @@ export async function* executeRoutedTurnStream(
     options.onEscalate?.({ reason, toModel: options.mainModel });
     // 回滚快车道追加的 assistant/tool 消息，保留原始 user 消息重跑慢车道
     options.messages.length = checkpointLen;
-    const slowCap = options.modelCapabilities?.[options.mainModel];
+    const slowProfile = lookupModelProfile(options.mainModel, options.modelProfiles);
+    const slowCap = mergeCapabilityWithProfile(
+      options.modelCapabilities?.[options.mainModel],
+      slowProfile,
+    );
     const slowSupported = getModelSupportedReasoningLevels(slowCap);
     const slowSetting =
       options.modelReasoning?.[options.mainModel] ??

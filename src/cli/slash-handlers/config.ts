@@ -15,6 +15,8 @@ import {
   maskApiKey,
 } from "../../config.ts";
 import { getDefaultPreferencesPath } from "../../config/preferences.ts";
+import { getModelProfile } from "../../config/model-profiles.ts";
+import { resolveModelTuning } from "../../agent/model-adapter.ts";
 import { defaultProtocolRegistry } from "../../llm/protocols/registry.ts";
 import {
   parseReasoningEffortSetting,
@@ -159,8 +161,14 @@ export async function handleConfigSlashCommand(
                   : "已全局记住 ~/.forkagent/provider.yml（新会话与子代理已同步）";
 
           console.log(
-            `${ANSI.yellow}已切换${roleLabel}为: ${id}${ANSI.reset} ${ANSI.dim}（${scopeNote}）${ANSI.reset}\n`,
+            `${ANSI.yellow}已切换${roleLabel}为: ${id}${ANSI.reset} ${ANSI.dim}（${scopeNote}）${ANSI.reset}`,
           );
+          if (!getModelProfile(id)) {
+            console.log(
+              `${ANSI.dim}💡 检测到 ${id} 尚无能力档案，运行 /model-detection 探测后将自动调优。${ANSI.reset}`,
+            );
+          }
+          console.log();
         },
       });
       return false;
@@ -448,6 +456,10 @@ export async function handleConfigSlashCommand(
       const providersSummary = Object.values(cfg.providers)
         .map((p) => `${p.name}(${p.api})${p.name === cfg.defaultProvider ? "*" : ""}`)
         .join(", ");
+      const activeProfile = getModelProfile(ctx.getModel());
+      const profileStatus = activeProfile
+        ? `${ANSI.green}已探测 [${activeProfile.depth.toUpperCase()}]${ANSI.reset} · 自动调优 ${resolveModelTuning(activeProfile).appliedReasons.length} 项 (用 /model-detection show 查看)`
+        : `${ANSI.dim}未探测 (运行 /model-detection 自动探测并调优)${ANSI.reset}`;
       console.log(
         [
           `${ANSI.dim}当前生效配置与运行态:${ANSI.reset}`,
@@ -472,6 +484,7 @@ export async function handleConfigSlashCommand(
           `  Skill路由:  ${routerState}`,
           `  Endpoint:   ${cfg.baseUrl}`,
           `  大脑模型:   ${ctx.getModel()}${session.modelOverride ? ` ${ANSI.dim}(当前会话覆盖)${ANSI.reset}` : ""}`,
+          `  模型档案:   ${profileStatus}`,
           `  小脑模型:   ${ctx.getFastModel()}${session.fastModelOverride ? ` ${ANSI.dim}(当前会话覆盖)${ANSI.reset}` : ""}`,
           `  思考级别:   ${ctx.getReasoningEffort()}${session.reasoningOverrides[ctx.getModel()] ? ` ${ANSI.dim}(当前会话覆盖)${ANSI.reset}` : ""} (当前模型支持: ${ctx.getModelReasoningLevels().join(" | ") || "不支持"}，用 /think 切换)`,
           `  双控路由:   ${cfg.routing.mode} (fast=${cfg.routing.fastReasoning}, slow=${cfg.routing.slowReasoning})`,

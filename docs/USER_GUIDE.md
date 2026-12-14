@@ -236,7 +236,8 @@ $ bun start -- -s        # 下次启动上下键选择历史会话恢复，直�
   - 内置三项自动熔断保护（触发即追加一次无工具收尾总结并明确提示原因）：**重复调用熔断**（相同 `tool + args` 近窗重复 ≥ 3 次）、**连续报错熔断**（连续 5 步工具全部报错）、**无进展空转熔断**（基于信息增益判定：连续 6 步既无成功写入、又无任何新的非空工具输出时自动收尾，正常多步只读调研/验证绝不误杀）；同类报错连续 2 次触发 L1 根因诊断指令，第 3 次升至 L2 强制换路/回滚；
   - 支持快慢车道双控路由（`routing`）、备用模型容灾（`fallback`）与日预算熔断（`budget`），可通过 `bun run eval` 离线回归评测路由准确率与成本/延迟收益；
   - `forkagent.yml` 的 `agent.max_steps`（默认 `50`）作为单轮绝对步数硬顶兜底，避免正常多步开发被误杀，同时保持 `researcher`（10）/ `reviewer`（8）/ `coder`（30）等子代理步数语义精确不变。
-- `/model` / `/fast-model` / `/prompt` / `/plugin` / `/hooks` / `/tools`：运行时查看与热切换。
+- `/model` / `/fast-model` / `/model-detection` / `/prompt` / `/plugin` / `/hooks` / `/tools`：运行时查看、能力探测与热切换。
+  - `/model-detection [show|list|reset] [模型ID] [--deep] [--force]`：按纯模型名探测并持久化能力档案（`~/.forkagent/model-profiles.json`，跨提供商复用），自动调优工具下发、思考档位、视觉拦截、小脑路由与压缩阈值；重复探测默认先展示旧档案并要求确认。
 - 修改保存 `forkagent.yml`、`AGENTS.md`、`prompts/*.md`、`themes/*.yml` 后**无需重启，下一轮自动热更新**。
 
 ---

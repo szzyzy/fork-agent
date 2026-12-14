@@ -1,4 +1,5 @@
 import { completeText } from "../llm/complete.ts";
+import type { ModelProfile } from "../llm/model-probe.ts";
 import {
   getModelSupportedReasoningLevels,
   resolveEffortForModel,
@@ -8,6 +9,11 @@ import {
   type ReasoningEffortSetting,
 } from "../llm/types.ts";
 import type { AdaptiveLearner } from "./adaptive-learner.ts";
+import {
+  lookupModelProfile,
+  mergeCapabilityWithProfile,
+  resolveModelTuning,
+} from "./model-adapter.ts";
 import type { RouteLane } from "./trace.ts";
 
 export type RoutingMode = "auto" | "off";
@@ -55,6 +61,8 @@ export interface RouteClassification {
   readonly: boolean;
   /** true 表示纯概念问答/翻译/元咨询，快车道下直接传空工具集（消灭无意义工具惯性） */
   noTools?: boolean;
+  /** true 表示查询中显式包含文件/路径/git/目录等工作区锚点（避免 aggressiveNoTools 误剥只读工具） */
+  hasFileAnchor?: boolean;
   confidence: number;
   source: "rule" | "classifier" | "fallback" | "off";
   reason: string;
@@ -174,17 +182,19 @@ export function classifyByRules(userQuery: string): RouteClassification | null {
       durationMs: 0,
     };
   }
+  const hasFileAnchor = HAS_FILE_OR_CODE_ANCHOR.test(trimmed);
   for (const rule of ROUTING_RULES) {
     if (rule.match(trimmed)) {
       const noTools =
         rule.tier === "simple" &&
         rule.readonly &&
-        !HAS_FILE_OR_CODE_ANCHOR.test(trimmed) &&
+        !hasFileAnchor &&
         CHAT_ONLY_PATTERNS.some((re) => re.test(trimmed));
       return {
         tier: rule.tier,
         readonly: rule.readonly,
         ...(noTools ? { noTools: true } : {}),
+        ...(hasFileAnchor ? { hasFileAnchor: true } : {}),
         confidence: 1,
         source: "rule",
         reason: noTools ? `${rule.reason}（纯问答无工具极速档）` : rule.reason,
@@ -362,6 +372,9 @@ export async function classifyRoute(
     return {
       tier: parsed.tier,
       readonly: parsed.readonly,
+      ...(HAS_FILE_OR_CODE_ANCHOR.test(options.userQuery)
+        ? { hasFileAnchor: true }
+        : {}),
       confidence: parsed.confidence,
       source: "classifier",
       reason: parsed.reason,
@@ -396,6 +409,8 @@ export interface ResolveRouteOptions {
     string,
     Pick<ModelInfo, "supportsReasoning" | "reasoningLevels">
   >;
+  /** 可选：实测模型能力档案映射（按纯模型名索引；省略时自动读取本地持久化档案） */
+  modelProfiles?: Record<string, ModelProfile>;
 }
 
 /**
@@ -411,9 +426,14 @@ export function resolveRouteDecision(options: ResolveRouteOptions): RouteDecisio
     reasoningOverride,
     modelReasoning,
     modelCapabilities,
+    modelProfiles,
   } = options;
   const routerFallback = classification.source === "fallback";
   const effectiveFastModel = fastModel.trim() || mainModel;
+  const mainTuning = resolveModelTuning(lookupModelProfile(mainModel, modelProfiles));
+  const fastTuning = resolveModelTuning(
+    lookupModelProfile(effectiveFastModel, modelProfiles),
+  );
 
   const pickEffortForModel = (
     targetModel: string,
@@ -421,14 +441,20 @@ export function resolveRouteDecision(options: ResolveRouteOptions): RouteDecisio
   ): ReasoningEffort | undefined => {
     const setting: ReasoningEffortSetting =
       modelReasoning?.[targetModel] ?? reasoningOverride ?? "auto";
-    const cap = modelCapabilities?.[targetModel];
+    const profile = lookupModelProfile(targetModel, modelProfiles);
+    const tuning = resolveModelTuning(profile);
+    const cap = mergeCapabilityWithProfile(modelCapabilities?.[targetModel], profile);
     const supportedLevels = getModelSupportedReasoningLevels(cap);
     if (supportedLevels.length === 0) return undefined;
+    const effectiveFallbackFast =
+      !tuning.canDisableReasoning && routing.fastReasoning === "none"
+        ? undefined
+        : routing.fastReasoning;
     const resolved = resolveEffortForModel({
       setting,
       lane,
       supportedLevels,
-      fallbackFast: routing.fastReasoning,
+      fallbackFast: effectiveFallbackFast,
       fallbackSlow: routing.slowReasoning,
     });
     if (resolved) return resolved;
@@ -437,7 +463,7 @@ export function resolveRouteDecision(options: ResolveRouteOptions): RouteDecisio
       setting: "auto",
       lane,
       supportedLevels,
-      fallbackFast: routing.fastReasoning,
+      fallbackFast: effectiveFallbackFast,
       fallbackSlow: routing.slowReasoning,
     });
   };
@@ -491,6 +517,18 @@ export function resolveRouteDecision(options: ResolveRouteOptions): RouteDecisio
           ? [mainModel, ...routing.fallbackModels]
           : routing.fallbackModels;
 
+    const fastToolFilter: ToolFilterMode =
+      fastTuning.disableTools ||
+      classification.noTools ||
+      (fastTuning.aggressiveNoTools &&
+        classification.readonly &&
+        !classification.hasFileAnchor)
+        ? "none"
+        : (routing.readonlyToolTrim || fastTuning.forceReadonlyToolTrim) &&
+            classification.readonly
+          ? "readonly"
+          : "all";
+
     return {
       lane: "fast",
       tier: "simple",
@@ -498,11 +536,7 @@ export function resolveRouteDecision(options: ResolveRouteOptions): RouteDecisio
       model: effectiveFastModel,
       reasoningEffort: pickEffortForModel(effectiveFastModel, "fast"),
       maxSteps: routing.fastMaxSteps,
-      toolFilter: classification.noTools
-        ? "none"
-        : routing.readonlyToolTrim && classification.readonly
-          ? "readonly"
-          : "all",
+      toolFilter: fastToolFilter,
       fallbackModels: fastFallbacks,
       routerFallback,
       degraded: false,
@@ -513,6 +547,12 @@ export function resolveRouteDecision(options: ResolveRouteOptions): RouteDecisio
   }
 
   // 慢车道：旗舰模型 + 高推理 + 只切备用旗舰（不静默降级轻量）
+  const slowToolFilter: ToolFilterMode = mainTuning.disableTools
+    ? "none"
+    : mainTuning.forceReadonlyToolTrim && classification.readonly
+      ? "readonly"
+      : "all";
+
   return {
     lane: "slow",
     tier: "complex",
@@ -520,7 +560,7 @@ export function resolveRouteDecision(options: ResolveRouteOptions): RouteDecisio
     model: mainModel,
     reasoningEffort: pickEffortForModel(mainModel, "slow"),
     maxSteps: routing.slowMaxSteps,
-    toolFilter: "all",
+    toolFilter: slowToolFilter,
     fallbackModels: routing.fallbackModels,
     routerFallback,
     degraded: false,

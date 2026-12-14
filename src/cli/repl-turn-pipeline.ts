@@ -15,6 +15,8 @@ import {
   executeRoutedTurnStream,
   prepareRoutedTurn,
 } from "../agent/routed-turn.ts";
+import { resolveModelTuning } from "../agent/model-adapter.ts";
+import { getModelProfile } from "../config/model-profiles.ts";
 import {
   appendTurnMessagesWithWindowTokens,
   maybeAutoCompact,
@@ -383,7 +385,7 @@ export async function executeReplUserTurn(
     toolDefinitions: state.opts.tools.list().map((t) => t.definition),
     lastReportedWindowTokens: state.lastReportedWindowTokens,
     maxTokens: state.getEffectiveContextMaxTokens(),
-    compactThreshold: state.config.contextCompactThreshold,
+    compactThreshold: state.getEffectiveCompactThreshold(),
     keepRecentMessages: state.config.contextKeepRecent,
     onBeforeCompact: ({ usedTokens, source, triggerLimit }) => {
       const prefix = source === "api" ? "" : "~";
@@ -540,6 +542,15 @@ export async function executeReplUserTurn(
     effectivePrompt,
     pendingImages,
   );
+  if (turnImages.length > 0) {
+    const imgTuning = resolveModelTuning(getModelProfile(state.currentModel));
+    if (imgTuning.blockImages) {
+      console.log(
+        `${ANSI.yellow}⚠ 模型 ${state.currentModel} 经能力探测不支持视觉输入，已前置拦截 ${turnImages.length} 张图片避免网关报错（可切换视觉模型或运行 /model-detection 重测）。${ANSI.reset}\n`,
+      );
+      return;
+    }
+  }
 
   activeMessages.push({
     role: "user",
