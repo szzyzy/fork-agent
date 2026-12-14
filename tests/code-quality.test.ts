@@ -138,4 +138,9 @@ describe("架构与代码质量自动门禁（AGENTS.md 强制落地）", () => 
     }
     expect(violations).toEqual([]);
   });
+
+  test("入口瘦身门禁：src/cli/repl.ts 行数严格不超过 500 行", () => {
+    const replLines = readFileSync("src/cli/repl.ts", "utf-8").split("\n").length;
+    expect(replLines).toBeLessThanOrEqual(500);
+  });
 });

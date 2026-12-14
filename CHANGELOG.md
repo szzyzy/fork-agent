@@ -1,6 +1,12 @@
 # Changelog
 
 ## [2026-12-14]
+### 重构（`src/cli/repl.ts` 深度瘦身至 225 行，采用 State Context + Adapter + Pipeline 架构）
+- **拆解原 1610 行巨石 `src/cli/repl.ts`（净减 ~1385 行，缩至 ~225 行）并固化 ≤500 行自动门禁**（`src/cli/{repl,repl-state,repl-slash-bridge,repl-turn-pipeline}.ts`、`tests/code-quality.test.ts`）：
+  - **Facade / State Context 模式**（`src/cli/repl-state.ts`）：`ReplSessionState` 统一封装运行态状态、配置热更新、模型能力缓存、底栏状态栏与异常恢复
+  - **Adapter + Strategy 模式**（`src/cli/repl-slash-bridge.ts`）：`buildSlashCommandContext` 与 `dispatchReplSlashCommand` 卫语句统一调度全部斜杠命令
+  - **Pipeline / Template Method 模式**（`src/cli/repl-turn-pipeline.ts`）：`executeReplUserTurn` 分阶段编排模型检查、压缩、技能装配、意图门禁、图片预览、双控路由执行与持久化
+  - `tests/code-quality.test.ts` 新增自动门禁，强制 `src/cli/repl.ts <= 500` 行防止回归膨胀
 ### 新增（Vue/Svelte 语义代码索引、索引缓存上限与 `repl-pattern` 抽离）
 - **语义代码索引扩展至 Vue/Svelte SFC 并防内存膨胀**（`src/tools/code-index.ts`）：`code_outline` / `find_symbol` / `find_references` 新增 `.vue` 与 `.svelte` 支持（精确剥离非 `<script>` 行并保留 1-based 原始行号），同时为 `fileIndexCache` 增加 2000 条容量上限淘汰机制
 - **抽离 `src/cli/repl-pattern.ts`**（`src/cli/{repl-pattern,repl}.ts`、`tests/wave6-optimizations.test.ts`）：将 `/pattern` / `/arch` 命令处理逻辑拆出 `repl.ts` 并补齐单测

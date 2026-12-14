@@ -1,311 +1,37 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { join } from "node:path";
 import process, { stdin as input, stdout as output } from "node:process";
-import { compactHistoryWithFastModel } from "../agent/compactor.ts";
-import {
-  analyzeContextBudget,
-  estimateTokens,
-  estimateToolsSchemaTokens,
-  renderBudgetBar,
-} from "../agent/context.ts";
-import { runContextPipeline } from "../agent/context-pipeline.ts";
-import {
-  appendTurnMessagesWithWindowTokens,
-  maybeAutoCompact,
-  resolveContextWindowInfo,
-} from "../agent/session-runtime.ts";
-import {
-  analyzeErrorWithFastModel,
-  formatErrorDiagnosisLines,
-  type ErrorStage,
-} from "../agent/error-analyzer.ts";
-import { TraceRecorder } from "../agent/trace.ts";
-import type { ContextHook, HookManager } from "../agent/hooks.ts";
-import {
-  createDefaultPatternRegistry,
-  type PatternRegistry,
-} from "../agent/patterns/registry.ts";
-import type { AgentPattern } from "../agent/patterns/types.ts";
 import { discoverWorkflows } from "../agent/patterns/workflow.ts";
-import {
-  createPermissionHook,
-  type PermissionMode,
-} from "../agent/permission.ts";
-import {
-  cleanAllPlans,
-  DEFAULT_DONE_PLAN_RETENTION_HOURS,
-  listPlans,
-  loadPlan,
-  savePlan,
-  updatePlanStatus,
-} from "../agent/plan-store.ts";
-import type { McpService } from "../plugin/mcp-plugin.ts";
-import type { PluginKernel } from "../plugin/kernel.ts";
-import {
-  extractInlineSubagentMentions,
-  formatSubagentDirectiveForTurn,
-  type SubagentManager,
-} from "../subagent/runner.ts";
-import {
-  extractImageAttachmentsFromText,
-  formatBytesCompact,
-  loadImageFileAsAttachment,
-  readSystemClipboard,
-} from "./clipboard.ts";
-import { formatHelpText, resolveSlashCommandHelp } from "./commands.ts";
-import { createStepDebuggerHook } from "./debugger.ts";
-import {
-  getGlobalProviderConfigPath,
-  persistModelSelection,
-  removeProviderFromConfigFile,
-  runInitWizard,
-  setDefaultProviderInConfigFile,
-  upsertProviderInConfigFile,
-  type ModelSaveScope,
-} from "./init-wizard.ts";
-import { BottomDock } from "./bottom-dock.ts";
-import { appendInputHistory, loadInputHistory } from "./input-history.ts";
-import {
-  readGitBranchFast,
-  renderStatusBar,
-  type AiActivityInfo,
-} from "./status-bar.ts";
-import {
-  CopyBuffer,
-  copyToClipboard,
-  renderMarkdownText,
-} from "./markdown.ts";
-import {
-  detectInlineImageProtocol,
-  getImageDimensions,
-  openImageExternally,
-  renderInlineImage,
-} from "./preview.ts";
-import {
-  closeInteractiveInput,
-  readInteractiveInput,
-} from "./prompt-input.ts";
-import { formatRelativeTime } from "./session-picker.ts";
-import {
-  applyUpgrade,
-  checkForUpdates,
-  getUpdateNoticeAndScheduleCheck,
-  rollbackUpgrade,
-} from "./updater.ts";
-import {
-  getActiveTheme,
-  listThemes,
-  loadTheme,
-  setActiveTheme,
-  type Theme,
-} from "./theme.ts";
-import {
-  buildSystemPrompt,
-  listPromptProfiles,
-  resolvePromptTemplatePath,
-} from "../agent/prompt.ts";
-import { learnSkillFromSession } from "../agent/skill-learner.ts";
-import { classifyIntentClarity, isTrivialInput } from "../agent/intent-gate.ts";
-import { BudgetGuard } from "../agent/budget-guard.ts";
-import {
-  executeRoutedTurnStream,
-  prepareRoutedTurn,
-} from "../agent/routed-turn.ts";
-import {
-  extractInlineSkillMentions,
-  formatAssembledSkillsForTurn,
-  routeSkillsWithFastModel,
-  shouldUseSkillRouter,
-} from "../agent/skill-router.ts";
-import { parseSkillFrontmatter, type SkillMeta } from "../agent/skills.ts";
-import {
-  createLLMClientFromConfig,
-  getConfigFingerprint,
-  getGlobalProviderFilePath,
-  loadConfig,
-  maskApiKey,
-  type AppConfig,
-  type LoadConfigOverrides,
-} from "../config.ts";
-import {
-  loadCommandUsageStats,
-  recordCommandUsage,
-  type CommandUsageEntry,
-} from "../command/ranker.ts";
-import {
-  DEFAULT_USER_NAME,
-  getDefaultPreferencesPath,
-  loadModelCapabilitiesCache,
-  loadModelContextCache,
-  loadUserPreferences,
-  recordRecentCommand,
-  saveModelCapabilitiesCache,
-  saveModelContextCache,
-  saveUserPreferences,
-  type CachedModelCapabilities,
-} from "../config/preferences.ts";
-import {
-  FastModelHealthTracker,
-  HealthObservingLLMClient,
-} from "../llm/health.ts";
-import {
-  getModelSupportedReasoningLevels,
-  type ReasoningEffortSetting,
-} from "../llm/types.ts";
-import { defaultProtocolRegistry } from "../llm/protocols/registry.ts";
-import type { ImageAttachment, LLMClient, Message, ModelInfo } from "../llm/types.ts";
-import { generateShortTitle } from "../session/namer.ts";
+import { listPlans } from "../agent/plan-store.ts";
+import { listPromptProfiles } from "../agent/prompt.ts";
+import { DEFAULT_USER_NAME } from "../config/preferences.ts";
 import { SessionTree } from "../session/tree.ts";
-import {
-  setActiveSnapshotManager,
-  SnapshotManager,
-} from "../snapshot/manager.ts";
-import { createAskUserTool } from "../tools/ask-user.ts";
-import type { ToolRegistry } from "../tools/types.ts";
+import type { SubagentManager } from "../subagent/runner.ts";
 import { promptInteractiveChoice } from "./choice-picker.ts";
-import { createToolApprovalPrompter } from "./repl-approval.ts";
-import { handleReplGoalCommand } from "./repl-goal.ts";
-import { handleReplPatternCommand } from "./repl-pattern.ts";
-import {
-  buildGrillMePrompt,
-  resolvePlanSlashDirective,
-} from "./repl-plan.ts";
-import { runCommandSelector } from "./selector-engine.ts";
-import {
-  ANSI,
-  formatToolArgsPreview,
-  printSessionReplay,
-  runAgentTurn,
-  T,
-} from "./turn-runner.ts";
-import { handleSlashCommand } from "./slash-handlers/index.ts";
+import { loadImageFileAsAttachment, readSystemClipboard } from "./clipboard.ts";
+import { runInitWizard } from "./init-wizard.ts";
+import { appendInputHistory } from "./input-history.ts";
+import { closeInteractiveInput, readInteractiveInput } from "./prompt-input.ts";
+import { dispatchReplSlashCommand } from "./repl-slash-bridge.ts";
+import { ReplSessionState, type StartReplOptions } from "./repl-state.ts";
+import { executeReplUserTurn } from "./repl-turn-pipeline.ts";
+import { getActiveTheme as T, listThemes } from "./theme.ts";
+import { ANSI, printSessionReplay } from "./turn-runner.ts";
+import { getUpdateNoticeAndScheduleCheck } from "./updater.ts";
 
 export { runAgentTurn } from "./turn-runner.ts";
+export type { StartReplOptions } from "./repl-state.ts";
 
-export interface StartReplOptions {
-  client: LLMClient;
-  config: AppConfig;
-  tools: ToolRegistry;
-  hooks: HookManager;
-  patterns?: PatternRegistry;
-  snapshots?: SnapshotManager;
-  plugins: PluginKernel;
-  customHooks?: ContextHook[];
-  session: SessionTree;
-  sessionsDir: string;
-  debugMode?: boolean;
-  initialPattern?: string;
-  initialMode?: PermissionMode;
-  reloadOverrides?: LoadConfigOverrides;
-}
-
-/**
- * 交互式终端 REPL（Stage 3：接入树形 JSONL 会话持久化 + /fork 分叉 + 小脑自动命名）
- */
-export async function startRepl(opts: StartReplOptions): Promise<void> {
-  let config = opts.config;
-  let hookManager = opts.hooks;
-  let session = opts.session;
-  let currentModel = config.model;
-  let currentFastModel = config.fastModel;
-  const fastModelHealth = new FastModelHealthTracker({
-    getFastModel: () => currentFastModel,
-  });
-  const wrapObservedClient = (raw: LLMClient): LLMClient => {
-    const inner =
-      raw instanceof HealthObservingLLMClient
-        ? (raw as unknown as { inner: LLMClient }).inner
-        : raw;
-    return new HealthObservingLLMClient(inner, fastModelHealth);
-  };
-  let client = wrapObservedClient(opts.client);
-  const modelReasoning: Record<string, ReasoningEffortSetting> = {
-    ...config.modelReasoning,
-  };
-  const getCurrentReasoningEffort = (): ReasoningEffortSetting =>
-    modelReasoning[currentModel] ?? config.reasoningEffort ?? "auto";
-  const tracesDir = join(config.cwd, ".forkagent", "traces");
-  const budgetGuard = new BudgetGuard(tracesDir, config.budget, config.pricing);
-  let debugMode = Boolean(opts.debugMode);
-  let permissionMode: PermissionMode = opts.initialMode ?? "auto";
-  const patternRegistry = opts.patterns ?? createDefaultPatternRegistry();
-  const snapshotManager =
-    opts.snapshots ?? new SnapshotManager({ cwd: config.cwd });
-  snapshotManager.setSessionId(session.sessionId);
-  setActiveSnapshotManager(snapshotManager);
-  let activePatternName =
-    opts.initialPattern && patternRegistry.has(opts.initialPattern)
-      ? opts.initialPattern
-      : "react";
-  /** 当前会话专属的最新 Plan 方案文件路径（多终端/多方案彼此隔离，不互相覆盖） */
-  let currentPlanFile: string | null = null;
-  let executingPlanFile: string | null = null;
-  const sessionUsage = {
-    turns: 0,
-    steps: 0,
-    toolCalls: 0,
-    promptTokens: 0,
-    completionTokens: 0,
-    durationMs: 0,
-  };
-  const recordTurnUsage = (u: {
-    steps: number;
-    toolCalls: number;
-    promptTokens: number;
-    completionTokens: number;
-    durationMs: number;
-  }) => {
-    sessionUsage.turns += 1;
-    sessionUsage.steps += u.steps;
-    sessionUsage.toolCalls += u.toolCalls;
-    sessionUsage.promptTokens += u.promptTokens;
-    sessionUsage.completionTokens += u.completionTokens;
-    sessionUsage.durationMs += u.durationMs;
-  };
-
-  let currentAiActivity: AiActivityInfo | null = null;
-  let aiSpinnerFrame = 0;
-  let bottomDock: BottomDock | null = null;
-
-  const askToolApproval = createToolApprovalPrompter({
-    getActivity: () => currentAiActivity,
-    setActivity: (next) => {
-      currentAiActivity = next;
-    },
-    getBottomDock: () => bottomDock,
-  });
-
-  const permissionHook = createPermissionHook({
-    getMode: () => permissionMode,
-    askApproval: askToolApproval,
-  });
-  hookManager.use(permissionHook);
-
-  // 注册交互式 ask_user 工具（readOnly: true，在 Plan 模式下天然放行，支持鼠标左键点击 + ↑/↓ + 自定义填写）
-  opts.tools.register(
-    createAskUserTool(
-      input.isTTY && output.isTTY
-        ? (req) => promptInteractiveChoice(req)
-        : undefined,
-    ),
-  );
-  let configFingerprint = getConfigFingerprint(
-    config.cwd,
-    opts.reloadOverrides?.configPath,
-    config.promptTemplateFile,
-    config.themeFile,
-  );
-
+function printStartupBanner(state: ReplSessionState): void {
   const { colors: bc, icons: bi, name: activeThemeName } = T();
-  const modelStatusLine = config.llmConfigured
-    ? `Brain: ${currentModel} | Fast: ${currentFastModel}`
-    : `${bc.warning}⚠ 尚未配置模型（${config.llmMissingReason ?? "请运行 /init"}）${bc.reset}`;
+  const modelStatusLine = state.config.llmConfigured
+    ? `Brain: ${state.currentModel} | Fast: ${state.currentFastModel}`
+    : `${bc.warning}⚠ 尚未配置模型（${state.config.llmMissingReason ?? "请运行 /init"}）${bc.reset}`;
   console.log(
-    `${bc.primary}╭─ ${bc.bold}${bi.assistant} ForkAgent v0.3${bc.reset} ${bc.muted}· Theme: ${activeThemeName} · Prompt: ${config.promptName}${bc.reset}`,
+    `${bc.primary}╭─ ${bc.bold}${bi.assistant} ForkAgent v0.3${bc.reset} ${bc.muted}· Theme: ${activeThemeName} · Prompt: ${state.config.promptName}${bc.reset}`,
   );
   console.log(`${bc.primary}│${bc.reset} ${bc.muted}${modelStatusLine}${bc.reset}`);
   console.log(
-    `${bc.primary}│${bc.reset} ${bc.muted}Session: ${session.sessionId}${session.title ? ` (${session.title})` : ""} | Nodes: ${session.getNodeCount()} | HEAD: ${session.headId ?? "root"}${bc.reset}`,
+    `${bc.primary}│${bc.reset} ${bc.muted}Session: ${state.session.sessionId}${state.session.title ? ` (${state.session.title})` : ""} | Nodes: ${state.session.getNodeCount()} | HEAD: ${state.session.headId ?? "root"}${bc.reset}`,
   );
   console.log(
     `${bc.primary}╰─${bc.reset} ${bc.muted}输入 / 或 $ 按 Tab 上下选命令与技能 · /theme 换主题 · Ctrl+C 保存退出${bc.reset}`,
@@ -315,1296 +41,198 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     console.log(`${bc.warning}${updateNotice}${bc.reset}`);
   }
   console.log();
+}
 
-  let cachedModels: ModelInfo[] = [];
-  const getEffectiveModelsList = (): ModelInfo[] => {
-    const seen = new Set<string>();
-    const out: ModelInfo[] = [];
-    const pushIfNew = (m: ModelInfo) => {
-      if (!m.id || seen.has(m.id)) return;
-      seen.add(m.id);
-      out.push(m);
-    };
-    for (const m of cachedModels) pushIfNew(m);
-    if (currentModel) pushIfNew({ id: currentModel, label: "当前大脑模型" });
-    if (currentFastModel) pushIfNew({ id: currentFastModel, label: "当前小脑模型" });
-    const provList = Object.values(config.providers);
-    const multi = provList.length > 1;
-    for (const p of provList) {
-      if (p.defaultModel) {
-        pushIfNew({
-          id: multi ? `${p.name}/${p.defaultModel}` : p.defaultModel,
-          label: `[${p.name} · ${p.api}] 默认大脑`,
-        });
-      }
-      if (p.fastModel) {
-        pushIfNew({
-          id: multi ? `${p.name}/${p.fastModel}` : p.fastModel,
-          label: `[${p.name} · ${p.api}] 默认小脑`,
-        });
-      }
-    }
-    return out;
-  };
-  let modelContextCache: Record<string, number> = loadModelContextCache();
-  let modelCapabilitiesCache: Record<string, CachedModelCapabilities> =
-    loadModelCapabilitiesCache();
-  const buildModelCapabilitiesMap = (): Record<
-    string,
-    CachedModelCapabilities
-  > => {
-    const merged: Record<string, CachedModelCapabilities> = {
-      ...modelCapabilitiesCache,
-    };
-    for (const m of cachedModels) {
-      if (
-        m.supportsReasoning !== undefined ||
-        (m.reasoningLevels && m.reasoningLevels.length > 0) ||
-        m.pricing
-      ) {
-        merged[m.id] = {
-          ...(merged[m.id] ?? {}),
-          ...(m.supportsReasoning !== undefined
-            ? { supportsReasoning: m.supportsReasoning }
-            : {}),
-          ...(m.reasoningLevels && m.reasoningLevels.length > 0
-            ? { reasoningLevels: m.reasoningLevels }
-            : {}),
-          ...(m.pricing ? { pricing: m.pricing } : {}),
-        };
-      }
-    }
-    return merged;
-  };
-  const syncModelPricingFromCapabilities = () => {
-    const caps = buildModelCapabilitiesMap();
-    for (const [mId, cap] of Object.entries(caps)) {
-      if (cap.pricing && !config.pricing[mId]) {
-        config.pricing[mId] = cap.pricing;
-      }
-    }
-  };
-  const prefetchGatewayModels = () => {
-    if (!config.llmConfigured || !client.listModels) return;
-    void client
-      .listModels()
-      .then((list) => {
-        if (list.length > 0) {
-          cachedModels = list;
-          modelContextCache = saveModelContextCache(list);
-          modelCapabilitiesCache = saveModelCapabilitiesCache(list);
-          syncModelPricingFromCapabilities();
-        }
-      })
-      .catch(() => {});
-  };
-
-  const syncSubagentRuntime = () => {
-    const mgr = opts.plugins.getService<SubagentManager>("subagent");
-    mgr?.updateRuntimeLLM({
-      client,
-      model: currentModel,
-      fastModel: currentFastModel,
-    });
-  };
-
-  const applyFreshConfig = () => {
-    const next = loadConfig({
-      cwd: config.cwd,
-      configPath: opts.reloadOverrides?.configPath,
-      prompt: opts.reloadOverrides?.prompt,
-      theme: opts.reloadOverrides?.theme,
-    });
-    config = next;
-    currentModel = next.model;
-    currentFastModel = next.fastModel;
-    fastModelHealth.reset();
-    client = wrapObservedClient(createLLMClientFromConfig(next));
-    syncSubagentRuntime();
-    configFingerprint = getConfigFingerprint(
-      next.cwd,
-      opts.reloadOverrides?.configPath,
-      next.promptTemplateFile,
-      next.themeFile,
-    );
-    prefetchGatewayModels();
-  };
-
-  // 新用户首次启动未配置模型时：立即给出醒目提示，并在交互式终端一键引导快速配好
-  if (!config.llmConfigured) {
-    if (input.isTTY && output.isTTY) {
-      const startPick = await promptInteractiveChoice({
-        question: `检测到${config.llmMissingReason ?? "尚未配置大模型"}，是否现在快速配置？`,
-        options: [
-          {
-            label: "立即快速配置（推荐 · 30 秒搞定）",
-            description: "选择服务商、填入 API Key 并自动拉取可选模型（独立保存在 ~/.forkagent/provider.yml）",
-          },
-          {
-            label: "稍后再配（先进入命令行浏览功能）",
-            description: "进入后随时输入 /init 即可打开配置向导",
-          },
-        ],
-        allowCustom: false,
-      });
-      if (!startPick.cancelled && startPick.selectedIndex === 0) {
-        const wiz = await runInitWizard({ cwd: config.cwd, autoTriggered: true });
-        if (wiz.saved) {
-          applyFreshConfig();
-          if (config.llmConfigured) {
-            console.log(
-              `${ANSI.green}✓ 模型已就绪: ${currentModel} (${config.baseUrl})，现在可以直接输入问题开始对话！${ANSI.reset}\n`,
-            );
-          }
-        }
-      } else {
-        console.log(
-          `${ANSI.yellow}💡 提示: 当前尚未配置大模型，发送对话前请先输入 /init 完成配置。${ANSI.reset}\n`,
-        );
-      }
-    } else {
-      console.log(
-        `${ANSI.yellow}💡 [首次使用提示] ${config.llmMissingReason ?? "尚未配置大模型"} — 请运行 \`forkagent --init\` 或在对话中输入 \`/init\` 快速配置（独立保存在 ~/.forkagent/provider.yml）。${ANSI.reset}\n`,
-      );
-    }
-  } else {
-    // 后台零阻塞预拉取网关模型元数据，自动适配各模型真实 contextWindow 与 /model Tab 补全
-    prefetchGatewayModels();
+async function maybeGuideFirstRunInit(state: ReplSessionState): Promise<void> {
+  if (state.config.llmConfigured) {
+    state.prefetchGatewayModels();
+    return;
   }
-
-  const getEffectiveContextMaxTokens = (): number => {
-    const meta = cachedModels.find((m) => m.id === currentModel);
-    if (meta?.contextWindow && meta.contextWindow > 1000) {
-      return meta.contextWindow;
+  if (input.isTTY && output.isTTY) {
+    const startPick = await promptInteractiveChoice({
+      question: "检测到尚未配置大模型服务商，是否立即运行快速配置向导？",
+      options: [
+        {
+          label: "立即配置大模型 (推荐)",
+          description: "支持 DeepSeek / Anthropic / OpenAI / Gemini / Ollama 等",
+        },
+        {
+          label: "先进入终端体验",
+          description: "可先用 /help /doctor /pattern workflow，稍后输入 /init 配置",
+        },
+      ],
+      allowCustom: false,
+    });
+    if (!startPick.cancelled && startPick.selectedIndex === 0) {
+      const wiz = await runInitWizard({
+        cwd: state.config.cwd,
+        autoTriggered: true,
+      });
+      if (wiz.saved) {
+        state.applyFreshConfig();
+        if (state.config.llmConfigured) {
+          console.log(
+            `${ANSI.green}✓ 模型配置已生效${ANSI.reset} ${ANSI.dim}(Brain: ${state.currentModel} | Fast: ${state.currentFastModel})${ANSI.reset}\n`,
+          );
+        }
+      }
     }
-    const cached = modelContextCache[currentModel];
-    if (cached && cached > 1000) {
-      return cached;
-    }
-    return config.contextMaxTokens;
-  };
-  /** 当前会话分支激活的粘性技能（多轮保持，避免第 2 轮追问“继续”丢失 SOP；可用 /skill off 卸载） */
-  let activeSkills: SkillMeta[] = [];
-  const activeSkillSources = new Map<
-    string,
-    "manual" | "inline" | "router" | "slash"
-  >();
-  const copyBuffer = new CopyBuffer();
-  const recentImages: ImageAttachment[] = [];
-  let recentCommands: string[] = loadUserPreferences().recentCommands ?? [];
-  let commandStats: Record<string, CommandUsageEntry> = loadCommandUsageStats();
+    return;
+  }
+  console.log(
+    `${ANSI.yellow}💡 提示：输入 /init 启动配置向导，或配置环境变量 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL。${ANSI.reset}\n`,
+  );
+}
 
-  // 如果是恢复的历史会话，自动在终端回放之前的对话内容（同时把历史中的代码块/表格加入 CopyBuffer）
-  if (session.getNodeCount() > 0) {
+/**
+ * 交互式 REPL 薄入口编排壳（State Context + Adapter + Pipeline 架构，严格控制在 500 行内）
+ */
+export async function startRepl(opts: StartReplOptions): Promise<void> {
+  const state = new ReplSessionState(opts);
+
+  printStartupBanner(state);
+  await maybeGuideFirstRunInit(state);
+
+  if (state.session.getNodeCount() > 0) {
     printSessionReplay(
-      session.getActiveMessages(config.systemPrompt),
-      copyBuffer,
+      state.session.getActiveMessages(state.config.systemPrompt),
+      state.copyBuffer,
       20,
-      config.userName,
+      state.config.userName,
     );
   }
 
-  /** 检测 YAML 配置文件是否变更，若变更则无感热更新（保留当前对话树） */
-  function autoReloadIfChanged(): void {
-    const latest = getConfigFingerprint(
-      config.cwd,
-      opts.reloadOverrides?.configPath,
-      config.promptTemplateFile,
-      config.themeFile,
-    );
-    if (latest === configFingerprint) return;
-
-    const prev = {
-      baseUrl: config.baseUrl,
-      model: currentModel,
-      fastModel: currentFastModel,
-      maxSteps: config.maxSteps,
-      systemPrompt: config.systemPrompt,
-      themeName: config.themeName,
-    };
-
-    try {
-      const next = loadConfig({
-        cwd: config.cwd,
-        configPath: opts.reloadOverrides?.configPath,
-        prompt: opts.reloadOverrides?.prompt,
-        theme: opts.reloadOverrides?.theme,
-      });
-      configFingerprint = getConfigFingerprint(
-        next.cwd,
-        opts.reloadOverrides?.configPath,
-        next.promptTemplateFile,
-        next.themeFile,
-      );
-      config = next;
-      currentModel = next.model;
-      currentFastModel = next.fastModel;
-      fastModelHealth.reset();
-      client = wrapObservedClient(createLLMClientFromConfig(next));
-      syncSubagentRuntime();
-      const disabledHookSet = new Set(
-        next.disabledHooks.map((n) => n.toLowerCase()),
-      );
-      for (const h of hookManager.list()) {
-        hookManager.setEnabled(h.name, !disabledHookSet.has(h.name.toLowerCase()));
-      }
-      opts.plugins.updatePluginConfigs(next.pluginConfigs);
-      cachedModels = [];
-      try {
-        setActiveTheme(loadTheme(next.cwd, next.themeName));
-      } catch {
-        // 保留原主题
-      }
-
-      const changes: string[] = [];
-      if (prev.baseUrl !== next.baseUrl) changes.push(`base_url=${next.baseUrl}`);
-      if (prev.model !== next.model) changes.push(`model=${next.model}`);
-      if (prev.fastModel !== next.fastModel) changes.push(`fast_model=${next.fastModel}`);
-      if (prev.maxSteps !== next.maxSteps) changes.push(`max_steps=${next.maxSteps}`);
-      if (prev.themeName !== next.themeName) changes.push(`theme=${next.themeName}`);
-      if (prev.systemPrompt !== next.systemPrompt) changes.push("system_prompt=已更新");
-
-      if (changes.length > 0) {
-        console.log(
-          `${ANSI.dim}[配置已自动热更新] ${changes.join(" | ")}${ANSI.reset}`,
-        );
-      }
-    } catch (err) {
-      configFingerprint = latest;
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error(
-        `${ANSI.red}[配置热更新失败，保留原配置] ${msg}${ANSI.reset}`,
-      );
-    }
-  }
-
-  // 从当前项目/目录加载持久化输入历史（按整条输入存储，保留多行内容）
-  const inputHistory: string[] = loadInputHistory(config.cwd);
-
-  // 固定贴底状态栏快照指标（在每轮开始/结束刷新，供 DECSTBM 底栏与 AI 实时过程共享）
-  let cachedContextUsedTokens = 0;
-  let cachedGitBranch: string | null = readGitBranchFast(config.cwd);
-  let cachedRunningSubagents = 0;
-
-  /** 记录最近一次 API 真实回传的窗口占用（prompt+completion），启动/恢复会话时优先从 HEAD 节点还原 */
-  let lastReportedWindowTokens = session.getHeadWindowTokens();
-
-  const syncWindowTokensFromSession = () => {
-    lastReportedWindowTokens = session.getHeadWindowTokens();
-  };
-
-  const getContextWindowInfo = () =>
-    resolveContextWindowInfo({
-      session,
-      systemPrompt: config.systemPrompt,
-      toolDefinitions: opts.tools.list().map((t) => t.definition),
-      lastReportedWindowTokens,
-    });
-
-  const refreshStatusMetrics = () => {
-    // 优先采用 API 真实 usage（执行中每步回传，或从 SessionTree HEAD 节点还原）；无真实值时回退本地启发式估算
-    cachedContextUsedTokens = getContextWindowInfo().tokens;
-    cachedGitBranch = readGitBranchFast(config.cwd);
-    cachedRunningSubagents =
-      opts.plugins
-        .getService<SubagentManager>("subagent")
-        ?.listJobs()
-        .filter((j) => j.status === "running").length ?? 0;
-  };
-
-  const renderCurrentStatusBar = (termCols: number): string => {
-    const activePat = patternRegistry.get(activePatternName);
-    const aiActivity = currentAiActivity
-      ? { ...currentAiActivity, frameIndex: aiSpinnerFrame++ }
-      : null;
-    return renderStatusBar(
-      {
-        model: currentModel,
-        fastModel: currentFastModel,
-        contextUsedTokens: cachedContextUsedTokens,
-        contextMaxTokens: getEffectiveContextMaxTokens(),
-        compactThreshold: config.contextCompactThreshold,
-        gitBranch: cachedGitBranch,
-        promptName: config.promptName,
-        themeName: config.themeName,
-        activeSkillCount: activeSkills.length,
-        runningSubagents: cachedRunningSubagents,
-        debugMode,
-        permissionMode,
-        reasoningEffort: getCurrentReasoningEffort(),
-        patternBadge:
-          activePat && activePat.name !== "react"
-            ? `${activePat.icon} ${activePat.label}`
-            : undefined,
-        aiActivity,
-        fastModelHealth: config.llmConfigured
-          ? fastModelHealth.getSnapshot()
-          : null,
-      },
-      termCols,
-    );
-  };
-
-  bottomDock = new BottomDock({
-    renderLine: renderCurrentStatusBar,
-  });
-  const unsubFastHealth = fastModelHealth.subscribe(() => {
-    bottomDock?.refresh();
-  });
-
-  const bindTurnActivity = (prefix?: string) => {
-    if (!bottomDock?.isActive()) return undefined;
-    bottomDock.startAutoRefresh(100);
-    return (activity: AiActivityInfo | null) => {
-      if (activity) {
-        currentAiActivity = prefix
-          ? { ...activity, label: `${prefix}${activity.label}` }
-          : activity;
-        bottomDock?.refresh();
-      } else {
-        currentAiActivity = null;
-        refreshStatusMetrics();
-        bottomDock?.stopAutoRefresh(true);
-      }
-    };
-  };
-
-  // 执行期间实时回传窗口占用给底栏（非 TTY 同样记录，供 /usage /context 与会话持久化复用）
-  const bindTurnUsageUpdates = () => {
-    return (windowTokens: number) => {
-      if (windowTokens > 0) {
-        lastReportedWindowTokens = windowTokens;
-        cachedContextUsedTokens = windowTokens;
-      }
-    };
-  };
-
-  const printSessionExitSummary = async () => {
-    bottomDock?.detach();
-    await opts.plugins.disposeAll();
-    if (session.getNodeCount() === 0) {
-      session.deleteIfEmpty();
-      console.log("Bye!");
-      return;
-    }
-    console.log(
-      `\n${ANSI.cyan}会话已保存${ANSI.reset}: ${ANSI.green}${session.sessionId}${ANSI.reset}${session.title ? ` (${session.title})` : ""} ${ANSI.dim}[保留 ${config.sessionRetentionDays} 天]${ANSI.reset}`,
-    );
-    console.log(
-      `${ANSI.dim}下次恢复: bun start -- -s ${session.sessionId}  (或 bun start -- -s 上下键选择)${ANSI.reset}`,
-    );
-    console.log("Bye!");
-  };
-
-  refreshStatusMetrics();
-  bottomDock.attach();
-
-  /** 统一运行态错误处理器：绝不退出进程，自动分派小脑分析根因并给出恢复建议 */
-  const reportRuntimeError = async (
-    err: unknown,
-    stage: ErrorStage,
-    contextHint?: string,
-  ): Promise<void> => {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error(`\n${ANSI.red}[错误] ${msg}${ANSI.reset}`);
-    const diag = await analyzeErrorWithFastModel({
-      error: err,
-      stage,
-      client,
-      fastModel: currentFastModel,
-      llmConfigured: config.llmConfigured,
-      activeModel: currentModel,
-      pattern: activePatternName,
-      contextHint,
-    });
-    for (const line of formatErrorDiagnosisLines(diag)) {
-      console.error(`${ANSI.yellow}${line}${ANSI.reset}`);
-    }
-    console.error(
-      `${ANSI.dim}  (会话保持存活未退出，可直接调整输入或使用上述建议恢复)${ANSI.reset}\n`,
-    );
-  };
+  state.refreshStatusMetrics();
+  state.bottomDock.attach();
 
   const onUncaughtRuntimeError = (err: unknown) => {
-    void reportRuntimeError(err, "uncaught", "后台异步任务异常");
+    void state.reportRuntimeError(err, "uncaught", "后台异步任务异常");
   };
   process.on("uncaughtException", onUncaughtRuntimeError);
   process.on("unhandledRejection", onUncaughtRuntimeError);
 
   try {
-  while (true) {
-    try {
-    const { colors: pc, icons: pi } = T();
-    const headTag = session.headId
-      ? `${pc.muted}@${session.headId}${pc.reset}`
-      : "";
-    const debugTag = debugMode ? `${pc.warning}[DEBUG] ${pc.reset}` : "";
-    refreshStatusMetrics();
-    bottomDock.refresh();
+    while (true) {
+      try {
+        const { colors: pc, icons: pi } = T();
+        const headTag = state.session.headId
+          ? `${pc.muted}@${state.session.headId}${pc.reset}`
+          : "";
+        const debugTag = state.debugMode
+          ? `${pc.warning}[DEBUG] ${pc.reset}`
+          : "";
+        state.refreshStatusMetrics();
+        state.bottomDock.refresh();
 
-    const displayUser = config.userName || DEFAULT_USER_NAME;
-    const inputResult = await readInteractiveInput({
-      prompt: `${debugTag}${pc.user}${pi.user} ${displayUser}${headTag}${pc.user}>${pc.reset} `,
-      history: inputHistory,
-      readClipboard: async () => {
-        const clip = await readSystemClipboard(config.cwd);
-        if (clip.kind === "image") {
-          return { kind: "image", image: clip.attachment };
-        }
-        if (clip.kind === "text") {
-          return { kind: "text", text: clip.text };
-        }
-        return null;
-      },
-      resolveDroppedImage: (rawText) =>
-        loadImageFileAsAttachment(rawText, config.cwd),
-      statusLine: renderCurrentStatusBar,
-      completionCtx: {
-        getPromptProfiles: () => listPromptProfiles(config.cwd),
-        getSkills: () => config.skills,
-        getCachedModels: () => getEffectiveModelsList(),
-        getSessions: () => SessionTree.listSessions(opts.sessionsDir),
-        getCopyableBlocks: () => copyBuffer.list(),
-        getThemes: () => listThemes(config.cwd),
-        getPlugins: () => opts.plugins.list(),
-        getPluginCommands: () => opts.plugins.listCommands(),
-        getSubagents: () =>
-          opts.plugins.getService<SubagentManager>("subagent")?.listStatuses() ??
-          [],
-        getPatterns: () => patternRegistry.list(),
-        getWorkflows: () => discoverWorkflows(config.cwd),
-        getPlans: () =>
-          listPlans(join(config.cwd, ".forkagent", "plans"), config.planRetentionDays),
-        getCheckoutTargets: () => session.listCheckoutCandidates(),
-        getSnapshots: () => snapshotManager.list(),
-        getProviders: () => Object.values(config.providers),
-        getRecentCommands: () => recentCommands,
-        getCommandStats: () => commandStats,
-        getSituation: () => {
-          const maxTok = getEffectiveContextMaxTokens();
-          return {
-            llmConfigured: config.llmConfigured,
-            inPlanMode: permissionMode === "plan",
-            hasPendingPlan: Boolean(currentPlanFile),
-            contextRatio: maxTok > 0 ? cachedContextUsedTokens / maxTok : 0,
-            snapshotCount: snapshotManager.list().length,
-            nodeCount: session.getNodeCount(),
-            hasHistorySessions: SessionTree.listSessions(opts.sessionsDir).length > 1,
-          };
-        },
-        getCwd: () => config.cwd,
-      },
-    });
-    if (inputResult === null) {
-      await printSessionExitSummary();
-      break;
-    }
-    const line = inputResult.text;
-    const pendingImages = inputResult.images;
-
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-
-    appendInputHistory(config.cwd, trimmed, inputHistory);
-
-    autoReloadIfChanged();
-
-    let userInputForTurn: string | null = trimmed;
-    let oneShotPattern: AgentPattern | undefined;
-    let oneShotPatternArgs: string | undefined;
-
-    if (trimmed.startsWith("/")) {
-      // 支持 `/技能名 [补充任务]` 一步直达立刻执行该技能
-      const [firstTok, ...restToks] = trimmed.split(/\s+/);
-      const maybeSkillName = firstTok!.slice(1).toLowerCase();
-      const matchedSkill = config.skills.find(
-        (s) => s.name.toLowerCase() === maybeSkillName,
-      );
-
-      if (matchedSkill) {
-        if (!activeSkills.some((x) => x.name === matchedSkill.name)) {
-          activeSkills.push(matchedSkill);
-          activeSkillSources.set(matchedSkill.name, "slash");
-        }
-        const extraTask = restToks.join(" ").trim();
-        console.log(
-          `${ANSI.dim}⚡ [直接执行技能] ${matchedSkill.name}${ANSI.reset}`,
-        );
-        userInputForTurn =
-          extraTask || `请严格按照技能 ${matchedSkill.name} 的步骤执行。`;
-      } else {
-        const planDirective = resolvePlanSlashDirective({
-          trimmed,
-          firstTok: firstTok!,
-          restToks,
-          cwd: config.cwd,
-          currentPlanFile,
-          planRetentionDays: config.planRetentionDays,
-        });
-        if (planDirective) {
-          permissionMode = planDirective.nextPermissionMode;
-          permissionHook.resetSessionApprovals();
-          if (planDirective.executingPlanFile !== undefined) {
-            executingPlanFile = planDirective.executingPlanFile;
-          }
-          userInputForTurn = planDirective.userInputForTurn;
-        } else if (
-          firstTok!.toLowerCase() === "/goal" ||
-          firstTok!.toLowerCase() === "/task"
-        ) {
-        const rawGoalArg = trimmed.slice(firstTok!.length).trim();
-        await handleReplGoalCommand(rawGoalArg, {
-          config,
-          client,
-          session,
-          tools: opts.tools,
-          hooks: hookManager,
-          copyBuffer,
-          currentModel,
-          currentFastModel,
-          getLastReportedWindowTokens: () => lastReportedWindowTokens,
-          getEffectiveContextMaxTokens,
-          syncWindowTokensFromSession,
-          getPermissionMode: () => permissionMode,
-          unlockPlanMode: () => {
-            permissionMode = "auto";
-            permissionHook.resetSessionApprovals();
-          },
-          recordTurnUsage,
-          bindTurnActivity,
-          bindTurnUsageUpdates,
-        });
-        continue;
-      } else if (
-        firstTok!.toLowerCase() === "/pattern" ||
-        firstTok!.toLowerCase() === "/arch"
-      ) {
-        const patRes = handleReplPatternCommand({
-          rawPatArg: trimmed.slice(firstTok!.length).trim(),
-          activePatternName,
-          patternRegistry,
-          cwd: config.cwd,
-        });
-        if (patRes.nextActivePatternName) {
-          activePatternName = patRes.nextActivePatternName;
-        }
-        if (patRes.done) continue;
-        oneShotPattern = patRes.oneShotPattern;
-        oneShotPatternArgs = patRes.oneShotPatternArgs;
-        userInputForTurn = patRes.userInputForTurn ?? trimmed;
-      } else {
-        const firstCmd = trimmed.split(/\s+/)[0]?.toLowerCase() ?? "";
-        if (firstCmd.startsWith("/") && firstCmd !== "/exit" && firstCmd !== "/quit") {
-          recentCommands = recordRecentCommand(firstCmd);
-          commandStats = recordCommandUsage(firstCmd);
-        }
-        const shouldExit = await handleSlashCommand(trimmed, {
-          getClient: () => client,
-          getConfig: () => config,
-          getSession: () => session,
-          setSession: (next) => {
-            session = next;
-          },
-          sessionsDir: opts.sessionsDir,
-          tools: opts.tools,
-          getModel: () => currentModel,
-          setModel: (m) => {
-            currentModel = m;
-            syncSubagentRuntime();
-          },
-          getFastModel: () => currentFastModel,
-          setFastModel: (m) => {
-            currentFastModel = m;
-            fastModelHealth.reset();
-            syncSubagentRuntime();
-          },
-          refreshFingerprint: () => {
-            configFingerprint = getConfigFingerprint(
-              config.cwd,
-              opts.reloadOverrides?.configPath,
-              config.promptTemplateFile,
-              config.themeFile,
-            );
-          },
-          getCachedModels: () => getEffectiveModelsList(),
-          setCachedModels: (list) => {
-            cachedModels = list;
-            if (list.length > 0) {
-              modelContextCache = saveModelContextCache(list);
-          modelCapabilitiesCache = saveModelCapabilitiesCache(list);
-          syncModelPricingFromCapabilities();
+        const displayUser = state.config.userName || DEFAULT_USER_NAME;
+        const inputResult = await readInteractiveInput({
+          prompt: `${debugTag}${pc.user}${pi.user} ${displayUser}${headTag}${pc.user}>${pc.reset} `,
+          history: state.inputHistory,
+          readClipboard: async () => {
+            const clip = await readSystemClipboard(state.config.cwd);
+            if (clip.kind === "image") {
+              return { kind: "image", image: clip.attachment };
             }
-          },
-          getDebugMode: () => debugMode,
-          setDebugMode: (v: boolean) => {
-            debugMode = v;
-          },
-          getPermissionMode: () => permissionMode,
-          setPermissionMode: (m: PermissionMode) => {
-            permissionMode = m;
-            permissionHook.resetSessionApprovals();
-          },
-          getReasoningEffort: () => getCurrentReasoningEffort(),
-          setReasoningEffort: (level, persist = true) => {
-            modelReasoning[currentModel] = level;
-            if (persist) {
-              try {
-                saveUserPreferences({
-                  modelReasoning: { [currentModel]: level },
-                });
-              } catch {
-                // 忽略只读环境持久化失败
-              }
+            if (clip.kind === "text") {
+              return { kind: "text", text: clip.text };
             }
+            return null;
           },
-          getModelReasoningLevels: (targetModel?: string) => {
-            const id = targetModel || currentModel;
-            const caps = buildModelCapabilitiesMap();
-            return getModelSupportedReasoningLevels(caps[id]);
-          },
-          getCurrentPlanFile: () => currentPlanFile,
-          clearCurrentPlanFile: () => {
-            currentPlanFile = null;
-            executingPlanFile = null;
-          },
-          getActivePattern: () => activePatternName,
-          getEffectiveContextMaxTokens,
-          getSessionUsage: () => sessionUsage,
-          resetSessionUsage: () => {
-            sessionUsage.turns = 0;
-            sessionUsage.steps = 0;
-            sessionUsage.toolCalls = 0;
-            sessionUsage.promptTokens = 0;
-            sessionUsage.completionTokens = 0;
-            sessionUsage.durationMs = 0;
-          },
-          syncWindowTokensFromSession,
-          getContextWindowInfo,
-          snapshots: snapshotManager,
-          getHooks: () => hookManager,
-          plugins: opts.plugins,
-          copyBuffer,
-          recentImages,
-          getActiveSkills: () => activeSkills,
-          getActiveSkillSources: () => new Map(activeSkillSources),
-          activateSkill: (name: string) => {
-            const hit = config.skills.find((s) => s.name === name);
-            if (!hit) {
-              throw new Error(
-                `未找到技能 "${name}"，输入 /skills 查看可用列表。`,
-              );
-            }
-            if (!activeSkills.some((s) => s.name === hit.name)) {
-              activeSkills.push(hit);
-              activeSkillSources.set(hit.name, "manual");
-            }
-            return hit;
-          },
-          deactivateSkill: (name?: string) => {
-            if (!name) {
-              const count = activeSkills.length;
-              activeSkills = [];
-              activeSkillSources.clear();
-              return count;
-            }
-            const before = activeSkills.length;
-            activeSkills = activeSkills.filter((s) => s.name !== name);
-            activeSkillSources.delete(name);
-            return before - activeSkills.length;
-          },
-          refreshConfigNow: () => {
-            applyFreshConfig();
-          },
-          switchTheme: (spec: string) => {
-            const nextTheme = loadTheme(config.cwd, spec);
-            setActiveTheme(nextTheme);
-            saveUserPreferences({ theme: nextTheme.name });
-            config = {
-              ...config,
-              themeName: nextTheme.name,
-              themeFile: nextTheme.filePath,
-            };
-            configFingerprint = getConfigFingerprint(
-              config.cwd,
-              opts.reloadOverrides?.configPath,
-              config.promptTemplateFile,
-              config.themeFile,
-            );
-            return nextTheme;
-          },
-          switchUserName: (spec: string) => {
-            const cleaned = spec.trim();
-            const nextName =
-              cleaned.toLowerCase() === "reset" ||
-              cleaned.toLowerCase() === "default"
-                ? DEFAULT_USER_NAME
-                : cleaned.slice(0, 24) || DEFAULT_USER_NAME;
-            saveUserPreferences({ userName: nextName });
-            config = { ...config, userName: nextName };
-            return nextName;
-          },
-          switchPrompt: (spec: string) => {
-            const resolved = resolvePromptTemplatePath(config.cwd, spec);
-            if (!existsSync(resolved.filePath)) {
-              throw new Error(
-                `未找到 Prompt 模板 "${spec}"（期望路径: ${resolved.filePath}）。输入 /prompts 查看全部可用预设。`,
-              );
-            }
-            const nextSystemPrompt = buildSystemPrompt({
-              cwd: config.cwd,
-              prompt: spec,
-              agentsMd: config.agentsMdContent,
-              skillsIndex: config.skillsIndex,
-              extraInstructions: config.extraInstructions,
-            });
-            config = {
-              ...config,
-              promptName: resolved.name,
-              promptTemplateFile: resolved.filePath,
-              systemPrompt: nextSystemPrompt,
-            };
-            configFingerprint = getConfigFingerprint(
-              config.cwd,
-              opts.reloadOverrides?.configPath,
-              config.promptTemplateFile,
-            );
-            return resolved;
+          resolveDroppedImage: (rawText) =>
+            loadImageFileAsAttachment(rawText, state.config.cwd),
+          statusLine: (cols) => state.renderCurrentStatusBar(cols),
+          completionCtx: {
+            getPromptProfiles: () => listPromptProfiles(state.config.cwd),
+            getSkills: () => state.config.skills,
+            getCachedModels: () => state.getEffectiveModelsList(),
+            getSessions: () => SessionTree.listSessions(opts.sessionsDir),
+            getCopyableBlocks: () => state.copyBuffer.list(),
+            getThemes: () => listThemes(state.config.cwd),
+            getPlugins: () => opts.plugins.list(),
+            getPluginCommands: () => opts.plugins.listCommands(),
+            getSubagents: () =>
+              opts.plugins
+                .getService<SubagentManager>("subagent")
+                ?.listStatuses() ?? [],
+            getPatterns: () => state.patternRegistry.list(),
+            getWorkflows: () => discoverWorkflows(state.config.cwd),
+            getPlans: () =>
+              listPlans(
+                join(state.config.cwd, ".forkagent", "plans"),
+                state.config.planRetentionDays,
+              ),
+            getCheckoutTargets: () => state.session.listCheckoutCandidates(),
+            getSnapshots: () => state.snapshotManager.list(),
+            getProviders: () => Object.values(state.config.providers),
+            getRecentCommands: () => state.recentCommands,
+            getCommandStats: () => state.commandStats,
+            getSituation: () => {
+              const maxTok = state.getEffectiveContextMaxTokens();
+              return {
+                llmConfigured: state.config.llmConfigured,
+                inPlanMode: state.permissionMode === "plan",
+                hasPendingPlan: Boolean(state.currentPlanFile),
+                contextRatio:
+                  maxTok > 0 ? state.cachedContextUsedTokens / maxTok : 0,
+                snapshotCount: state.snapshotManager.list().length,
+                nodeCount: state.session.getNodeCount(),
+                hasHistorySessions:
+                  SessionTree.listSessions(opts.sessionsDir).length > 1,
+              };
+            },
+            getCwd: () => state.config.cwd,
           },
         });
-        if (shouldExit) {
-          await printSessionExitSummary();
+
+        if (inputResult === null) {
+          await state.printSessionExitSummary();
           break;
         }
-        continue;
-      }
-      }
-    }
 
-    let effectivePrompt = userInputForTurn;
-    const isDeterministicWorkflowTurn =
-      (oneShotPattern?.name ?? activePatternName) === "workflow";
-    if (!config.llmConfigured && !isDeterministicWorkflowTurn) {
-      if (input.isTTY && output.isTTY) {
-        console.log(
-          `${ANSI.yellow}⚠ 尚未完成大模型配置（${config.llmMissingReason ?? "未配置"}），现在打开快速配置向导（配完将自动继续发送刚才的消息）...${ANSI.reset}`,
-        );
-        const wiz = await runInitWizard({ cwd: config.cwd, autoTriggered: true });
-        if (wiz.saved) {
-          applyFreshConfig();
-        }
-        if (!config.llmConfigured) {
-          console.log(
-            `${ANSI.yellow}仍未完成有效模型配置，消息未发送（随时输入 /init 重试）。${ANSI.reset}\n`,
-          );
-          continue;
-        }
-      } else {
-        console.log(
-          `${ANSI.yellow}⚠ 尚未配置大模型（${config.llmMissingReason ?? "未配置"}）。请先运行 \`forkagent --init\`，或通过环境变量 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL 配置。${ANSI.reset}\n`,
-        );
-        continue;
-      }
-    }
+        const trimmed = inputResult.text.trim();
+        if (!trimmed) continue;
 
-    // 自动上下文压缩：达到预算阈值时由小脑执行无损 Compaction（统一采用 API 实测或含 Tool Schema 估算）
-    const mainCompact = await maybeAutoCompact({
-      session,
-      client,
-      fastModel: currentFastModel,
-      systemPrompt: config.systemPrompt,
-      toolDefinitions: opts.tools.list().map((t) => t.definition),
-      lastReportedWindowTokens,
-      maxTokens: getEffectiveContextMaxTokens(),
-      compactThreshold: config.contextCompactThreshold,
-      keepRecentMessages: config.contextKeepRecent,
-      onBeforeCompact: ({ usedTokens, source, triggerLimit }) => {
-        const prefix = source === "api" ? "" : "~";
-        console.log(
-          `${ANSI.dim}🗜️ [自动上下文压缩] 当前${source === "api" ? "实测" : "估算"} ${prefix}${usedTokens} tokens（已达阈值 ${triggerLimit}），正在由小脑无损压缩...${ANSI.reset}`,
-        );
-      },
-      onCompacted: (compacted) => {
-        console.log(
-          `${ANSI.green}✓ 压缩完成${ANSI.reset} ${ANSI.dim}(已浓缩 ${compacted.compactedCount} 条早期消息，~${compacted.tokensBefore} -> ~${compacted.tokensAfter} tokens，原历史保留在 /tree)${ANSI.reset}`,
-        );
-      },
-    });
-    if (mainCompact.compacted) {
-      syncWindowTokensFromSession();
-    }
-    const activeMessages = mainCompact.activeMessages;
-    const historyOnly = activeMessages.filter((m) => m.role !== "system");
+        appendInputHistory(state.config.cwd, trimmed, state.inputHistory);
+        state.autoReloadIfChanged();
 
-    const checkpointLen = activeMessages.length;
+        let userInput = trimmed;
+        let oneShotPattern = undefined;
+        let oneShotPatternArgs = undefined;
 
-    // 1. 过滤掉配置热更新后可能被禁用/删除的旧粘性技能
-    activeSkills = activeSkills
-      .map((s) => config.skills.find((latest) => latest.name === s.name))
-      .filter((s): s is SkillMeta => Boolean(s));
-    const activeNameSet = new Set(activeSkills.map((s) => s.name));
-    for (const k of activeSkillSources.keys()) {
-      if (!activeNameSet.has(k)) activeSkillSources.delete(k);
-    }
-
-    // 2. 行内快捷点名（$skill-name）：0ms 精准激活，跳过小脑猜测
-    const inlineMentions = extractInlineSkillMentions(
-      effectivePrompt,
-      config.skills,
-    );
-    for (const s of inlineMentions) {
-      if (!activeSkills.some((x) => x.name === s.name)) {
-        activeSkills.push(s);
-        activeSkillSources.set(s.name, "inline");
-      }
-    }
-    if (inlineMentions.length > 0) {
-      console.log(
-        `${ANSI.dim}⚡ [行内挂载技能] ${inlineMentions.map((s) => s.name).join(", ")}${ANSI.reset}`,
-      );
-    }
-
-    // 3. 小脑技能路由装配（附带最近 1~2 轮摘要，防止追问丢意图；命中后加入多轮粘性）
-    const useRouter = shouldUseSkillRouter(
-      config.skills.length,
-      config.skillRouterMode,
-      config.skillRouterThreshold,
-    );
-    if (useRouter && inlineMentions.length === 0 && !trimmed.startsWith("/")) {
-      const recentContext = activeMessages
-        .filter((m) => m.role === "user" || m.role === "assistant")
-        .slice(-4)
-        .map((m) => `${m.role}: ${m.content.replace(/\s+/g, " ").slice(0, 80)}`)
-        .join("\n");
-
-      const routed = await routeSkillsWithFastModel({
-        client,
-        fastModel: currentFastModel,
-        skills: config.skills,
-        userQuery: effectivePrompt,
-        recentContext: recentContext || undefined,
-        maxSelected: config.skillMaxSelected,
-      });
-      const newlyAdded: SkillMeta[] = [];
-      for (const s of routed.selected) {
-        if (!activeSkills.some((x) => x.name === s.name)) {
-          activeSkills.push(s);
-          activeSkillSources.set(s.name, "router");
-          newlyAdded.push(s);
-        }
-      }
-      if (newlyAdded.length > 0) {
-        console.log(
-          `${ANSI.dim}🧠 [小脑装配技能] ${newlyAdded.map((s) => s.name).join(", ")} (候选=${routed.candidateCount}, ${routed.durationMs}ms)${ANSI.reset}`,
-        );
-      }
-    }
-
-    let llmUserContent = formatAssembledSkillsForTurn(
-      activeSkills,
-      effectivePrompt,
-    );
-
-    // 3.5 意图清晰度门禁：会话首轮且非琐碎输入时，小脑三档判定需求是否宽泛
-    // clear=零动作放行 / ambiguous=意图回显+1 题澄清卡片，答案拼回 prompt / vague-risky=建议转 /grill-me
-    if (
-      config.intentGateMode !== "off" &&
-      input.isTTY &&
-      output.isTTY &&
-      historyOnly.length === 0 &&
-      !isTrivialInput(effectivePrompt) &&
-      !effectivePrompt.trim().startsWith("/")
-    ) {
-      const gateActivity = bindTurnActivity();
-      gateActivity?.({ label: "意图对齐中", startedAt: performance.now() });
-      const gate = await classifyIntentClarity({
-        client,
-        fastModel: currentFastModel,
-        userQuery: effectivePrompt,
-        mode: config.intentGateMode,
-      });
-      gateActivity?.(null);
-
-      if (gate.tier === "ambiguous" && gate.clarifyQuestion) {
-        console.log(
-          `${ANSI.dim}🔍 [意图对齐] ${gate.restatedIntent}${ANSI.reset}`,
-        );
-        const pick = await promptInteractiveChoice({
-          question: gate.clarifyQuestion,
-          options: gate.options.map((label) => ({ label })),
-          allowCustom: true,
-        });
-        if (!pick.cancelled && pick.answer.trim()) {
-          effectivePrompt = `${effectivePrompt}\n\n【意图对齐补充】我的澄清：${pick.answer.trim()}`;
-          llmUserContent = formatAssembledSkillsForTurn(
-            activeSkills,
-            effectivePrompt,
-          );
-          console.log(
-            `${ANSI.dim}🔍 [意图对齐] 已将澄清拼入需求${ANSI.reset}`,
-          );
-        } else {
-          console.log(
-            `${ANSI.dim}🔍 [意图对齐] 已跳过，按原始需求执行${ANSI.reset}`,
-          );
-        }
-      } else if (gate.tier === "vague-risky") {
-        console.log(
-          `${ANSI.dim}🔍 [意图对齐] ${gate.restatedIntent}${ANSI.reset}`,
-        );
-        const pick = await promptInteractiveChoice({
-          question: "该需求较高模糊/高风险，建议先充分对齐再执行：",
-          options: [
-            { label: "转入 /grill-me 多轮对齐 (推荐)", description: "逐题拷问核心取舍，对齐后再执行" },
-            { label: "直接执行", description: "跳过对齐，按原始需求立即开跑" },
-          ],
-          allowCustom: true,
-        });
-        if (!pick.cancelled && pick.answer.includes("grill")) {
-          permissionMode = "plan";
-          permissionHook.resetSessionApprovals();
-          console.log(
-            `${ANSI.yellow}🔥 [Grill-Me 逐题拷问 · 只读 Plan 模式]${ANSI.reset} ${ANSI.dim}每轮只问 1 个关键决策，根据你的回答动态推进，对齐后再出最终 Plan${ANSI.reset}`,
-          );
-          effectivePrompt = buildGrillMePrompt(effectivePrompt);
-          llmUserContent = formatAssembledSkillsForTurn(
-            activeSkills,
-            effectivePrompt,
-          );
-        } else if (
-          !pick.cancelled &&
-          pick.answer.trim() &&
-          !pick.answer.includes("直接执行")
-        ) {
-          effectivePrompt = `${effectivePrompt}\n\n【意图对齐补充】我的澄清：${pick.answer.trim()}`;
-          llmUserContent = formatAssembledSkillsForTurn(
-            activeSkills,
-            effectivePrompt,
-          );
-          console.log(
-            `${ANSI.dim}🔍 [意图对齐] 已将澄清拼入需求${ANSI.reset}`,
-          );
-        }
-      } else if (gate.tier === "clear" && gate.usedFastModel && !gate.fallback) {
-        console.log(
-          `${ANSI.dim}🔍 [意图对齐] 需求明确，直接执行 (${gate.durationMs}ms)${ANSI.reset}`,
-        );
-      }
-    }
-
-    // 4. 行内 `@subagent` 点名路由（如 "@researcher 分析架构" 或 "@reviewer @claude 双视角审代码"）
-    const subagentMgr = opts.plugins.getService<SubagentManager>("subagent");
-    if (subagentMgr) {
-      const enabledNames = subagentMgr
-        .listStatuses()
-        .filter((s) => !s.profile.disabled)
-        .map((s) => s.profile.name);
-      const mentionedAgents = extractInlineSubagentMentions(
-        effectivePrompt,
-        enabledNames,
-      );
-      if (mentionedAgents.length > 0) {
-        console.log(
-          `${ANSI.dim}🤖 [行内指定子代理] ${mentionedAgents.join(", ")}${mentionedAgents.length > 1 ? " (并行)" : ""}${ANSI.reset}`,
-        );
-        llmUserContent = formatSubagentDirectiveForTurn(
-          mentionedAgents,
-          llmUserContent,
-        );
-      }
-    }
-
-    // 5. 收集本轮多模态图片附件（Ctrl+V 剪贴板截图 + 拖入终端/行内引用的本地图片路径）
-    const inlineImages = extractImageAttachmentsFromText(
-      effectivePrompt,
-      config.cwd,
-    );
-    const seenImgPaths = new Set(
-      pendingImages.map((img) => img.filePath).filter(Boolean),
-    );
-    const turnImages: ImageAttachment[] = [...pendingImages];
-    for (const img of inlineImages) {
-      if (!img.filePath || !seenImgPaths.has(img.filePath)) {
-        if (img.filePath) seenImgPaths.add(img.filePath);
-        turnImages.push(img);
-      }
-    }
-    if (turnImages.length > 0) {
-      for (const img of turnImages) {
-        recentImages.push(img);
-        if (recentImages.length > 20) recentImages.shift();
-      }
-      const desc = turnImages
-        .map((img) => {
-          const dims = getImageDimensions(img);
-          const dimStr = dims ? `${dims.width}×${dims.height} · ` : "";
-          return `${img.label ?? "image"} (${dimStr}${formatBytesCompact(img.sizeBytes ?? 0)})`;
-        })
-        .join(", ");
-      const proto = detectInlineImageProtocol();
-      const previewHint =
-        proto === "none" ? " · 输入 /preview open 可弹窗看原图" : "";
-      console.log(
-        `${ANSI.dim}🖼 [已附带图片 x${turnImages.length}] ${desc}${previewHint}${ANSI.reset}`,
-      );
-      if (proto !== "none") {
-        for (const img of turnImages) {
-          const seq = renderInlineImage(img, {
-            protocol: proto,
-            widthCols: 30,
-            heightRows: 10,
-          });
-          if (seq) output.write(`${seq}\n`);
-        }
-      }
-    }
-
-    activeMessages.push({
-      role: "user",
-      content: llmUserContent,
-      ...(turnImages.length > 0 ? { images: turnImages } : {}),
-    });
-
-    // 通过 ContextPipeline 自动折叠陈旧重复 read 输出（仅作用于内存请求，磁盘 JSONL 100% 无损）
-    const pipelineRes = runContextPipeline({
-      messages: activeMessages,
-      toolDefinitions: opts.tools.definitions(),
-      foldDuplicateReads: true,
-    });
-    const turnMessages = pipelineRes.messages;
-
-    const turnAbort = new AbortController();
-    const onTurnSigint = () => {
-      turnAbort.abort();
-    };
-    process.on("SIGINT", onTurnSigint);
-
-    const turnHooks = debugMode
-      ? hookManager.forkWith([createStepDebuggerHook(config.contextMaxTokens)])
-      : hookManager;
-
-    const turnPattern =
-      oneShotPattern ??
-      (activePatternName === "react"
-        ? activeSkills
-            .map((s) => (s.pattern ? patternRegistry.get(s.pattern) : undefined))
-            .find(Boolean)
-        : undefined) ??
-      patternRegistry.get(activePatternName);
-
-    budgetGuard.updateConfig(config.budget);
-    const preparedRoute = await prepareRoutedTurn({
-      userQuery: trimmed,
-      hasImages: turnImages.length > 0,
-      // 若本轮已走过 intentGate 且仍在主交互流，避免重复串行阻塞第二次小脑 HTTP 往返
-      rulesOnly: config.intentGateMode !== "off" && !isTrivialInput(trimmed),
-      client,
-      mainModel: currentModel,
-      fastModel: currentFastModel,
-      routing: config.routing,
-      reasoningEffort: config.reasoningEffort,
-      modelReasoning,
-      modelCapabilities: buildModelCapabilitiesMap(),
-      budgetGuard,
-      tools: opts.tools,
-      skillAllowedTools: activeSkills.flatMap((s) => s.allowedTools ?? []),
-    });
-    const { decision: routeDecision, turnTools } = preparedRoute;
-
-    if (routeDecision.blocked) {
-      process.off("SIGINT", onTurnSigint);
-      console.log(
-        `${ANSI.yellow}⚠ [预算熔断] ${routeDecision.blockReason ?? "已达到每日费用上限"}${ANSI.reset}\n`,
-      );
-      continue;
-    }
-
-    if (routeDecision.degraded) {
-      console.log(
-        `${ANSI.yellow}⚡ [预算降级] ${routeDecision.reason}${ANSI.reset}`,
-      );
-    }
-
-    const tracer = new TraceRecorder(
-      session.sessionId,
-      tracesDir,
-      config.pricing,
-    );
-    tracer.startTurn({
-      model: routeDecision.model,
-      pattern: turnPattern?.name ?? "react",
-      lane: routeDecision.lane,
-      readonly: routeDecision.readonly,
-      routerFallback: routeDecision.routerFallback,
-      degraded: routeDecision.degraded,
-      toolCount: turnTools.list().length,
-      foldedReadCount: pipelineRes.foldedReadCount,
-      savedTokens: pipelineRes.savedTokens,
-    });
-
-    try {
-      const routedStream = executeRoutedTurnStream({
-        client,
-        prepared: preparedRoute,
-        mainModel: currentModel,
-        fastModel: currentFastModel,
-        routing: config.routing,
-        reasoningEffort: config.reasoningEffort,
-        modelReasoning,
-        modelCapabilities: buildModelCapabilitiesMap(),
-        messages: turnMessages,
-        fullTools: opts.tools,
-        cwd: config.cwd,
-        maxTurnTokens: config.budget.maxTokensPerTurn,
-        hooks: turnHooks,
-        signal: turnAbort.signal,
-        pattern: turnPattern,
-        patternArgs: oneShotPatternArgs,
-        trace: tracer,
-        pricingOverrides: config.pricing,
-        onFallback: (info) => {
-          console.log(
-            `${ANSI.yellow}↻ [模型容灾] ${info.fromModel} 失败，已自动切换至 ${info.toModel}${ANSI.reset}`,
-          );
-        },
-        onEscalate: (info) => {
-          const tag = info.reason === "error" ? "快车道容灾升档" : "快车道升档";
-          console.log(
-            `${ANSI.yellow}⬆ [${tag}] 已自动升档至慢车道 (${info.toModel})${ANSI.reset}`,
-          );
-        },
-      });
-      const turnSummary = await runAgentTurn({
-        client,
-        model: routeDecision.model,
-        fastModel: currentFastModel,
-        messages: turnMessages,
-        tools: turnTools,
-        cwd: config.cwd,
-        maxSteps: routeDecision.maxSteps,
-        maxTurnTokens: config.budget.maxTokensPerTurn,
-        reasoningEffort: routeDecision.reasoningEffort,
-        lane: routeDecision.lane,
-        pricingOverrides: config.pricing,
-        copyBuffer,
-        hooks: turnHooks,
-        signal: turnAbort.signal,
-        showMeta: true,
-        pattern: turnPattern,
-        patternArgs: oneShotPatternArgs,
-        onActivityChange: bindTurnActivity(),
-        onUsageUpdate: bindTurnUsageUpdates(),
-        eventStream: routedStream,
-        trace: tracer,
-      });
-      recordTurnUsage(turnSummary);
-
-      // 持久化到树形 JSONL 时保留干净的原始用户输入（不把临时装配块写进历史树）
-      const newMessages = turnMessages.slice(checkpointLen);
-      if (newMessages[0]?.role === "user") {
-        newMessages[0] = { role: "user", content: trimmed };
-      }
-      appendTurnMessagesWithWindowTokens(
-        session,
-        newMessages,
-        turnSummary.lastWindowTokens,
-      );
-
-      // 触发 afterTurn Hook（为 Stage 5 自动记记忆等后台能力预留统一扩展点）
-      await hookManager.runAfterTurn({
-        steps: turnSummary.steps,
-        hadToolError: turnSummary.hadToolError,
-        newMessages,
-        cwd: config.cwd,
-      });
-
-      // 复杂多步排查或纠错后轻量提醒（只提醒不擅自落盘，防止 Skill 库被噪音污染）
-      // Plan 模式下产出方案后，按「会话 ID + 节点 ID」唯一落盘（多窗口/多方案互不覆盖）并展示一键 Proceed 卡片
-      if (permissionMode === "plan") {
-        const lastAssistant = [...newMessages]
-          .reverse()
-          .find((m) => m.role === "assistant" && m.content.trim().length > 0);
-        if (lastAssistant) {
-          try {
-            const plansDir = join(config.cwd, ".forkagent", "plans");
-            const saved = savePlan(plansDir, {
-              sessionId: session.sessionId,
-              nodeId: session.headId,
-              content: lastAssistant.content,
-            });
-            currentPlanFile = saved.filePath;
-            const { colors: tc } = T();
-            console.log(
-              `${tc.primary}╭─ 📋 Plan 方案已就绪${tc.reset} ${tc.muted}(.forkagent/plans/${saved.fileName} · 未执行将于 ${config.planRetentionDays} 天后自动清理)${tc.reset}\n` +
-                `${tc.primary}╰─${tc.reset} ${tc.success}${tc.bold}/proceed${tc.reset}${tc.muted}（或 ${tc.success}/plando${tc.muted}）立即执行 · ${tc.warning}/proceed --ask${tc.muted} 审批执行 · ${tc.error}/plan reject${tc.muted} 拒绝 · 直接打字继续改方案${tc.reset}\n`,
-            );
-          } catch {
-            // 写计划文件失败不影响主流程
+        if (trimmed.startsWith("/")) {
+          const res = await dispatchReplSlashCommand(trimmed, state);
+          if (res.action === "exit") {
+            await state.printSessionExitSummary();
+            break;
           }
+          if (res.action === "continue") continue;
+          userInput = res.userInput;
+          oneShotPattern = res.oneShotPattern;
+          oneShotPatternArgs = res.oneShotPatternArgs;
         }
-      } else if (executingPlanFile) {
-        // 本轮为 /proceed 执行 Plan 且已顺利完成 -> 标记 status=done 并保留 12 小时供复盘验收，之后自动清理
-        const doneName = basename(executingPlanFile);
-        if (updatePlanStatus(executingPlanFile, "done")) {
-          console.log(
-            `${ANSI.dim}✅ [Plan 已标记完成] ${doneName}（保留 ${DEFAULT_DONE_PLAN_RETENTION_HOURS} 小时供复盘验收，超时自动清理）${ANSI.reset}`,
-          );
-        }
-        if (currentPlanFile === executingPlanFile) {
-          currentPlanFile = null;
-        }
-        executingPlanFile = null;
-      }
 
-      if (
-        turnSummary.steps >= 4 ||
-        (turnSummary.hadToolError && turnSummary.steps >= 3)
-      ) {
-        console.log(
-          `${ANSI.dim}💡 本轮包含多步排查/纠错，如需沉淀为可复用技能，可输入 /learn [主题]${ANSI.reset}`,
+        await executeReplUserTurn(
+          {
+            trimmed,
+            userInput,
+            pendingImages: inputResult.images,
+            oneShotPattern,
+            oneShotPatternArgs,
+          },
+          state,
+        );
+      } catch (loopErr) {
+        await state.reportRuntimeError(
+          loopErr,
+          "slash_command",
+          "REPL 交互循环异常",
         );
       }
-
-      // 首轮对话后，后台异步调用小脑模型为会话生成短标题（绝不阻塞主输入）
-      if (!session.title) {
-        const targetSession = session;
-        void generateShortTitle({
-          client,
-          fastModel: currentFastModel,
-          text: trimmed,
-        }).then((title) => {
-          if (!targetSession.title) {
-            targetSession.setTitle(title);
-          }
-        });
-      }
-    } catch (err) {
-      if (executingPlanFile) {
-        // 执行中途被中断或异常，恢复为 pending 保留文件方便下次继续 /proceed
-        updatePlanStatus(executingPlanFile, "pending");
-        executingPlanFile = null;
-      }
-      if (turnAbort.signal.aborted) {
-        console.log(
-          `\n${ANSI.yellow}[已中断当前生成] 输入继续对话，或再按 Ctrl+C 退出并保存 sessionId。${ANSI.reset}`,
-        );
-      } else {
-        await reportRuntimeError(err, "turn", trimmed.slice(0, 120));
-      }
-    } finally {
-      process.off("SIGINT", onTurnSigint);
-      currentAiActivity = null;
-      bottomDock.stopAutoRefresh(true);
     }
-    output.write("\n");
-    } catch (loopErr) {
-      await reportRuntimeError(loopErr, "slash_command", "REPL 交互循环异常");
-    }
-  }
   } finally {
-    unsubFastHealth();
     process.off("uncaughtException", onUncaughtRuntimeError);
     process.off("unhandledRejection", onUncaughtRuntimeError);
     closeInteractiveInput();
-    bottomDock.detach();
+    state.dispose();
   }
 }

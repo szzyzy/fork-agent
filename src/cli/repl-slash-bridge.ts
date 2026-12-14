@@ -1,0 +1,322 @@
+import { existsSync } from "node:fs";
+import type { AgentPattern } from "../agent/patterns/types.ts";
+import type { PermissionMode } from "../agent/permission.ts";
+import {
+  buildSystemPrompt,
+  resolvePromptTemplatePath,
+} from "../agent/prompt.ts";
+import { recordCommandUsage } from "../command/ranker.ts";
+import { getConfigFingerprint } from "../config.ts";
+import {
+  DEFAULT_USER_NAME,
+  recordRecentCommand,
+  saveModelCapabilitiesCache,
+  saveModelContextCache,
+  saveUserPreferences,
+} from "../config/preferences.ts";
+import { getModelSupportedReasoningLevels } from "../llm/types.ts";
+import { handleReplGoalCommand } from "./repl-goal.ts";
+import { handleReplPatternCommand } from "./repl-pattern.ts";
+import { resolvePlanSlashDirective } from "./repl-plan.ts";
+import type { ReplSessionState } from "./repl-state.ts";
+import { handleSlashCommand } from "./slash-handlers/index.ts";
+import type { SlashCommandContext } from "./slash-handlers/types.ts";
+import { loadTheme, setActiveTheme } from "./theme.ts";
+import { ANSI } from "./turn-runner.ts";
+
+export type SlashDispatchResult =
+  | { action: "exit" }
+  | { action: "continue" }
+  | {
+      action: "run_turn";
+      userInput: string;
+      oneShotPattern?: AgentPattern;
+      oneShotPatternArgs?: string;
+    };
+
+/**
+ * 适配器：将 ReplSessionState 适配为 SlashCommandContext 契约
+ */
+export function buildSlashCommandContext(
+  state: ReplSessionState,
+): SlashCommandContext {
+  return {
+    getClient: () => state.client,
+    getConfig: () => state.config,
+    getSession: () => state.session,
+    setSession: (next) => {
+      state.session = next;
+    },
+    sessionsDir: state.opts.sessionsDir,
+    tools: state.opts.tools,
+    getModel: () => state.currentModel,
+    setModel: (m) => {
+      state.currentModel = m;
+      state.syncSubagentRuntime();
+    },
+    getFastModel: () => state.currentFastModel,
+    setFastModel: (m) => {
+      state.currentFastModel = m;
+      state.fastModelHealth.reset();
+      state.syncSubagentRuntime();
+    },
+    refreshFingerprint: () => {
+      state.configFingerprint = getConfigFingerprint(
+        state.config.cwd,
+        state.opts.reloadOverrides?.configPath,
+        state.config.promptTemplateFile,
+        state.config.themeFile,
+      );
+    },
+    getCachedModels: () => state.getEffectiveModelsList(),
+    setCachedModels: (list) => {
+      state.cachedModels = list;
+      if (list.length > 0) {
+        state.modelContextCache = saveModelContextCache(list);
+        state.modelCapabilitiesCache = saveModelCapabilitiesCache(list);
+        state.syncModelPricingFromCapabilities();
+      }
+    },
+    getDebugMode: () => state.debugMode,
+    setDebugMode: (v: boolean) => {
+      state.debugMode = v;
+    },
+    getPermissionMode: () => state.permissionMode,
+    setPermissionMode: (m: PermissionMode) => {
+      state.permissionMode = m;
+      state.permissionHook.resetSessionApprovals();
+    },
+    getReasoningEffort: () => state.getCurrentReasoningEffort(),
+    setReasoningEffort: (level, persist = true) => {
+      state.modelReasoning[state.currentModel] = level;
+      if (persist) {
+        try {
+          saveUserPreferences({
+            modelReasoning: { [state.currentModel]: level },
+          });
+        } catch {
+          // 忽略只读环境持久化失败
+        }
+      }
+    },
+    getModelReasoningLevels: (targetModel?: string) => {
+      const id = targetModel || state.currentModel;
+      const caps = state.buildModelCapabilitiesMap();
+      return getModelSupportedReasoningLevels(caps[id]);
+    },
+    getCurrentPlanFile: () => state.currentPlanFile,
+    clearCurrentPlanFile: () => {
+      state.currentPlanFile = null;
+      state.executingPlanFile = null;
+    },
+    getActivePattern: () => state.activePatternName,
+    getEffectiveContextMaxTokens: () => state.getEffectiveContextMaxTokens(),
+    getSessionUsage: () => state.sessionUsage,
+    resetSessionUsage: () => {
+      state.sessionUsage.turns = 0;
+      state.sessionUsage.steps = 0;
+      state.sessionUsage.toolCalls = 0;
+      state.sessionUsage.promptTokens = 0;
+      state.sessionUsage.completionTokens = 0;
+      state.sessionUsage.durationMs = 0;
+    },
+    syncWindowTokensFromSession: () => state.syncWindowTokensFromSession(),
+    getContextWindowInfo: () => state.getContextWindowInfo(),
+    snapshots: state.snapshotManager,
+    getHooks: () => state.hookManager,
+    plugins: state.opts.plugins,
+    copyBuffer: state.copyBuffer,
+    recentImages: state.recentImages,
+    getActiveSkills: () => state.activeSkills,
+    getActiveSkillSources: () => new Map(state.activeSkillSources),
+    activateSkill: (name: string) => {
+      const hit = state.config.skills.find((s) => s.name === name);
+      if (!hit) {
+        throw new Error(`未找到技能 "${name}"，输入 /skills 查看可用列表。`);
+      }
+      if (!state.activeSkills.some((s) => s.name === hit.name)) {
+        state.activeSkills.push(hit);
+        state.activeSkillSources.set(hit.name, "manual");
+      }
+      return hit;
+    },
+    deactivateSkill: (name?: string) => {
+      if (!name) {
+        const count = state.activeSkills.length;
+        state.activeSkills = [];
+        state.activeSkillSources.clear();
+        return count;
+      }
+      const before = state.activeSkills.length;
+      state.activeSkills = state.activeSkills.filter((s) => s.name !== name);
+      state.activeSkillSources.delete(name);
+      return before - state.activeSkills.length;
+    },
+    refreshConfigNow: () => state.applyFreshConfig(),
+    switchTheme: (spec: string) => {
+      const nextTheme = loadTheme(state.config.cwd, spec);
+      setActiveTheme(nextTheme);
+      saveUserPreferences({ theme: nextTheme.name });
+      state.config = {
+        ...state.config,
+        themeName: nextTheme.name,
+        themeFile: nextTheme.filePath,
+      };
+      state.configFingerprint = getConfigFingerprint(
+        state.config.cwd,
+        state.opts.reloadOverrides?.configPath,
+        state.config.promptTemplateFile,
+        state.config.themeFile,
+      );
+      return nextTheme;
+    },
+    switchUserName: (spec: string) => {
+      const cleaned = spec.trim();
+      const nextName =
+        cleaned.toLowerCase() === "reset" || cleaned.toLowerCase() === "default"
+          ? DEFAULT_USER_NAME
+          : cleaned.slice(0, 24) || DEFAULT_USER_NAME;
+      saveUserPreferences({ userName: nextName });
+      state.config = { ...state.config, userName: nextName };
+      return nextName;
+    },
+    switchPrompt: (spec: string) => {
+      const resolved = resolvePromptTemplatePath(state.config.cwd, spec);
+      if (!existsSync(resolved.filePath)) {
+        throw new Error(
+          `未找到 Prompt 模板 "${spec}"（期望路径: ${resolved.filePath}）。输入 /prompts 查看全部可用预设。`,
+        );
+      }
+      const nextSystemPrompt = buildSystemPrompt({
+        cwd: state.config.cwd,
+        prompt: spec,
+        agentsMd: state.config.agentsMdContent,
+        skillsIndex: state.config.skillsIndex,
+        extraInstructions: state.config.extraInstructions,
+      });
+      state.config = {
+        ...state.config,
+        promptName: resolved.name,
+        promptTemplateFile: resolved.filePath,
+        systemPrompt: nextSystemPrompt,
+      };
+      state.configFingerprint = getConfigFingerprint(
+        state.config.cwd,
+        state.opts.reloadOverrides?.configPath,
+        state.config.promptTemplateFile,
+      );
+      return resolved;
+    },
+  };
+}
+
+/**
+ * 统一斜杠命令调度器（卫语句早返回，零长 if/else 链）：
+ * 依次处理：`/技能名` → `/grill-me|/plan|/proceed` → `/goal|/task` → `/pattern|/arch` → 全域 `handleSlashCommand`
+ */
+export async function dispatchReplSlashCommand(
+  trimmed: string,
+  state: ReplSessionState,
+): Promise<SlashDispatchResult> {
+  const [firstTok, ...restToks] = trimmed.split(/\s+/);
+  const cmd = firstTok!.toLowerCase();
+
+  // 1. `/技能名 [补充任务]` 一步直达
+  const maybeSkillName = cmd.slice(1);
+  const matchedSkill = state.config.skills.find(
+    (s) => s.name.toLowerCase() === maybeSkillName,
+  );
+  if (matchedSkill) {
+    if (!state.activeSkills.some((x) => x.name === matchedSkill.name)) {
+      state.activeSkills.push(matchedSkill);
+      state.activeSkillSources.set(matchedSkill.name, "slash");
+    }
+    const extraTask = restToks.join(" ").trim();
+    console.log(
+      `${ANSI.dim}⚡ [直接执行技能] ${matchedSkill.name}${ANSI.reset}`,
+    );
+    return {
+      action: "run_turn",
+      userInput:
+        extraTask || `请严格按照技能 ${matchedSkill.name} 的步骤执行。`,
+    };
+  }
+
+  // 2. `/grill-me` / `/plan <任务>` / `/proceed`
+  const planDirective = resolvePlanSlashDirective({
+    trimmed,
+    firstTok: firstTok!,
+    restToks,
+    cwd: state.config.cwd,
+    currentPlanFile: state.currentPlanFile,
+    planRetentionDays: state.config.planRetentionDays,
+  });
+  if (planDirective) {
+    state.permissionMode = planDirective.nextPermissionMode;
+    state.permissionHook.resetSessionApprovals();
+    if (planDirective.executingPlanFile !== undefined) {
+      state.executingPlanFile = planDirective.executingPlanFile;
+    }
+    return {
+      action: "run_turn",
+      userInput: planDirective.userInputForTurn,
+    };
+  }
+
+  // 3. `/goal` / `/task`
+  if (cmd === "/goal" || cmd === "/task") {
+    await handleReplGoalCommand(trimmed.slice(firstTok!.length).trim(), {
+      config: state.config,
+      client: state.client,
+      session: state.session,
+      tools: state.opts.tools,
+      hooks: state.hookManager,
+      copyBuffer: state.copyBuffer,
+      currentModel: state.currentModel,
+      currentFastModel: state.currentFastModel,
+      getLastReportedWindowTokens: () => state.lastReportedWindowTokens,
+      getEffectiveContextMaxTokens: () => state.getEffectiveContextMaxTokens(),
+      syncWindowTokensFromSession: () => state.syncWindowTokensFromSession(),
+      getPermissionMode: () => state.permissionMode,
+      unlockPlanMode: () => {
+        state.permissionMode = "auto";
+        state.permissionHook.resetSessionApprovals();
+      },
+      recordTurnUsage: (res) => state.recordTurnUsage(res),
+      bindTurnActivity: (prefix) => state.bindTurnActivity(prefix),
+      bindTurnUsageUpdates: () => state.bindTurnUsageUpdates(),
+    });
+    return { action: "continue" };
+  }
+
+  // 4. `/pattern` / `/arch`
+  if (cmd === "/pattern" || cmd === "/arch") {
+    const patRes = handleReplPatternCommand({
+      rawPatArg: trimmed.slice(firstTok!.length).trim(),
+      activePatternName: state.activePatternName,
+      patternRegistry: state.patternRegistry,
+      cwd: state.config.cwd,
+    });
+    if (patRes.nextActivePatternName) {
+      state.activePatternName = patRes.nextActivePatternName;
+    }
+    if (patRes.done) return { action: "continue" };
+    return {
+      action: "run_turn",
+      userInput: patRes.userInputForTurn ?? trimmed,
+      oneShotPattern: patRes.oneShotPattern,
+      oneShotPatternArgs: patRes.oneShotPatternArgs,
+    };
+  }
+
+  // 5. 全域斜杠命令（session / config / extensions / plugin）
+  if (cmd.startsWith("/") && cmd !== "/exit" && cmd !== "/quit") {
+    state.recentCommands = recordRecentCommand(cmd);
+    state.commandStats = recordCommandUsage(cmd);
+  }
+  const shouldExit = await handleSlashCommand(
+    trimmed,
+    buildSlashCommandContext(state),
+  );
+  return shouldExit ? { action: "exit" } : { action: "continue" };
+}

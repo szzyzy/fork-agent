@@ -1,0 +1,586 @@
+import { join } from "node:path";
+import { stdin as input, stdout as output } from "node:process";
+import { BudgetGuard } from "../agent/budget-guard.ts";
+import {
+  analyzeErrorWithFastModel,
+  formatErrorDiagnosisLines,
+  type ErrorStage,
+} from "../agent/error-analyzer.ts";
+import type { ContextHook, HookManager } from "../agent/hooks.ts";
+import {
+  createDefaultPatternRegistry,
+  type PatternRegistry,
+} from "../agent/patterns/registry.ts";
+import {
+  createPermissionHook,
+  type PermissionMode,
+} from "../agent/permission.ts";
+import { resolveContextWindowInfo } from "../agent/session-runtime.ts";
+import type { SkillMeta } from "../agent/skills.ts";
+import {
+  createLLMClientFromConfig,
+  getConfigFingerprint,
+  loadConfig,
+  type AppConfig,
+} from "../config.ts";
+import {
+  loadCommandUsageStats,
+  type CommandUsageEntry,
+} from "../command/ranker.ts";
+import {
+  loadModelCapabilitiesCache,
+  loadModelContextCache,
+  loadUserPreferences,
+  saveModelCapabilitiesCache,
+  saveModelContextCache,
+  type CachedModelCapabilities,
+} from "../config/preferences.ts";
+import {
+  FastModelHealthTracker,
+  HealthObservingLLMClient,
+} from "../llm/health.ts";
+import type {
+  ImageAttachment,
+  LLMClient,
+  ModelInfo,
+  ReasoningEffortSetting,
+} from "../llm/types.ts";
+import type { PluginKernel } from "../plugin/kernel.ts";
+import type { SessionTree } from "../session/tree.ts";
+import { SnapshotManager } from "../snapshot/manager.ts";
+import type { SubagentManager } from "../subagent/runner.ts";
+import { createAskUserTool } from "../tools/ask-user.ts";
+import type { ToolRegistry } from "../tools/types.ts";
+import { BottomDock } from "./bottom-dock.ts";
+import { promptInteractiveChoice } from "./choice-picker.ts";
+import { loadInputHistory } from "./input-history.ts";
+import { CopyBuffer } from "./markdown.ts";
+import { createToolApprovalPrompter } from "./repl-approval.ts";
+import {
+  readGitBranchFast,
+  renderStatusBar,
+  type AiActivityInfo,
+} from "./status-bar.ts";
+import { loadTheme, setActiveTheme } from "./theme.ts";
+import { ANSI } from "./turn-runner.ts";
+
+export interface StartReplOptions {
+  client: LLMClient;
+  config: AppConfig;
+  tools: ToolRegistry;
+  hooks: HookManager;
+  patterns?: PatternRegistry;
+  snapshots?: SnapshotManager;
+  plugins: PluginKernel;
+  customHooks?: ContextHook[];
+  session: SessionTree;
+  sessionsDir: string;
+  debugMode?: boolean;
+  initialPattern?: string;
+  initialMode?: PermissionMode;
+  reloadOverrides?: {
+    configPath?: string;
+    prompt?: string;
+    theme?: string;
+  };
+}
+
+/**
+ * REPL 运行态状态容器（Facade / State Context 模式）：
+ * 将原本散落在 startRepl() 中的 30+ 个可变闭包变量与状态同步方法内聚管理，
+ * 使斜杠命令分派器、单轮执行流水线与顶层入口壳彻底解耦。
+ */
+export class ReplSessionState {
+  public config: AppConfig;
+  public hookManager: HookManager;
+  public session: SessionTree;
+  public client: LLMClient;
+  public currentModel: string;
+  public currentFastModel: string;
+  public readonly fastModelHealth: FastModelHealthTracker;
+  public readonly modelReasoning: Record<string, ReasoningEffortSetting>;
+  public readonly tracesDir: string;
+  public readonly budgetGuard: BudgetGuard;
+  public debugMode: boolean;
+  public permissionMode: PermissionMode;
+  public readonly permissionHook: ReturnType<typeof createPermissionHook>;
+  public readonly patternRegistry: PatternRegistry;
+  public readonly snapshotManager: SnapshotManager;
+  public activePatternName: string;
+  public currentPlanFile: string | null = null;
+  public executingPlanFile: string | null = null;
+  public configFingerprint: string;
+
+  public cachedModels: ModelInfo[] = [];
+  public modelContextCache: Record<string, number>;
+  public modelCapabilitiesCache: Record<string, CachedModelCapabilities>;
+  public activeSkills: SkillMeta[] = [];
+  public readonly activeSkillSources = new Map<
+    string,
+    "inline" | "router" | "manual" | "slash"
+  >();
+  public readonly copyBuffer = new CopyBuffer();
+  public readonly recentImages: ImageAttachment[] = [];
+  public recentCommands: string[];
+  public commandStats: Record<string, CommandUsageEntry>;
+  public readonly inputHistory: string[];
+
+  public currentAiActivity: AiActivityInfo | null = null;
+  public aiSpinnerFrame = 0;
+  public readonly bottomDock: BottomDock;
+  public cachedContextUsedTokens = 0;
+  public cachedGitBranch: string | null;
+  public cachedRunningSubagents = 0;
+  public lastReportedWindowTokens: number | null;
+
+  public readonly sessionUsage = {
+    turns: 0,
+    steps: 0,
+    toolCalls: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    durationMs: 0,
+  };
+
+  private readonly unsubFastHealth: () => void;
+
+  constructor(public readonly opts: StartReplOptions) {
+    this.config = opts.config;
+    this.hookManager = opts.hooks;
+    this.session = opts.session;
+    this.currentModel = this.config.model;
+    this.currentFastModel = this.config.fastModel;
+    this.fastModelHealth = new FastModelHealthTracker({
+      getFastModel: () => this.currentFastModel,
+    });
+    this.client = this.wrapObservedClient(opts.client);
+    this.modelReasoning = { ...this.config.modelReasoning };
+    this.tracesDir = join(this.config.cwd, ".forkagent", "traces");
+    this.budgetGuard = new BudgetGuard(
+      this.tracesDir,
+      this.config.budget,
+      this.config.pricing,
+    );
+    this.debugMode = Boolean(opts.debugMode);
+    this.permissionMode = opts.initialMode ?? "auto";
+    this.patternRegistry = opts.patterns ?? createDefaultPatternRegistry();
+    this.snapshotManager =
+      opts.snapshots ?? new SnapshotManager({ cwd: this.config.cwd });
+    this.snapshotManager.setSessionId(this.session.sessionId);
+    this.activePatternName =
+      opts.initialPattern && this.patternRegistry.has(opts.initialPattern)
+        ? opts.initialPattern
+        : "react";
+
+    const askToolApproval = createToolApprovalPrompter({
+      getActivity: () => this.currentAiActivity,
+      setActivity: (next) => {
+        this.currentAiActivity = next;
+      },
+      getBottomDock: () => this.bottomDock,
+    });
+    this.permissionHook = createPermissionHook({
+      getMode: () => this.permissionMode,
+      askApproval: askToolApproval,
+    });
+    this.hookManager.use(this.permissionHook);
+
+    opts.tools.register(
+      createAskUserTool(
+        input.isTTY && output.isTTY
+          ? (req) => promptInteractiveChoice(req)
+          : undefined,
+      ),
+    );
+
+    this.configFingerprint = getConfigFingerprint(
+      this.config.cwd,
+      opts.reloadOverrides?.configPath,
+      this.config.promptTemplateFile,
+      this.config.themeFile,
+    );
+    this.modelContextCache = loadModelContextCache();
+    this.modelCapabilitiesCache = loadModelCapabilitiesCache();
+    this.recentCommands = loadUserPreferences().recentCommands ?? [];
+    this.commandStats = loadCommandUsageStats();
+    this.inputHistory = loadInputHistory(this.config.cwd);
+    this.cachedGitBranch = readGitBranchFast(this.config.cwd);
+    this.lastReportedWindowTokens = this.session.getHeadWindowTokens();
+
+    this.bottomDock = new BottomDock({
+      renderLine: (cols) => this.renderCurrentStatusBar(cols),
+    });
+    this.unsubFastHealth = this.fastModelHealth.subscribe(() => {
+      this.bottomDock.refresh();
+    });
+  }
+
+  wrapObservedClient(raw: LLMClient): LLMClient {
+    const inner =
+      raw instanceof HealthObservingLLMClient
+        ? (raw as unknown as { inner: LLMClient }).inner
+        : raw;
+    return new HealthObservingLLMClient(inner, this.fastModelHealth);
+  }
+
+  getCurrentReasoningEffort(): ReasoningEffortSetting {
+    return (
+      this.modelReasoning[this.currentModel] ??
+      this.config.reasoningEffort ??
+      "auto"
+    );
+  }
+
+  recordTurnUsage(u: {
+    steps: number;
+    toolCalls: number;
+    promptTokens: number;
+    completionTokens: number;
+    durationMs: number;
+    lastWindowTokens: number;
+  }): void {
+    this.sessionUsage.turns += 1;
+    this.sessionUsage.steps += u.steps;
+    this.sessionUsage.toolCalls += u.toolCalls;
+    this.sessionUsage.promptTokens += u.promptTokens;
+    this.sessionUsage.completionTokens += u.completionTokens;
+    this.sessionUsage.durationMs += u.durationMs;
+    if (u.lastWindowTokens > 0) {
+      this.lastReportedWindowTokens = u.lastWindowTokens;
+    }
+  }
+
+  getEffectiveModelsList(): ModelInfo[] {
+    const seen = new Set<string>();
+    const out: ModelInfo[] = [];
+    const pushIfNew = (m: ModelInfo) => {
+      if (!m.id || seen.has(m.id)) return;
+      seen.add(m.id);
+      out.push(m);
+    };
+    if (this.currentModel) {
+      pushIfNew({ id: this.currentModel, label: "当前大脑模型" });
+    }
+    if (this.currentFastModel) {
+      pushIfNew({ id: this.currentFastModel, label: "当前小脑模型" });
+    }
+    const provList = Object.values(this.config.providers);
+    const multi = provList.length > 1;
+    for (const p of provList) {
+      if (p.defaultModel) {
+        const id =
+          multi && !p.defaultModel.includes("/")
+            ? `${p.name}/${p.defaultModel}`
+            : p.defaultModel;
+        pushIfNew({ id, label: `${p.name} 默认` });
+      }
+      if (p.fastModel) {
+        const id =
+          multi && !p.fastModel.includes("/")
+            ? `${p.name}/${p.fastModel}`
+            : p.fastModel;
+        pushIfNew({ id, label: `${p.name} 小脑` });
+      }
+    }
+    for (const m of this.cachedModels) pushIfNew(m);
+    return out;
+  }
+
+  buildModelCapabilitiesMap(): Record<string, CachedModelCapabilities> {
+    const merged: Record<string, CachedModelCapabilities> = {
+      ...this.modelCapabilitiesCache,
+    };
+    for (const m of this.cachedModels) {
+      if (
+        m.supportsReasoning !== undefined ||
+        (m.reasoningLevels && m.reasoningLevels.length > 0) ||
+        m.pricing
+      ) {
+        merged[m.id] = {
+          ...(merged[m.id] ?? {}),
+          ...(m.supportsReasoning !== undefined
+            ? { supportsReasoning: m.supportsReasoning }
+            : {}),
+          ...(m.reasoningLevels && m.reasoningLevels.length > 0
+            ? { reasoningLevels: m.reasoningLevels }
+            : {}),
+          ...(m.pricing ? { pricing: m.pricing } : {}),
+        };
+      }
+    }
+    return merged;
+  }
+
+  syncModelPricingFromCapabilities(): void {
+    const caps = this.buildModelCapabilitiesMap();
+    for (const [mId, cap] of Object.entries(caps)) {
+      if (cap.pricing && !this.config.pricing[mId]) {
+        this.config.pricing[mId] = cap.pricing;
+      }
+    }
+  }
+
+  prefetchGatewayModels(): void {
+    if (!this.config.llmConfigured || !this.client.listModels) return;
+    void this.client
+      .listModels()
+      .then((list) => {
+        if (list.length > 0) {
+          this.cachedModels = list;
+          this.modelContextCache = saveModelContextCache(list);
+          this.modelCapabilitiesCache = saveModelCapabilitiesCache(list);
+          this.syncModelPricingFromCapabilities();
+        }
+      })
+      .catch(() => {});
+  }
+
+  syncSubagentRuntime(): void {
+    const mgr = this.opts.plugins.getService<SubagentManager>("subagent");
+    mgr?.updateRuntimeLLM({
+      client: this.client,
+      model: this.currentModel,
+      fastModel: this.currentFastModel,
+    });
+  }
+
+  applyFreshConfig(): void {
+    const next = loadConfig({
+      cwd: this.config.cwd,
+      configPath: this.opts.reloadOverrides?.configPath,
+      prompt: this.opts.reloadOverrides?.prompt,
+      theme: this.opts.reloadOverrides?.theme,
+    });
+    this.config = next;
+    this.currentModel = next.model;
+    this.currentFastModel = next.fastModel;
+    this.fastModelHealth.reset();
+    this.client = this.wrapObservedClient(createLLMClientFromConfig(next));
+    this.syncSubagentRuntime();
+    this.configFingerprint = getConfigFingerprint(
+      next.cwd,
+      this.opts.reloadOverrides?.configPath,
+      next.promptTemplateFile,
+      next.themeFile,
+    );
+    this.cachedModels = [];
+    this.prefetchGatewayModels();
+  }
+
+  autoReloadIfChanged(): void {
+    const latest = getConfigFingerprint(
+      this.config.cwd,
+      this.opts.reloadOverrides?.configPath,
+      this.config.promptTemplateFile,
+      this.config.themeFile,
+    );
+    if (latest === this.configFingerprint) return;
+
+    const prev = {
+      baseUrl: this.config.baseUrl,
+      model: this.currentModel,
+      fastModel: this.currentFastModel,
+      maxSteps: this.config.maxSteps,
+      systemPrompt: this.config.systemPrompt,
+      themeName: this.config.themeName,
+    };
+
+    try {
+      const next = loadConfig({
+        cwd: this.config.cwd,
+        configPath: this.opts.reloadOverrides?.configPath,
+        prompt: this.opts.reloadOverrides?.prompt,
+        theme: this.opts.reloadOverrides?.theme,
+      });
+      this.configFingerprint = getConfigFingerprint(
+        next.cwd,
+        this.opts.reloadOverrides?.configPath,
+        next.promptTemplateFile,
+        next.themeFile,
+      );
+      this.config = next;
+      this.currentModel = next.model;
+      this.currentFastModel = next.fastModel;
+      this.fastModelHealth.reset();
+      this.client = this.wrapObservedClient(createLLMClientFromConfig(next));
+      this.syncSubagentRuntime();
+      const disabledHookSet = new Set(
+        next.disabledHooks.map((n) => n.toLowerCase()),
+      );
+      for (const h of this.hookManager.list()) {
+        this.hookManager.setEnabled(
+          h.name,
+          !disabledHookSet.has(h.name.toLowerCase()),
+        );
+      }
+      this.opts.plugins.updatePluginConfigs(next.pluginConfigs);
+      this.cachedModels = [];
+      try {
+        setActiveTheme(loadTheme(next.cwd, next.themeName));
+      } catch {
+        // 保留原主题
+      }
+
+      const changes: string[] = [];
+      if (prev.baseUrl !== next.baseUrl) changes.push(`base_url=${next.baseUrl}`);
+      if (prev.model !== next.model) changes.push(`model=${next.model}`);
+      if (prev.fastModel !== next.fastModel) changes.push(`fast_model=${next.fastModel}`);
+      if (prev.maxSteps !== next.maxSteps) changes.push(`max_steps=${next.maxSteps}`);
+      if (prev.themeName !== next.themeName) changes.push(`theme=${next.themeName}`);
+      if (prev.systemPrompt !== next.systemPrompt) changes.push("system_prompt=已更新");
+
+      if (changes.length > 0) {
+        console.log(
+          `${ANSI.dim}[配置已自动热更新] ${changes.join(" | ")}${ANSI.reset}`,
+        );
+      }
+    } catch (err) {
+      this.configFingerprint = latest;
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(
+        `${ANSI.red}[配置热更新失败，保留原配置] ${msg}${ANSI.reset}`,
+      );
+    }
+  }
+
+  getEffectiveContextMaxTokens(): number {
+    const meta = this.cachedModels.find((m) => m.id === this.currentModel);
+    if (meta?.contextWindow && meta.contextWindow > 1000) {
+      return meta.contextWindow;
+    }
+    const cached = this.modelContextCache[this.currentModel];
+    if (cached && cached > 1000) {
+      return cached;
+    }
+    return this.config.contextMaxTokens;
+  }
+
+  syncWindowTokensFromSession(): void {
+    this.lastReportedWindowTokens = this.session.getHeadWindowTokens();
+  }
+
+  getContextWindowInfo() {
+    return resolveContextWindowInfo({
+      session: this.session,
+      systemPrompt: this.config.systemPrompt,
+      toolDefinitions: this.opts.tools.list().map((t) => t.definition),
+      lastReportedWindowTokens: this.lastReportedWindowTokens,
+    });
+  }
+
+  refreshStatusMetrics(): void {
+    this.cachedContextUsedTokens = this.getContextWindowInfo().tokens;
+    this.cachedGitBranch = readGitBranchFast(this.config.cwd);
+    this.cachedRunningSubagents =
+      this.opts.plugins
+        .getService<SubagentManager>("subagent")
+        ?.listJobs()
+        .filter((j) => j.status === "running").length ?? 0;
+  }
+
+  renderCurrentStatusBar(termCols: number): string {
+    const activePat = this.patternRegistry.get(this.activePatternName);
+    const aiActivity = this.currentAiActivity
+      ? { ...this.currentAiActivity, frameIndex: this.aiSpinnerFrame++ }
+      : null;
+    return renderStatusBar(
+      {
+        model: this.currentModel,
+        fastModel: this.currentFastModel,
+        contextUsedTokens: this.cachedContextUsedTokens,
+        contextMaxTokens: this.getEffectiveContextMaxTokens(),
+        compactThreshold: this.config.contextCompactThreshold,
+        gitBranch: this.cachedGitBranch,
+        promptName: this.config.promptName,
+        themeName: this.config.themeName,
+        activeSkillCount: this.activeSkills.length,
+        runningSubagents: this.cachedRunningSubagents,
+        debugMode: this.debugMode,
+        permissionMode: this.permissionMode,
+        reasoningEffort: this.getCurrentReasoningEffort(),
+        patternBadge:
+          activePat && activePat.name !== "react"
+            ? `${activePat.icon} ${activePat.label}`
+            : undefined,
+        aiActivity,
+        fastModelHealth: this.config.llmConfigured
+          ? this.fastModelHealth.getSnapshot()
+          : null,
+      },
+      termCols,
+    );
+  }
+
+  bindTurnActivity(prefix?: string) {
+    if (!this.bottomDock.isActive()) return undefined;
+    this.bottomDock.startAutoRefresh(100);
+    return (activity: AiActivityInfo | null) => {
+      if (activity) {
+        this.currentAiActivity = prefix
+          ? { ...activity, label: `${prefix}${activity.label}` }
+          : activity;
+        this.bottomDock.refresh();
+      } else {
+        this.currentAiActivity = null;
+        this.refreshStatusMetrics();
+        this.bottomDock.stopAutoRefresh(true);
+      }
+    };
+  }
+
+  bindTurnUsageUpdates() {
+    return (windowTokens: number) => {
+      if (windowTokens > 0) {
+        this.lastReportedWindowTokens = windowTokens;
+        this.cachedContextUsedTokens = windowTokens;
+        this.bottomDock.refresh();
+      }
+    };
+  }
+
+  async printSessionExitSummary(): Promise<void> {
+    this.bottomDock.detach();
+    await this.opts.plugins.disposeAll();
+    if (this.session.deleteIfEmpty()) {
+      console.log("Bye!");
+      return;
+    }
+    console.log(
+      `\n${ANSI.cyan}会话已保存${ANSI.reset}: ${ANSI.green}${this.session.sessionId}${ANSI.reset}${this.session.title ? ` (${this.session.title})` : ""} ${ANSI.dim}[保留 ${this.config.sessionRetentionDays} 天]${ANSI.reset}`,
+    );
+    console.log(
+      `${ANSI.dim}下次恢复: bun start -- -s ${this.session.sessionId}  (或 bun start -- -s 上下键选择)${ANSI.reset}`,
+    );
+    console.log("Bye!");
+  }
+
+  async reportRuntimeError(
+    err: unknown,
+    stage: ErrorStage,
+    contextHint?: string,
+  ): Promise<void> {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(`\n${ANSI.red}[错误] ${msg}${ANSI.reset}`);
+    const diag = await analyzeErrorWithFastModel({
+      error: err,
+      stage,
+      client: this.client,
+      fastModel: this.currentFastModel,
+      llmConfigured: this.config.llmConfigured,
+      activeModel: this.currentModel,
+      pattern: this.activePatternName,
+      contextHint,
+    });
+    for (const line of formatErrorDiagnosisLines(diag)) {
+      console.error(`${ANSI.yellow}${line}${ANSI.reset}`);
+    }
+    console.error(
+      `${ANSI.dim}  (会话保持存活未退出，可直接调整输入或使用上述建议恢复)${ANSI.reset}\n`,
+    );
+  }
+
+  dispose(): void {
+    this.unsubFastHealth();
+    this.bottomDock.detach();
+  }
+}

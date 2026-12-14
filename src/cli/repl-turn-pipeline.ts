@@ -1,0 +1,603 @@
+import { basename, join } from "node:path";
+import process, { stdin as input, stdout as output } from "node:process";
+import { runContextPipeline } from "../agent/context-pipeline.ts";
+import { classifyIntentClarity, isTrivialInput } from "../agent/intent-gate.ts";
+import type { AgentPattern } from "../agent/patterns/types.ts";
+import {
+  DEFAULT_DONE_PLAN_RETENTION_HOURS,
+  savePlan,
+  updatePlanStatus,
+} from "../agent/plan-store.ts";
+import {
+  executeRoutedTurnStream,
+  prepareRoutedTurn,
+} from "../agent/routed-turn.ts";
+import {
+  appendTurnMessagesWithWindowTokens,
+  maybeAutoCompact,
+} from "../agent/session-runtime.ts";
+import {
+  extractInlineSkillMentions,
+  formatAssembledSkillsForTurn,
+  routeSkillsWithFastModel,
+  shouldUseSkillRouter,
+} from "../agent/skill-router.ts";
+import type { SkillMeta } from "../agent/skills.ts";
+import { TraceRecorder } from "../agent/trace.ts";
+import type { ImageAttachment } from "../llm/types.ts";
+import { generateShortTitle } from "../session/namer.ts";
+import {
+  extractInlineSubagentMentions,
+  formatSubagentDirectiveForTurn,
+  type SubagentManager,
+} from "../subagent/runner.ts";
+import { promptInteractiveChoice } from "./choice-picker.ts";
+import {
+  extractImageAttachmentsFromText,
+  formatBytesCompact,
+} from "./clipboard.ts";
+import { createStepDebuggerHook } from "./debugger.ts";
+import { runInitWizard } from "./init-wizard.ts";
+import {
+  detectInlineImageProtocol,
+  getImageDimensions,
+  renderInlineImage,
+} from "./preview.ts";
+import { buildGrillMePrompt } from "./repl-plan.ts";
+import type { ReplSessionState } from "./repl-state.ts";
+import { ANSI, runAgentTurn, T } from "./turn-runner.ts";
+
+export interface ReplTurnInput {
+  trimmed: string;
+  userInput: string;
+  pendingImages: ImageAttachment[];
+  oneShotPattern?: AgentPattern;
+  oneShotPatternArgs?: string;
+}
+
+/** 阶段 1：确保模型已配置（交互终端可一键拉起向导） */
+async function ensureLlmReadyForTurn(
+  state: ReplSessionState,
+  isDeterministicWorkflowTurn: boolean,
+): Promise<boolean> {
+  if (state.config.llmConfigured || isDeterministicWorkflowTurn) return true;
+  if (input.isTTY && output.isTTY) {
+    console.log(
+      `${ANSI.yellow}⚠ 尚未完成大模型配置（${state.config.llmMissingReason ?? "未配置"}），现在打开快速配置向导（配完将自动继续发送刚才的消息）...${ANSI.reset}`,
+    );
+    const wiz = await runInitWizard({
+      cwd: state.config.cwd,
+      autoTriggered: true,
+    });
+    if (wiz.saved) state.applyFreshConfig();
+    if (!state.config.llmConfigured) {
+      console.log(
+        `${ANSI.yellow}仍未完成有效模型配置，消息未发送（随时输入 /init 重试）。${ANSI.reset}\n`,
+      );
+      return false;
+    }
+    return true;
+  }
+  console.log(
+    `${ANSI.yellow}⚠ 尚未配置大模型（${state.config.llmMissingReason ?? "未配置"}）。请先运行 \`forkagent --init\`，或通过环境变量 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL 配置。${ANSI.reset}\n`,
+  );
+  return false;
+}
+
+/** 阶段 2：同步粘性技能、行内 `$skill` 与小脑动态路由装配 */
+async function assembleSkillsForTurn(
+  state: ReplSessionState,
+  effectivePrompt: string,
+  trimmed: string,
+  activeMessages: Array<{ role: string; content: string }>,
+): Promise<void> {
+  state.activeSkills = state.activeSkills
+    .map((s) => state.config.skills.find((latest) => latest.name === s.name))
+    .filter((s): s is SkillMeta => Boolean(s));
+  const activeNameSet = new Set(state.activeSkills.map((s) => s.name));
+  for (const k of state.activeSkillSources.keys()) {
+    if (!activeNameSet.has(k)) state.activeSkillSources.delete(k);
+  }
+
+  const inlineMentions = extractInlineSkillMentions(
+    effectivePrompt,
+    state.config.skills,
+  );
+  for (const s of inlineMentions) {
+    if (!state.activeSkills.some((x) => x.name === s.name)) {
+      state.activeSkills.push(s);
+      state.activeSkillSources.set(s.name, "inline");
+    }
+  }
+  if (inlineMentions.length > 0) {
+    console.log(
+      `${ANSI.dim}⚡ [行内挂载技能] ${inlineMentions.map((s) => s.name).join(", ")}${ANSI.reset}`,
+    );
+    return;
+  }
+
+  const useRouter = shouldUseSkillRouter(
+    state.config.skills.length,
+    state.config.skillRouterMode,
+    state.config.skillRouterThreshold,
+  );
+  if (!useRouter || trimmed.startsWith("/")) return;
+
+  const recentContext = activeMessages
+    .filter((m) => m.role === "user" || m.role === "assistant")
+    .slice(-4)
+    .map((m) => `${m.role}: ${m.content.replace(/\s+/g, " ").slice(0, 80)}`)
+    .join("\n");
+
+  const routed = await routeSkillsWithFastModel({
+    client: state.client,
+    fastModel: state.currentFastModel,
+    skills: state.config.skills,
+    userQuery: effectivePrompt,
+    recentContext: recentContext || undefined,
+    maxSelected: state.config.skillMaxSelected,
+  });
+  const newlyAdded: SkillMeta[] = [];
+  for (const s of routed.selected) {
+    if (!state.activeSkills.some((x) => x.name === s.name)) {
+      state.activeSkills.push(s);
+      state.activeSkillSources.set(s.name, "router");
+      newlyAdded.push(s);
+    }
+  }
+  if (newlyAdded.length > 0) {
+    console.log(
+      `${ANSI.dim}🧠 [小脑装配技能] ${newlyAdded.map((s) => s.name).join(", ")} (候选=${routed.candidateCount}, ${routed.durationMs}ms)${ANSI.reset}`,
+    );
+  }
+}
+
+/** 阶段 3：首轮意图清晰度门禁 */
+async function runIntentGateIfNeeded(
+  state: ReplSessionState,
+  effectivePrompt: string,
+  historyLen: number,
+): Promise<string> {
+  if (
+    state.config.intentGateMode === "off" ||
+    !input.isTTY ||
+    !output.isTTY ||
+    historyLen > 0 ||
+    isTrivialInput(effectivePrompt) ||
+    effectivePrompt.trim().startsWith("/")
+  ) {
+    return effectivePrompt;
+  }
+
+  const gateActivity = state.bindTurnActivity();
+  gateActivity?.({ label: "意图对齐中", startedAt: performance.now() });
+  const gate = await classifyIntentClarity({
+    client: state.client,
+    fastModel: state.currentFastModel,
+    userQuery: effectivePrompt,
+    mode: state.config.intentGateMode,
+  });
+  gateActivity?.(null);
+
+  if (gate.tier === "ambiguous" && gate.clarifyQuestion) {
+    console.log(`${ANSI.dim}🔍 [意图对齐] ${gate.restatedIntent}${ANSI.reset}`);
+    const pick = await promptInteractiveChoice({
+      question: gate.clarifyQuestion,
+      options: gate.options.map((label) => ({ label })),
+      allowCustom: true,
+    });
+    if (!pick.cancelled && pick.answer.trim()) {
+      console.log(`${ANSI.dim}🔍 [意图对齐] 已将澄清拼入需求${ANSI.reset}`);
+      return `${effectivePrompt}\n\n【意图对齐补充】我的澄清：${pick.answer.trim()}`;
+    }
+    console.log(`${ANSI.dim}🔍 [意图对齐] 已跳过，按原始需求执行${ANSI.reset}`);
+    return effectivePrompt;
+  }
+
+  if (gate.tier === "vague-risky") {
+    console.log(`${ANSI.dim}🔍 [意图对齐] ${gate.restatedIntent}${ANSI.reset}`);
+    const pick = await promptInteractiveChoice({
+      question: "该需求较高模糊/高风险，建议先充分对齐再执行：",
+      options: [
+        {
+          label: "转入 /grill-me 多轮对齐 (推荐)",
+          description: "逐题拷问核心取舍，对齐后再执行",
+        },
+        { label: "直接执行", description: "跳过对齐，按原始需求立即开跑" },
+      ],
+      allowCustom: true,
+    });
+    if (!pick.cancelled && pick.answer.includes("grill")) {
+      state.permissionMode = "plan";
+      state.permissionHook.resetSessionApprovals();
+      console.log(
+        `${ANSI.yellow}🔥 [Grill-Me 逐题拷问 · 只读 Plan 模式]${ANSI.reset} ${ANSI.dim}每轮只问 1 个关键决策，根据你的回答动态推进，对齐后再出最终 Plan${ANSI.reset}`,
+      );
+      return buildGrillMePrompt(effectivePrompt);
+    }
+    if (
+      !pick.cancelled &&
+      pick.answer.trim() &&
+      !pick.answer.includes("直接执行")
+    ) {
+      console.log(`${ANSI.dim}🔍 [意图对齐] 已将澄清拼入需求${ANSI.reset}`);
+      return `${effectivePrompt}\n\n【意图对齐补充】我的澄清：${pick.answer.trim()}`;
+    }
+    return effectivePrompt;
+  }
+
+  if (gate.tier === "clear" && gate.usedFastModel && !gate.fallback) {
+    console.log(
+      `${ANSI.dim}🔍 [意图对齐] 需求明确，直接执行 (${gate.durationMs}ms)${ANSI.reset}`,
+    );
+  }
+  return effectivePrompt;
+}
+
+/** 阶段 4：收集并预览多模态图片附件 */
+function collectAndPreviewImages(
+  state: ReplSessionState,
+  effectivePrompt: string,
+  pendingImages: ImageAttachment[],
+): ImageAttachment[] {
+  const inlineImages = extractImageAttachmentsFromText(
+    effectivePrompt,
+    state.config.cwd,
+  );
+  const seenImgPaths = new Set(
+    pendingImages.map((img) => img.filePath).filter(Boolean),
+  );
+  const turnImages: ImageAttachment[] = [...pendingImages];
+  for (const img of inlineImages) {
+    if (!img.filePath || !seenImgPaths.has(img.filePath)) {
+      if (img.filePath) seenImgPaths.add(img.filePath);
+      turnImages.push(img);
+    }
+  }
+  if (turnImages.length === 0) return turnImages;
+
+  for (const img of turnImages) {
+    state.recentImages.push(img);
+    if (state.recentImages.length > 20) state.recentImages.shift();
+  }
+  const desc = turnImages
+    .map((img) => {
+      const dims = getImageDimensions(img);
+      const dimStr = dims ? `${dims.width}×${dims.height} · ` : "";
+      return `${img.label ?? "image"} (${dimStr}${formatBytesCompact(img.sizeBytes ?? 0)})`;
+    })
+    .join(", ");
+  const proto = detectInlineImageProtocol();
+  const previewHint =
+    proto === "none" ? " · 输入 /preview open 可弹窗看原图" : "";
+  console.log(
+    `${ANSI.dim}🖼 [已附带图片 x${turnImages.length}] ${desc}${previewHint}${ANSI.reset}`,
+  );
+  if (proto !== "none") {
+    for (const img of turnImages) {
+      const seq = renderInlineImage(img, {
+        protocol: proto,
+        widthCols: 30,
+        heightRows: 10,
+      });
+      if (seq) output.write(`${seq}\n`);
+    }
+  }
+  return turnImages;
+}
+
+/**
+ * 单轮 REPL 对话执行流水线（Pipeline / Template Method 模式）
+ */
+export async function executeReplUserTurn(
+  turnInput: ReplTurnInput,
+  state: ReplSessionState,
+): Promise<void> {
+  const { trimmed, pendingImages, oneShotPattern, oneShotPatternArgs } =
+    turnInput;
+  let effectivePrompt = turnInput.userInput;
+  const isDeterministicWorkflowTurn =
+    (oneShotPattern?.name ?? state.activePatternName) === "workflow";
+
+  if (!(await ensureLlmReadyForTurn(state, isDeterministicWorkflowTurn))) {
+    return;
+  }
+
+  // 自动上下文压缩
+  const mainCompact = await maybeAutoCompact({
+    session: state.session,
+    client: state.client,
+    fastModel: state.currentFastModel,
+    systemPrompt: state.config.systemPrompt,
+    toolDefinitions: state.opts.tools.list().map((t) => t.definition),
+    lastReportedWindowTokens: state.lastReportedWindowTokens,
+    maxTokens: state.getEffectiveContextMaxTokens(),
+    compactThreshold: state.config.contextCompactThreshold,
+    keepRecentMessages: state.config.contextKeepRecent,
+    onBeforeCompact: ({ usedTokens, source, triggerLimit }) => {
+      const prefix = source === "api" ? "" : "~";
+      console.log(
+        `${ANSI.dim}🗜️ [自动上下文压缩] 当前${source === "api" ? "实测" : "估算"} ${prefix}${usedTokens} tokens（已达阈值 ${triggerLimit}），正在由小脑无损压缩...${ANSI.reset}`,
+      );
+    },
+    onCompacted: (compacted) => {
+      console.log(
+        `${ANSI.green}✓ 压缩完成${ANSI.reset} ${ANSI.dim}(已浓缩 ${compacted.compactedCount} 条早期消息，~${compacted.tokensBefore} -> ~${compacted.tokensAfter} tokens，原历史保留在 /tree)${ANSI.reset}`,
+      );
+    },
+  });
+  if (mainCompact.compacted) state.syncWindowTokensFromSession();
+  const activeMessages = mainCompact.activeMessages;
+  const historyOnly = activeMessages.filter((m) => m.role !== "system");
+  const checkpointLen = activeMessages.length;
+
+  await assembleSkillsForTurn(state, effectivePrompt, trimmed, activeMessages);
+  effectivePrompt = await runIntentGateIfNeeded(
+    state,
+    effectivePrompt,
+    historyOnly.length,
+  );
+  let llmUserContent = formatAssembledSkillsForTurn(
+    state.activeSkills,
+    effectivePrompt,
+  );
+
+  // 行内 `@subagent` 点名路由
+  const subagentMgr = state.opts.plugins.getService<SubagentManager>("subagent");
+  if (subagentMgr) {
+    const enabledNames = subagentMgr
+      .listStatuses()
+      .filter((s) => !s.profile.disabled)
+      .map((s) => s.profile.name);
+    const mentionedAgents = extractInlineSubagentMentions(
+      effectivePrompt,
+      enabledNames,
+    );
+    if (mentionedAgents.length > 0) {
+      console.log(
+        `${ANSI.dim}🤖 [行内指定子代理] ${mentionedAgents.join(", ")}${mentionedAgents.length > 1 ? " (并行)" : ""}${ANSI.reset}`,
+      );
+      llmUserContent = formatSubagentDirectiveForTurn(
+        mentionedAgents,
+        llmUserContent,
+      );
+    }
+  }
+
+  const turnImages = collectAndPreviewImages(
+    state,
+    effectivePrompt,
+    pendingImages,
+  );
+
+  activeMessages.push({
+    role: "user",
+    content: llmUserContent,
+    ...(turnImages.length > 0 ? { images: turnImages } : {}),
+  });
+
+  const pipelineRes = runContextPipeline({
+    messages: activeMessages,
+    toolDefinitions: state.opts.tools.definitions(),
+    foldDuplicateReads: true,
+  });
+  const turnMessages = pipelineRes.messages;
+
+  const turnAbort = new AbortController();
+  const onTurnSigint = () => turnAbort.abort();
+  process.on("SIGINT", onTurnSigint);
+
+  const turnHooks = state.debugMode
+    ? state.hookManager.forkWith([
+        createStepDebuggerHook(state.config.contextMaxTokens),
+      ])
+    : state.hookManager;
+
+  const turnPattern =
+    oneShotPattern ??
+    (state.activePatternName === "react"
+      ? state.activeSkills
+          .map((s) =>
+            s.pattern ? state.patternRegistry.get(s.pattern) : undefined,
+          )
+          .find(Boolean)
+      : undefined) ??
+    state.patternRegistry.get(state.activePatternName);
+
+  state.budgetGuard.updateConfig(state.config.budget);
+  const preparedRoute = await prepareRoutedTurn({
+    userQuery: trimmed,
+    hasImages: turnImages.length > 0,
+    rulesOnly: state.config.intentGateMode !== "off" && !isTrivialInput(trimmed),
+    client: state.client,
+    mainModel: state.currentModel,
+    fastModel: state.currentFastModel,
+    routing: state.config.routing,
+    reasoningEffort: state.config.reasoningEffort,
+    modelReasoning: state.modelReasoning,
+    modelCapabilities: state.buildModelCapabilitiesMap(),
+    budgetGuard: state.budgetGuard,
+    tools: state.opts.tools,
+    skillAllowedTools: state.activeSkills.flatMap((s) => s.allowedTools ?? []),
+  });
+  const { decision: routeDecision, turnTools } = preparedRoute;
+
+  if (routeDecision.blocked) {
+    process.off("SIGINT", onTurnSigint);
+    console.log(
+      `${ANSI.yellow}⚠ [预算熔断] ${routeDecision.blockReason ?? "已达到每日费用上限"}${ANSI.reset}\n`,
+    );
+    return;
+  }
+  if (routeDecision.degraded) {
+    console.log(
+      `${ANSI.yellow}⚡ [预算降级] ${routeDecision.reason}${ANSI.reset}`,
+    );
+  }
+
+  const tracer = new TraceRecorder(
+    state.session.sessionId,
+    state.tracesDir,
+    state.config.pricing,
+  );
+  tracer.startTurn({
+    model: routeDecision.model,
+    pattern: turnPattern?.name ?? "react",
+    lane: routeDecision.lane,
+    readonly: routeDecision.readonly,
+    routerFallback: routeDecision.routerFallback,
+    degraded: routeDecision.degraded,
+    toolCount: turnTools.list().length,
+    foldedReadCount: pipelineRes.foldedReadCount,
+    savedTokens: pipelineRes.savedTokens,
+  });
+
+  try {
+    const routedStream = executeRoutedTurnStream({
+      client: state.client,
+      prepared: preparedRoute,
+      mainModel: state.currentModel,
+      fastModel: state.currentFastModel,
+      routing: state.config.routing,
+      reasoningEffort: state.config.reasoningEffort,
+      modelReasoning: state.modelReasoning,
+      modelCapabilities: state.buildModelCapabilitiesMap(),
+      messages: turnMessages,
+      fullTools: state.opts.tools,
+      cwd: state.config.cwd,
+      maxTurnTokens: state.config.budget.maxTokensPerTurn,
+      hooks: turnHooks,
+      signal: turnAbort.signal,
+      pattern: turnPattern,
+      patternArgs: oneShotPatternArgs,
+      trace: tracer,
+      pricingOverrides: state.config.pricing,
+      onFallback: (info) => {
+        console.log(
+          `${ANSI.yellow}↻ [模型容灾] ${info.fromModel} 失败，已自动切换至 ${info.toModel}${ANSI.reset}`,
+        );
+      },
+      onEscalate: (info) => {
+        const tag = info.reason === "error" ? "快车道容灾升档" : "快车道升档";
+        console.log(
+          `${ANSI.yellow}⬆ [${tag}] 已自动升档至慢车道 (${info.toModel})${ANSI.reset}`,
+        );
+      },
+    });
+    const turnSummary = await runAgentTurn({
+      client: state.client,
+      model: routeDecision.model,
+      fastModel: state.currentFastModel,
+      messages: turnMessages,
+      tools: turnTools,
+      cwd: state.config.cwd,
+      maxSteps: routeDecision.maxSteps,
+      maxTurnTokens: state.config.budget.maxTokensPerTurn,
+      reasoningEffort: routeDecision.reasoningEffort,
+      lane: routeDecision.lane,
+      pricingOverrides: state.config.pricing,
+      copyBuffer: state.copyBuffer,
+      hooks: turnHooks,
+      signal: turnAbort.signal,
+      showMeta: true,
+      pattern: turnPattern,
+      patternArgs: oneShotPatternArgs,
+      onActivityChange: state.bindTurnActivity(),
+      onUsageUpdate: state.bindTurnUsageUpdates(),
+      eventStream: routedStream,
+      trace: tracer,
+    });
+    state.recordTurnUsage(turnSummary);
+
+    const newMessages = turnMessages.slice(checkpointLen);
+    if (newMessages[0]?.role === "user") {
+      newMessages[0] = { role: "user", content: trimmed };
+    }
+    appendTurnMessagesWithWindowTokens(
+      state.session,
+      newMessages,
+      turnSummary.lastWindowTokens,
+    );
+
+    await state.hookManager.runAfterTurn({
+      steps: turnSummary.steps,
+      hadToolError: turnSummary.hadToolError,
+      newMessages,
+      cwd: state.config.cwd,
+    });
+
+    if (state.permissionMode === "plan") {
+      const lastAssistant = [...newMessages]
+        .reverse()
+        .find((m) => m.role === "assistant" && m.content.trim().length > 0);
+      if (lastAssistant) {
+        try {
+          const plansDir = join(state.config.cwd, ".forkagent", "plans");
+          const saved = savePlan(plansDir, {
+            sessionId: state.session.sessionId,
+            nodeId: state.session.headId,
+            content: lastAssistant.content,
+          });
+          state.currentPlanFile = saved.filePath;
+          const { colors: tc } = T();
+          console.log(
+            `${tc.primary}╭─ 📋 Plan 方案已就绪${tc.reset} ${tc.muted}(.forkagent/plans/${saved.fileName} · 未执行将于 ${state.config.planRetentionDays} 天后自动清理)${tc.reset}\n` +
+              `${tc.primary}╰─${tc.reset} ${tc.success}${tc.bold}/proceed${tc.reset}${tc.muted}（或 ${tc.success}/plando${tc.muted}）立即执行 · ${tc.warning}/proceed --ask${tc.muted} 审批执行 · ${tc.error}/plan reject${tc.muted} 拒绝 · 直接打字继续改方案${tc.reset}\n`,
+          );
+        } catch {
+          // 写计划文件失败不影响主流程
+        }
+      }
+    } else if (state.executingPlanFile) {
+      const doneName = basename(state.executingPlanFile);
+      if (updatePlanStatus(state.executingPlanFile, "done")) {
+        console.log(
+          `${ANSI.dim}✅ [Plan 已标记完成] ${doneName}（保留 ${DEFAULT_DONE_PLAN_RETENTION_HOURS} 小时供复盘验收，超时自动清理）${ANSI.reset}`,
+        );
+      }
+      if (state.currentPlanFile === state.executingPlanFile) {
+        state.currentPlanFile = null;
+      }
+      state.executingPlanFile = null;
+    }
+
+    if (
+      turnSummary.steps >= 4 ||
+      (turnSummary.hadToolError && turnSummary.steps >= 3)
+    ) {
+      console.log(
+        `${ANSI.dim}💡 本轮包含多步排查/纠错，如需沉淀为可复用技能，可输入 /learn [主题]${ANSI.reset}`,
+      );
+    }
+
+    if (!state.session.title) {
+      const targetSession = state.session;
+      void generateShortTitle({
+        client: state.client,
+        fastModel: state.currentFastModel,
+        text: trimmed,
+      }).then((title) => {
+        if (!targetSession.title) {
+          targetSession.setTitle(title);
+        }
+      });
+    }
+  } catch (err) {
+    if (state.executingPlanFile) {
+      updatePlanStatus(state.executingPlanFile, "pending");
+      state.executingPlanFile = null;
+    }
+    if (turnAbort.signal.aborted) {
+      console.log(
+        `\n${ANSI.yellow}[已中断当前生成] 输入继续对话，或再按 Ctrl+C 退出并保存 sessionId。${ANSI.reset}`,
+      );
+    } else {
+      await state.reportRuntimeError(err, "turn", trimmed.slice(0, 120));
+    }
+  } finally {
+    process.off("SIGINT", onTurnSigint);
+    state.currentAiActivity = null;
+    state.bottomDock.stopAutoRefresh(true);
+  }
+  output.write("\n");
+}
