@@ -107,7 +107,11 @@ describe("Stage 6: Subagent 多代理协作（原生引擎 + 外部 CLI + git wo
 
     expect(res.isError).toBe(false);
     expect(res.output).toContain("model=cerebellum-fast");
-    expect(res.output).toContain("tools=read,bash");
+    expect(res.output).toContain("read");
+    expect(res.output).toContain("batch_read");
+    expect(res.output).toContain("git_info");
+    expect(res.output).toContain("bash");
+    expect(res.output).not.toContain("write");
     // 确认未将递归工具暴露给子代理
     expect(res.output).not.toContain("delegate_subagent");
     expect(res.output).not.toContain("parallel_subagents");

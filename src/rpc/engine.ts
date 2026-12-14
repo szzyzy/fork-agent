@@ -1,7 +1,12 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { BudgetGuard } from "../agent/budget-guard.ts";
-import { classifyErrorByRules } from "../agent/error-analyzer.ts";
+import {
+  analyzeErrorWithFastModel,
+  classifyErrorByRules,
+  type ErrorDiagnosis,
+  type ErrorStage,
+} from "../agent/error-analyzer.ts";
 import type { HookManager } from "../agent/hooks.ts";
 import {
   createDefaultPatternRegistry,
@@ -210,6 +215,22 @@ export class RpcEngine {
 
   getCurrentSession(): SessionTree {
     return this.session;
+  }
+
+  /** 对运行期异常执行分级根因诊断（供 HTTP SSE 与外部客户端共用） */
+  async diagnoseError(
+    err: unknown,
+    stage: ErrorStage = "rpc",
+  ): Promise<ErrorDiagnosis> {
+    return analyzeErrorWithFastModel({
+      error: err,
+      stage,
+      client: this.opts.client,
+      fastModel: this.opts.config.fastModel,
+      llmConfigured: this.opts.config.llmConfigured,
+      activeModel: this.currentModel,
+      pattern: this.currentPatternName,
+    });
   }
 
   /**
@@ -530,6 +551,22 @@ export class RpcEngine {
         currentSessionId: this.session.sessionId,
         sessions: SessionTree.listSessions(this.opts.sessionsDir),
       }),
+
+      "session.search": (params) => {
+        const query =
+          typeof params.query === "string" ? params.query.trim() : "";
+        if (!query) {
+          throw new Error("session.search 必须提供 query 参数");
+        }
+        const limit =
+          typeof params.limit === "number" && params.limit > 0
+            ? Math.min(50, Math.floor(params.limit))
+            : 15;
+        return {
+          query,
+          hits: SessionTree.searchSessions(this.opts.sessionsDir, query, limit),
+        };
+      },
 
       "session.create": () => {
         this.session = SessionTree.create(

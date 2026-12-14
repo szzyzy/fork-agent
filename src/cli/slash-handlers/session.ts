@@ -195,6 +195,35 @@ export async function handleSessionSlashCommand(
 
     case "/sessions": {
       const sub = rest[0]?.toLowerCase();
+      if (sub === "find" || sub === "search" || sub === "grep") {
+        const kw = rest.slice(1).join(" ").trim();
+        if (!kw) {
+          console.log(`${ANSI.yellow}用法: /sessions find <关键词>${ANSI.reset}\n`);
+          return false;
+        }
+        const hits = SessionTree.searchSessions(ctx.sessionsDir, kw, 15);
+        if (hits.length === 0) {
+          console.log(`${ANSI.dim}未在历史会话中检索到 "${kw}"。${ANSI.reset}\n`);
+          return false;
+        }
+        console.log(
+          `\n${ANSI.cyan}跨会话检索 "${kw}"（命中 ${hits.length} 个会话）:${ANSI.reset}`,
+        );
+        for (const h of hits) {
+          const mark =
+            h.summary.sessionId === session.sessionId
+              ? `${ANSI.green}*${ANSI.reset}`
+              : " ";
+          const titlePart = h.summary.title ? ` (${h.summary.title})` : "";
+          console.log(
+            `  ${mark} ${ANSI.cyan}${h.summary.sessionId}${ANSI.reset}${titlePart} ${ANSI.dim}[命中 ${h.matchCount} 处 · ${formatRelativeTime(h.summary.updatedAt)}]${ANSI.reset}\n      ${ANSI.dim}${h.snippet}${ANSI.reset}`,
+          );
+        }
+        console.log(
+          `${ANSI.dim}提示: 输入 /resume <id前缀> 可立即切换恢复对应会话${ANSI.reset}\n`,
+        );
+        return false;
+      }
       if (sub === "rm" || sub === "delete" || sub === "del") {
         const targetId = rest[1]?.trim();
         if (!targetId) {

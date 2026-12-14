@@ -46,6 +46,7 @@ export class StdioMcpClient implements McpClient {
   private readonly pending = new Map<number, PendingRequest>();
   private closed = false;
   private supportsResources = false;
+  private reconnecting: Promise<void> | null = null;
   public serverInfo: { name?: string; version?: string } = {};
 
   constructor(
@@ -115,6 +116,20 @@ export class StdioMcpClient implements McpClient {
     return Array.isArray(res?.tools) ? res.tools : [];
   }
 
+  /** 若子进程意外崩溃退出（非主动 close），透明自动重连一次（带互斥锁防并发重连风暴） */
+  private async ensureConnected(): Promise<void> {
+    if (this.isConnected()) return;
+    if (this.closed) {
+      throw new Error(`MCP Server "${this.serverName}" 已关闭`);
+    }
+    if (!this.reconnecting) {
+      this.reconnecting = this.connect().finally(() => {
+        this.reconnecting = null;
+      });
+    }
+    await this.reconnecting;
+  }
+
   /**
    * 调用 tools/call 执行外部工具并拼接返回的文本内容
    */
@@ -122,6 +137,7 @@ export class StdioMcpClient implements McpClient {
     name: string,
     args: Record<string, unknown>,
   ): Promise<McpCallResult> {
+    await this.ensureConnected();
     const res = await this.request("tools/call", {
       name,
       arguments: args,
@@ -143,6 +159,7 @@ export class StdioMcpClient implements McpClient {
   }
 
   async readResource(uri: string): Promise<string> {
+    await this.ensureConnected();
     const res = (await this.request("resources/read", { uri })) as
       | { contents?: Array<{ text?: string; blob?: string; uri?: string }> }
       | undefined;

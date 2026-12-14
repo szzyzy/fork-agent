@@ -245,6 +245,7 @@ export const WEB_UI_HTML = `<!doctype html>
         <span id="meta-ctx">◔ 0/64k</span>
         <span class="ctx-bar"><span class="ctx-bar-fill" id="meta-ctx-fill" style="width:0%"></span></span>
       </span>
+      <span class="ctx-pill" id="meta-fast-health" style="display:none;border-color:var(--red);color:var(--red)" title="小脑模型健康告警"></span>
       <button class="btn-icon" id="btn-usage" title="查看费用、Prompt 缓存命中率、路由分流与 TTFT 遥测 (/usage)">📊 用量</button>
       <button class="btn-icon" id="btn-diff" title="审阅最近一次工作区文件改动 (/diff)">± Diff</button>
       <button class="btn-icon" id="btn-undo" title="一键回滚最近一步 AI 文件改动 (/undo)">⏪ Undo</button>
@@ -690,6 +691,20 @@ async function refreshInfo() {
     const fill = document.getElementById("meta-ctx-fill");
     fill.style.width = pct + "%";
     fill.style.background = pct >= 75 ? "var(--red)" : pct >= 60 ? "var(--yellow)" : "var(--green)";
+    const fhEl = document.getElementById("meta-fast-health");
+    if (fhEl) {
+      const fh = info.fastModelHealth;
+      if (fh && fh.status === "error") {
+        const cnt = fh.consecutiveFailures > 1 ? "×" + fh.consecutiveFailures : "";
+        fhEl.textContent = "⚠ 小脑异常(" + (fh.shortReason || "异常") + cnt + ")";
+        fhEl.title = fh.lastError || "小脑模型调用失败";
+        fhEl.style.borderColor = fh.isFatal ? "var(--red)" : "var(--yellow)";
+        fhEl.style.color = fh.isFatal ? "var(--red)" : "var(--yellow)";
+        fhEl.style.display = "inline-flex";
+      } else {
+        fhEl.style.display = "none";
+      }
+    }
     refreshUsageBadge();
   } catch {}
 }
@@ -980,7 +995,15 @@ async function sendMessage() {
               }
             }
           } else if (eventName === "error") {
-            ui.rawMd += "\\n\\n> **错误**: " + payload.message;
+            let errBlock = "\\n\\n> **错误**: " + payload.message;
+            if (payload.diagnosis && payload.diagnosis.rootCause) {
+              const tag = payload.diagnosis.analyzedBy === "fast-model" ? "🧠 小脑根因分析" : "⚡ 快速根因诊断";
+              errBlock += "\\n> **" + tag + "**: " + payload.diagnosis.rootCause;
+              if (Array.isArray(payload.diagnosis.suggestions) && payload.diagnosis.suggestions.length > 0) {
+                errBlock += "\\n> 建议: " + payload.diagnosis.suggestions.join("；");
+              }
+            }
+            ui.rawMd += errBlock;
             ui.body.innerHTML = renderMarkdown(ui.rawMd);
           }
           chat.scrollTop = chat.scrollHeight;

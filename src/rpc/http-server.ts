@@ -167,8 +167,10 @@ export function startHttpRpcServer(
               );
               sendEvent("result", result);
             } catch (err) {
+              const diagnosis = await options.engine.diagnoseError(err, "rpc");
               sendEvent("error", {
                 message: err instanceof Error ? err.message : String(err),
+                diagnosis,
               });
             } finally {
               controller.close();

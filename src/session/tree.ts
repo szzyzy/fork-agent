@@ -93,6 +93,12 @@ function makeSessionId(): string {
   return `${stamp}-${randomBytes(2).toString("hex")}`;
 }
 
+export interface SessionSearchHit {
+  summary: SessionSummary;
+  matchCount: number;
+  snippet: string;
+}
+
 export class SessionTree {
   public readonly sessionId: string;
   public readonly filePath: string;
@@ -246,6 +252,63 @@ export class SessionTree {
       // 忽略
     }
     return false;
+  }
+
+  /**
+   * 跨历史会话全文检索（同时匹配标题与用户/助手消息正文，零依赖流式扫描 JSONL）
+   */
+  static searchSessions(
+    sessionsDir: string,
+    query: string,
+    limit = 15,
+  ): SessionSearchHit[] {
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    const all = SessionTree.listSessions(sessionsDir);
+    const hits: SessionSearchHit[] = [];
+
+    for (const summary of all) {
+      let matchCount = 0;
+      let snippet = "";
+      if (summary.title && summary.title.toLowerCase().includes(q)) {
+        matchCount++;
+        snippet = `[标题] ${summary.title}`;
+      }
+      try {
+        const raw = readFileSync(summary.filePath, "utf-8");
+        for (const line of raw.split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          let rec: Record<string, unknown>;
+          try {
+            rec = JSON.parse(line) as Record<string, unknown>;
+          } catch {
+            continue;
+          }
+          if (rec.type !== "message") continue;
+          const msg = rec.message as { role?: string; content?: string } | undefined;
+          if (!msg || (msg.role !== "user" && msg.role !== "assistant")) continue;
+          const text = typeof msg.content === "string" ? msg.content : "";
+          const idx = text.toLowerCase().indexOf(q);
+          if (idx === -1) continue;
+          matchCount++;
+          if (!snippet) {
+            const start = Math.max(0, idx - 24);
+            const end = Math.min(text.length, idx + q.length + 56);
+            const rawSlice = text.slice(start, end).replace(/\s+/g, " ").trim();
+            snippet = `${start > 0 ? "..." : ""}${rawSlice}${end < text.length ? "..." : ""}`;
+          }
+        }
+      } catch {
+        // 忽略单个损坏文件
+      }
+      if (matchCount > 0) {
+        hits.push({ summary, matchCount, snippet });
+      }
+    }
+
+    return hits
+      .sort((a, b) => b.matchCount - a.matchCount || b.summary.updatedAt - a.summary.updatedAt)
+      .slice(0, Math.max(1, limit));
   }
 
   /**

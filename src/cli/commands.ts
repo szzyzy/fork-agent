@@ -213,11 +213,19 @@ const SESSION_COMMANDS: CommandNode[] = [
   },
   {
     name: "/sessions",
-    usage: "/sessions [rm <id>]",
-    desc: "查看最近历史会话，或用 rm <id前缀> 删除废弃会话",
+    usage: "/sessions [find <关键词> | rm <id>]",
+    desc: "查看最近历史会话、跨会话全文检索（find）或删除废弃会话（rm）",
     group: "session",
     takesArgs: true,
     subcommands: [
+      {
+        name: "find",
+        aliases: ["search", "grep"],
+        usage: "find <关键词>",
+        desc: "按标题与消息正文跨历史会话全文检索",
+        takesArgs: true,
+        args: [{ name: "keyword", desc: "要检索的关键词", required: true }],
+      },
       {
         name: "rm",
         aliases: ["delete", "del"],

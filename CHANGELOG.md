@@ -1,6 +1,11 @@
 # Changelog
 
 ## [2026-12-14]
+### 新增（Subagent 语义/只读工具升级、跨会话全文检索、MCP 断线自愈与 Web UI 健康/诊断对齐）
+- **原生 Subagent 工具集升级**（`src/subagent/runner.ts`）：为内置 `researcher` / `reviewer` / `coder` 补齐 `batch_read`、`git_info`、`code_outline`、`find_symbol`、`find_references`，大幅提升多代理调研与代码审查精度并减少往返轮次
+- **跨历史会话全文检索**（`src/session/tree.ts`、`src/cli/slash-handlers/session.ts`、`src/cli/commands.ts`、`src/rpc/engine.ts`）：新增 `SessionTree.searchSessions`、`/sessions find <关键词>`（支持 Tab 补全与 `search`/`grep` 别名）及 `session.search` JSON-RPC 方法
+- **MCP 断线自动重连韧性**（`src/mcp/client.ts`）：`McpStdioClient` 在子进程意外崩溃后（非主动 `close()`），`callTool` / `readResource` 透明自动单次重连（带互斥锁防并发重连风暴）
+- **Web UI 全链路对齐**（`src/rpc/{http-server,web-ui,engine}.ts`、`tests/wave3-optimizations.test.ts`）：Web UI 顶栏同步展示防误报小脑健康异常徽章，`/api/chat` SSE 错误事件附带小脑分级根因诊断与恢复建议并结构化渲染
 ### 新增（小脑模型健康监测与底栏实时告警，严格防误报/错报）
 - **新增协议层小脑健康监测装饰器与底栏告警闭环**（`src/llm/{health,types}.ts`、`src/cli/{status-bar,repl,bootstrap,doctor}.ts`、`src/cli/slash-handlers/config.ts`、`src/rpc/engine.ts`、`tests/fast-model-health.test.ts`）：
   - 新增 `FastModelHealthTracker` + `HealthObservingLLMClient`，零侵入观测全部发往小脑（`fastModel`）的调用，并严格防误报/错报：
