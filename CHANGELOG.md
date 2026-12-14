@@ -1,6 +1,17 @@
 # Changelog
 
 ## [2026-12-14]
+### 修复与优化（全链路会话闭环深度核查、`/think` 动态补全、RPC/Web UI 与 `-p -s` 续聊闭环）
+- **核查修复 6 项本地改动 Bug 与未闭环缺陷**（`src/cli/{repl-turn-pipeline,repl-state,repl-slash-bridge}.ts`、`src/cli/slash-handlers/{types,config}.ts`、`src/config.ts`、`src/session/tree.ts`）：
+  - **修复 `/think -s` 会话级思考覆盖在真实推理时未生效**：`ReplSessionState.getEffectiveModelReasoning()` 合并 `session.reasoningOverrides` 并透传至 `prepareRoutedTurn` 与 `executeRoutedTurnStream`；
+  - **修复全局/项目级 `/model` / `/fast-model` 切换后 `/new` 或热更新意外回退旧模型**：持久化切换同步刷新 `config.model` / `config.fastModel` 并清除启动期 `reloadOverrides`；
+  - **修复 `/prompt` 热切换与会话还原丢失 `~/.forkagent/USER.md` 用户画像**：`AppConfig` 保留 `userProfileBlock`，REPL / RPC / Headless 重建 System Prompt 全链路透传；
+  - **修复 `-s <id>` 启动恢复会话时 Subagent 未同步会话模型与健康监测客户端**：`ReplSessionState` 构造期立即同步 `syncSubagentRuntime()`；
+  - **修复配置热更新漏刷 `modelReasoning` / `budgetGuard` 与 `SessionTree.load()` 二次重复应用 `session_meta`**。
+- **三端闭环与价值增强**（`src/cli/{commands,repl,headless}.ts`、`src/agent/runtime.ts`、`src/rpc/engine.ts`、`tests/session-closure-audit.test.ts`）：
+  - **`/think ` 行内补全动态对齐当前模型真实支持档位**（含 `minimal` / `xhigh` / `max`）并置顶高亮 `✓ 当前`，不再推荐当前模型拒绝的非法档位；
+  - **`RpcEngine` & `AgentRuntime` 会话级配置全闭环**：`agent.setModel` / `agent.setPrompt` / `agent.setReasoning` 落盘会话，`session.create` / `session.switch` 自动隔离与还原；
+  - **无头模式 `-p -s <sessionId>` 续聊闭环**：支持脚本与 CI 场景续接历史会话上下文、自动还原会话级模型/Prompt/思考覆盖并将新轮对话原子落盘，JSON 输出附带 `sessionId`。
 ### 修复与完善（`/prompt`、`/think -s`、`/gate`、`/mode` 会话闭环与补全当前项高亮）
 - **修复 `/prompt` 热更新指纹漏传 Bug 并补全会话级覆盖闭环**（`src/session/tree.ts`、`src/cli/{repl-state,repl-slash-bridge,commands,repl}.ts`、`src/cli/slash-handlers/{config,session}.ts`、`tests/{commands,slash-handlers}.test.ts`）：
   - 修复 `switchPrompt()` 调用 `getConfigFingerprint()` 漏传 `themeFile` 导致切换 Prompt 后下一轮误触发热更新冲回默认的问题；

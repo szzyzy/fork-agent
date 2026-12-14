@@ -23,9 +23,9 @@ export interface SlashCommandContext {
   sessionsDir: string;
   tools: ToolRegistry;
   getModel: () => string;
-  setModel: (m: string) => void;
+  setModel: (m: string, updateConfigBase?: boolean) => void;
   getFastModel: () => string;
-  setFastModel: (m: string) => void;
+  setFastModel: (m: string, updateConfigBase?: boolean) => void;
   refreshFingerprint: () => void;
   getCachedModels: () => ModelInfo[];
   setCachedModels: (list: ModelInfo[]) => void;

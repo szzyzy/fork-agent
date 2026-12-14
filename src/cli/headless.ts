@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { BudgetGuard } from "../agent/budget-guard.ts";
 import {
@@ -7,9 +8,14 @@ import {
 } from "../agent/error-analyzer.ts";
 import { createPermissionHook } from "../agent/permission.ts";
 import {
+  buildSystemPrompt,
+  resolvePromptTemplatePath,
+} from "../agent/prompt.ts";
+import {
   executeRoutedTurnStream,
   prepareRoutedTurn,
 } from "../agent/routed-turn.ts";
+import { appendTurnMessagesWithWindowTokens } from "../agent/session-runtime.ts";
 import {
   extractInlineSkillMentions,
   formatAssembledSkillsForTurn,
@@ -19,6 +25,8 @@ import {
 import { TraceRecorder, type RouteLane } from "../agent/trace.ts";
 import { loadModelCapabilitiesCache } from "../config/preferences.ts";
 import { estimateCacheSavingsUsd, estimateTokenCostUsd } from "../llm/pricing.ts";
+import type { Message, ReasoningEffortSetting } from "../llm/types.ts";
+import { SessionTree } from "../session/tree.ts";
 import type { CliArgs, HeadlessOutputFormat } from "./args.ts";
 import type { BootstrappedRuntime } from "./bootstrap.ts";
 import { runAgentTurn } from "./repl.ts";
@@ -28,6 +36,7 @@ const MAX_STDIN_BYTES = 200 * 1024;
 export interface HeadlessJsonResult {
   ok: boolean;
   output: string;
+  sessionId?: string;
   model: string;
   lane: RouteLane;
   pattern: string;
@@ -278,6 +287,55 @@ export async function runHeadlessPrintMode(
       ? encodeWorkflowPatternArgs(effectivePrompt, workflowVars)
       : undefined;
 
+  let resumedSession: SessionTree | null = null;
+  if (typeof args.sessionTarget === "string") {
+    const found = SessionTree.findSession(rt.sessionsDir, args.sessionTarget);
+    if (!found) {
+      emitHeadlessError(
+        format,
+        `错误: 未找到可恢复的会话 "${args.sessionTarget}"（可用 --sessions 查看列表）。`,
+        { model: rt.config.model, pattern: patternName },
+      );
+      process.exitCode = 1;
+      await rt.plugins.disposeAll();
+      return null;
+    }
+    resumedSession = SessionTree.load(found.filePath);
+  }
+
+  const effectiveMainModel =
+    args.model || resumedSession?.modelOverride || rt.config.model;
+  const effectiveFastModel =
+    args.fastModel || resumedSession?.fastModelOverride || rt.config.fastModel;
+  let effectiveSystemPrompt = rt.config.systemPrompt;
+  if (resumedSession?.promptOverride && !args.promptProfile) {
+    const resolved = resolvePromptTemplatePath(
+      rt.config.cwd,
+      resumedSession.promptOverride,
+    );
+    if (existsSync(resolved.filePath)) {
+      effectiveSystemPrompt = buildSystemPrompt({
+        cwd: rt.config.cwd,
+        prompt: resumedSession.promptOverride,
+        agentsMd: rt.config.agentsMdContent,
+        skillsIndex: rt.config.skillsIndex,
+        extraInstructions: rt.config.extraInstructions,
+        userProfile: rt.config.userProfileBlock,
+      });
+    }
+  }
+  const effectiveModelReasoning: Record<string, ReasoningEffortSetting> = {
+    ...rt.config.modelReasoning,
+  };
+  if (resumedSession) {
+    for (const [mId, lvl] of Object.entries(resumedSession.reasoningOverrides)) {
+      if (lvl) effectiveModelReasoning[mId] = lvl as ReasoningEffortSetting;
+    }
+  }
+  if (args.reasoningEffort) {
+    effectiveModelReasoning[effectiveMainModel] = args.reasoningEffort;
+  }
+
   try {
     const tracesDir = join(rt.config.cwd, ".forkagent", "traces");
     const budgetGuard = new BudgetGuard(
@@ -289,11 +347,11 @@ export async function runHeadlessPrintMode(
     const preparedRoute = await prepareRoutedTurn({
       userQuery: effectivePrompt,
       client: rt.client,
-      mainModel: rt.config.model,
-      fastModel: rt.config.fastModel,
+      mainModel: effectiveMainModel,
+      fastModel: effectiveFastModel,
       routing: rt.config.routing,
-      reasoningEffort: rt.config.reasoningEffort,
-      modelReasoning: rt.config.modelReasoning,
+      reasoningEffort: args.reasoningEffort ?? rt.config.reasoningEffort,
+      modelReasoning: effectiveModelReasoning,
       modelCapabilities,
       budgetGuard,
       tools: rt.tools,
@@ -320,12 +378,16 @@ export async function runHeadlessPrintMode(
         }
       : rt.config.routing;
 
-    const messages: Array<{ role: "system" | "user"; content: string }> = [
-      { role: "system", content: rt.config.systemPrompt },
+    const baseMessages: Message[] = resumedSession
+      ? resumedSession.getActiveMessages(effectiveSystemPrompt)
+      : [{ role: "system", content: effectiveSystemPrompt }];
+    const checkpointLen = baseMessages.length;
+    const messages: Message[] = [
+      ...baseMessages,
       { role: "user", content: userContent },
     ];
     const tracer = new TraceRecorder(
-      `oneshot-${Date.now()}`,
+      resumedSession ? resumedSession.sessionId : `oneshot-${Date.now()}`,
       tracesDir,
       rt.config.pricing,
     );
@@ -345,11 +407,11 @@ export async function runHeadlessPrintMode(
     const routedStream = executeRoutedTurnStream({
       client: rt.client,
       prepared: preparedRoute,
-      mainModel: rt.config.model,
-      fastModel: rt.config.fastModel,
+      mainModel: effectiveMainModel,
+      fastModel: effectiveFastModel,
       routing: effectiveRouting,
-      reasoningEffort: rt.config.reasoningEffort,
-      modelReasoning: rt.config.modelReasoning,
+      reasoningEffort: args.reasoningEffort ?? rt.config.reasoningEffort,
+      modelReasoning: effectiveModelReasoning,
       modelCapabilities,
       messages,
       fullTools: rt.tools,
@@ -375,7 +437,7 @@ export async function runHeadlessPrintMode(
       const turnRes = await runAgentTurn({
         client: rt.client,
         model: preparedRoute.decision.model,
-        fastModel: rt.config.fastModel,
+        fastModel: effectiveFastModel,
         messages,
         tools: preparedRoute.turnTools,
         hooks: rt.hooks,
@@ -390,6 +452,17 @@ export async function runHeadlessPrintMode(
         eventStream: routedStream,
         trace: tracer,
       });
+      if (resumedSession) {
+        const newMsgs = messages.slice(checkpointLen);
+        if (newMsgs[0]?.role === "user") {
+          newMsgs[0] = { role: "user", content: effectivePrompt };
+        }
+        appendTurnMessagesWithWindowTokens(
+          resumedSession,
+          newMsgs,
+          turnRes.lastWindowTokens,
+        );
+      }
       if (turnRes.finishReason === "workflow_failed") {
         process.exitCode = 1;
       } else if (turnRes.stopReason === "budget_exceeded") {
@@ -406,6 +479,7 @@ export async function runHeadlessPrintMode(
     let promptTokens = 0;
     let completionTokens = 0;
     let cachedInputTokens = 0;
+    let lastWindowTokens = 0;
     let estimatedCostUsd = 0;
     let cacheSavedUsd = 0;
     let stopReason: string | undefined;
@@ -430,6 +504,8 @@ export async function runHeadlessPrintMode(
         promptTokens += event.usage.promptTokens;
         completionTokens += event.usage.completionTokens;
         cachedInputTokens += cachedIn;
+        lastWindowTokens =
+          event.usage.promptTokens + event.usage.completionTokens;
         estimatedCostUsd += estimateTokenCostUsd(
           activeModel,
           event.usage.promptTokens,
@@ -459,6 +535,18 @@ export async function runHeadlessPrintMode(
       }
     }
 
+    if (resumedSession) {
+      const newMsgs = messages.slice(checkpointLen);
+      if (newMsgs[0]?.role === "user") {
+        newMsgs[0] = { role: "user", content: effectivePrompt };
+      }
+      appendTurnMessagesWithWindowTokens(
+        resumedSession,
+        newMsgs,
+        lastWindowTokens,
+      );
+    }
+
     const workflowFailed = finishReason === "workflow_failed";
     const budgetExceeded = stopReason === "budget_exceeded";
     const finalError =
@@ -473,6 +561,7 @@ export async function runHeadlessPrintMode(
     const result: HeadlessJsonResult = {
       ok: !finalError,
       output: outputText.trim(),
+      ...(resumedSession ? { sessionId: resumedSession.sessionId } : {}),
       model: activeModel,
       lane: activeLane,
       pattern: selectedPattern?.name ?? "react",
@@ -512,14 +601,14 @@ export async function runHeadlessPrintMode(
       error: err,
       stage: "headless",
       client: rt.client,
-      fastModel: rt.config.fastModel,
+      fastModel: effectiveFastModel,
       llmConfigured: rt.config.llmConfigured,
-      activeModel: rt.config.model,
+      activeModel: effectiveMainModel,
       pattern: patternName,
       contextHint: effectivePrompt.slice(0, 120),
     });
     emitHeadlessError(format, msg, {
-      model: rt.config.model,
+      model: effectiveMainModel,
       pattern: patternName,
       diagnosis,
     });

@@ -1,0 +1,375 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { HookManager } from "../src/agent/hooks.ts";
+import { createDefaultPatternRegistry } from "../src/agent/patterns/registry.ts";
+import { DEFAULT_BUDGET_CONFIG } from "../src/agent/budget-guard.ts";
+import { DEFAULT_ROUTING_CONFIG } from "../src/agent/model-router.ts";
+import { computeSlashCompletions } from "../src/cli/commands.ts";
+import { runHeadlessPrintMode } from "../src/cli/headless.ts";
+import { buildSlashCommandContext } from "../src/cli/repl-slash-bridge.ts";
+import { ReplSessionState } from "../src/cli/repl-state.ts";
+import type { AppConfig } from "../src/config.ts";
+import type { ChatRequest, LLMClient, StreamChunk } from "../src/llm/types.ts";
+import { PluginKernel } from "../src/plugin/kernel.ts";
+import { RpcEngine } from "../src/rpc/engine.ts";
+import { SessionTree } from "../src/session/tree.ts";
+import { SnapshotManager } from "../src/snapshot/manager.ts";
+import { ToolRegistry } from "../src/tools/types.ts";
+
+const tempDirs: string[] = [];
+function makeTmpDir(): string {
+  const d = mkdtempSync(join(tmpdir(), "forkagent-closure-"));
+  tempDirs.push(d);
+  return d;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const d = tempDirs.pop()!;
+    rmSync(d, { recursive: true, force: true });
+  }
+});
+
+function createMockConfig(cwd: string, overrides?: Partial<AppConfig>): AppConfig {
+  return {
+    apiKey: "sk-test",
+    baseUrl: "http://127.0.0.1:9999/v1",
+    clientName: "ForkAgent",
+    model: "base-brain",
+    fastModel: "base-fast",
+    llmConfigured: true,
+    llmSource: "test",
+    providers: {},
+    defaultProvider: "default",
+    cwd,
+    maxSteps: 8,
+    systemPrompt: "BASE_SYSTEM\n\n<user_profile>\n- 偏好中文\n</user_profile>",
+    promptName: "coding",
+    promptTemplateFile: join(process.cwd(), "prompts", "coding.md"),
+    agentsMdFiles: [],
+    skills: [],
+    userProfileBlock: "<user_profile>\n- 偏好中文\n</user_profile>",
+    skillRouterMode: "off",
+    intentGateMode: "auto",
+    reasoningEffort: "auto",
+    modelReasoning: { "base-brain": "low" },
+    routing: { ...DEFAULT_ROUTING_CONFIG, mode: "off" },
+    budget: { ...DEFAULT_BUDGET_CONFIG },
+    pricing: {},
+    skillRouterThreshold: 5,
+    skillMaxSelected: 2,
+    disabledSkills: [],
+    sessionRetentionDays: 3,
+    planRetentionDays: 3,
+    contextMaxTokens: 64000,
+    contextCompactThreshold: 0.75,
+    contextKeepRecent: 6,
+    disabledHooks: [],
+    disabledPlugins: [],
+    pluginConfigs: {},
+    mcpServers: {},
+    subagents: {},
+    memory: {
+      provider: "sqlite",
+      mcpServer: "shared-memory",
+      profilePath: join(cwd, "USER.md"),
+      autoDistill: false,
+      maxInject: 10,
+    },
+    themeName: "tokyo-night",
+    userName: "you",
+    configFiles: [],
+    ...overrides,
+  };
+}
+
+function createFakeClient(
+  onRequest?: (req: ChatRequest) => void,
+): LLMClient {
+  return {
+    async *streamChat(req: ChatRequest): AsyncGenerator<StreamChunk> {
+      onRequest?.(req);
+      yield { type: "text_delta", text: "ok-reply" };
+      yield {
+        type: "usage",
+        usage: { promptTokens: 20, completionTokens: 10, totalTokens: 30 },
+      };
+      yield { type: "done", finishReason: "stop" };
+    },
+  };
+}
+
+describe("本地改动核查与三端闭环验证", () => {
+  test("1. ReplSessionState 合并 session.reasoningOverrides 并同步启动期 Subagent 运行时", async () => {
+    const dir = makeTmpDir();
+    const sessionsDir = join(dir, "sessions");
+    const session = SessionTree.create(sessionsDir, dir);
+    session.setModelOverrides({ model: "session-brain", fastModel: "session-fast" });
+    session.setReasoningOverride("session-brain", "xhigh");
+
+    const tools = new ToolRegistry();
+    const hooks = new HookManager();
+    const plugins = new PluginKernel({ cwd: dir, tools, hooks });
+    let syncedPayload: { model: string; fastModel: string } | null = null;
+    await plugins.register({
+      name: "mock-subagent",
+      setup(ctx) {
+        ctx.provide("subagent", {
+          updateRuntimeLLM: (p: { model: string; fastModel: string }) => {
+            syncedPayload = { model: p.model, fastModel: p.fastModel };
+          },
+        });
+      },
+    });
+
+    const state = new ReplSessionState({
+      client: createFakeClient(),
+      config: createMockConfig(dir),
+      tools,
+      hooks,
+      plugins,
+      session,
+      sessionsDir,
+      snapshots: new SnapshotManager({ cwd: dir }),
+    });
+
+    // 构造期即同步 Subagent 使用会话还原后的大小脑
+    expect(syncedPayload).toEqual({
+      model: "session-brain",
+      fastModel: "session-fast",
+    });
+    // /think -s 的会话级思考覆盖必须出现在 getEffectiveModelReasoning() 中供推理管线消费
+    expect(state.getEffectiveModelReasoning()["session-brain"]).toBe("xhigh");
+    expect(state.getEffectiveModelReasoning()["base-brain"]).toBe("low");
+    state.dispose();
+  });
+
+  test("2. 全局/项目级 /model 切换后执行 /new 不会回退到启动旧模型", () => {
+    const dir = makeTmpDir();
+    const sessionsDir = join(dir, "sessions");
+    const session = SessionTree.create(sessionsDir, dir);
+    const tools = new ToolRegistry();
+    const hooks = new HookManager();
+    const plugins = new PluginKernel({ cwd: dir, tools, hooks });
+
+    const state = new ReplSessionState({
+      client: createFakeClient(),
+      config: createMockConfig(dir),
+      tools,
+      hooks,
+      plugins,
+      session,
+      sessionsDir,
+      snapshots: new SnapshotManager({ cwd: dir }),
+      reloadOverrides: { model: "cli-override-model" },
+    });
+
+    const slashCtx = buildSlashCommandContext(state);
+    // 模拟 /model persisted-brain（非 -s 持久化切换）
+    slashCtx.setModel("persisted-brain", true);
+    slashCtx.setFastModel("persisted-fast", true);
+
+    expect(state.currentModel).toBe("persisted-brain");
+    expect(state.config.model).toBe("persisted-brain");
+    expect(state.opts.reloadOverrides?.model).toBeUndefined();
+
+    // 开启新会话（/new）应继承新持久化模型而非回退 base-brain
+    const fresh = SessionTree.create(sessionsDir, dir);
+    state.switchSession(fresh);
+    expect(state.currentModel).toBe("persisted-brain");
+    expect(state.currentFastModel).toBe("persisted-fast");
+    state.dispose();
+  });
+
+  test("3. /prompt 热切换与会话还原均保留 ~/.forkagent/USER.md 用户画像块", () => {
+    const dir = makeTmpDir();
+    const sessionsDir = join(dir, "sessions");
+    const session = SessionTree.create(sessionsDir, dir);
+    const tools = new ToolRegistry();
+    const hooks = new HookManager();
+    const plugins = new PluginKernel({ cwd: dir, tools, hooks });
+
+    const state = new ReplSessionState({
+      client: createFakeClient(),
+      config: createMockConfig(dir),
+      tools,
+      hooks,
+      plugins,
+      session,
+      sessionsDir,
+      snapshots: new SnapshotManager({ cwd: dir }),
+    });
+
+    const slashCtx = buildSlashCommandContext(state);
+    slashCtx.switchPrompt("review");
+    expect(state.config.promptName).toBe("review");
+    expect(state.config.systemPrompt).toContain("<user_profile>");
+    expect(state.config.systemPrompt).toContain("偏好中文");
+
+    // 重新从磁盘加载并恢复该会话时也保留 userProfileBlock
+    const reloaded = SessionTree.load(session.filePath);
+    const fresh = SessionTree.create(sessionsDir, dir);
+    state.switchSession(fresh);
+    expect(state.config.promptName).toBe("coding");
+
+    state.switchSession(reloaded);
+    expect(state.config.promptName).toBe("review");
+    expect(state.config.systemPrompt).toContain("<user_profile>");
+    state.dispose();
+  });
+
+  test("4. /think 行内补全动态对齐当前模型真实支持档位并置顶当前项", () => {
+    const res = computeSlashCompletions("/think ", {
+      getPromptProfiles: () => [],
+      getSkills: () => [],
+      getCachedModels: () => [],
+      getCurrentReasoning: () => "xhigh",
+      getModelReasoningLevels: () => ["high", "xhigh"],
+    });
+
+    const values = res.candidates.map((c) => c.value);
+    expect(values).toEqual(["xhigh", "auto", "high"]);
+    expect(res.candidates[0]?.isCurrent).toBe(true);
+    expect(res.candidates[0]?.desc).toContain("✓ 当前");
+    expect(values).not.toContain("none");
+    expect(values).not.toContain("medium");
+  });
+
+  test("5. RpcEngine 闭环会话级 model/prompt/reasoning 持久化、隔离与还原", async () => {
+    const dir = makeTmpDir();
+    const sessionsDir = join(dir, "sessions");
+    const tools = new ToolRegistry();
+    const hooks = new HookManager();
+    const plugins = new PluginKernel({ cwd: dir, tools, hooks });
+
+    const engine = new RpcEngine({
+      client: createFakeClient(),
+      config: createMockConfig(dir),
+      tools,
+      hooks,
+      plugins,
+      sessionsDir,
+      patterns: createDefaultPatternRegistry(),
+      snapshots: new SnapshotManager({ cwd: dir }),
+    });
+
+    const s1 = engine.getCurrentSession();
+    s1.appendMessage({ role: "user", content: "hello s1" });
+
+    await engine.dispatch({
+      id: 1,
+      method: "agent.setModel",
+      params: { model: "rpc-custom-brain" },
+    });
+    await engine.dispatch({
+      id: 2,
+      method: "agent.setPrompt",
+      params: { prompt: "research" },
+    });
+    await engine.dispatch({
+      id: 3,
+      method: "agent.setReasoning",
+      params: { level: "high", scope: "session" },
+    });
+
+    // 切换到新会话：应隔离回退默认配置
+    await engine.dispatch({ id: 4, method: "session.create" });
+    const infoNew = engine.getInfo();
+    expect(infoNew.model).toBe("base-brain");
+    expect(infoNew.promptProfile).toBe("coding");
+    expect(infoNew.reasoningEffort).toBe("low");
+
+    // 切回 s1：应自动还原 s1 专属配置
+    await engine.dispatch({
+      id: 5,
+      method: "session.switch",
+      params: { sessionId: s1.sessionId },
+    });
+    const infoRestored = engine.getInfo();
+    expect(infoRestored.model).toBe("rpc-custom-brain");
+    expect(infoRestored.promptProfile).toBe("research");
+    expect(infoRestored.reasoningEffort).toBe("high");
+  });
+
+  test("6. Headless -p -s <sessionId> 续聊历史会话并还原会话级模型/思考覆盖", async () => {
+    const dir = makeTmpDir();
+    const sessionsDir = join(dir, "sessions");
+    const existing = SessionTree.create(sessionsDir, dir, "续聊测试");
+    existing.appendMessage({ role: "user", content: "第一轮问题" });
+    existing.appendMessage({ role: "assistant", content: "第一轮回答" });
+    existing.setModelOverrides({ model: "session-headless-model" });
+    existing.setReasoningOverride("session-headless-model", "high");
+
+    const captured: ChatRequest[] = [];
+    const client = createFakeClient((req) => captured.push(req));
+    const tools = new ToolRegistry();
+    const hooks = new HookManager();
+    const plugins = new PluginKernel({ cwd: dir, tools, hooks });
+    const patterns = createDefaultPatternRegistry();
+    const snapshots = new SnapshotManager({ cwd: dir });
+
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...a: unknown[]) => {
+      logs.push(a.map(String).join(" "));
+    };
+    let res;
+    try {
+      res = await runHeadlessPrintMode(
+        {
+          printPrompt: "继续第二轮",
+          sessionTarget: existing.sessionId,
+          outputFormat: "json",
+          listSessions: false,
+          listModels: false,
+          listSkills: false,
+          listThemes: false,
+          listPatterns: false,
+          listWorkflows: false,
+          doctorMode: false,
+          initMode: false,
+          docMode: false,
+          rpcMode: false,
+          serveMode: false,
+          debugMode: false,
+          noTheme: false,
+          upgradeMode: null,
+          upgradeStash: false,
+          vars: {},
+          showHelp: false,
+        },
+        {
+          config: createMockConfig(dir),
+          client,
+          tools,
+          hooks,
+          patterns,
+          snapshots,
+          plugins,
+          customHooks: [],
+          sessionsDir,
+        },
+        { stdinText: "" },
+      );
+    } finally {
+      console.log = origLog;
+    }
+
+    if (!res) {
+      throw new Error(`headless returned null, logs=${logs.join("\n")}`);
+    }
+    expect(res.ok).toBe(true);
+    expect(res?.sessionId).toBe(existing.sessionId);
+    expect(res?.model).toBe("session-headless-model");
+    expect(captured.length).toBe(1);
+    expect(captured[0]!.model).toBe("session-headless-model");
+    expect(captured[0]!.messages.some((m) => m.content === "第一轮问题")).toBe(true);
+    expect(captured[0]!.messages.some((m) => m.content === "继续第二轮")).toBe(true);
+
+    // 验证新消息已落盘回原会话 JSONL
+    const reloaded = SessionTree.load(existing.filePath);
+    expect(reloaded.getNodeCount()).toBe(4);
+  });
+});

@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { BudgetGuard } from "../agent/budget-guard.ts";
 import {
@@ -124,6 +124,7 @@ export class RpcEngine {
   private activeAbort: AbortController | null = null;
   private activeRequestId: string | number | null = null;
   private currentModel: string;
+  private currentFastModel: string;
   private currentPromptName: string;
   private currentPatternName: string;
   private currentUserName: string;
@@ -136,7 +137,9 @@ export class RpcEngine {
   constructor(private readonly opts: RpcEngineOptions) {
     this.session =
       opts.session ?? SessionTree.create(opts.sessionsDir, opts.config.cwd);
-    this.currentModel = opts.config.model;
+    this.currentModel = this.session.modelOverride || opts.config.model;
+    this.currentFastModel =
+      this.session.fastModelOverride || opts.config.fastModel;
     this.currentPromptName = opts.config.promptName;
     this.currentUserName = opts.config.userName || DEFAULT_USER_NAME;
     this.currentSystemPrompt = opts.config.systemPrompt;
@@ -156,7 +159,7 @@ export class RpcEngine {
       patterns: this.patterns,
       cwd: opts.config.cwd,
       model: this.currentModel,
-      fastModel: opts.config.fastModel,
+      fastModel: this.currentFastModel,
       systemPrompt: this.currentSystemPrompt,
       maxSteps: opts.config.maxSteps,
       contextMaxTokens: opts.config.contextMaxTokens,
@@ -169,11 +172,47 @@ export class RpcEngine {
       budget: opts.config.budget,
       pricing: opts.config.pricing,
     });
+    this.applySessionOverrides();
     this.methodHandlers = this.buildMethodHandlers();
+  }
+
+  private applySessionOverrides(): void {
+    this.currentModel = this.session.modelOverride || this.opts.config.model;
+    this.currentFastModel =
+      this.session.fastModelOverride || this.opts.config.fastModel;
+    this.runtime.model = this.currentModel;
+    this.runtime.fastModel = this.currentFastModel;
+
+    const targetPrompt =
+      this.session.promptOverride || this.opts.config.promptName;
+    if (targetPrompt && targetPrompt !== this.currentPromptName) {
+      const resolved = resolvePromptTemplatePath(
+        this.opts.config.cwd,
+        targetPrompt,
+      );
+      if (existsSync(resolved.filePath)) {
+        this.currentPromptName = resolved.name;
+        this.currentSystemPrompt = buildSystemPrompt({
+          cwd: this.opts.config.cwd,
+          prompt: targetPrompt,
+          agentsMd: this.opts.config.agentsMdContent,
+          skillsIndex: this.opts.config.skillsIndex,
+          extraInstructions: this.opts.config.extraInstructions,
+          userProfile: this.opts.config.userProfileBlock,
+        });
+        this.runtime.systemPrompt = this.currentSystemPrompt;
+      }
+    } else if (!this.session.promptOverride && this.currentPromptName !== this.opts.config.promptName) {
+      this.currentPromptName = this.opts.config.promptName;
+      this.currentSystemPrompt = this.opts.config.systemPrompt;
+      this.runtime.systemPrompt = this.currentSystemPrompt;
+    }
+    this.snapshots.setSessionId(this.session.sessionId);
   }
 
   private syncSessionToRuntime(): void {
     this.runtime.setSession(this.session);
+    this.applySessionOverrides();
   }
 
   /**
@@ -226,7 +265,7 @@ export class RpcEngine {
       error: err,
       stage,
       client: this.opts.client,
-      fastModel: this.opts.config.fastModel,
+      fastModel: this.currentFastModel,
       llmConfigured: this.opts.config.llmConfigured,
       activeModel: this.currentModel,
       pattern: this.currentPatternName,
@@ -243,17 +282,17 @@ export class RpcEngine {
       version: EMBEDDED_VERSION,
       cwd: this.opts.config.cwd,
       model: this.currentModel,
-      fastModel: this.opts.config.fastModel,
+      fastModel: this.currentFastModel,
       fastModelHealth: getFastModelHealthTracker(this.opts.client)?.getSnapshot() ?? {
         status: "healthy" as const,
-        model: this.opts.config.fastModel,
+        model: this.currentFastModel,
         consecutiveFailures: 0,
         isFatal: false,
         lastFailedAt: 0,
       },
       reasoningEffort: this.runtime.getEffectiveReasoningSetting(this.currentModel),
       reasoningLevels: this.runtime.getModelReasoningLevels(this.currentModel),
-      modelReasoning: { ...this.runtime.modelReasoning },
+      modelReasoning: this.runtime.getEffectiveModelReasoning(),
       promptProfile: this.currentPromptName,
       pattern: this.currentPatternName,
       userName: this.currentUserName,
@@ -398,6 +437,7 @@ export class RpcEngine {
         if (!model) throw new Error("agent.setModel 必须提供 model 参数");
         this.currentModel = model;
         this.runtime.model = model;
+        this.session.setModelOverrides({ model });
         return this.getInfo();
       },
 
@@ -420,7 +460,12 @@ export class RpcEngine {
             `模型 ${targetModel} 仅支持以下思考级别: ${allowed.join(" | ")}`,
           );
         }
-        this.runtime.modelReasoning[targetModel] = parsed;
+        if (params.scope === "session") {
+          this.session.setReasoningOverride(targetModel, parsed);
+        } else {
+          this.runtime.modelReasoning[targetModel] = parsed;
+          this.session.setReasoningOverride(targetModel, null);
+        }
         return this.getInfo();
       },
 
@@ -446,8 +491,10 @@ export class RpcEngine {
           agentsMd: this.opts.config.agentsMdContent,
           skillsIndex: this.opts.config.skillsIndex,
           extraInstructions: this.opts.config.extraInstructions,
+          userProfile: this.opts.config.userProfileBlock,
         });
         this.runtime.systemPrompt = this.currentSystemPrompt;
+        this.session.setPromptOverride(resolved.name);
         return this.getInfo();
       },
 
@@ -538,7 +585,7 @@ export class RpcEngine {
         return {
           sessionId: this.session.sessionId,
           model: this.currentModel,
-          fastModel: this.opts.config.fastModel,
+          fastModel: this.currentFastModel,
           routingMode: this.opts.config.routing.mode,
           session,
           daily,

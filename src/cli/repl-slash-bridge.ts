@@ -50,13 +50,25 @@ export function buildSlashCommandContext(
     sessionsDir: state.opts.sessionsDir,
     tools: state.opts.tools,
     getModel: () => state.currentModel,
-    setModel: (m) => {
+    setModel: (m, updateConfigBase = false) => {
       state.currentModel = m;
+      if (updateConfigBase) {
+        state.config = { ...state.config, model: m };
+        if (state.opts.reloadOverrides?.model) {
+          state.opts.reloadOverrides.model = undefined;
+        }
+      }
       state.syncSubagentRuntime();
     },
     getFastModel: () => state.currentFastModel,
-    setFastModel: (m) => {
+    setFastModel: (m, updateConfigBase = false) => {
       state.currentFastModel = m;
+      if (updateConfigBase) {
+        state.config = { ...state.config, fastModel: m };
+        if (state.opts.reloadOverrides?.fastModel) {
+          state.opts.reloadOverrides.fastModel = undefined;
+        }
+      }
       state.fastModelHealth.reset();
       state.syncSubagentRuntime();
     },
@@ -199,6 +211,7 @@ export function buildSlashCommandContext(
         agentsMd: state.config.agentsMdContent,
         skillsIndex: state.config.skillsIndex,
         extraInstructions: state.config.extraInstructions,
+        userProfile: state.config.userProfileBlock,
       });
       if (state.opts.reloadOverrides?.prompt) {
         state.opts.reloadOverrides.prompt = undefined;

@@ -230,8 +230,20 @@ export class AgentRuntime {
     return getModelSupportedReasoningLevels(this.getModelCapabilitiesMap()[id]);
   }
 
+  getEffectiveModelReasoning(): Record<string, ReasoningEffortSetting> {
+    const merged: Record<string, ReasoningEffortSetting> = {
+      ...this.modelReasoning,
+    };
+    for (const [mId, lvl] of Object.entries(this.session.reasoningOverrides)) {
+      if (lvl) merged[mId] = lvl as ReasoningEffortSetting;
+    }
+    return merged;
+  }
+
   getEffectiveReasoningSetting(modelOverride?: string): ReasoningEffortSetting {
     const id = modelOverride || this.model;
+    const sessionLvl = this.session.reasoningOverrides[id];
+    if (sessionLvl) return sessionLvl as ReasoningEffortSetting;
     return this.modelReasoning[id] ?? this.reasoningEffort ?? "auto";
   }
 
@@ -330,7 +342,7 @@ export class AgentRuntime {
       slowMaxSteps: maxSteps,
     };
     const effectiveModelReasoning: Record<string, ReasoningEffortSetting> = {
-      ...this.modelReasoning,
+      ...this.getEffectiveModelReasoning(),
       ...(params.reasoningEffort ? { [model]: params.reasoningEffort } : {}),
     };
     const modelCapabilities = this.getModelCapabilitiesMap();

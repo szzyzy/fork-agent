@@ -204,21 +204,21 @@ export class SessionTree {
     const raw = readFileSync(filePath, "utf-8");
     const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
 
-    let meta: SessionMetaRecord | null = null;
+    let firstMeta: SessionMetaRecord | null = null;
     const records: SessionRecord[] = [];
     for (const line of lines) {
       const rec = JSON.parse(line) as SessionRecord;
       records.push(rec);
-      if (rec.type === "session_meta") {
-        meta = meta ? { ...meta, ...rec } : rec;
+      if (rec.type === "session_meta" && !firstMeta) {
+        firstMeta = rec;
       }
     }
 
-    if (!meta) {
+    if (!firstMeta) {
       throw new Error(`会话文件缺少 session_meta 头: ${filePath}`);
     }
 
-    const tree = new SessionTree(meta, filePath);
+    const tree = new SessionTree(firstMeta, filePath);
     for (const rec of records) {
       if (rec.type === "session_meta") {
         tree.applyMetaRecord(rec);

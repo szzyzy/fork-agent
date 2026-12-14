@@ -118,8 +118,9 @@ export async function handleConfigSlashCommand(
             .join(" · "),
         })),
         onSelect: ({ id }) => {
-          if (isFast) ctx.setFastModel(id);
-          else ctx.setModel(id);
+          const persistBase = scope !== "session";
+          if (isFast) ctx.setFastModel(id, persistBase);
+          else ctx.setModel(id, persistBase);
 
           const activeSession = ctx.getSession();
           if (scope === "session") {

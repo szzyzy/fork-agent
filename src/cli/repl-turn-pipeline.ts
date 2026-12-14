@@ -404,6 +404,7 @@ export async function executeReplUserTurn(
       : undefined) ??
     state.patternRegistry.get(state.activePatternName);
 
+  const effectiveModelReasoning = state.getEffectiveModelReasoning();
   state.budgetGuard.updateConfig(state.config.budget);
   const preparedRoute = await prepareRoutedTurn({
     userQuery: trimmed,
@@ -414,7 +415,7 @@ export async function executeReplUserTurn(
     fastModel: state.currentFastModel,
     routing: state.config.routing,
     reasoningEffort: state.config.reasoningEffort,
-    modelReasoning: state.modelReasoning,
+    modelReasoning: effectiveModelReasoning,
     modelCapabilities: state.buildModelCapabilitiesMap(),
     budgetGuard: state.budgetGuard,
     tools: state.opts.tools,
@@ -460,7 +461,7 @@ export async function executeReplUserTurn(
       fastModel: state.currentFastModel,
       routing: state.config.routing,
       reasoningEffort: state.config.reasoningEffort,
-      modelReasoning: state.modelReasoning,
+      modelReasoning: effectiveModelReasoning,
       modelCapabilities: state.buildModelCapabilitiesMap(),
       messages: turnMessages,
       fullTools: state.opts.tools,

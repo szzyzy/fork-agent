@@ -107,7 +107,7 @@ export class ReplSessionState {
   private basePromptName: string;
   private baseIntentGateMode: AppConfig["intentGateMode"];
   public readonly fastModelHealth: FastModelHealthTracker;
-  public readonly modelReasoning: Record<string, ReasoningEffortSetting>;
+  public modelReasoning: Record<string, ReasoningEffortSetting>;
   public readonly tracesDir: string;
   public readonly budgetGuard: BudgetGuard;
   public debugMode: boolean;
@@ -175,6 +175,7 @@ export class ReplSessionState {
       getFastModel: () => this.currentFastModel,
     });
     this.client = this.wrapObservedClient(opts.client);
+    this.syncSubagentRuntime();
     this.modelReasoning = { ...this.config.modelReasoning };
     this.tracesDir = join(this.config.cwd, ".forkagent", "traces");
     this.budgetGuard = new BudgetGuard(
@@ -242,6 +243,16 @@ export class ReplSessionState {
         ? (raw as unknown as { inner: LLMClient }).inner
         : raw;
     return new HealthObservingLLMClient(inner, this.fastModelHealth);
+  }
+
+  getEffectiveModelReasoning(): Record<string, ReasoningEffortSetting> {
+    const merged: Record<string, ReasoningEffortSetting> = {
+      ...this.modelReasoning,
+    };
+    for (const [mId, lvl] of Object.entries(this.session.reasoningOverrides)) {
+      if (lvl) merged[mId] = lvl as ReasoningEffortSetting;
+    }
+    return merged;
   }
 
   getCurrentReasoningEffort(): ReasoningEffortSetting {
@@ -396,6 +407,7 @@ export class ReplSessionState {
           agentsMd: nextConfig.agentsMdContent,
           skillsIndex: nextConfig.skillsIndex,
           extraInstructions: nextConfig.extraInstructions,
+          userProfile: nextConfig.userProfileBlock,
         });
         nextConfig = {
           ...nextConfig,
@@ -447,6 +459,8 @@ export class ReplSessionState {
       this.session.fastModelOverride ||
       this.opts.reloadOverrides?.fastModel ||
       next.fastModel;
+    this.modelReasoning = { ...next.modelReasoning };
+    this.budgetGuard.updateConfig(next.budget);
     this.fastModelHealth.reset();
     this.client = this.wrapObservedClient(createLLMClientFromConfig(next));
     this.syncSubagentRuntime();
@@ -506,6 +520,8 @@ export class ReplSessionState {
         this.session.fastModelOverride ||
         this.opts.reloadOverrides?.fastModel ||
         next.fastModel;
+      this.modelReasoning = { ...next.modelReasoning };
+      this.budgetGuard.updateConfig(next.budget);
       this.fastModelHealth.reset();
       this.client = this.wrapObservedClient(createLLMClientFromConfig(next));
       this.syncSubagentRuntime();

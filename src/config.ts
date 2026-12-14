@@ -85,6 +85,8 @@ export interface AppConfig {
   skills: SkillMeta[];
   /** 静态模式下的 Skills 索引文本块（小脑路由激活时为 undefined，避免撑爆 System Prompt） */
   skillsIndex?: string;
+  /** 来自 ~/.forkagent/USER.md 的用户画像文本块（热切换 Prompt 预设与会话还原时保留） */
+  userProfileBlock?: string;
   /** 小脑技能路由模式 */
   skillRouterMode: SkillRouterMode;
   /** 意图清晰度门禁模式（auto=智能分档 / off=关闭 / strict=严格对齐，默认 auto） */
@@ -1123,6 +1125,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     agentsMdContent,
     skills,
     skillsIndex,
+    userProfileBlock: userProfileBlock || undefined,
     skillRouterMode,
     skillRouterThreshold,
     skillMaxSelected,

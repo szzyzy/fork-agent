@@ -4,6 +4,7 @@ import { discoverWorkflows } from "../agent/patterns/workflow.ts";
 import { listPlans } from "../agent/plan-store.ts";
 import { listPromptProfiles } from "../agent/prompt.ts";
 import { DEFAULT_USER_NAME } from "../config/preferences.ts";
+import { getModelSupportedReasoningLevels } from "../llm/types.ts";
 import { SessionTree } from "../session/tree.ts";
 import type { SubagentManager } from "../subagent/runner.ts";
 import { promptInteractiveChoice } from "./choice-picker.ts";
@@ -153,6 +154,10 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
             getCurrentPattern: () => state.activePatternName,
             getCurrentMode: () => state.permissionMode,
             getCurrentReasoning: () => state.getCurrentReasoningEffort(),
+            getModelReasoningLevels: () =>
+              getModelSupportedReasoningLevels(
+                state.buildModelCapabilitiesMap()[state.currentModel],
+              ),
             getCurrentGate: () => state.config.intentGateMode,
             getSessions: () => SessionTree.listSessions(opts.sessionsDir),
             getCopyableBlocks: () => state.copyBuffer.list(),

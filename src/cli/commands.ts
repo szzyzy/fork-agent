@@ -63,6 +63,7 @@ export interface CompletionContext {
   getCurrentPattern?: () => string;
   getCurrentMode?: () => string;
   getCurrentReasoning?: () => string;
+  getModelReasoningLevels?: () => string[];
   getCurrentGate?: () => string;
   getSessions?: () => SessionSummary[];
   getCopyableBlocks?: () => CopyableBlock[];
@@ -762,17 +763,42 @@ const GENERAL_COMMANDS: CommandNode[] = [
       {
         name: "级别",
         desc: "思考深度档位",
-        complete: (ctx) =>
-          prioritizeCurrentCandidate(
+        complete: (ctx) => {
+          const host = getHostCtx(ctx);
+          const levelDescs: Record<string, string> = {
+            none: "关闭深度思考（thinking=off，极速低成本）",
+            minimal: "极简思考（最小推理预算）",
+            low: "轻度思考（轻量推理预算，兼顾速度）",
+            medium: "中度思考（均衡推理与延迟）",
+            high: "深度思考（高推理预算，适合复杂任务）",
+            xhigh: "超深度思考（极高推理预算，适合难题攻坚）",
+            max: "极限思考（最高推理预算上限）",
+          };
+          const supported = host.getModelReasoningLevels
+            ? host.getModelReasoningLevels()
+            : ["none", "low", "medium", "high"];
+          if (supported.length === 0) return [];
+          const slowDefault = supported.includes("high")
+            ? "high"
+            : supported[supported.length - 1];
+          return prioritizeCurrentCandidate(
             [
-              { value: "auto", label: "auto", desc: "按双控路由自动选择（快车道 none / 慢车道 high）", submitOnEnter: true },
-              { value: "none", label: "none", desc: "关闭深度思考（thinking=off，极速低成本）", submitOnEnter: true },
-              { value: "low", label: "low", desc: "轻度思考（轻量推理预算）", submitOnEnter: true },
-              { value: "medium", label: "medium", desc: "中度思考（均衡推理与延迟）", submitOnEnter: true },
-              { value: "high", label: "high", desc: "深度思考（最高推理预算）", submitOnEnter: true },
+              {
+                value: "auto",
+                label: "auto",
+                desc: `按双控路由自动选择（快车道 ${supported[0]} / 慢车道 ${slowDefault}）`,
+                submitOnEnter: true,
+              },
+              ...supported.map((lvl) => ({
+                value: lvl,
+                label: lvl,
+                desc: levelDescs[lvl] ?? `模型固定思考档位: ${lvl}`,
+                submitOnEnter: true,
+              })),
             ],
-            getHostCtx(ctx).getCurrentReasoning?.(),
-          ),
+            host.getCurrentReasoning?.(),
+          );
+        },
       },
     ],
   },
