@@ -745,7 +745,17 @@ export async function readInteractiveInput(
         const slice = menuCandidates.slice(start, start + visibleCount);
 
         const maxCols = Math.max(40, termCols - 2);
-        buf += `\n${c.muted}  ↑/↓ 选择 · Enter 确认 · Tab 补全 · Esc 关闭 (${menuIndex + 1}/${total})${c.reset}`;
+        const currentItem = menuCandidates.find((it) => it.isCurrent);
+        const currentHint = currentItem ? ` · 当前: ${currentItem.label}` : "";
+        let headerLine = `  ↑/↓ 选择 · Enter 确认 · Tab 补全 · Esc 关闭 (${menuIndex + 1}/${total})${currentHint}`;
+        if (terminalWidth(headerLine) > maxCols) {
+          const compact = `  ↑/↓ 选择 · Enter 确认 (${menuIndex + 1}/${total})${currentHint}`;
+          headerLine =
+            terminalWidth(compact) <= maxCols
+              ? compact
+              : `  (${menuIndex + 1}/${total})${currentHint}`.slice(0, maxCols);
+        }
+        buf += `\n${c.muted}${headerLine}${c.reset}`;
         renderedMenuLines++;
 
         for (let i = 0; i < slice.length; i++) {
@@ -761,6 +771,8 @@ export async function readInteractiveInput(
 
           if (isSelected) {
             buf += `\n${c.highlightBg}${c.primary}${c.bold} ${theme.icons.selected} ${label}${c.reset}${c.highlightBg} ${desc}${c.reset}`;
+          } else if (item.isCurrent) {
+            buf += `\n ${c.success}✓${c.reset} ${c.success}${c.bold}${label}${c.reset} ${c.muted}${desc}${c.reset}`;
           } else {
             buf += `\n   ${c.primary}${label}${c.reset} ${c.muted}${desc}${c.reset}`;
           }

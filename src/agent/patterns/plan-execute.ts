@@ -94,7 +94,7 @@ function extractLastUserGoal(messages: Message[]): string {
 export const planExecutePattern: AgentPattern = {
   name: "plan-execute",
   label: "Plan-Execute",
-  icon: "🗺",
+  icon: "☑",
   description: "先规划结构化步骤清单，再逐项执行并在遇阻时自动 Re-plan 重规划",
   source: "builtin",
   async *run(ctx: PatternRunContext): AsyncGenerator<PatternEvent> {

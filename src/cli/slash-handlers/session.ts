@@ -297,6 +297,14 @@ export async function handleSessionSlashCommand(
       console.log(
         `${ANSI.green}已切换到会话 ${loaded.sessionId}${loaded.title ? ` (${loaded.title})` : ""}${ANSI.reset} ${ANSI.dim}(nodes=${loaded.getNodeCount()}, HEAD=${loaded.headId ?? "root"})${ANSI.reset}\n`,
       );
+      const restoredModels: string[] = [];
+      if (loaded.modelOverride) restoredModels.push(`大脑=${loaded.modelOverride}`);
+      if (loaded.fastModelOverride) restoredModels.push(`小脑=${loaded.fastModelOverride}`);
+      if (restoredModels.length > 0) {
+        console.log(
+          `${ANSI.dim}已自动还原该会话专属模型: ${restoredModels.join(" · ")}${ANSI.reset}\n`,
+        );
+      }
       if (loaded.getNodeCount() > 0) {
         const cfg = ctx.getConfig();
         printSessionReplay(

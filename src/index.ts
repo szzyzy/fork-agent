@@ -6,7 +6,7 @@ import {
 import { parseArgs, printUsage } from "./cli/args.ts";
 import { bootstrapRuntime, dispatchRunMode } from "./cli/bootstrap.ts";
 import { dispatchEarlyCommand } from "./cli/entry-commands.ts";
-import { loadTheme, setActiveTheme } from "./cli/theme.ts";
+import { loadTheme, NO_THEME_NAME, setActiveTheme } from "./cli/theme.ts";
 import { loadConfig } from "./config.ts";
 
 async function main(): Promise<void> {
@@ -21,7 +21,7 @@ async function main(): Promise<void> {
     fastModel: args.fastModel,
     reasoningEffort: args.reasoningEffort,
     prompt: args.promptProfile,
-    theme: args.theme,
+    theme: args.noTheme ? NO_THEME_NAME : args.theme,
     configPath: args.configPath,
   });
 

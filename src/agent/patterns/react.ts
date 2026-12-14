@@ -8,7 +8,7 @@ import type { AgentPattern, PatternEvent, PatternRunContext } from "./types.ts";
 export const reactPattern: AgentPattern = {
   name: "react",
   label: "ReAct",
-  icon: "⚡",
+  icon: "↯",
   description: "默认边想边做循环（Reason → Tool → Observe），适合通用交互与快速探索",
   source: "builtin",
   async *run(ctx: PatternRunContext): AsyncGenerator<PatternEvent> {

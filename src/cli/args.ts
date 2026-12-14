@@ -17,6 +17,7 @@ export interface CliArgs {
   reasoningEffort?: ReasoningEffortSetting;
   promptProfile?: string;
   theme?: string;
+  noTheme: boolean;
   pattern?: string;
   mode?: PermissionMode;
   configPath?: string;
@@ -220,6 +221,7 @@ const FLAG_SPECS: FlagSpec[] = [
   },
   { flags: ["--prompt"], apply: setString("promptProfile") },
   { flags: ["--theme"], apply: setString("theme") },
+  { flags: ["--notheme", "--no-theme"], apply: setBool("noTheme") },
   {
     flags: ["--pattern"],
     apply: setString("pattern", (v) => v.trim().toLowerCase()),
@@ -253,6 +255,7 @@ export function parseArgs(argv: string[]): CliArgs {
     listPrompts: false,
     listSkills: false,
     listThemes: false,
+    noTheme: false,
     listPatterns: false,
     listSessions: false,
     completeSessions: false,
@@ -294,6 +297,7 @@ export function printUsage(): void {
   bun run src/index.ts --prompts         列出 prompts/*.md 全部可用角色预设
   bun run src/index.ts --skills          列出已自动发现的 Skills（渐进式披露索引）
   bun run src/index.ts --theme <name>    选择配色主题（如 tokyo-night / catppuccin / dracula / minimal）
+  bun run src/index.ts --notheme         无皮肤纯文本安全模式启动（主题显示异常时用于应急进入并重选 /theme）
   bun run src/index.ts --themes          列出 themes/*.yml 全部可用配色主题（带色板预览）
   bun run src/index.ts --pattern <name>  指定 Agent 执行范式（react / plan-execute / reflexion / workflow，兼容 -p 无头运行）
   bun run src/index.ts --patterns        列出全部已注册执行范式与确定性 YAML 工作流

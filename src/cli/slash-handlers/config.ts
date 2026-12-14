@@ -83,7 +83,7 @@ export async function handleConfigSlashCommand(
             const fresh = await client.listModels();
             if (fresh.length > 0) {
               ctx.setCachedModels(fresh);
-              models = fresh;
+              models = ctx.getCachedModels();
             }
           } catch (err) {
             if (models.length === 0) {
@@ -121,6 +121,17 @@ export async function handleConfigSlashCommand(
           if (isFast) ctx.setFastModel(id);
           else ctx.setModel(id);
 
+          const activeSession = ctx.getSession();
+          if (scope === "session") {
+            activeSession.setModelOverrides(
+              isFast ? { fastModel: id } : { model: id },
+            );
+          } else {
+            activeSession.setModelOverrides(
+              isFast ? { fastModel: null } : { model: null },
+            );
+          }
+
           const cfg = ctx.getConfig();
           const saved = persistModelSelection(
             cfg.cwd,
@@ -133,7 +144,7 @@ export async function handleConfigSlashCommand(
 
           const scopeNote =
             scope === "session"
-              ? "仅本会话临时生效（子代理已同步）"
+              ? "仅当前会话生效，已写入会话记录（/resume 与 -s 恢复时自动还原，子代理已同步）"
               : scope === "local"
                 ? "仅当前项目生效，已写入 forkagent.local.yml（新会话与子代理已同步）"
                 : saved.syncedLocal
@@ -181,13 +192,15 @@ export async function handleConfigSlashCommand(
     case "/theme": {
       const cfg = ctx.getConfig();
       const themes = listThemes(cfg.cwd);
+      const isPlain = cfg.themeName === "none";
       await runCommandSelector({
         title: `选择终端配色主题（当前: ${cfg.themeName}，全局自动记忆）`,
         arg: cmd === "/themes" ? "" : arg,
         usageHint: "/theme <名称|序号>",
+        allowCustom: true,
         items: themes.map((t) => ({
           id: t.name,
-          label: `${t.swatches} ${t.name}`,
+          label: isPlain ? t.name : `${t.swatches} ${t.name}`,
           isCurrent: t.name === cfg.themeName,
           description: `[${t.source}] ${t.description}`,
         })),
@@ -446,8 +459,8 @@ export async function handleConfigSlashCommand(
           `  工作流:     ${wfText}`,
           `  Skill路由:  ${routerState}`,
           `  Endpoint:   ${cfg.baseUrl}`,
-          `  大脑模型:   ${ctx.getModel()}`,
-          `  小脑模型:   ${ctx.getFastModel()}`,
+          `  大脑模型:   ${ctx.getModel()}${session.modelOverride ? ` ${ANSI.dim}(当前会话覆盖)${ANSI.reset}` : ""}`,
+          `  小脑模型:   ${ctx.getFastModel()}${session.fastModelOverride ? ` ${ANSI.dim}(当前会话覆盖)${ANSI.reset}` : ""}`,
           `  思考级别:   ${ctx.getReasoningEffort()} (当前模型支持: ${ctx.getModelReasoningLevels().join(" | ") || "不支持"}，用 /think 切换)`,
           `  双控路由:   ${cfg.routing.mode} (fast=${cfg.routing.fastReasoning}, slow=${cfg.routing.slowReasoning})`,
           `  最大步数:   ${cfg.maxSteps}`,

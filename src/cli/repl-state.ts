@@ -82,6 +82,8 @@ export interface StartReplOptions {
     configPath?: string;
     prompt?: string;
     theme?: string;
+    model?: string;
+    fastModel?: string;
   };
 }
 
@@ -148,8 +150,14 @@ export class ReplSessionState {
     this.config = opts.config;
     this.hookManager = opts.hooks;
     this.session = opts.session;
-    this.currentModel = this.config.model;
-    this.currentFastModel = this.config.fastModel;
+    this.currentModel =
+      opts.reloadOverrides?.model ||
+      this.session.modelOverride ||
+      this.config.model;
+    this.currentFastModel =
+      opts.reloadOverrides?.fastModel ||
+      this.session.fastModelOverride ||
+      this.config.fastModel;
     this.fastModelHealth = new FastModelHealthTracker({
       getFastModel: () => this.currentFastModel,
     });
@@ -253,16 +261,21 @@ export class ReplSessionState {
   getEffectiveModelsList(): ModelInfo[] {
     const seen = new Set<string>();
     const out: ModelInfo[] = [];
+    const cachedById = new Map<string, ModelInfo>();
+    for (const m of this.cachedModels) {
+      if (m.id && !cachedById.has(m.id)) cachedById.set(m.id, m);
+    }
     const pushIfNew = (m: ModelInfo) => {
       if (!m.id || seen.has(m.id)) return;
       seen.add(m.id);
-      out.push(m);
+      const rich = cachedById.get(m.id);
+      out.push(rich ? { ...m, ...rich } : m);
     };
     if (this.currentModel) {
-      pushIfNew({ id: this.currentModel, label: "当前大脑模型" });
+      pushIfNew({ id: this.currentModel });
     }
     if (this.currentFastModel) {
-      pushIfNew({ id: this.currentFastModel, label: "当前小脑模型" });
+      pushIfNew({ id: this.currentFastModel });
     }
     const provList = Object.values(this.config.providers);
     const multi = provList.length > 1;
@@ -344,6 +357,14 @@ export class ReplSessionState {
     });
   }
 
+  switchSession(next: SessionTree): void {
+    this.session = next;
+    this.currentModel = next.modelOverride || this.config.model;
+    this.currentFastModel = next.fastModelOverride || this.config.fastModel;
+    this.fastModelHealth.reset();
+    this.syncSubagentRuntime();
+  }
+
   applyFreshConfig(): void {
     const next = loadConfig({
       cwd: this.config.cwd,
@@ -352,8 +373,14 @@ export class ReplSessionState {
       theme: this.opts.reloadOverrides?.theme,
     });
     this.config = next;
-    this.currentModel = next.model;
-    this.currentFastModel = next.fastModel;
+    this.currentModel =
+      this.session.modelOverride ||
+      this.opts.reloadOverrides?.model ||
+      next.model;
+    this.currentFastModel =
+      this.session.fastModelOverride ||
+      this.opts.reloadOverrides?.fastModel ||
+      next.fastModel;
     this.fastModelHealth.reset();
     this.client = this.wrapObservedClient(createLLMClientFromConfig(next));
     this.syncSubagentRuntime();
@@ -399,8 +426,14 @@ export class ReplSessionState {
         next.themeFile,
       );
       this.config = next;
-      this.currentModel = next.model;
-      this.currentFastModel = next.fastModel;
+      this.currentModel =
+        this.session.modelOverride ||
+        this.opts.reloadOverrides?.model ||
+        next.model;
+      this.currentFastModel =
+        this.session.fastModelOverride ||
+        this.opts.reloadOverrides?.fastModel ||
+        next.fastModel;
       this.fastModelHealth.reset();
       this.client = this.wrapObservedClient(createLLMClientFromConfig(next));
       this.syncSubagentRuntime();
@@ -423,8 +456,8 @@ export class ReplSessionState {
 
       const changes: string[] = [];
       if (prev.baseUrl !== next.baseUrl) changes.push(`base_url=${next.baseUrl}`);
-      if (prev.model !== next.model) changes.push(`model=${next.model}`);
-      if (prev.fastModel !== next.fastModel) changes.push(`fast_model=${next.fastModel}`);
+      if (prev.model !== this.currentModel) changes.push(`model=${this.currentModel}`);
+      if (prev.fastModel !== this.currentFastModel) changes.push(`fast_model=${this.currentFastModel}`);
       if (prev.maxSteps !== next.maxSteps) changes.push(`max_steps=${next.maxSteps}`);
       if (prev.themeName !== next.themeName) changes.push(`theme=${next.themeName}`);
       if (prev.systemPrompt !== next.systemPrompt) changes.push("system_prompt=已更新");

@@ -20,6 +20,8 @@ export interface CommandCompletionCandidate {
   desc: string;
   /** 选中并按 Enter 后是否自动提交 */
   submitOnEnter?: boolean;
+  /** 是否为当前已生效/已选中的配置项（补全弹窗做置顶与当前标识高亮） */
+  isCurrent?: boolean;
 }
 
 export interface CommandCompleteContext {

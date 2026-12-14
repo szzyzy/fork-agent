@@ -55,6 +55,12 @@ export interface CompletionContext {
   getPromptProfiles: () => PromptProfileInfo[];
   getSkills: () => SkillMeta[];
   getCachedModels: () => ModelInfo[];
+  getCurrentModel?: () => string;
+  getCurrentFastModel?: () => string;
+  getCurrentTheme?: () => string;
+  getCurrentPrompt?: () => string;
+  getCurrentProvider?: () => string;
+  getCurrentPattern?: () => string;
   getSessions?: () => SessionSummary[];
   getCopyableBlocks?: () => CopyableBlock[];
   getThemes?: () => ThemeInfo[];
@@ -128,15 +134,38 @@ const pluginCandidates = (ctx: CommandCompleteContext): CompletionCandidate[] =>
   }));
 };
 
+function prioritizeCurrentCandidate(
+  items: CompletionCandidate[],
+  currentValue?: string,
+): CompletionCandidate[] {
+  const active = currentValue?.trim();
+  if (!active) return items;
+  const annotated = items.map((item) => {
+    if (item.value.trim() !== active) return item;
+    return {
+      ...item,
+      isCurrent: true,
+      desc: item.desc ? `✓ 当前 · ${item.desc}` : "✓ 当前",
+    };
+  });
+  const currentIdx = annotated.findIndex((it) => it.isCurrent);
+  if (currentIdx <= 0) return annotated;
+  const [cur] = annotated.splice(currentIdx, 1);
+  return [cur!, ...annotated];
+}
+
 const providerCandidates = (ctx: CommandCompleteContext): CompletionCandidate[] => {
   const host = getHostCtx(ctx);
   const providers = host.getProviders ? host.getProviders() : [];
-  return providers.map((p) => ({
-    value: p.name,
-    label: p.name,
-    desc: `[${p.api}] ${p.baseUrl}`,
-    submitOnEnter: true,
-  }));
+  return prioritizeCurrentCandidate(
+    providers.map((p) => ({
+      value: p.name,
+      label: p.name,
+      desc: `[${p.api}] ${p.baseUrl}`,
+      submitOnEnter: true,
+    })),
+    host.getCurrentProvider?.(),
+  );
 };
 
 const PROTOCOL_CHOICES: CompletionCandidate[] = [
@@ -297,13 +326,18 @@ const SKILL_COMMANDS: CommandNode[] = [
       {
         name: "预设名",
         desc: "Prompt 角色预设名称",
-        complete: (ctx) =>
-          (getHostCtx(ctx).getPromptProfiles?.() ?? []).map((p) => ({
-            value: p.name,
-            label: p.name,
-            desc: p.summary,
-            submitOnEnter: true,
-          })),
+        complete: (ctx) => {
+          const host = getHostCtx(ctx);
+          return prioritizeCurrentCandidate(
+            (host.getPromptProfiles?.() ?? []).map((p) => ({
+              value: p.name,
+              label: p.name,
+              desc: p.summary,
+              submitOnEnter: true,
+            })),
+            host.getCurrentPrompt?.(),
+          );
+        },
       },
     ],
   },
@@ -372,6 +406,55 @@ const SKILL_COMMANDS: CommandNode[] = [
   },
 ];
 
+function buildModelCandidates(
+  ctx: CommandCompleteContext,
+  role: "model" | "fast-model",
+): CompletionCandidate[] {
+  const host = getHostCtx(ctx);
+  const currentModel = host.getCurrentModel?.()?.trim() ?? "";
+  const currentFastModel = host.getCurrentFastModel?.()?.trim() ?? "";
+  const activeId = role === "fast-model" ? currentFastModel : currentModel;
+  const otherId = role === "fast-model" ? currentModel : currentFastModel;
+  const activeTag = role === "fast-model" ? "✓ 当前小脑" : "✓ 当前大脑";
+  const otherTag = role === "fast-model" ? "当前大脑" : "当前小脑";
+
+  const cached = host.getCachedModels?.() ?? [];
+  const byId = new Map<string, ModelInfo>();
+  for (const m of cached) {
+    if (m.id && !byId.has(m.id)) byId.set(m.id, m);
+  }
+
+  // 顺序：当前命令对应生效模型置顶，其次为另一角色当前模型，最后为其余可用模型
+  const orderedIds: string[] = [];
+  const pushId = (id: string) => {
+    if (!id || orderedIds.includes(id)) return;
+    orderedIds.push(id);
+  };
+  pushId(activeId);
+  pushId(otherId);
+  for (const m of cached) pushId(m.id);
+
+  return orderedIds.map((id) => {
+    const info = byId.get(id);
+    const baseDesc = info?.label || info?.displayName || "";
+    const isActive = Boolean(activeId && id === activeId);
+    const isOther = Boolean(otherId && id === otherId);
+
+    const parts: string[] = [];
+    if (isActive) parts.push(activeTag);
+    if (isOther) parts.push(otherTag);
+    if (baseDesc) parts.push(baseDesc);
+
+    return {
+      value: id,
+      label: id,
+      desc: parts.length > 0 ? parts.join(" · ") : "可用模型",
+      submitOnEnter: true,
+      isCurrent: isActive,
+    };
+  });
+}
+
 // ── 领域模块 3：模型、提供商与个性化配置 ─────────────────────────────────────
 const MODEL_COMMANDS: CommandNode[] = [
   {
@@ -389,13 +472,7 @@ const MODEL_COMMANDS: CommandNode[] = [
       {
         name: "模型ID",
         desc: "支持 `<provider>/<model>` 跨厂商指定",
-        complete: (ctx) =>
-          (getHostCtx(ctx).getCachedModels?.() ?? []).map((m) => ({
-            value: m.id,
-            label: m.id,
-            desc: m.label || m.displayName || "可用模型",
-            submitOnEnter: true,
-          })),
+        complete: (ctx) => buildModelCandidates(ctx, "model"),
       },
     ],
   },
@@ -413,13 +490,7 @@ const MODEL_COMMANDS: CommandNode[] = [
       {
         name: "模型ID",
         desc: "支持 `<provider>/<model>` 跨厂商混搭",
-        complete: (ctx) =>
-          (getHostCtx(ctx).getCachedModels?.() ?? []).map((m) => ({
-            value: m.id,
-            label: m.id,
-            desc: m.label || m.displayName || "可用模型",
-            submitOnEnter: true,
-          })),
+        complete: (ctx) => buildModelCandidates(ctx, "fast-model"),
       },
     ],
   },
@@ -529,13 +600,18 @@ const MODEL_COMMANDS: CommandNode[] = [
       {
         name: "主题名",
         desc: "配色主题名称",
-        complete: (ctx) =>
-          (getHostCtx(ctx).getThemes?.() ?? []).map((t) => ({
-            value: t.name,
-            label: t.name,
-            desc: t.description,
-            submitOnEnter: true,
-          })),
+        complete: (ctx) => {
+          const host = getHostCtx(ctx);
+          return prioritizeCurrentCandidate(
+            (host.getThemes?.() ?? []).map((t) => ({
+              value: t.name,
+              label: t.name,
+              desc: t.description,
+              submitOnEnter: true,
+            })),
+            host.getCurrentTheme?.(),
+          );
+        },
       },
     ],
   },
@@ -767,15 +843,20 @@ const GENERAL_COMMANDS: CommandNode[] = [
     group: "general",
     takesArgs: true,
     aliases: ["/arch"],
-    complete: (ctx) =>
-      (getHostCtx(ctx).getPatterns?.() ?? [])
-        .filter((p) => p.name !== "workflow")
-        .map((p) => ({
-          value: p.name,
-          label: `${p.icon} ${p.name}`,
-          desc: p.description,
-          submitOnEnter: true,
-        })),
+    complete: (ctx) => {
+      const host = getHostCtx(ctx);
+      return prioritizeCurrentCandidate(
+        (host.getPatterns?.() ?? [])
+          .filter((p) => p.name !== "workflow")
+          .map((p) => ({
+            value: p.name,
+            label: `${p.icon} ${p.name}`,
+            desc: p.description,
+            submitOnEnter: true,
+          })),
+        host.getCurrentPattern?.(),
+      );
+    },
     subcommands: [
       {
         name: "workflow",

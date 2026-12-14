@@ -29,6 +29,10 @@ export interface SessionMetaRecord {
   createdAt: string;
   cwd: string;
   title?: string;
+  /** 可选：该会话专属的大脑模型覆盖（`/model -s` 写入；null 表示清除回退默认配置） */
+  model?: string | null;
+  /** 可选：该会话专属的小脑模型覆盖（`/fast-model -s` 写入；null 表示清除回退默认配置） */
+  fastModel?: string | null;
 }
 
 export interface SessionMessageNode {
@@ -105,6 +109,8 @@ export class SessionTree {
   public readonly createdAt: string;
   public readonly cwd: string;
   public title: string;
+  public modelOverride?: string;
+  public fastModelOverride?: string;
 
   /** 当前指针（类似 Git 的 HEAD）：新消息会挂在这个节点下面 */
   public headId: string | null = null;
@@ -119,6 +125,14 @@ export class SessionTree {
     this.createdAt = meta.createdAt;
     this.cwd = meta.cwd;
     this.title = meta.title ?? "";
+    this.modelOverride =
+      typeof meta.model === "string" && meta.model.trim()
+        ? meta.model.trim()
+        : undefined;
+    this.fastModelOverride =
+      typeof meta.fastModel === "string" && meta.fastModel.trim()
+        ? meta.fastModel.trim()
+        : undefined;
   }
 
   /**
@@ -168,6 +182,18 @@ export class SessionTree {
     for (const rec of records) {
       if (rec.type === "session_meta") {
         if (rec.title) tree.title = rec.title;
+        if (rec.model !== undefined) {
+          tree.modelOverride =
+            typeof rec.model === "string" && rec.model.trim()
+              ? rec.model.trim()
+              : undefined;
+        }
+        if (rec.fastModel !== undefined) {
+          tree.fastModelOverride =
+            typeof rec.fastModel === "string" && rec.fastModel.trim()
+              ? rec.fastModel.trim()
+              : undefined;
+        }
       } else if (rec.type === "message" || rec.type === "compaction") {
         tree.indexNode(rec);
         tree.headId = rec.id;
@@ -420,6 +446,48 @@ export class SessionTree {
       cwd: this.cwd,
       title: clean,
     });
+  }
+
+  /**
+   * 更新当前会话专属的大脑/小脑模型覆盖（append-only 追加一条 session_meta 记录）
+   * 传 null 表示清除覆盖，回退全局/项目配置。
+   */
+  setModelOverrides(patch: {
+    model?: string | null;
+    fastModel?: string | null;
+  }): void {
+    const record: SessionMetaRecord = {
+      type: "session_meta",
+      sessionId: this.sessionId,
+      createdAt: this.createdAt,
+      cwd: this.cwd,
+    };
+    let changed = false;
+    if (patch.model !== undefined) {
+      const next =
+        typeof patch.model === "string" && patch.model.trim()
+          ? patch.model.trim()
+          : undefined;
+      if (next !== this.modelOverride) {
+        this.modelOverride = next;
+        record.model = next ?? null;
+        changed = true;
+      }
+    }
+    if (patch.fastModel !== undefined) {
+      const next =
+        typeof patch.fastModel === "string" && patch.fastModel.trim()
+          ? patch.fastModel.trim()
+          : undefined;
+      if (next !== this.fastModelOverride) {
+        this.fastModelOverride = next;
+        record.fastModel = next ?? null;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.writeRecord(record);
+    }
   }
 
   /**

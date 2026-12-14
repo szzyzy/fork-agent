@@ -89,7 +89,7 @@ function extractLastUserGoal(messages: Message[]): string {
 export const reflexionPattern: AgentPattern = {
   name: "reflexion",
   label: "Reflexion",
-  icon: "🪞",
+  icon: "⟳",
   description: "Actor 执行 → Critic 批判打分 → 提炼反思记忆迭代优化（适合高质量写码/审查/写作）",
   source: "builtin",
   async *run(ctx: PatternRunContext): AsyncGenerator<PatternEvent> {

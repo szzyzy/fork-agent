@@ -62,6 +62,7 @@ export interface ThemeInfo {
 }
 
 export const DEFAULT_THEME_NAME = "tokyo-night";
+export const NO_THEME_NAME = "none";
 
 function getBuiltinThemesDir(): string {
   return join(getBuiltinAssetsRoot(), "themes");
@@ -160,6 +161,50 @@ const FALLBACK_THEME: Theme = {
     selected: "❯",
     model: "◈",
     context: "◔",
+  },
+};
+
+export const NO_THEME: Theme = {
+  name: NO_THEME_NAME,
+  description: "无皮肤纯文本安全模式（禁用 ANSI 颜色与特殊图标）",
+  source: "fallback",
+  colors: {
+    reset: "",
+    bold: "",
+    dim: "",
+    italic: "",
+    underline: "",
+    primary: "",
+    secondary: "",
+    user: "",
+    assistant: "",
+    tool: "",
+    success: "",
+    warning: "",
+    error: "",
+    muted: "",
+    code: "",
+    heading: "",
+    subheading: "",
+    link: "",
+    codeBg: "",
+    highlightBg: "",
+    statusBg: "",
+    statusFg: "",
+    statusAccent: "",
+  },
+  icons: {
+    user: ">",
+    assistant: "*",
+    tool: "#",
+    code: "[code]",
+    table: "[table]",
+    bullet: "-",
+    h1: "#",
+    h2: "##",
+    selected: ">",
+    model: "@",
+    context: "%",
   },
 };
 
@@ -305,6 +350,10 @@ export function listThemes(
  */
 export function loadTheme(cwd: string, spec?: string): Theme {
   const target = (spec || DEFAULT_THEME_NAME).trim();
+  const lower = target.toLowerCase();
+  if (lower === NO_THEME_NAME || lower === "off" || lower === "notheme") {
+    return NO_THEME;
+  }
   const isPath =
     target.includes("/") || target.endsWith(".yml") || target.endsWith(".yaml");
 

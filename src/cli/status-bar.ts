@@ -45,7 +45,7 @@ export interface StatusBarInfo {
   permissionMode?: "auto" | "plan" | "ask";
   /** 用户显式锁定的思考级别（非 auto 时在底栏醒目展示，支持各模型真实档位如 low/high/max/xhigh） */
   reasoningEffort?: string;
-  /** 当前激活的 Agent 执行范式（非 react 时高亮展示，如 "🗺 Plan-Execute"） */
+  /** 当前激活的 Agent 执行范式（非 react 时高亮展示，如 "☑ Plan-Execute"） */
   patternBadge?: string;
   /** AI 正在执行时的实时过程状态（非空时以最高优先级融合在状态栏最左侧） */
   aiActivity?: AiActivityInfo | null;

@@ -49,5 +49,10 @@ describe("parseArgs 声明式参数规格表解析", () => {
 
     // 非法 --mode 值自动忽略
     expect(parseArgs(["--mode", "invalid"]).mode).toBeUndefined();
+
+    // --notheme / --no-theme 无皮肤安全模式
+    expect(parseArgs(["--notheme"]).noTheme).toBe(true);
+    expect(parseArgs(["--no-theme"]).noTheme).toBe(true);
+    expect(parseArgs([]).noTheme).toBe(false);
   });
 });

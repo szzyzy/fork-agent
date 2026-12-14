@@ -160,7 +160,7 @@ const EARLY_COMMANDS: EarlyCommandEntry[] = [
         );
         for (const w of wfs) {
           console.log(
-            `  ⛓ ${w.name.padEnd(14)} [${w.source}] (${w.steps.length} 节点) — ${w.description}`,
+            `  ⇢ ${w.name.padEnd(14)} [${w.source}] (${w.steps.length} 节点) — ${w.description}`,
           );
         }
       }

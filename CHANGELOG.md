@@ -1,6 +1,22 @@
 # Changelog
 
 ## [2026-12-14]
+### 新增（Session 级大小脑模型绑定与恢复闭环）
+- **`/model -s` 与 `/fast-model -s` 完整会话级持久闭环**（`src/session/tree.ts`、`src/cli/{repl-state,repl-slash-bridge,bootstrap}.ts`、`src/cli/slash-handlers/{config,session}.ts`、`tests/{session-tree,slash-handlers}.test.ts`）：
+  - `SessionMetaRecord`（append-only，100% 向后兼容旧会话）新增可选 `model` / `fastModel` 字段与 `SessionTree.setModelOverrides()`，`/model -s` 与 `/fast-model -s` 自动落盘到当前会话 JSONL；
+  - 启动 `-s <id>`、REPL 内 `/resume` 与 `/new` 时自动按目标会话隔离并还原专属大小脑模型（无覆盖时回退全局/项目配置，恢复时输出还原提示）；
+  - `ReplSessionState.autoReloadIfChanged()` / `applyFreshConfig()` 尊重会话级覆盖不被配置热更新冲掉，`/config` 明确标注 `(当前会话覆盖)`。
+### 优化（`/pattern` 范式图标统一为极简单色线条符号）
+- **统一 `/pattern` 图标为全 1 列极简单色线条风并跟随主题着色**（`src/agent/patterns/{react,plan-execute,reflexion,workflow}.ts`、`src/cli/{repl-pattern,entry-commands,status-bar}.ts`）：4 大执行范式统一采用等宽无 emoji 杂色的 `↯`（`react`）、`☑`（`plan-execute`）、`⟳`（`reflexion`）、`⇢`（`workflow`），在 `/pattern` 列表中跟随当前主题色渲染并与 `--notheme` 纯文本安全模式天然兼容。
+### 新增（`--notheme` 无皮肤纯文本安全启动模式）
+- **新增 `--notheme`（别名 `--no-theme`）与 `none` 纯文本安全主题**（`src/cli/{args,theme,bootstrap,repl-slash-bridge}.ts`、`src/cli/slash-handlers/config.ts`、`src/index.ts`、`docs/USER_GUIDE.md`、`tests/{cli-args,theme}.test.ts`）：
+  - 当终端主题配色或图标异常导致界面显示错乱无法操作时，可通过 `npm run start -- --notheme` 禁用全部 ANSI 颜色码并回退纯 ASCII 图标进入 REPL；
+  - 进入后运行 `/theme` 将以无色纯文本列表展示主题并支持热切换恢复（切换后自动清除启动时的 `--notheme` 覆盖并持久化到 `~/.forkagent/preferences.yml`）。
+### 优化（`/model`、`/fast-model`、`/theme` 等选择类补全弹窗清晰展示当前已配置项）
+- **选择类命令补全弹窗统一置顶并高亮当前生效配置**（`src/command/tree.ts`、`src/cli/{commands,prompt-input,repl,repl-state}.ts`、`src/cli/slash-handlers/config.ts`、`tests/commands.test.ts`）：
+  - `CompletionContext` 新增当前模型/主题/提示词/提供商/范式查询接口，补全候选支持 `isCurrent` 标记；
+  - `/model `、`/fast-model `、`/theme `、`/prompt `、`/provider use `、`/pattern ` 补全列表自动将当前生效项置顶并标注 `✓ 当前`（大小脑模型同时展示角色标签与原始元信息），弹窗顶栏追加 `· 当前: <名称>`、未选中态左侧以绿色 `✓` 高亮标识；
+  - 修复 `ReplSessionState.getEffectiveModelsList()` 覆盖原始模型元信息与大小脑相同时丢失小脑标记的问题。
 ### 重构（`src/cli/repl.ts` 深度瘦身至 225 行，采用 State Context + Adapter + Pipeline 架构）
 - **拆解原 1610 行巨石 `src/cli/repl.ts`（净减 ~1385 行，缩至 ~225 行）并固化 ≤500 行自动门禁**（`src/cli/{repl,repl-state,repl-slash-bridge,repl-turn-pipeline}.ts`、`tests/code-quality.test.ts`）：
   - **Facade / State Context 模式**（`src/cli/repl-state.ts`）：`ReplSessionState` 统一封装运行态状态、配置热更新、模型能力缓存、底栏状态栏与异常恢复

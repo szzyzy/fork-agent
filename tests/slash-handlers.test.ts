@@ -9,6 +9,8 @@ import {
   handleSlashCommand,
   type SlashCommandContext,
 } from "../src/cli/slash-handlers/index.ts";
+import { ReplSessionState } from "../src/cli/repl-state.ts";
+import { buildSlashCommandContext } from "../src/cli/repl-slash-bridge.ts";
 import { getActiveTheme } from "../src/cli/theme.ts";
 import { loadConfig } from "../src/config.ts";
 import type { LLMClient } from "../src/llm/types.ts";
@@ -171,6 +173,68 @@ describe("slash-handlers 全域命令执行防漏导入回归测试", () => {
           });
         }
       }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Session 级大小脑模型闭环：/fast-model -s 落盘、/new 隔离、/resume 自动还原且热更新不冲掉", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "forkagent-session-model-"));
+    try {
+      const sessionsDir = join(dir, ".forkagent", "sessions");
+      const s1 = SessionTree.create(sessionsDir, dir, "会话A");
+      s1.appendMessage({ role: "user", content: "hello" });
+
+      const config = loadConfig({ cwd: dir });
+      const defaultModel = config.model;
+      const defaultFast = config.fastModel;
+      const hooks = new HookManager();
+      const plugins = new PluginKernel(dir);
+      const tools = createBuiltinRegistry();
+      const client: LLMClient = {
+        async *chatStream() {
+          yield { type: "done", finishReason: "stop" };
+        },
+        async chat() {
+          return { content: "", toolCalls: [], finishReason: "stop" };
+        },
+      };
+
+      const state = new ReplSessionState({
+        client,
+        config,
+        tools,
+        hooks,
+        plugins,
+        session: s1,
+        sessionsDir,
+      });
+      const ctx = buildSlashCommandContext(state);
+
+      // 1. 在会话 A 中用 -s 覆盖小脑与大脑模型
+      await handleSlashCommand("/fast-model -s zhipu/glm-5.3-flash", ctx);
+      await handleSlashCommand("/model -s auto/deepseek-v4-pro", ctx);
+      expect(state.currentFastModel).toBe("zhipu/glm-5.3-flash");
+      expect(state.currentModel).toBe("auto/deepseek-v4-pro");
+      expect(s1.fastModelOverride).toBe("zhipu/glm-5.3-flash");
+      expect(s1.modelOverride).toBe("auto/deepseek-v4-pro");
+
+      // 2. 配置刷新（模拟热更新）不得冲掉当前会话的 -s 覆盖
+      state.applyFreshConfig();
+      expect(state.currentFastModel).toBe("zhipu/glm-5.3-flash");
+      expect(state.currentModel).toBe("auto/deepseek-v4-pro");
+
+      // 3. 切到 /new 新会话时，回退默认配置不串台
+      await handleSlashCommand("/new 会话B", ctx);
+      expect(state.currentFastModel).toBe(defaultFast);
+      expect(state.currentModel).toBe(defaultModel);
+
+      // 4. /resume 切回会话 A 时，自动从 JSONL 还原会话专属大小脑模型
+      await handleSlashCommand(`/resume ${s1.sessionId}`, ctx);
+      expect(state.currentFastModel).toBe("zhipu/glm-5.3-flash");
+      expect(state.currentModel).toBe("auto/deepseek-v4-pro");
+
+      state.dispose();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

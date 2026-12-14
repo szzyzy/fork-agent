@@ -6,6 +6,8 @@ import {
   colorToAnsiFg,
   listThemes,
   loadTheme,
+  NO_THEME,
+  NO_THEME_NAME,
 } from "../src/cli/theme.ts";
 import {
   loadUserPreferences,
@@ -61,5 +63,15 @@ describe("可插拔终端主题系统 (themes/*.yml)", () => {
 
     saveUserPreferences({ theme: "dracula" }, prefPath);
     expect(loadUserPreferences(prefPath)).toEqual({ theme: "dracula" });
+  });
+
+  test("loadTheme 支持 none/notheme 无皮肤纯文本安全模式（零 ANSI 转义码）", () => {
+    const t1 = loadTheme(workDir, NO_THEME_NAME);
+    const t2 = loadTheme(workDir, "notheme");
+    expect(t1).toEqual(NO_THEME);
+    expect(t2).toEqual(NO_THEME);
+    expect(Object.values(t1.colors).every((v) => v === "")).toBe(true);
+    expect(t1.icons.user).toBe(">");
+    expect(t1.icons.selected).toBe(">");
   });
 });

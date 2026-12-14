@@ -45,7 +45,7 @@ export function buildSlashCommandContext(
     getConfig: () => state.config,
     getSession: () => state.session,
     setSession: (next) => {
-      state.session = next;
+      state.switchSession(next);
     },
     sessionsDir: state.opts.sessionsDir,
     tools: state.opts.tools,
@@ -157,6 +157,9 @@ export function buildSlashCommandContext(
       const nextTheme = loadTheme(state.config.cwd, spec);
       setActiveTheme(nextTheme);
       saveUserPreferences({ theme: nextTheme.name });
+      if (state.opts.reloadOverrides?.theme) {
+        state.opts.reloadOverrides.theme = undefined;
+      }
       state.config = {
         ...state.config,
         themeName: nextTheme.name,

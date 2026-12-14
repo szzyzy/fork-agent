@@ -458,7 +458,7 @@ async function runAtomicStepWithRetry(
 export const workflowPattern: AgentPattern = {
   name: "workflow",
   label: "Workflow",
-  icon: "⛓",
+  icon: "⇢",
   description: "YAML 确定性流水线（tool / shell / parallel / gate 零幻觉直调 + 重试与变量注入 + 可选 llm 汇总）",
   source: "builtin",
   async *run(ctx: PatternRunContext): AsyncGenerator<PatternEvent> {

@@ -33,7 +33,7 @@ export function handleReplPatternCommand(params: {
         p.name === activePatternName ? `${ANSI.green}*${ANSI.reset}` : " ";
       const srcTag = p.source === "plugin" ? " [plugin]" : "";
       console.log(
-        `  ${mark} ${p.icon} ${ANSI.cyan}${p.name.padEnd(14)}${ANSI.reset} ${p.description}${ANSI.dim}${srcTag}${ANSI.reset}`,
+        `  ${mark} ${ANSI.magenta}${p.icon}${ANSI.reset} ${ANSI.cyan}${p.name.padEnd(14)}${ANSI.reset} ${p.description}${ANSI.dim}${srcTag}${ANSI.reset}`,
       );
     }
     const wfs = discoverWorkflows(cwd);
@@ -41,7 +41,7 @@ export function handleReplPatternCommand(params: {
       console.log(`\n已发现确定性工作流 (用法: /pattern workflow <名称> [参数]):`);
       for (const w of wfs) {
         console.log(
-          `    ⛓ ${ANSI.cyan}${w.name.padEnd(14)}${ANSI.reset} ${w.description} ${ANSI.dim}(${w.steps.length} 节点 · ${w.source})${ANSI.reset}`,
+          `    ${ANSI.magenta}⇢${ANSI.reset} ${ANSI.cyan}${w.name.padEnd(14)}${ANSI.reset} ${w.description} ${ANSI.dim}(${w.steps.length} 节点 · ${w.source})${ANSI.reset}`,
         );
       }
     }

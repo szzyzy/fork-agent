@@ -133,4 +133,26 @@ describe("SessionTree (树形 JSONL 会话与 /fork 分叉)", () => {
     expect(deleted?.sessionId).toBe(s1.sessionId);
     expect(existsSync(s1.filePath)).toBe(false);
   });
+
+  test("setModelOverrides append-only 持久化并在 SessionTree.load 时精准还原与清除", () => {
+    const s = SessionTree.create(sessionsDir, "/tmp/demo", "会话模型覆盖");
+    expect(s.modelOverride).toBeUndefined();
+    expect(s.fastModelOverride).toBeUndefined();
+
+    s.setModelOverrides({ fastModel: "zhipu/glm-5.3-flash" });
+    s.setModelOverrides({ model: "auto/deepseek-v4-pro" });
+    expect(s.modelOverride).toBe("auto/deepseek-v4-pro");
+    expect(s.fastModelOverride).toBe("zhipu/glm-5.3-flash");
+
+    // 重新从磁盘加载后应还原大小脑覆盖
+    const reloaded = SessionTree.load(s.filePath);
+    expect(reloaded.modelOverride).toBe("auto/deepseek-v4-pro");
+    expect(reloaded.fastModelOverride).toBe("zhipu/glm-5.3-flash");
+
+    // 显式清除小脑覆盖（null）后，仅保留大脑覆盖
+    reloaded.setModelOverrides({ fastModel: null });
+    const reloaded2 = SessionTree.load(s.filePath);
+    expect(reloaded2.modelOverride).toBe("auto/deepseek-v4-pro");
+    expect(reloaded2.fastModelOverride).toBeUndefined();
+  });
 });

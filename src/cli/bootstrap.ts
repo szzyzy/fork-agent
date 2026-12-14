@@ -38,6 +38,7 @@ import { runHeadlessPrintMode } from "./headless.ts";
 import { startRepl } from "./repl.ts";
 import { runCommandSelector } from "./selector-engine.ts";
 import { pickSessionInteractively } from "./session-picker.ts";
+import { NO_THEME_NAME } from "./theme.ts";
 
 export interface BootstrappedRuntime {
   config: AppConfig;
@@ -312,7 +313,9 @@ async function runReplMode(
     reloadOverrides: {
       configPath: args.configPath,
       prompt: args.promptProfile,
-      theme: args.theme,
+      theme: args.noTheme ? NO_THEME_NAME : args.theme,
+      model: args.model,
+      fastModel: args.fastModel,
     },
   });
 }
