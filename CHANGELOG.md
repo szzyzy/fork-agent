@@ -1,6 +1,11 @@
 # Changelog
 
 ## [2026-12-14]
+### 修复（回车首轮 2 秒卡顿与 Intent Gate 快路径）
+- 修复 **首轮回车后无反馈静默卡顿 ~2s 且误报 `需求明确 (0ms)`**（`src/agent/intent-gate.ts`、`src/cli/repl.ts`、`tests/intent-gate.test.ts`）：
+  - **0ms 本地快路径**：新增 `isClearlyAnchoredQuery`（`auto` 模式），对明确带文件名的只读查看（如 `加载一下 index.ts 看看代码块颜色`）和简短直接问答跳过小脑远程 HTTP 往返，回车零延时直达主模型；高风险与重构类输入仍走完整门禁
+  - **回车 0ms 即时反馈**：真正需要调小脑做意图对齐时，立即点亮底栏 `意图对齐中` 动画并收紧超时（`4s → 2.5s`），不再出现“假死”感
+  - **修复 `durationMs` 假 `0ms` Bug**：兜底/异常路径改为返回实际耗时并标记 `fallback: true`，不再误打 `需求明确，直接执行 (0ms)`
 ### 新增（Agent 智能体脚手架三板斧）
 - **落地工具实时语法诊断、`edit` 失败智能上下文提示与历史工具输出时间衰减折叠**（`src/tools/diagnostics.ts`、`src/tools/builtin.ts`、`src/agent/context-pipeline.ts`、`src/cli/slash-handlers/session.ts`、`tests/architecture-core.test.ts`）：
   - **写后即诊（<1ms 零子进程）**：`write` / `edit` 成功后自动用 `Bun.Transpiler`（`.ts`/`.tsx`/`.js`/`.jsx`）或 `JSON.parse`（`.json`）校验语法，发现错误立即在工具返回中附带 `⚠ [语法诊断]`，让模型当场自纠

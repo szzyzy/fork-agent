@@ -1558,12 +1558,15 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       !isTrivialInput(effectivePrompt) &&
       !effectivePrompt.trim().startsWith("/")
     ) {
+      const gateActivity = bindTurnActivity();
+      gateActivity?.({ label: "意图对齐中", startedAt: performance.now() });
       const gate = await classifyIntentClarity({
         client,
         fastModel: currentFastModel,
         userQuery: effectivePrompt,
         mode: config.intentGateMode,
       });
+      gateActivity?.(null);
 
       if (gate.tier === "ambiguous" && gate.clarifyQuestion) {
         console.log(
@@ -1625,7 +1628,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
             `${ANSI.dim}🔍 [意图对齐] 已将澄清拼入需求${ANSI.reset}`,
           );
         }
-      } else if (gate.tier === "clear" && gate.usedFastModel) {
+      } else if (gate.tier === "clear" && gate.usedFastModel && !gate.fallback) {
         console.log(
           `${ANSI.dim}🔍 [意图对齐] 需求明确，直接执行 (${gate.durationMs}ms)${ANSI.reset}`,
         );

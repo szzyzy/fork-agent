@@ -17,6 +17,8 @@ export interface IntentGateResult {
   options: string[];
   durationMs: number;
   usedFastModel: boolean;
+  /** true 表示小脑超时/报错/脏输出兜底放行 */
+  fallback?: boolean;
 }
 
 export interface ClassifyIntentOptions {
@@ -40,6 +42,36 @@ export function isTrivialInput(userQuery: string): boolean {
     return true;
   }
   return false;
+}
+
+/**
+ * 0ms 本地快路径（仅 auto 模式）：
+ * 对带明确文件/只读意图或简短直接问答且无高风险信号的输入，直接判定为明确放行，
+ * 避免对「加载一下 index.ts 看看颜色」「这个函数干嘛的」这类明显只读/问答白白阻塞 1~2s 调小脑。
+ */
+export function isClearlyAnchoredQuery(userQuery: string): boolean {
+  const t = userQuery.trim();
+  if (!t || hasHighRiskSignals(t)) return false;
+  // 含破坏性/大规模改动动词时绝不走快路径
+  if (/重构|重写|迁移|架构|设计一个|从零实现|大改|全面优化/.test(t)) {
+    return false;
+  }
+  const hasFileAnchor =
+    /\b[\w./-]+\.(ts|tsx|js|jsx|mjs|cjs|json|yml|yaml|md|py|go|rs|css|html|sh)\b/i.test(
+      t,
+    );
+  const isReadOrInspect =
+    /加载|查看|看看|读一下|读取|打开|展示|解释|分析|检查|对比|搜一下|找一下|打印|输出/.test(
+      t,
+    );
+  if (hasFileAnchor && isReadOrInspect && t.length <= 80) {
+    return true;
+  }
+  const isDirectQuestion =
+    t.length <= 45 &&
+    (/[?？]$/.test(t) || /是什么|为什么|怎么用|啥用|区别|准吗|支持吗/.test(t)) &&
+    !/帮我写|帮我做|实现一个|新增一个|改造/.test(t);
+  return isDirectQuestion;
 }
 
 /** 输入中包含高风险动作信号（删除/重置/强制推送/重构等），strict 语义下提升对齐强度 */
@@ -76,19 +108,26 @@ export async function classifyIntentClarity(
   const start = performance.now();
   const mode = opts.mode ?? "auto";
 
-  const passthrough: IntentGateResult = {
+  const makePassthrough = (
+    usedFastModel: boolean,
+    fallback = false,
+  ): IntentGateResult => ({
     tier: "clear",
     restatedIntent: "",
     clarifyQuestion: "",
     options: [],
     durationMs: Math.round(performance.now() - start),
-    usedFastModel: false,
-  };
+    usedFastModel,
+    ...(fallback ? { fallback: true } : {}),
+  });
 
-  if (mode === "off") return passthrough;
+  if (mode === "off") return makePassthrough(false);
+  if (mode === "auto" && isClearlyAnchoredQuery(opts.userQuery)) {
+    return makePassthrough(false);
+  }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 4000);
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 2500);
 
   const promptParts = [
     opts.recentContext
@@ -120,7 +159,7 @@ export async function classifyIntentClarity(
     });
 
     const parsed = parseIntentGateJson(text);
-    if (!parsed) return { ...passthrough, usedFastModel: true };
+    if (!parsed) return makePassthrough(true, true);
 
     const options = parsed.options
       .filter((x) => typeof x === "string" && x.trim() !== "")
@@ -137,7 +176,7 @@ export async function classifyIntentClarity(
       usedFastModel: true,
     };
   } catch {
-    return { ...passthrough, usedFastModel: true };
+    return makePassthrough(true, true);
   } finally {
     clearTimeout(timer);
   }

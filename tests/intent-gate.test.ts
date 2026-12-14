@@ -3,6 +3,7 @@ import {
   classifyIntentClarity,
   elevateTier,
   hasHighRiskSignals,
+  isClearlyAnchoredQuery,
   isTrivialInput,
 } from "../src/agent/intent-gate.ts";
 import type { LLMClient, StreamChatOptions, StreamEvent } from "../src/llm/types.ts";
@@ -133,5 +134,29 @@ describe("Intent Gate（意图清晰度门禁）", () => {
       mode: "strict",
     });
     expect(res.tier).toBe("ambiguous");
+  });
+
+  test("0ms 本地快路径：明确只读文件/直接问答不调小脑，高风险与宽泛重构仍走小脑", async () => {
+    expect(isClearlyAnchoredQuery("加载一下index.ts文件看看代码块的颜色")).toBe(true);
+    expect(isClearlyAnchoredQuery("/clear 是啥用的？")).toBe(true);
+    expect(isClearlyAnchoredQuery("删除 src/index.ts 文件")).toBe(false);
+    expect(isClearlyAnchoredQuery("帮我重构一下 src/index.ts 架构")).toBe(false);
+
+    let called = false;
+    const spyClient: LLMClient = {
+      async *streamChat() {
+        called = true;
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+    const fastRes = await classifyIntentClarity({
+      client: spyClient,
+      fastModel: "fast-mock",
+      userQuery: "加载一下index.ts文件看看代码块的颜色",
+      mode: "auto",
+    });
+    expect(fastRes.tier).toBe("clear");
+    expect(fastRes.usedFastModel).toBe(false);
+    expect(called).toBe(false);
   });
 });
