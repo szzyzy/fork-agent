@@ -339,7 +339,7 @@ export async function runAgentTurn(options: {
           const preDiff = renderToolDiffPreview(
             event.call.name,
             event.call.arguments,
-            { maxLines: 24 },
+            { cwd: options.cwd, maxLines: 24 },
           );
           if (preDiff) pendingToolDiffs.set(event.call.id, preDiff);
           break;

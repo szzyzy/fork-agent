@@ -14,11 +14,14 @@ export interface PermissionRulesConfig {
 
 const WRITE_TOOL_NAMES = new Set(["write", "edit", "bash"]);
 
+const normalizePathTarget = (raw: unknown): string =>
+  typeof raw === "string" ? raw.trim().replace(/^\.\//, "") : "";
+
 const TOOL_TARGET_EXTRACTORS: Record<string, (args: Record<string, unknown>) => string> = {
   bash: (a) => (typeof a.command === "string" ? a.command.trim() : ""),
-  write: (a) => (typeof a.path === "string" ? a.path.trim() : ""),
-  edit: (a) => (typeof a.path === "string" ? a.path.trim() : ""),
-  read: (a) => (typeof a.path === "string" ? a.path.trim() : ""),
+  write: (a) => normalizePathTarget(a.path),
+  edit: (a) => normalizePathTarget(a.path),
+  read: (a) => normalizePathTarget(a.path),
 };
 
 function globMatchSimple(pattern: string, text: string): boolean {

@@ -423,6 +423,7 @@ export async function executeReplUserTurn(
   });
   const turnMessages = pipelineRes.messages;
 
+  const turnStartMs = Date.now();
   const turnAbort = new AbortController();
   const onTurnSigint = () => turnAbort.abort();
   process.on("SIGINT", onTurnSigint);
@@ -558,6 +559,12 @@ export async function executeReplUserTurn(
       state.session,
       newMessages,
       turnSummary.lastWindowTokens,
+    );
+    // 将本轮工具执行期间捕获的非基线快照回填绑定到本轮落盘后的 HEAD 节点，避免 /rewind 错位到上一轮
+    state.snapshotManager.rebindTurnSnapshots(
+      turnStartMs,
+      state.session.headId,
+      state.session.sessionId,
     );
 
     await state.hookManager.runAfterTurn({

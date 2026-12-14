@@ -658,7 +658,8 @@ export async function handleConfigSlashCommand(
         return false;
       }
       const mode = ctx.getPermissionMode();
-      const rules = summary?.rules ?? ctx.getConfig().permissions;
+      const rules = summary?.rules ??
+        ctx.getConfig().permissions ?? { allow: [], deny: [] };
       const sessionAllowed = summary?.sessionAllowed ?? [];
       console.log(
         `\n${ANSI.cyan}🛡 权限策略概览${ANSI.reset} ${ANSI.dim}(当前模式: ${mode})${ANSI.reset}`,

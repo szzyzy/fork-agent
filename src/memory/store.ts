@@ -291,7 +291,7 @@ export class MemoryStore {
     const limit = Math.max(1, Math.min(50, options?.limit ?? 12));
     const trimmed = query.trim();
 
-    const queryOne = (s: MemoryScope): MemoryItem[] => {
+    const queryOne = (s: MemoryScope): Array<{ item: MemoryItem; relevance: number }> => {
       const db = this.getDb(s);
       if (!trimmed) {
         const rows = db
@@ -299,7 +299,7 @@ export class MemoryStore {
             "SELECT * FROM memories ORDER BY pinned DESC, updated_at DESC LIMIT ?",
           )
           .all(limit);
-        return rows.map((r) => rowToItem(r, s));
+        return rows.map((r) => ({ item: rowToItem(r, s), relevance: 0 }));
       }
 
       // 1) 优先走 SQLite FTS5 BM25 全文检索（英文词干/前缀精准排序）
@@ -351,17 +351,10 @@ export class MemoryStore {
         }
       }
 
-      collected.sort((a, b) => {
-        if (a.item.pinned !== b.item.pinned) return a.item.pinned ? -1 : 1;
-        const scoreA = a.relevance + a.item.confidence + (a.item.verified ? 0.2 : 0);
-        const scoreB = b.relevance + b.item.confidence + (b.item.verified ? 0.2 : 0);
-        if (Math.abs(scoreA - scoreB) > 0.001) return scoreB - scoreA;
-        return b.item.updatedAt.localeCompare(a.item.updatedAt);
-      });
-      return collected.slice(0, limit).map((x) => x.item);
+      return collected;
     };
 
-    const combined: MemoryItem[] = [];
+    const combined: Array<{ item: MemoryItem; relevance: number }> = [];
     if (scope === "all" || scope === "project") {
       combined.push(...queryOne("project"));
     }
@@ -370,13 +363,13 @@ export class MemoryStore {
     }
 
     combined.sort((a, b) => {
-      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-      const scoreA = a.confidence + (a.verified ? 0.2 : 0);
-      const scoreB = b.confidence + (b.verified ? 0.2 : 0);
+      if (a.item.pinned !== b.item.pinned) return a.item.pinned ? -1 : 1;
+      const scoreA = a.relevance + a.item.confidence + (a.item.verified ? 0.2 : 0);
+      const scoreB = b.relevance + b.item.confidence + (b.item.verified ? 0.2 : 0);
       if (Math.abs(scoreA - scoreB) > 0.001) return scoreB - scoreA;
-      return b.updatedAt.localeCompare(a.updatedAt);
+      return b.item.updatedAt.localeCompare(a.item.updatedAt);
     });
-    return combined.slice(0, limit);
+    return combined.slice(0, limit).map((x) => x.item);
   }
 
   /**

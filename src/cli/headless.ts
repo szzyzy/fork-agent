@@ -272,10 +272,16 @@ export async function runHeadlessPrintMode(
     return null;
   }
 
-  if (args.mode) {
+  const permRules = rt.config.permissions;
+  if (
+    args.mode ||
+    (permRules?.deny?.length ?? 0) > 0 ||
+    (permRules?.allow?.length ?? 0) > 0
+  ) {
     rt.hooks.use(
       createPermissionHook({
-        getMode: () => args.mode!,
+        getMode: () => args.mode ?? "auto",
+        getRules: () => rt.config.permissions,
         askApproval: async () => "allow_once",
       }),
     );

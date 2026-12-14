@@ -142,6 +142,34 @@ export class SnapshotManager {
   }
 
   /**
+   * 将本轮工具执行期间（sinceMs 之后）产生的非基线快照回填绑定到本轮落盘后的会话节点 ID。
+   * 解决工具执行时本轮消息尚未落盘导致 nodeId 错位到上一轮的问题。
+   */
+  rebindTurnSnapshots(
+    sinceMs: number,
+    nodeId: string | null,
+    sessionId?: string,
+  ): number {
+    if (!nodeId) return 0;
+    this.ensureLoaded();
+    const targetSid = sessionId ?? this.sessionId;
+    let updated = 0;
+    for (const entry of this.entries) {
+      if (entry.createdAt < sinceMs) continue;
+      if (entry.trigger.tool === "baseline") continue;
+      if (targetSid && entry.trigger.sessionId && entry.trigger.sessionId !== targetSid) {
+        continue;
+      }
+      if (entry.trigger.nodeId !== nodeId) {
+        entry.trigger.nodeId = nodeId;
+        updated++;
+      }
+    }
+    if (updated > 0) this.persist();
+    return updated;
+  }
+
+  /**
    * 按节点祖先链（从目标节点到根）查找最近一条关联的工作区快照。
    * 若提供 sessionId，则仅在同会话快照中匹配，避免跨会话串台。
    */

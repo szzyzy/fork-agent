@@ -60,6 +60,19 @@ describe("Batch 1-2: /rewind 会话↔快照节点对齐", () => {
     expect(await snapMgr.hasUncommittedDrift()).toBe(false);
     writeFileSync(join(dir, "app.ts"), "export const v = 999;\n", "utf-8");
     expect(await snapMgr.hasUncommittedDrift()).toBe(true);
+
+    // 模拟工具执行时尚未落盘本轮消息，回填后仅非基线快照绑定到新节点
+    const beforeRebind = Date.now();
+    const baseSnap = await snapMgr.captureIfChanged({ tool: "baseline", step: 0 });
+    writeFileSync(join(dir, "app.ts"), "export const v = 1000;\n", "utf-8");
+    const editSnap = await snapMgr.captureIfChanged({ tool: "edit", step: 3 });
+    const n4 = session.appendMessage({ role: "assistant", content: "v1000" });
+    const rebound = snapMgr.rebindTurnSnapshots(beforeRebind, n4.id, session.sessionId);
+    expect(rebound).toBeGreaterThanOrEqual(1);
+    expect(snapMgr.get(editSnap!.id)?.trigger.nodeId).toBe(n4.id);
+    if (baseSnap) {
+      expect(snapMgr.get(baseSnap.id)?.trigger.nodeId).not.toBe(n4.id);
+    }
   });
 });
 
@@ -171,6 +184,14 @@ describe("Batch 1-2: 声明式权限规则与 /permissions", () => {
         id: "3",
         name: "write",
         arguments: JSON.stringify({ path: "docs/guide.md", content: "hi" }),
+      }),
+    ).toBe(true);
+    // 防 ./ 前缀绕过
+    expect(
+      matchPermissionRule("write(.env*)", {
+        id: "4",
+        name: "write",
+        arguments: JSON.stringify({ path: "./.env.local", content: "SECRET=1" }),
       }),
     ).toBe(true);
   });
