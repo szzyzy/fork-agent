@@ -1,6 +1,11 @@
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { stdin as input, stdout as output } from "node:process";
 import { BudgetGuard } from "../agent/budget-guard.ts";
+import {
+  buildSystemPrompt,
+  resolvePromptTemplatePath,
+} from "../agent/prompt.ts";
 import {
   analyzeErrorWithFastModel,
   formatErrorDiagnosisLines,
@@ -99,6 +104,8 @@ export class ReplSessionState {
   public client: LLMClient;
   public currentModel: string;
   public currentFastModel: string;
+  private basePromptName: string;
+  private baseIntentGateMode: AppConfig["intentGateMode"];
   public readonly fastModelHealth: FastModelHealthTracker;
   public readonly modelReasoning: Record<string, ReasoningEffortSetting>;
   public readonly tracesDir: string;
@@ -148,6 +155,8 @@ export class ReplSessionState {
 
   constructor(public readonly opts: StartReplOptions) {
     this.config = opts.config;
+    this.basePromptName = opts.config.promptName;
+    this.baseIntentGateMode = opts.config.intentGateMode;
     this.hookManager = opts.hooks;
     this.session = opts.session;
     this.currentModel =
@@ -158,6 +167,10 @@ export class ReplSessionState {
       opts.reloadOverrides?.fastModel ||
       this.session.fastModelOverride ||
       this.config.fastModel;
+    this.applySessionPromptAndGate(
+      this.session,
+      Boolean(opts.reloadOverrides?.prompt),
+    );
     this.fastModelHealth = new FastModelHealthTracker({
       getFastModel: () => this.currentFastModel,
     });
@@ -232,6 +245,10 @@ export class ReplSessionState {
   }
 
   getCurrentReasoningEffort(): ReasoningEffortSetting {
+    const sessionLevel = this.session.reasoningOverrides[this.currentModel];
+    if (sessionLevel) {
+      return sessionLevel as ReasoningEffortSetting;
+    }
     return (
       this.modelReasoning[this.currentModel] ??
       this.config.reasoningEffort ??
@@ -357,10 +374,53 @@ export class ReplSessionState {
     });
   }
 
+  private applySessionPromptAndGate(
+    session: SessionTree,
+    keepCliPromptOverride = false,
+  ): void {
+    const targetGate = session.gateOverride ?? this.baseIntentGateMode;
+    const targetPrompt = keepCliPromptOverride
+      ? this.config.promptName
+      : (session.promptOverride ?? this.basePromptName);
+
+    let nextConfig = this.config;
+    if (nextConfig.intentGateMode !== targetGate) {
+      nextConfig = { ...nextConfig, intentGateMode: targetGate };
+    }
+    if (targetPrompt && nextConfig.promptName !== targetPrompt) {
+      const resolved = resolvePromptTemplatePath(nextConfig.cwd, targetPrompt);
+      if (existsSync(resolved.filePath)) {
+        const nextSystemPrompt = buildSystemPrompt({
+          cwd: nextConfig.cwd,
+          prompt: targetPrompt,
+          agentsMd: nextConfig.agentsMdContent,
+          skillsIndex: nextConfig.skillsIndex,
+          extraInstructions: nextConfig.extraInstructions,
+        });
+        nextConfig = {
+          ...nextConfig,
+          promptName: resolved.name,
+          promptTemplateFile: resolved.filePath,
+          systemPrompt: nextSystemPrompt,
+        };
+      }
+    }
+    this.config = nextConfig;
+  }
+
   switchSession(next: SessionTree): void {
     this.session = next;
     this.currentModel = next.modelOverride || this.config.model;
     this.currentFastModel = next.fastModelOverride || this.config.fastModel;
+    this.permissionMode = this.opts.initialMode ?? "auto";
+    this.permissionHook.resetSessionApprovals();
+    this.applySessionPromptAndGate(next, false);
+    this.configFingerprint = getConfigFingerprint(
+      this.config.cwd,
+      this.opts.reloadOverrides?.configPath,
+      this.config.promptTemplateFile,
+      this.config.themeFile,
+    );
     this.fastModelHealth.reset();
     this.syncSubagentRuntime();
   }
@@ -369,10 +429,16 @@ export class ReplSessionState {
     const next = loadConfig({
       cwd: this.config.cwd,
       configPath: this.opts.reloadOverrides?.configPath,
-      prompt: this.opts.reloadOverrides?.prompt,
+      prompt: this.session.promptOverride || this.opts.reloadOverrides?.prompt,
       theme: this.opts.reloadOverrides?.theme,
     });
-    this.config = next;
+    this.basePromptName = this.session.promptOverride
+      ? this.basePromptName
+      : next.promptName;
+    this.baseIntentGateMode = next.intentGateMode;
+    this.config = this.session.gateOverride
+      ? { ...next, intentGateMode: this.session.gateOverride }
+      : next;
     this.currentModel =
       this.session.modelOverride ||
       this.opts.reloadOverrides?.model ||
@@ -416,16 +482,22 @@ export class ReplSessionState {
       const next = loadConfig({
         cwd: this.config.cwd,
         configPath: this.opts.reloadOverrides?.configPath,
-        prompt: this.opts.reloadOverrides?.prompt,
+        prompt: this.session.promptOverride || this.opts.reloadOverrides?.prompt,
         theme: this.opts.reloadOverrides?.theme,
       });
+      this.basePromptName = this.session.promptOverride
+        ? this.basePromptName
+        : next.promptName;
+      this.baseIntentGateMode = next.intentGateMode;
       this.configFingerprint = getConfigFingerprint(
         next.cwd,
         this.opts.reloadOverrides?.configPath,
         next.promptTemplateFile,
         next.themeFile,
       );
-      this.config = next;
+      this.config = this.session.gateOverride
+        ? { ...next, intentGateMode: this.session.gateOverride }
+        : next;
       this.currentModel =
         this.session.modelOverride ||
         this.opts.reloadOverrides?.model ||

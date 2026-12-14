@@ -1,6 +1,12 @@
 # Changelog
 
 ## [2026-12-14]
+### 修复与完善（`/prompt`、`/think -s`、`/gate`、`/mode` 会话闭环与补全当前项高亮）
+- **修复 `/prompt` 热更新指纹漏传 Bug 并补全会话级覆盖闭环**（`src/session/tree.ts`、`src/cli/{repl-state,repl-slash-bridge,commands,repl}.ts`、`src/cli/slash-handlers/{config,session}.ts`、`tests/{commands,slash-handlers}.test.ts`）：
+  - 修复 `switchPrompt()` 调用 `getConfigFingerprint()` 漏传 `themeFile` 导致切换 Prompt 后下一轮误触发热更新冲回默认的问题；
+  - `SessionMetaRecord`（append-only）扩展支持可选 `prompt` / `gate` / `reasoning` 字段，`/prompt`、`/gate`、`/think -s` 自动落盘当前会话，热更新不冲掉，`/new` 自动隔离、`/resume` 自动还原，`/config` 同步标注 `(当前会话覆盖)`；
+  - `/new` / `/resume` 切换会话时自动重置 `permissionMode`，避免旧会话的只读 `plan` 模式残留到新会话；
+  - `/mode `、`/think `、`/gate ` 行内补全弹窗统一置顶并高亮 `✓ 当前`。
 ### 新增（Session 级大小脑模型绑定与恢复闭环）
 - **`/model -s` 与 `/fast-model -s` 完整会话级持久闭环**（`src/session/tree.ts`、`src/cli/{repl-state,repl-slash-bridge,bootstrap}.ts`、`src/cli/slash-handlers/{config,session}.ts`、`tests/{session-tree,slash-handlers}.test.ts`）：
   - `SessionMetaRecord`（append-only，100% 向后兼容旧会话）新增可选 `model` / `fastModel` 字段与 `SessionTree.setModelOverrides()`，`/model -s` 与 `/fast-model -s` 自动落盘到当前会话 JSONL；

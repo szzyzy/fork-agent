@@ -61,6 +61,9 @@ export interface CompletionContext {
   getCurrentPrompt?: () => string;
   getCurrentProvider?: () => string;
   getCurrentPattern?: () => string;
+  getCurrentMode?: () => string;
+  getCurrentReasoning?: () => string;
+  getCurrentGate?: () => string;
   getSessions?: () => SessionSummary[];
   getCopyableBlocks?: () => CopyableBlock[];
   getThemes?: () => ThemeInfo[];
@@ -724,15 +727,25 @@ const GENERAL_COMMANDS: CommandNode[] = [
   },
   {
     name: "/gate",
-    usage: "/gate [status|on|off|strict]",
+    usage: "/gate [status|auto|on|off|strict]",
     desc: "查看或切换首轮意图清晰度门禁（auto 智能分档 / off 关闭 / strict 严格对齐）",
     group: "general",
     takesArgs: true,
-    subcommands: [
-      { name: "status", desc: "查看当前意图门禁模式与说明" },
-      { name: "on", desc: "开启智能分档模式（auto，模糊需求 1 题澄清、高模糊/高风险建议 /grill-me）" },
-      { name: "off", desc: "关闭意图门禁（直接放行所有需求）" },
-      { name: "strict", desc: "严格对齐模式（非琐碎首轮输入至少 1 题澄清，高风险升 /grill-me）" },
+    args: [
+      {
+        name: "模式",
+        desc: "意图门禁模式",
+        complete: (ctx) =>
+          prioritizeCurrentCandidate(
+            [
+              { value: "auto", label: "auto", desc: "开启智能分档模式（模糊需求 1 题澄清、高模糊/高风险建议 /grill-me）", submitOnEnter: true },
+              { value: "off", label: "off", desc: "关闭意图门禁（直接放行所有需求）", submitOnEnter: true },
+              { value: "strict", label: "strict", desc: "严格对齐模式（非琐碎首轮输入至少 1 题澄清，高风险升 /grill-me）", submitOnEnter: true },
+              { value: "status", label: "status", desc: "查看当前意图门禁模式与说明", submitOnEnter: true },
+            ],
+            getHostCtx(ctx).getCurrentGate?.(),
+          ),
+      },
     ],
   },
   {
@@ -742,12 +755,25 @@ const GENERAL_COMMANDS: CommandNode[] = [
     aliases: ["/reasoning"],
     group: "general",
     takesArgs: true,
-    subcommands: [
-      { name: "auto", desc: "按双控路由自动选择（快车道 none / 慢车道 high）" },
-      { name: "none", desc: "关闭深度思考（thinking=off，极速低成本）" },
-      { name: "low", desc: "轻度思考（轻量推理预算）" },
-      { name: "medium", desc: "中度思考（均衡推理与延迟）" },
-      { name: "high", desc: "深度思考（最高推理预算）" },
+    options: [
+      { flag: "--session", aliases: ["-s"], desc: "仅当前会话生效，写入会话记录不改全局" },
+    ],
+    args: [
+      {
+        name: "级别",
+        desc: "思考深度档位",
+        complete: (ctx) =>
+          prioritizeCurrentCandidate(
+            [
+              { value: "auto", label: "auto", desc: "按双控路由自动选择（快车道 none / 慢车道 high）", submitOnEnter: true },
+              { value: "none", label: "none", desc: "关闭深度思考（thinking=off，极速低成本）", submitOnEnter: true },
+              { value: "low", label: "low", desc: "轻度思考（轻量推理预算）", submitOnEnter: true },
+              { value: "medium", label: "medium", desc: "中度思考（均衡推理与延迟）", submitOnEnter: true },
+              { value: "high", label: "high", desc: "深度思考（最高推理预算）", submitOnEnter: true },
+            ],
+            getHostCtx(ctx).getCurrentReasoning?.(),
+          ),
+      },
     ],
   },
   {
@@ -756,10 +782,20 @@ const GENERAL_COMMANDS: CommandNode[] = [
     desc: "切换权限模式：auto（默认自动）/ plan（只读规划）/ ask（写操作弹窗审批）",
     group: "general",
     takesArgs: true,
-    subcommands: [
-      { name: "auto", desc: "自动执行模式（默认，仍受 bash-guard 高危黑名单保护）" },
-      { name: "plan", desc: "只读规划模式（拦截 write/edit 与写操作 bash，仅做调研与方案设计）" },
-      { name: "ask", desc: "交互审批模式（每次写文件或运行写命令前询问 [y/a/n]）" },
+    args: [
+      {
+        name: "模式",
+        desc: "权限模式",
+        complete: (ctx) =>
+          prioritizeCurrentCandidate(
+            [
+              { value: "auto", label: "auto", desc: "自动执行模式（默认，仍受 bash-guard 高危黑名单保护）", submitOnEnter: true },
+              { value: "plan", label: "plan", desc: "只读规划模式（拦截 write/edit 与写操作 bash，仅做调研与方案设计）", submitOnEnter: true },
+              { value: "ask", label: "ask", desc: "交互审批模式（每次写文件或运行写命令前询问 [y/a/n]）", submitOnEnter: true },
+            ],
+            getHostCtx(ctx).getCurrentMode?.(),
+          ),
+      },
     ],
   },
   {

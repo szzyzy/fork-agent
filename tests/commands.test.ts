@@ -261,5 +261,29 @@ describe("Slash 命令自动补全与 desc 说明", () => {
     expect(patternRes.candidates[0]?.value).toBe("reflexion");
     expect(patternRes.candidates[0]?.isCurrent).toBe(true);
     expect(patternRes.candidates[0]?.desc).toBe("✓ 当前 · 自省反思");
+
+    const modeRes = computeSlashCompletions("/mode ", {
+      ...ctx,
+      getCurrentMode: () => "plan",
+    });
+    expect(modeRes.candidates[0]?.value).toBe("plan");
+    expect(modeRes.candidates[0]?.isCurrent).toBe(true);
+    expect(modeRes.candidates[0]?.desc).toContain("✓ 当前");
+
+    const thinkRes = computeSlashCompletions("/think ", {
+      ...ctx,
+      getCurrentReasoning: () => "high",
+    });
+    expect(thinkRes.candidates[0]?.value).toBe("high");
+    expect(thinkRes.candidates[0]?.isCurrent).toBe(true);
+    expect(thinkRes.candidates[0]?.desc).toContain("✓ 当前");
+
+    const gateRes = computeSlashCompletions("/gate ", {
+      ...ctx,
+      getCurrentGate: () => "strict",
+    });
+    expect(gateRes.candidates[0]?.value).toBe("strict");
+    expect(gateRes.candidates[0]?.isCurrent).toBe(true);
+    expect(gateRes.candidates[0]?.desc).toContain("✓ 当前");
   });
 });

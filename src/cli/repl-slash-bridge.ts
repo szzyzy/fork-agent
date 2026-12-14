@@ -88,8 +88,9 @@ export function buildSlashCommandContext(
     },
     getReasoningEffort: () => state.getCurrentReasoningEffort(),
     setReasoningEffort: (level, persist = true) => {
-      state.modelReasoning[state.currentModel] = level;
       if (persist) {
+        state.modelReasoning[state.currentModel] = level;
+        state.session.setReasoningOverride(state.currentModel, null);
         try {
           saveUserPreferences({
             modelReasoning: { [state.currentModel]: level },
@@ -97,6 +98,8 @@ export function buildSlashCommandContext(
         } catch {
           // 忽略只读环境持久化失败
         }
+      } else {
+        state.session.setReasoningOverride(state.currentModel, level);
       }
     },
     getModelReasoningLevels: (targetModel?: string) => {
@@ -197,6 +200,10 @@ export function buildSlashCommandContext(
         skillsIndex: state.config.skillsIndex,
         extraInstructions: state.config.extraInstructions,
       });
+      if (state.opts.reloadOverrides?.prompt) {
+        state.opts.reloadOverrides.prompt = undefined;
+      }
+      state.session.setPromptOverride(resolved.name);
       state.config = {
         ...state.config,
         promptName: resolved.name,
@@ -207,6 +214,7 @@ export function buildSlashCommandContext(
         state.config.cwd,
         state.opts.reloadOverrides?.configPath,
         state.config.promptTemplateFile,
+        state.config.themeFile,
       );
       return resolved;
     },

@@ -297,12 +297,17 @@ export async function handleSessionSlashCommand(
       console.log(
         `${ANSI.green}已切换到会话 ${loaded.sessionId}${loaded.title ? ` (${loaded.title})` : ""}${ANSI.reset} ${ANSI.dim}(nodes=${loaded.getNodeCount()}, HEAD=${loaded.headId ?? "root"})${ANSI.reset}\n`,
       );
-      const restoredModels: string[] = [];
-      if (loaded.modelOverride) restoredModels.push(`大脑=${loaded.modelOverride}`);
-      if (loaded.fastModelOverride) restoredModels.push(`小脑=${loaded.fastModelOverride}`);
-      if (restoredModels.length > 0) {
+      const restoredItems: string[] = [];
+      if (loaded.modelOverride) restoredItems.push(`大脑=${loaded.modelOverride}`);
+      if (loaded.fastModelOverride) restoredItems.push(`小脑=${loaded.fastModelOverride}`);
+      if (loaded.promptOverride) restoredItems.push(`Prompt=${loaded.promptOverride}`);
+      if (loaded.gateOverride) restoredItems.push(`门禁=${loaded.gateOverride}`);
+      const activeReasoning =
+        loaded.reasoningOverrides[ctx.getModel()];
+      if (activeReasoning) restoredItems.push(`思考=${activeReasoning}`);
+      if (restoredItems.length > 0) {
         console.log(
-          `${ANSI.dim}已自动还原该会话专属模型: ${restoredModels.join(" · ")}${ANSI.reset}\n`,
+          `${ANSI.dim}已自动还原该会话专属配置: ${restoredItems.join(" · ")}${ANSI.reset}\n`,
         );
       }
       if (loaded.getNodeCount() > 0) {

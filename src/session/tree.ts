@@ -33,6 +33,12 @@ export interface SessionMetaRecord {
   model?: string | null;
   /** 可选：该会话专属的小脑模型覆盖（`/fast-model -s` 写入；null 表示清除回退默认配置） */
   fastModel?: string | null;
+  /** 可选：该会话专属的 Prompt 预设覆盖（`/prompt` 写入；null 表示清除回退默认配置） */
+  prompt?: string | null;
+  /** 可选：该会话专属的意图门禁覆盖（`/gate` 写入；null 表示清除回退默认配置） */
+  gate?: "auto" | "off" | "strict" | null;
+  /** 可选：该会话专属的思考级别覆盖（`/think -s` 写入，按模型 ID 映射；null 表示清除该模型覆盖） */
+  reasoning?: Record<string, string | null>;
 }
 
 export interface SessionMessageNode {
@@ -111,6 +117,9 @@ export class SessionTree {
   public title: string;
   public modelOverride?: string;
   public fastModelOverride?: string;
+  public promptOverride?: string;
+  public gateOverride?: "auto" | "off" | "strict";
+  public readonly reasoningOverrides: Record<string, string> = {};
 
   /** 当前指针（类似 Git 的 HEAD）：新消息会挂在这个节点下面 */
   public headId: string | null = null;
@@ -125,14 +134,45 @@ export class SessionTree {
     this.createdAt = meta.createdAt;
     this.cwd = meta.cwd;
     this.title = meta.title ?? "";
-    this.modelOverride =
-      typeof meta.model === "string" && meta.model.trim()
-        ? meta.model.trim()
-        : undefined;
-    this.fastModelOverride =
-      typeof meta.fastModel === "string" && meta.fastModel.trim()
-        ? meta.fastModel.trim()
-        : undefined;
+    this.applyMetaRecord(meta);
+  }
+
+  private applyMetaRecord(rec: SessionMetaRecord): void {
+    if (rec.title) this.title = rec.title;
+    if (rec.model !== undefined) {
+      this.modelOverride =
+        typeof rec.model === "string" && rec.model.trim()
+          ? rec.model.trim()
+          : undefined;
+    }
+    if (rec.fastModel !== undefined) {
+      this.fastModelOverride =
+        typeof rec.fastModel === "string" && rec.fastModel.trim()
+          ? rec.fastModel.trim()
+          : undefined;
+    }
+    if (rec.prompt !== undefined) {
+      this.promptOverride =
+        typeof rec.prompt === "string" && rec.prompt.trim()
+          ? rec.prompt.trim()
+          : undefined;
+    }
+    if (rec.gate !== undefined) {
+      this.gateOverride =
+        rec.gate === "auto" || rec.gate === "off" || rec.gate === "strict"
+          ? rec.gate
+          : undefined;
+    }
+    if (rec.reasoning && typeof rec.reasoning === "object") {
+      for (const [mId, lvl] of Object.entries(rec.reasoning)) {
+        if (!mId) continue;
+        if (typeof lvl === "string" && lvl.trim()) {
+          this.reasoningOverrides[mId] = lvl.trim();
+        } else {
+          delete this.reasoningOverrides[mId];
+        }
+      }
+    }
   }
 
   /**
@@ -181,19 +221,7 @@ export class SessionTree {
     const tree = new SessionTree(meta, filePath);
     for (const rec of records) {
       if (rec.type === "session_meta") {
-        if (rec.title) tree.title = rec.title;
-        if (rec.model !== undefined) {
-          tree.modelOverride =
-            typeof rec.model === "string" && rec.model.trim()
-              ? rec.model.trim()
-              : undefined;
-        }
-        if (rec.fastModel !== undefined) {
-          tree.fastModelOverride =
-            typeof rec.fastModel === "string" && rec.fastModel.trim()
-              ? rec.fastModel.trim()
-              : undefined;
-        }
+        tree.applyMetaRecord(rec);
       } else if (rec.type === "message" || rec.type === "compaction") {
         tree.indexNode(rec);
         tree.headId = rec.id;
@@ -488,6 +516,63 @@ export class SessionTree {
     if (changed) {
       this.writeRecord(record);
     }
+  }
+
+  /**
+   * 更新当前会话专属的 Prompt 预设覆盖（append-only 落盘）
+   */
+  setPromptOverride(prompt: string | null): void {
+    const next =
+      typeof prompt === "string" && prompt.trim() ? prompt.trim() : undefined;
+    if (next === this.promptOverride) return;
+    this.promptOverride = next;
+    this.writeRecord({
+      type: "session_meta",
+      sessionId: this.sessionId,
+      createdAt: this.createdAt,
+      cwd: this.cwd,
+      prompt: next ?? null,
+    });
+  }
+
+  /**
+   * 更新当前会话专属的意图门禁覆盖（append-only 落盘）
+   */
+  setGateOverride(gate: "auto" | "off" | "strict" | null): void {
+    const next =
+      gate === "auto" || gate === "off" || gate === "strict" ? gate : undefined;
+    if (next === this.gateOverride) return;
+    this.gateOverride = next;
+    this.writeRecord({
+      type: "session_meta",
+      sessionId: this.sessionId,
+      createdAt: this.createdAt,
+      cwd: this.cwd,
+      gate: next ?? null,
+    });
+  }
+
+  /**
+   * 更新当前会话专属的思考级别覆盖（按模型 ID 映射，append-only 落盘）
+   */
+  setReasoningOverride(modelId: string, level: string | null): void {
+    const key = modelId.trim();
+    if (!key) return;
+    const next =
+      typeof level === "string" && level.trim() ? level.trim() : undefined;
+    if (next === this.reasoningOverrides[key]) return;
+    if (next) {
+      this.reasoningOverrides[key] = next;
+    } else {
+      delete this.reasoningOverrides[key];
+    }
+    this.writeRecord({
+      type: "session_meta",
+      sessionId: this.sessionId,
+      createdAt: this.createdAt,
+      cwd: this.cwd,
+      reasoning: { [key]: next ?? null },
+    });
   }
 
   /**

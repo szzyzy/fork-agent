@@ -450,7 +450,8 @@ export async function handleConfigSlashCommand(
           `  提供商列表: ${providersSummary || "(无)"} (独立配置: ${getGlobalProviderFilePath()})`,
           `  用户称呼:   ${cfg.userName} (全局记忆，用 /name <新称呼> 修改)`,
           `  配色主题:   ${cfg.themeName}${cfg.themeFile ? ` (${cfg.themeFile})` : ""}`,
-          `  Prompt预设: ${cfg.promptName} (${cfg.promptTemplateFile})`,
+          `  Prompt预设: ${cfg.promptName} (${cfg.promptTemplateFile})${session.promptOverride ? ` ${ANSI.dim}(当前会话覆盖)${ANSI.reset}` : ""}`,
+          `  意图门禁:   ${cfg.intentGateMode}${session.gateOverride ? ` ${ANSI.dim}(当前会话覆盖)${ANSI.reset}` : ""}`,
           `  权限模式:   ${ctx.getPermissionMode()}`,
           `  执行范式:   ${ctx.getActivePattern()}`,
           `  单步调试:   ${ctx.getDebugMode() ? "开启" : "关闭"}`,
@@ -461,7 +462,7 @@ export async function handleConfigSlashCommand(
           `  Endpoint:   ${cfg.baseUrl}`,
           `  大脑模型:   ${ctx.getModel()}${session.modelOverride ? ` ${ANSI.dim}(当前会话覆盖)${ANSI.reset}` : ""}`,
           `  小脑模型:   ${ctx.getFastModel()}${session.fastModelOverride ? ` ${ANSI.dim}(当前会话覆盖)${ANSI.reset}` : ""}`,
-          `  思考级别:   ${ctx.getReasoningEffort()} (当前模型支持: ${ctx.getModelReasoningLevels().join(" | ") || "不支持"}，用 /think 切换)`,
+          `  思考级别:   ${ctx.getReasoningEffort()}${session.reasoningOverrides[ctx.getModel()] ? ` ${ANSI.dim}(当前会话覆盖)${ANSI.reset}` : ""} (当前模型支持: ${ctx.getModelReasoningLevels().join(" | ") || "不支持"}，用 /think 切换)`,
           `  双控路由:   ${cfg.routing.mode} (fast=${cfg.routing.fastReasoning}, slow=${cfg.routing.slowReasoning})`,
           `  最大步数:   ${cfg.maxSteps}`,
           `  工作目录:   ${cfg.cwd}`,
@@ -548,22 +549,25 @@ export async function handleConfigSlashCommand(
       }
       if (sub === "on" || sub === "auto") {
         cfg.intentGateMode = "auto";
+        session.setGateOverride("auto");
         console.log(
-          `${ANSI.green}已切换意图门禁为 [auto]${ANSI.reset} ${ANSI.dim}— ${modeDesc.auto}${ANSI.reset}\n`,
+          `${ANSI.green}已切换意图门禁为 [auto]${ANSI.reset} ${ANSI.dim}— ${modeDesc.auto}（已写入当前会话记录）${ANSI.reset}\n`,
         );
         return false;
       }
       if (sub === "off") {
         cfg.intentGateMode = "off";
+        session.setGateOverride("off");
         console.log(
-          `${ANSI.yellow}已关闭意图门禁 [off]${ANSI.reset} ${ANSI.dim}— ${modeDesc.off}${ANSI.reset}\n`,
+          `${ANSI.yellow}已关闭意图门禁 [off]${ANSI.reset} ${ANSI.dim}— ${modeDesc.off}（已写入当前会话记录）${ANSI.reset}\n`,
         );
         return false;
       }
       if (sub === "strict") {
         cfg.intentGateMode = "strict";
+        session.setGateOverride("strict");
         console.log(
-          `${ANSI.yellow}已切换意图门禁为 [strict]${ANSI.reset} ${ANSI.dim}— ${modeDesc.strict}${ANSI.reset}\n`,
+          `${ANSI.yellow}已切换意图门禁为 [strict]${ANSI.reset} ${ANSI.dim}— ${modeDesc.strict}（已写入当前会话记录）${ANSI.reset}\n`,
         );
         return false;
       }
@@ -630,7 +634,7 @@ export async function handleConfigSlashCommand(
           const level = id as ReasoningEffortSetting;
           ctx.setReasoningEffort(level, !sessionOnly);
           const scopeTag = sessionOnly
-            ? `仅本会话对 ${curModel} 生效`
+            ? `仅当前会话对 ${curModel} 生效，已写入会话记录（/resume 与 -s 恢复时自动还原）`
             : `已按模型 ${curModel} 全局固定记住`;
           console.log(
             `${ANSI.green}已设置 [${curModel}] 思考级别为 [${level}]${ANSI.reset} ${ANSI.dim}(${scopeTag}) — ${item?.description ?? ""}${ANSI.reset}\n`,

@@ -234,6 +234,43 @@ describe("slash-handlers 全域命令执行防漏导入回归测试", () => {
       expect(state.currentFastModel).toBe("zhipu/glm-5.3-flash");
       expect(state.currentModel).toBe("auto/deepseek-v4-pro");
 
+      // 5. /prompt、/gate、/think -s、/mode 会话闭环与热更新保护
+      state.cachedModels = [
+        {
+          id: state.currentModel,
+          reasoningLevels: ["none", "low", "medium", "high"],
+        },
+      ];
+      await handleSlashCommand("/prompt review", ctx);
+      await handleSlashCommand("/gate off", ctx);
+      await handleSlashCommand("/think -s high", ctx);
+      await handleSlashCommand("/mode plan", ctx);
+
+      expect(state.config.promptName).toBe("review");
+      expect(state.config.intentGateMode).toBe("off");
+      expect(state.getCurrentReasoningEffort()).toBe("high");
+      expect(state.permissionMode).toBe("plan");
+
+      // 指纹一致不会误触发热更新，且显式热更新也不冲掉会话覆盖
+      state.autoReloadIfChanged();
+      state.applyFreshConfig();
+      expect(state.config.promptName).toBe("review");
+      expect(state.config.intentGateMode).toBe("off");
+      expect(state.getCurrentReasoningEffort()).toBe("high");
+
+      // /new 切新会话：隔离 prompt / gate / think -s，且 permissionMode 恢复 auto 不卡只读
+      await handleSlashCommand("/new 会话C", ctx);
+      expect(state.config.promptName).toBe(config.promptName);
+      expect(state.config.intentGateMode).toBe(config.intentGateMode);
+      expect(state.getCurrentReasoningEffort()).not.toBe("high");
+      expect(state.permissionMode).toBe("auto");
+
+      // /resume 切回会话 A：完整还原 prompt / gate / think -s
+      await handleSlashCommand(`/resume ${s1.sessionId}`, ctx);
+      expect(state.config.promptName).toBe("review");
+      expect(state.config.intentGateMode).toBe("off");
+      expect(state.getCurrentReasoningEffort()).toBe("high");
+
       state.dispose();
     } finally {
       await rm(dir, { recursive: true, force: true });
