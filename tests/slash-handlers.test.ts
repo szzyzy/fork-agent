@@ -146,12 +146,31 @@ describe("slash-handlers 全域命令执行防漏导入回归测试", () => {
         "/new test-fresh",
       ];
 
-      for (const cmd of commands) {
-        const shouldExit = await handleSlashCommand(cmd, ctx);
-        expect(shouldExit).toBe(false);
-      }
+      const origStdinIsTTY = Object.getOwnPropertyDescriptor(
+        process.stdin,
+        "isTTY",
+      );
+      Object.defineProperty(process.stdin, "isTTY", {
+        value: false,
+        configurable: true,
+      });
+      try {
+        for (const cmd of commands) {
+          const shouldExit = await handleSlashCommand(cmd, ctx);
+          expect(shouldExit).toBe(false);
+        }
 
-      expect(await handleSlashCommand("/exit", ctx)).toBe(true);
+        expect(await handleSlashCommand("/exit", ctx)).toBe(true);
+      } finally {
+        if (origStdinIsTTY) {
+          Object.defineProperty(process.stdin, "isTTY", origStdinIsTTY);
+        } else {
+          Object.defineProperty(process.stdin, "isTTY", {
+            value: undefined,
+            configurable: true,
+          });
+        }
+      }
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

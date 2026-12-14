@@ -109,9 +109,9 @@ ui:
 #   max_inject: 10
 
 # update:
-#   # 开源后配置 GitHub 仓库（如 owner/fork-agent），或直接把 git remote origin 指向 github.com 即可自动识别
-#   # 也可通过环境变量 FORKAGENT_GITHUB_REPO=owner/fork-agent 指定
-#   github_repo: owner/fork-agent
+#   # 开源后配置 GitHub 仓库（如 szzyzy/fork-agent），或直接把 git remote origin 指向 github.com 即可自动识别
+#   # 也可通过环境变量 FORKAGENT_GITHUB_REPO=szzyzy/fork-agent 指定
+#   github_repo: szzyzy/fork-agent
 
 # routing:
 #   # 成本与延迟双控路由：auto=规则快路径+小脑分级分流快慢车道 | off=全量走大脑慢车道

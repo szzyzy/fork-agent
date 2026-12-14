@@ -1,6 +1,8 @@
 # Changelog
 
 ## [2026-12-14]
+### 优化（GitHub 开源发布文档与安装脚本）
+- 完善 `README.md` 开源首页文档（核心价值主张、能力全景表、三步安装与实战示例、无环分层架构与 CLI 速查），并将 `scripts/install.sh` 默认仓库与 `forkagent.yml` 示例更新为 `szzyzy/fork-agent`
 ### 修复（非 TTY 管道输入卡死与文档同步）
 - 修复 **非 TTY 管道向 REPL 输入多行命令时首行后卡死超时**（`src/cli/prompt-input.ts`、`src/cli/repl.ts`、`README.md`、`docs/USER_GUIDE.md`）：将非交互模式由每次循环重复 `readline.createInterface` 改为复用单条流式行迭代器并在 REPL `finally` 统一 `closeInteractiveInput()` 释放 `stdin`，确保 `printf '/help\n.../exit\n' | bun run src/index.ts` 与脚本化调用秒级退出；同步补齐 `README.md` 与 `docs/USER_GUIDE.md` 中的 `/think` / `--think`、双控路由与 P0 内置工程技能文档
 ### 新增（成本与延迟双控路由架构 T0–T6）

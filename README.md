@@ -1,93 +1,144 @@
 # ForkAgent
 
-> **面向多模型与团队工程落地的零依赖可编程 Agent Harness（Bun + TypeScript）**
+<p align="center">
+  <strong>面向多模型与团队工程落地的零依赖可编程 Agent Harness（Bun + TypeScript）</strong>
+</p>
 
-ForkAgent 是从零手写的终端 Coding & Multi-Agent 系统：**零第三方运行时依赖**，覆盖 SSE 拆包解析、手写 YAML 解析器、树形 JSONL 会话、多范式执行引擎、工作区自动快照后悔药、零依赖语义代码索引、MCP 客户端、异构多代理调度与内嵌 Web UI。
+<p align="center">
+  <img src="https://img.shields.io/badge/runtime-Bun%20%3E%3D1.2-f472b6?style=flat-square" alt="Bun" />
+  <img src="https://img.shields.io/badge/language-TypeScript-3178c6?style=flat-square" alt="TypeScript" />
+  <img src="https://img.shields.io/badge/runtime%20deps-0-10b981?style=flat-square" alt="Zero Runtime Dependencies" />
+  <img src="https://img.shields.io/badge/tests-206%20passing-22c55e?style=flat-square" alt="Tests" />
+  <img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License" />
+</p>
+
+**ForkAgent** 是一套从零手写的终端 Coding & Multi-Agent 系统：**零第三方运行时依赖**，把 Agent 循环之外真正决定工程可控性的基础设施全部白盒化——包括手写 SSE 拆包与多厂商异构协议、YAML 解析器、树形 JSONL 会话、快慢车道成本与延迟双控路由、工作区自动快照后悔药、零依赖语义代码导航、可插拔长期记忆与用户画像、MCP 客户端、异构多代理调度以及零构建内嵌 Web UI。
 
 ---
 
-## 核心特性
+## 为什么做 ForkAgent？
+
+跑通一个 `while (tool_calls)` 只需要 50 行代码；真正决定你敢不敢把它放进生产仓库的，是循环之外的 **90% 工程控制面**：
+
+- **可控**：权限边界（`/mode`）、角色人设（`/prompt`）、执行范式（`/pattern`）、持久验收目标（`/goal`）四维正交解耦，互不绑架。
+- **可回滚**：每次 `write` / `edit` / `bash` 改文件前后自动捕获轻量快照（Git 仓走隐藏 ref 不污染 `HEAD`），随时 `/diff`、`/undo`、`/restore`。
+- **可观测**：统一 `TraceRecorder` + `/context`（Token 归因、15% Slack 冗余缓冲）+ `/usage`（TTFT、三段耗时瓶颈剖析、按日费用统计）+ `/debug` 单步暂停检视上下文。
+- **省钱且快**：快慢车道双控路由（T0–T6）+ 按模型真实能力固定的 `/think` 思考级别 + 备用旗舰容灾 + 日预算熔断。
+- **零黑盒**：纯 Bun + TypeScript、零运行时第三方依赖，42 组单测 + 自动无环分层与代码复杂度门禁，内网/团队私有化可直接审计与二开。
+
+---
+
+## 核心能力全景
 
 | 维度 | 能力说明 |
 | :--- | :--- |
-| **零依赖白盒底座** | 纯 Bun + TypeScript，0 运行时第三方依赖，极速冷启动，内网/私有化部署易审计、易二开 |
-| **大脑 / 小脑双模型** | 任意 OpenAI 兼容网关（Magpie / DeepSeek / GLM / 私有部署）；重推理给大脑，起标题、Skill 路由、压缩、Critique、DoD 审核给小脑 |
-| **可插拔多范式引擎 (`/pattern`)** | 内置 `react`、`plan-execute`（规划-执行-重规划）、`reflexion`（执行-批判-反思记忆）、`workflow`（确定性 YAML 流水线，零幻觉直调工具） |
-| **持久自治闭环 (`/goal`)** | `Goal = Skill + Loop`：多轮自动接力，支持 `--verify` 硬验收门禁 + 小脑 `done_criteria`（DoD）软验收 + 自动 Compaction 防爆窗 |
-| **一键后悔药 (`/undo` · `/diff`)** | `workspace-snapshot` 自动捕获（Git 走独立隐藏 ref 不污染 HEAD，非 Git 走文件副本），支持按步回滚、彩色 diff 审阅与 `/restore` 救回 |
-| **语义代码与联网阅读** | 内置只读并发工具 `code_outline`、`find_symbol`、`find_references`（TS/JS/Python/Go/Rust/Java）与防 SSRF 网页抓取工具 `web_fetch`（HTML 自动转干净 Markdown） |
-| **树形会话 & 无损压缩** | Git 级会话树（`/tree` `/fork` `/checkout` `/label` `/new` `/rename` `/export`），无损 Compaction 后仍可回溯任意历史分支 |
-| **设计对齐工作流** | `/mode auto\|plan\|ask`、`/grill-me` 逐题交互卡片（鼠标点击 + `↑/↓` + 自定义输入）、`/plan` 隔离落盘与 `/proceed` 一键执行 |
-| **渐进式 Skills & 自学习** | `$skill` 行内触发、小脑动态路由、`/learn` 从实战对话沉淀与增量更新 `SKILL.md` |
-| **异构多代理 & 扩展生态** | 原生 Subagent + 外部 CLI（`claude`/`codex`/`gemini`）+ `git worktree` 隔离；手写 MCP（stdio + Streamable HTTP）；Mini-Cordis 可逆热重载插件内核 |
-| **全端形态** | 主题化终端 REPL（多行输入、语法高亮、`Ctrl+V` 贴图与内联预览）+ `-p` 无头单次 + `--rpc` JSON-RPC 2.0 + `--serve` 零构建 Web UI |
+| **零依赖白盒底座** | 纯 Bun + TypeScript，0 运行时第三方依赖，极速冷启动，支持 `bun run build` 编译单文件跨平台二进制 |
+| **多厂商异构协议 (`/provider`)** | 独立 `~/.forkagent/provider.yml` 配置；内置零依赖 OpenAI 兼容协议，按需懒加载原生 Anthropic / Gemini 与自定义协议，支持 `<provider>/<model>` 跨厂商混搭大脑与小脑 |
+| **成本与延迟双控路由** | 快慢车道自动分流（只读问答快道硬裁剪写工具、写操作零误判直入慢道），按模型 ID 固定真实 `/think` 思考级别，支持 `FallbackLLMClient` 首包前容灾、`BudgetGuard` 日预算降级/拦截与 `bun run eval` 60 样本离线回归 |
+| **正交多范式引擎 (`/pattern`)** | 内置 `react`、`plan-execute`（规划-执行-重规划）、`reflexion`（执行-批判-反思记忆）、`workflow`（确定性 YAML 流水线，零幻觉直调工具），支持插件扩展 |
+| **持久自治闭环 (`/goal`)** | `Goal = Skill + Loop`：多轮自动接力直到交付，支持 `--verify` 硬命令门禁 + 小脑 `done_criteria`（DoD）软验收 + 自动 Compaction 防爆窗 |
+| **防呆、护栏与后悔药** | `workspace-snapshot` 自动捕获（`/diff` `/undo` `/restore`）；写后 `<1ms` 实时语法诊断与 `edit` 失败智能行号定位；双层 Loop Guard + 同类报错连败 2 次自动升维诊断/换路 |
+| **树形会话 & 无损压缩** | Git 级树形 JSONL 会话（`/tree` `/fork` `/checkout` `/label` `/new` `/rename` `/export`），无损 Compaction 后仍可随时回溯任意历史分支，实时上下文进度条贴底显示 |
+| **设计对齐与意图门禁** | 首轮 Intent Gate（`/gate`，明确只读 0ms 直放、模糊单题澄清、高风险建议拷问）；`/mode auto\|plan\|ask`；`/grill-me` 逐题交互卡片 + `/plan` 隔离落盘 + `/proceed` 一键执行 |
+| **记忆、画像与工程技能** | 可插拔 `MemoryProvider`（内置 SQLite / 外部 MCP 如 `shared-memory` 一行切换）+ 跨项目 `~/.forkagent/USER.md` 用户画像（`/profile`）；内置 8 套工程 Skills（`diagnosing-bugs`、`tdd`、`codebase-design`、`grilling`、`handoff`、`feature-delivery`、`git-commit-review`、`skill-creator`）+ `/learn` 实战提炼与证伪衰减 |
+| **语义导航 & 联网查证** | 零依赖 AST-lite 并发工具 `code_outline` / `find_symbol` / `find_references`（TS/JS/Python/Go/Rust/Java）+ 零配置联网搜索 `web_search` 与防 SSRF 网页阅读 `web_fetch` |
+| **多代理 & 插件生态** | 原生 Subagent + 外部 CLI（`claude`/`codex`/`gemini`）+ `git worktree` 隔离；手写 MCP（stdio + Streamable HTTP，支持 `lazy` 会话级按需挂载 `/mcp use\|off`）；Mini-Cordis 可逆热重载插件内核 |
+| **全端形态** | 主题化终端 REPL（固定底栏、命令树递归补全、语法高亮、`Ctrl+V` 贴图与内联预览）+ `-p` 无头执行 + `--rpc` JSON-RPC 2.0 + `--serve` 零构建 Web UI |
 
 ---
 
-## 5 分钟快速上手
+## 快速开始
 
-### 1. 环境要求
-- [Bun](https://bun.sh/) >= 1.2（推荐最新稳定版）
-
-### 2. 配置模型网关
-推荐首次运行交互式向导（一键选择 DeepSeek / Anthropic / Gemini / OpenRouter / OpenAI / Ollama / 自定义网关，独立写入全局 `~/.forkagent/provider.yml`，跨所有项目目录生效）：
+### 方式一：一键安装单文件二进制（macOS / Linux）
 
 ```bash
-bun start -- --init   # 或进入 REPL 后输入 /init
+curl -fsSL https://raw.githubusercontent.com/szzyzy/fork-agent/main/scripts/install.sh | bash
 ```
 
-主配置在 [`forkagent.yml`](./forkagent.yml)。如需放项目级私有 API Key，可新建 `forkagent.local.yml`（已被 `.gitignore` 忽略）：
+> Windows 用户可在 [GitHub Releases](https://github.com/szzyzy/fork-agent/releases) 下载 `forkagent-windows-x64.exe`。
 
-```yaml
-llm:
-  base_url: https://api.openai.com/v1   # 或本地 Magpie / 任意 OpenAI 兼容网关
-  api_key: sk-your-key
-  model: auto/deepseek-v4.1-flash       # 大脑模型
-  fast_model: auto/deepseek-v4.1-flash  # 小脑模型
-```
+### 方式二：源码运行（推荐二开与跟进最新特性）
 
-配置优先级：`CLI 参数 > 环境变量 (LLM_*) > 项目 forkagent.local.yml > 项目 forkagent.yml > 全局 ~/.forkagent/provider.yml > 全局 ~/.forkagent/config.yml > 默认值`（修改保存自动热更新；支持 `/provider` 管理多厂商与按需加载的原生 Anthropic / Gemini / 自定义协议）。
-
-### 3. 启动与验证
+需要 [Bun](https://bun.sh/) >= 1.2：
 
 ```bash
+git clone https://github.com/szzyzy/fork-agent.git
+cd fork-agent
+
+# 首次运行交互式配置向导（支持 DeepSeek / Anthropic / Gemini / OpenRouter / OpenAI / Ollama / 自定义网关）
+bun start -- --init
+
 # 启动交互式 REPL
 bun start
+```
 
-# 恢复最近 3 天内的历史会话（上下键选择，或 -s <id前缀>）
+### 方式三：本地编译单文件二进制
+
+```bash
+bun run build          # 产出独立单文件 dist/forkagent（已内嵌全部内置 Prompts/Themes/Skills/Workflows/Docs）
+./dist/forkagent
+```
+
+### 配置优先级
+
+`CLI 参数 > 环境变量 (LLM_*) > 项目 forkagent.local.yml > 项目 forkagent.yml > 全局 ~/.forkagent/provider.yml > 全局 ~/.forkagent/config.yml > 默认值`
+
+主策略模板见 [`forkagent.yml`](./forkagent.yml)；所有配置、[`AGENTS.md`](./AGENTS.md)、`prompts/*.md`、`themes/*.yml` 修改保存后**免重启自动热更新**。
+
+---
+
+## 典型实战场景
+
+```bash
+# 1. 恢复最近 3 天内的历史会话（上下键选择，或 -s <id前缀>）
 bun start -- -s
 
-# 无头单次执行 / 运行确定性 YAML 工作流
-bun start -- -p "总结 src/agent/loop.ts 的核心机制"
+# 2. 无头单次执行 & 运行确定性 YAML 工作流
+bun start -- -p "总结 src/agent/loop.ts 的核心防死循环机制"
 bun start -- --pattern workflow -p "repo-check"
 
-# 在浏览器打开本地文档中心（默认 http://127.0.0.1:4322，支持 npm run start -- --doc）
+# 3. 浏览器打开本地零依赖文档中心（默认 http://127.0.0.1:4322）
 bun start -- --doc
 
-# 启动 HTTP/SSE + 内嵌 Web UI（默认 http://127.0.0.1:4321）
+# 4. 启动 HTTP/SSE + 内嵌 Web UI（默认 http://127.0.0.1:4321）
 bun start -- --serve
 
-# 运行全量单元测试
+# 5. 运行全量单测与路由离线评测
 bun test
+bun run eval
+```
+
+REPL 内高频工作流：
+
+```text
+/grill-me 重构认证模块支持多租户        # 只读模式逐题交互拷问，收敛后生成隔离 Plan
+/proceed --ask                         # 批准方案，写操作逐次审批执行
+/diff                                  # 查看最近改动彩色 unified diff
+/undo                                  # 不满意一键回滚（可再用 /restore 救回）
+/goal $feature-delivery 补齐 CSV 导出   # 自动多轮接力直到 bun test 与 DoD 全部通过
+/think high                            # 按当前模型真实能力切换思考档位并全局记住
+/context detail                        # 查看 Token 归因、Slack 缓冲与已挂载 Skills/MCP
+/usage                                 # 查看 TTFT、三段耗时瓶颈与当日累计费用
 ```
 
 ---
 
 ## 分层架构
 
-严格遵循**无环分层依赖**，所有核心引擎与表现层解耦：
+严格遵循**无环分层依赖**（由 [`tests/code-quality.test.ts`](./tests/code-quality.test.ts) 在每次 `bun test` 时自动校验，零反向依赖）：
 
 ```text
-llm/         协议层（OpenAI 兼容客户端、手写 SSE 拆包、指数退避重试、多模态消息）
+llm/         协议层（OpenAI/Anthropic/Gemini 协议、手写 SSE、定价表、Fallback 容灾、模型能力缓存）
   ↓
-tools/       工具层（read/write/edit/bash/grep/glob + 语义索引 code_outline/find_symbol/find_references）
-session/     会话层（树形 JSONL 持久化、分叉/书签、无损 Compaction、Markdown 导出）
-snapshot/    安全网（Git 隐藏 ref / 文件副本双后端工作区快照、diff 与回滚）
+tools/       基础能力（read/write/edit/bash/grep/glob、语义索引、web_search/web_fetch、写后语法诊断、输出落盘）
+session/     树形会话（JSONL 只追加分叉树、无损 Compaction、窗口 Token 持久化、Markdown 导出）
+snapshot/    安全网（Git 隐藏 ref / 文件副本双后端快照、diff 与回滚）
+memory/      记忆层（可插拔 MemoryProvider：SQLite / MCP + 跨项目 USER.md 画像）
   ↓
-agent/       引擎层（ReAct Loop、PatternRegistry 4 大范式、Goal 引擎、Hooks、Skills、Compactor、PlanStore）
+agent/       引擎内核（AgentRuntime、RoutedTurn、ModelRouter、BudgetGuard、AgentLoop、4 大 Pattern、Goal、Trace、Skills）
 plugin/      插件内核（Mini-Cordis 可逆生命周期、热重载、MCP / Memory / Subagent 内置插件）
   ↓
-cli/ & rpc/  表现层（主题化 REPL、语法高亮、多模态输入预览、stdio JSON-RPC 2.0、HTTP/SSE + Web UI）
+cli/ & rpc/  表现接入（DECSTBM 固定底栏 REPL、命令树递归补全、语法高亮、多模态预览、stdio JSON-RPC 2.0、HTTP/SSE Web UI）
 ```
 
 ---
@@ -122,13 +173,12 @@ cli/ & rpc/  表现层（主题化 REPL、语法高亮、多模态输入预览�
 | [**MCP 接入指南 (`docs/MCP_GUIDE.md`)**](./docs/MCP_GUIDE.md) | 本地 stdio 与远程 Streamable HTTP（2025/2026）MCP 服务器接入与环境变量注入 |
 | [**Subagent 多代理指南 (`docs/SUBAGENT_GUIDE.md`)**](./docs/SUBAGENT_GUIDE.md) | 原生子代理、外部 CLI（Claude/Codex/Gemini）接入、`git worktree` 隔离与后台作业管理 |
 | [**Headless RPC & Web UI (`docs/RPC_GUIDE.md`)**](./docs/RPC_GUIDE.md) | stdio JSON-RPC 2.0、HTTP/SSE 接口规范与外部前端/IDE 接入 |
-| [**路线图 (`ROADMAP.md`)**](./ROADMAP.md) · [**变更日志 (`CHANGELOG.md`)**](./CHANGELOG.md) · [**贡献指南 (`CONTRIBUTING.md`)**](./CONTRIBUTING.md) | 演进路线、详细改动记录与开源贡献规范 |
+| [**工程规范 (`AGENTS.md`)**](./AGENTS.md) · [**变更日志 (`CHANGELOG.md`)**](./CHANGELOG.md) · [**贡献指南 (`CONTRIBUTING.md`)**](./CONTRIBUTING.md) | 分层与扩展约定、完整版本演进记录与开源贡献规范 |
 
 ---
 
-## 开源发布与 GitHub 自动升级
+## 开源发布与自动升级
 
-- **协议**：[MIT License](./LICENSE)
-- **构建独立单文件二进制**：`bun run build`（产出 `dist/forkagent`）
-- **GitHub Actions 自动发布**：推送 `v*` 标签（如 `git tag v0.2.0 && git push origin v0.2.0`），[`.github/workflows/release.yml`](./.github/workflows/release.yml) 自动运行全量 `bun test` 并构建发布 macOS（arm64/x64）、Linux（x64）、Windows（x64）单文件产物。
-- **自动升级**：将 `git remote origin` 指向 GitHub 仓库（或在 `forkagent.yml` 设置 `update.github_repo: owner/fork-agent`）后，客户端可直接通过 `--upgrade` / `/upgrade` 从 GitHub Releases 检查更新、原子替换二进制并支持一键 `rollback`。
+- **开源协议**：[MIT License](./LICENSE)
+- **自动化发布**：推送 `v*` 标签（如 `git tag v0.2.0 && git push origin v0.2.0`），[`.github/workflows/release.yml`](./.github/workflows/release.yml) 自动运行全量 `bun test` 并跨平台编译发布 macOS（arm64/x64）、Linux（x64）、Windows（x64）单文件二进制至 GitHub Releases。
+- **一键升级与回退**：客户端直接执行 `forkagent --upgrade` 或在 REPL 内输入 `/upgrade` 即可从 `szzyzy/fork-agent` 检查更新、原子替换二进制并支持一键 `rollback`。

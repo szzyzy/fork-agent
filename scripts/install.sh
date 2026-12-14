@@ -2,13 +2,10 @@
 set -euo pipefail
 
 # ForkAgent 一键安装脚本（从 GitHub Releases 下载预编译单文件二进制）
-# 用法: FORKAGENT_REPO=owner/fork-agent curl -fsSL https://raw.githubusercontent.com/owner/fork-agent/main/scripts/install.sh | bash
+# 用法: curl -fsSL https://raw.githubusercontent.com/szzyzy/fork-agent/main/scripts/install.sh | bash
+# 自定义仓库: FORKAGENT_REPO=owner/fork-agent curl -fsSL ... | bash
 
-REPO="${FORKAGENT_REPO:-${FORKAGENT_GITHUB_REPO:-}}"
-if [ -z "$REPO" ]; then
-  echo "请通过环境变量指定 GitHub 仓库，例如: FORKAGENT_REPO=your-org/fork-agent bash install.sh" >&2
-  exit 1
-fi
+REPO="${FORKAGENT_REPO:-${FORKAGENT_GITHUB_REPO:-szzyzy/fork-agent}}"
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
