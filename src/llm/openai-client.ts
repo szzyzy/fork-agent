@@ -31,6 +31,11 @@ interface OpenAIChatChunk {
     prompt_tokens?: number;
     completion_tokens?: number;
     total_tokens?: number;
+    prompt_tokens_details?: {
+      cached_tokens?: number;
+    };
+    /** DeepSeek 原生缓存命中字段 */
+    prompt_cache_hit_tokens?: number;
   } | null;
 }
 
@@ -361,12 +366,17 @@ export class OpenAICompatClient implements LLMClient {
       }
 
       if (chunk.usage) {
+        const cachedInputTokens =
+          chunk.usage.prompt_tokens_details?.cached_tokens ??
+          chunk.usage.prompt_cache_hit_tokens ??
+          0;
         yield {
           type: "usage",
           usage: {
             promptTokens: chunk.usage.prompt_tokens ?? 0,
             completionTokens: chunk.usage.completion_tokens ?? 0,
             totalTokens: chunk.usage.total_tokens ?? 0,
+            ...(cachedInputTokens > 0 ? { cachedInputTokens } : {}),
           },
         };
       }

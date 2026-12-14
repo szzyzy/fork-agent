@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/runtime-Bun%20%3E%3D1.2-f472b6?style=flat-square" alt="Bun" />
   <img src="https://img.shields.io/badge/language-TypeScript-3178c6?style=flat-square" alt="TypeScript" />
   <img src="https://img.shields.io/badge/runtime%20deps-0-10b981?style=flat-square" alt="Zero Runtime Dependencies" />
-  <img src="https://img.shields.io/badge/tests-206%20passing-22c55e?style=flat-square" alt="Tests" />
+  <img src="https://img.shields.io/badge/tests-216%20passing-22c55e?style=flat-square" alt="Tests" />
   <img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License" />
 </p>
 
@@ -39,7 +39,7 @@
 | :--- | :--- |
 | **零依赖白盒底座** | 纯 Bun + TypeScript，0 运行时第三方依赖，极速冷启动，支持 `bun run build` 编译单文件跨平台二进制 |
 | **多厂商异构协议 (`/provider`)** | 独立 `~/.forkagent/provider.yml` 配置；内置零依赖 OpenAI 兼容协议，按需懒加载原生 Anthropic / Gemini 与自定义协议，支持 `<provider>/<model>` 跨厂商混搭大脑与小脑 |
-| **成本与延迟双控路由** | 快慢车道自动分流（只读问答快道硬裁剪写工具、写操作零误判直入慢道），按模型 ID 固定真实 `/think` 思考级别，支持 `FallbackLLMClient` 首包前容灾、`BudgetGuard` 日预算降级/拦截与 `bun run eval` 60 样本离线回归 |
+| **成本与延迟双控路由** | 快慢车道自动分流（只读问答快道硬裁剪写工具、写操作零误判直入慢道），全链路 Prompt Caching（Anthropic `ephemeral` 断点 + OpenAI/DeepSeek/Gemini 缓存命中折扣计费与 `/usage` 命中率面板），按模型 ID 固定真实 `/think` 思考级别，支持 `FallbackLLMClient` 首包前容灾、`BudgetGuard` 日预算降级/拦截与 `bun run eval` 60 样本离线回归 |
 | **正交多范式引擎 (`/pattern`)** | 内置 `react`、`plan-execute`（规划-执行-重规划）、`reflexion`（执行-批判-反思记忆）、`workflow`（确定性 YAML 流水线，零幻觉直调工具），支持插件扩展 |
 | **持久自治闭环 (`/goal`)** | `Goal = Skill + Loop`：多轮自动接力直到交付，支持 `--verify` 硬命令门禁 + 小脑 `done_criteria`（DoD）软验收 + 自动 Compaction 防爆窗 |
 | **防呆、护栏与后悔药** | `workspace-snapshot` 自动捕获（`/diff` `/undo` `/restore`）；写后 `<1ms` 实时语法诊断与 `edit` 失败智能行号定位；双层 Loop Guard + 同类报错连败 2 次自动升维诊断/换路 |
@@ -153,7 +153,7 @@ cli/ & rpc/  表现接入（DECSTBM 固定底栏 REPL、命令树递归补全、
 | 参数 | 说明 |
 | :--- | :--- |
 | `-s [id前缀]` | 恢复历史会话（无参弹出上下键选择器） |
-| `-p "<任务>"` | 无头 Print Mode 单次执行 |
+| `-p "<任务>"` | 无头 Print/Pipe 模式单次执行（支持 `stdin` 管道输入、`-o text\|json\|jsonl`、`--max-cost`、`--max-steps`、`--var k=v`） |
 | `--pattern <name>` | 指定启动执行范式（`react` / `plan-execute` / `reflexion` / `workflow`，兼容 `-p`） |
 | `--patterns` | 列出全部执行范式与确定性 YAML 工作流 |
 | `--mode <mode>` | 指定启动权限模式（`auto` / `plan` / `ask`） |

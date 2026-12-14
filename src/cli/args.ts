@@ -4,8 +4,14 @@ import {
   type ReasoningEffortSetting,
 } from "../llm/types.ts";
 
+export type HeadlessOutputFormat = "text" | "json" | "jsonl";
+
 export interface CliArgs {
   printPrompt: string | null;
+  outputFormat: HeadlessOutputFormat;
+  maxCostUsd?: number;
+  maxSteps?: number;
+  vars: Record<string, string>;
   model?: string;
   fastModel?: string;
   reasoningEffort?: ReasoningEffortSetting;
@@ -146,7 +152,55 @@ const FLAG_SPECS: FlagSpec[] = [
   {
     flags: ["-p", "--print"],
     apply: (res, argv, i) => {
-      res.printPrompt = argv[i + 1] ?? "";
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith("-")) {
+        res.printPrompt = next;
+        return i + 1;
+      }
+      res.printPrompt = "";
+      return i;
+    },
+  },
+  {
+    flags: ["-o", "--output"],
+    apply: (res, argv, i) => {
+      const raw = argv[i + 1]?.trim().toLowerCase();
+      if (raw === "text" || raw === "json" || raw === "jsonl") {
+        res.outputFormat = raw;
+      }
+      return i + 1;
+    },
+  },
+  {
+    flags: ["--max-cost"],
+    apply: (res, argv, i) => {
+      const val = Number(argv[i + 1]);
+      if (Number.isFinite(val) && val > 0) {
+        res.maxCostUsd = val;
+      }
+      return i + 1;
+    },
+  },
+  {
+    flags: ["--max-steps", "--max-turns"],
+    apply: (res, argv, i) => {
+      const val = Number(argv[i + 1]);
+      if (Number.isInteger(val) && val > 0) {
+        res.maxSteps = val;
+      }
+      return i + 1;
+    },
+  },
+  {
+    flags: ["--var"],
+    apply: (res, argv, i) => {
+      const raw = argv[i + 1] ?? "";
+      const eq = raw.indexOf("=");
+      if (eq > 0) {
+        const k = raw.slice(0, eq).trim();
+        const v = raw.slice(eq + 1);
+        if (k) res.vars[k] = v;
+      }
       return i + 1;
     },
   },
@@ -191,6 +245,8 @@ for (const spec of FLAG_SPECS) {
 export function parseArgs(argv: string[]): CliArgs {
   const result: CliArgs = {
     printPrompt: null,
+    outputFormat: "text",
+    vars: {},
     listModels: false,
     listPrompts: false,
     listSkills: false,
@@ -228,7 +284,9 @@ export function printUsage(): void {
   bun run src/index.ts -s <id前缀>       直接恢复指定 ID 的历史会话（兼容 --session / --resume / -r）
   bun run src/index.ts --sessions        列出 .forkagent/sessions/ 下所有未过期历史会话
   bun run src/index.ts --completions zsh 输出 Zsh 补全脚本（支持 forkagent -s <Tab> 补全会话）
-  bun run src/index.ts -p "你的任务"      单次执行模式（Print Mode，完整支持工具调用）
+  bun run src/index.ts -p "你的任务"      单次执行模式（支持 stdin 管道输入，如 git diff | forkagent -p "审查"）
+  bun run src/index.ts -o <text|json|jsonl> 指定 -p 无头输出格式（CI/脚本集成用，配合 --max-cost / --max-steps）
+  bun run src/index.ts --var <k=v>       向确定性 YAML 工作流注入变量（可重复传入）
   bun run src/index.ts --prompt <name>   选择 Prompt 预设（如 coding / research / review 或 .md 路径）
   bun run src/index.ts --prompts         列出 prompts/*.md 全部可用角色预设
   bun run src/index.ts --skills          列出已自动发现的 Skills（渐进式披露索引）

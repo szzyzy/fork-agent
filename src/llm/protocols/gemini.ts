@@ -165,6 +165,7 @@ class GeminiNativeClient implements LLMClient {
     let toolIndex = 0;
     let finishReason: string | null = null;
     let promptTokens = 0;
+    let cachedInputTokens = 0;
     let completionTokens = 0;
 
     for await (const rawData of parseSSEStream(res.body)) {
@@ -210,7 +211,11 @@ class GeminiNativeClient implements LLMClient {
       }
 
       const usage = chunk.usageMetadata as
-        | { promptTokenCount?: number; candidatesTokenCount?: number }
+        | {
+            promptTokenCount?: number;
+            candidatesTokenCount?: number;
+            cachedContentTokenCount?: number;
+          }
         | undefined;
       if (usage) {
         if (typeof usage.promptTokenCount === "number") {
@@ -218,6 +223,9 @@ class GeminiNativeClient implements LLMClient {
         }
         if (typeof usage.candidatesTokenCount === "number") {
           completionTokens = usage.candidatesTokenCount;
+        }
+        if (typeof usage.cachedContentTokenCount === "number") {
+          cachedInputTokens = usage.cachedContentTokenCount;
         }
       }
     }
@@ -229,6 +237,7 @@ class GeminiNativeClient implements LLMClient {
           promptTokens,
           completionTokens,
           totalTokens: promptTokens + completionTokens,
+          ...(cachedInputTokens > 0 ? { cachedInputTokens } : {}),
         },
       };
     }

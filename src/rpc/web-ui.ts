@@ -245,6 +245,7 @@ export const WEB_UI_HTML = `<!doctype html>
         <span id="meta-ctx">◔ 0/64k</span>
         <span class="ctx-bar"><span class="ctx-bar-fill" id="meta-ctx-fill" style="width:0%"></span></span>
       </span>
+      <button class="btn-icon" id="btn-usage" title="查看费用、Prompt 缓存命中率、路由分流与 TTFT 遥测 (/usage)">📊 用量</button>
       <button class="btn-icon" id="btn-diff" title="审阅最近一次工作区文件改动 (/diff)">± Diff</button>
       <button class="btn-icon" id="btn-undo" title="一键回滚最近一步 AI 文件改动 (/undo)">⏪ Undo</button>
       <button class="btn-icon" id="btn-tree" title="查看会话分支树 / Fork 分叉 / Checkout">🌳 分支树</button>
@@ -305,6 +306,18 @@ export const WEB_UI_HTML = `<!doctype html>
     </div>
     <div class="modal-body">
       <pre class="tree-pre" id="diff-pre">加载中...</pre>
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask" id="usage-modal">
+  <div class="modal-card">
+    <div class="modal-head">
+      <span>📊 成本、Prompt 缓存与路由遥测 (/usage)</span>
+      <button class="btn-icon" id="btn-usage-close">×</button>
+    </div>
+    <div class="modal-body">
+      <pre class="tree-pre" id="usage-pre">加载中...</pre>
     </div>
   </div>
 </div>
@@ -677,6 +690,18 @@ async function refreshInfo() {
     const fill = document.getElementById("meta-ctx-fill");
     fill.style.width = pct + "%";
     fill.style.background = pct >= 75 ? "var(--red)" : pct >= 60 ? "var(--yellow)" : "var(--green)";
+    refreshUsageBadge();
+  } catch {}
+}
+
+async function refreshUsageBadge() {
+  try {
+    const u = await callRpc("usage.summary");
+    const btn = document.getElementById("btn-usage");
+    if (!btn || !u || !u.session) return;
+    const cost = "$" + Number(u.session.estimatedCostUsd || 0).toFixed(4);
+    const cacheTag = u.session.cacheHitRate > 0 ? " · 缓存" + u.session.cacheHitRate + "%" : "";
+    btn.textContent = "📊 " + cost + cacheTag;
   } catch {}
 }
 
@@ -1080,6 +1105,39 @@ btnTreeFork.onclick = async () => {
   } catch (err) {
     alert("Fork 失败: " + err.message);
   }
+};
+
+const btnUsage = document.getElementById("btn-usage");
+const usageModal = document.getElementById("usage-modal");
+const usagePre = document.getElementById("usage-pre");
+const btnUsageClose = document.getElementById("btn-usage-close");
+btnUsage.onclick = async () => {
+  usageModal.classList.add("show");
+  usagePre.textContent = "加载中...";
+  try {
+    const u = await callRpc("usage.summary");
+    const s = u.session || {};
+    const d = u.daily || {};
+    const b = u.budget || {};
+    const lines = [
+      "大脑模型:       " + u.model + " (小脑: " + u.fastModel + " · 路由: " + u.routingMode + ")",
+      "本会话轮次:     " + (s.turns || 0) + " 轮 (fast=" + (s.fastTurns || 0) + " slow=" + (s.slowTurns || 0) + " 升档=" + (s.escalatedTurns || 0) + " 降级=" + (s.degradedTurns || 0) + ")",
+      "Token 统计:     输入 " + (s.totalPromptTokens || 0).toLocaleString() + " / 输出 " + (s.totalCompletionTokens || 0).toLocaleString(),
+      "Prompt 缓存:    命中 " + (s.totalCachedInputTokens || 0).toLocaleString() + " tokens (" + (s.cacheHitRate || 0) + "% · 已省 $" + Number(s.cacheSavedUsd || 0).toFixed(4) + ")",
+      "本会话估算费用: $" + Number(s.estimatedCostUsd || 0).toFixed(4),
+      "TTFT 延迟:      avg=" + (s.avgTtftMs || 0) + "ms | P50=" + (s.p50TtftMs || 0) + "ms | P95=" + (s.p95TtftMs || 0) + "ms",
+      "瓶颈剖析:       " + (u.bottleneckReport || "-"),
+      "",
+      "今日累计 (" + (d.date || "-") + "): " + (d.turns || 0) + " 轮 | $" + Number(d.estimatedCostUsd || 0).toFixed(4) + (b.dailyLimitUsd > 0 ? " / 限额 $" + Number(b.dailyLimitUsd).toFixed(2) + " (" + b.status + ")" : ""),
+    ];
+    usagePre.textContent = lines.join("\n");
+  } catch (err) {
+    usagePre.textContent = "加载失败: " + err.message;
+  }
+};
+btnUsageClose.onclick = () => usageModal.classList.remove("show");
+usageModal.onclick = (e) => {
+  if (e.target === usageModal) usageModal.classList.remove("show");
 };
 
 (async () => {

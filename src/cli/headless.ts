@@ -1,0 +1,470 @@
+import { join } from "node:path";
+import { BudgetGuard } from "../agent/budget-guard.ts";
+import { createPermissionHook } from "../agent/permission.ts";
+import {
+  executeRoutedTurnStream,
+  prepareRoutedTurn,
+} from "../agent/routed-turn.ts";
+import {
+  extractInlineSkillMentions,
+  formatAssembledSkillsForTurn,
+  routeSkillsWithFastModel,
+  shouldUseSkillRouter,
+} from "../agent/skill-router.ts";
+import { TraceRecorder, type RouteLane } from "../agent/trace.ts";
+import { loadModelCapabilitiesCache } from "../config/preferences.ts";
+import { estimateCacheSavingsUsd, estimateTokenCostUsd } from "../llm/pricing.ts";
+import type { CliArgs, HeadlessOutputFormat } from "./args.ts";
+import type { BootstrappedRuntime } from "./bootstrap.ts";
+import { runAgentTurn } from "./repl.ts";
+
+const MAX_STDIN_BYTES = 200 * 1024;
+
+export interface HeadlessJsonResult {
+  ok: boolean;
+  output: string;
+  model: string;
+  lane: RouteLane;
+  pattern: string;
+  steps: number;
+  durationMs: number;
+  ttftMs: number | null;
+  usage: {
+    promptTokens: number;
+    completionTokens: number;
+    cachedInputTokens: number;
+    totalTokens: number;
+  };
+  estimatedCostUsd: number;
+  cacheSavedUsd: number;
+  stopReason?: string;
+  error?: string;
+}
+
+/** 读取非 TTY 管道输入（如 `git diff | forkagent -p "审查"`），超限自动安全截断 */
+export async function readPipedStdin(
+  maxBytes = MAX_STDIN_BYTES,
+): Promise<string> {
+  if (process.stdin.isTTY) return "";
+  try {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    let truncated = false;
+    for await (const chunk of process.stdin) {
+      const buf =
+        chunk instanceof Uint8Array
+          ? chunk
+          : Buffer.from(String(chunk), "utf-8");
+      if (total + buf.byteLength > maxBytes) {
+        const remain = Math.max(0, maxBytes - total);
+        if (remain > 0) chunks.push(buf.subarray(0, remain));
+        truncated = true;
+        break;
+      }
+      chunks.push(buf);
+      total += buf.byteLength;
+    }
+    if (total === 0) return "";
+    const text = Buffer.concat(chunks).toString("utf-8").trim();
+    return truncated
+      ? `${text}\n\n[stdin 已截断：超过 ${Math.round(maxBytes / 1024)}KB 上限]`
+      : text;
+  } catch {
+    return "";
+  }
+}
+
+/** 将命令行 prompt 与管道 stdin 拼装为统一任务文本 */
+export function combinePromptWithStdin(
+  prompt: string,
+  stdinText: string,
+): string {
+  const p = prompt.trim();
+  const s = stdinText.trim();
+  if (p && s) {
+    return `${p}\n\n<stdin>\n${s}\n</stdin>`;
+  }
+  return p || s;
+}
+
+/** 编码 workflow 模式参数（兼容纯名称与附带 --var / stdin 变量） */
+export function encodeWorkflowPatternArgs(
+  workflowName: string,
+  vars: Record<string, string>,
+): string {
+  const keys = Object.keys(vars);
+  if (keys.length === 0) return workflowName;
+  return JSON.stringify({ name: workflowName, vars });
+}
+
+function emitHeadlessError(
+  format: HeadlessOutputFormat,
+  message: string,
+  meta: { model: string; pattern: string },
+): void {
+  if (format === "json") {
+    const payload: HeadlessJsonResult = {
+      ok: false,
+      output: "",
+      model: meta.model,
+      lane: "slow",
+      pattern: meta.pattern,
+      steps: 0,
+      durationMs: 0,
+      ttftMs: null,
+      usage: {
+        promptTokens: 0,
+        completionTokens: 0,
+        cachedInputTokens: 0,
+        totalTokens: 0,
+      },
+      estimatedCostUsd: 0,
+      cacheSavedUsd: 0,
+      error: message,
+    };
+    console.log(JSON.stringify(payload, null, 2));
+    return;
+  }
+  if (format === "jsonl") {
+    console.log(JSON.stringify({ type: "error", message }));
+    return;
+  }
+  console.error(message);
+}
+
+export interface RunHeadlessOptions {
+  /** 测试注入用 stdin 文本，缺省自动从 process.stdin 管道读取 */
+  stdinText?: string;
+}
+
+/**
+ * 统一无头执行引擎（Print / Pipe / CI Mode）：
+ * - 支持 stdin 管道输入；
+ * - 支持 text / json / jsonl 三种输出格式；
+ * - 支持 --max-cost 与 --max-steps CI 预算与步数硬护栏；
+ * - 支持 --var k=v 变量透传至确定性 YAML Workflow。
+ */
+export async function runHeadlessPrintMode(
+  args: CliArgs,
+  rt: BootstrappedRuntime,
+  options?: RunHeadlessOptions,
+): Promise<HeadlessJsonResult | null> {
+  const format: HeadlessOutputFormat = args.outputFormat ?? "text";
+  const patternName = args.pattern ?? "react";
+  const rawPrompt = (args.printPrompt ?? "").trim();
+  const stdinText =
+    options?.stdinText !== undefined
+      ? options.stdinText
+      : await readPipedStdin();
+
+  const effectivePrompt =
+    patternName === "workflow"
+      ? rawPrompt
+      : combinePromptWithStdin(rawPrompt, stdinText);
+
+  if (!effectivePrompt) {
+    emitHeadlessError(
+      format,
+      "错误: -p / --print 需要提供提示词内容或通过 stdin 管道传入输入。",
+      { model: rt.config.model, pattern: patternName },
+    );
+    process.exitCode = 1;
+    await rt.plugins.disposeAll();
+    return null;
+  }
+
+  if (!rt.config.llmConfigured && patternName !== "workflow") {
+    emitHeadlessError(
+      format,
+      `尚未配置大模型（${rt.config.llmMissingReason ?? "未配置"}）。请运行 forkagent --init 或设置 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL。`,
+      { model: rt.config.model, pattern: patternName },
+    );
+    process.exitCode = 1;
+    await rt.plugins.disposeAll();
+    return null;
+  }
+
+  let userContent = effectivePrompt;
+  if (patternName !== "workflow") {
+    const inlineMentions = extractInlineSkillMentions(
+      effectivePrompt,
+      rt.config.skills,
+    );
+    if (inlineMentions.length > 0) {
+      if (format === "text") {
+        console.log(
+          `\x1b[2m⚡ [行内挂载技能] ${inlineMentions.map((s) => s.name).join(", ")}\x1b[0m`,
+        );
+      }
+      userContent = formatAssembledSkillsForTurn(inlineMentions, effectivePrompt);
+    } else if (
+      shouldUseSkillRouter(
+        rt.config.skills.length,
+        rt.config.skillRouterMode,
+        rt.config.skillRouterThreshold,
+      )
+    ) {
+      const routed = await routeSkillsWithFastModel({
+        client: rt.client,
+        fastModel: rt.config.fastModel,
+        skills: rt.config.skills,
+        userQuery: effectivePrompt,
+        maxSelected: rt.config.skillMaxSelected,
+      });
+      if (routed.selected.length > 0) {
+        if (format === "text") {
+          console.log(
+            `\x1b[2m🧠 [小脑装配技能] ${routed.selected.map((s) => s.name).join(", ")} (${routed.durationMs}ms)\x1b[0m`,
+          );
+        }
+        userContent = formatAssembledSkillsForTurn(
+          routed.selected,
+          effectivePrompt,
+        );
+      }
+    }
+  }
+
+  const selectedPattern = args.pattern
+    ? rt.patterns.get(args.pattern)
+    : undefined;
+  if (args.pattern && !selectedPattern) {
+    emitHeadlessError(
+      format,
+      `错误: 未找到执行范式 "${args.pattern}"，可用: ${rt.patterns
+        .list()
+        .map((p) => p.name)
+        .join(" | ")}`,
+      { model: rt.config.model, pattern: patternName },
+    );
+    process.exitCode = 1;
+    await rt.plugins.disposeAll();
+    return null;
+  }
+
+  if (args.mode) {
+    rt.hooks.use(
+      createPermissionHook({
+        getMode: () => args.mode!,
+        askApproval: async () => "allow_once",
+      }),
+    );
+  }
+
+  const workflowVars: Record<string, string> = {
+    ...(args.vars ?? {}),
+    ...(stdinText.trim() && !args.vars?.input ? { input: stdinText.trim() } : {}),
+  };
+  const patternArgs =
+    selectedPattern?.name === "workflow"
+      ? encodeWorkflowPatternArgs(effectivePrompt, workflowVars)
+      : undefined;
+
+  try {
+    const tracesDir = join(rt.config.cwd, ".forkagent", "traces");
+    const budgetGuard = new BudgetGuard(
+      tracesDir,
+      rt.config.budget,
+      rt.config.pricing,
+    );
+    const modelCapabilities = loadModelCapabilitiesCache();
+    const preparedRoute = await prepareRoutedTurn({
+      userQuery: effectivePrompt,
+      client: rt.client,
+      mainModel: rt.config.model,
+      fastModel: rt.config.fastModel,
+      routing: rt.config.routing,
+      reasoningEffort: rt.config.reasoningEffort,
+      modelReasoning: rt.config.modelReasoning,
+      modelCapabilities,
+      budgetGuard,
+      tools: rt.tools,
+    });
+
+    if (preparedRoute.decision.blocked) {
+      emitHeadlessError(
+        format,
+        `[预算熔断] ${preparedRoute.decision.blockReason ?? "已达到每日费用预算上限"}`,
+        { model: preparedRoute.decision.model, pattern: patternName },
+      );
+      process.exitCode = 2;
+      return null;
+    }
+
+    const effectiveMaxSteps =
+      args.maxSteps ?? preparedRoute.decision.maxSteps;
+    const messages: Array<{ role: "system" | "user"; content: string }> = [
+      { role: "system", content: rt.config.systemPrompt },
+      { role: "user", content: userContent },
+    ];
+    const tracer = new TraceRecorder(
+      `oneshot-${Date.now()}`,
+      tracesDir,
+      rt.config.pricing,
+    );
+    tracer.startTurn({
+      model: preparedRoute.decision.model,
+      pattern: selectedPattern?.name ?? "react",
+      lane: preparedRoute.decision.lane,
+      readonly: preparedRoute.decision.readonly,
+      routerFallback: preparedRoute.decision.routerFallback,
+      degraded: preparedRoute.decision.degraded,
+      toolCount: preparedRoute.turnTools.list().length,
+    });
+
+    const ac = new AbortController();
+    const routedStream = executeRoutedTurnStream({
+      client: rt.client,
+      prepared: preparedRoute,
+      mainModel: rt.config.model,
+      fastModel: rt.config.fastModel,
+      routing: rt.config.routing,
+      reasoningEffort: rt.config.reasoningEffort,
+      modelReasoning: rt.config.modelReasoning,
+      modelCapabilities,
+      messages,
+      fullTools: rt.tools,
+      cwd: rt.config.cwd,
+      maxTurnTokens: rt.config.budget.maxTokensPerTurn,
+      hooks: rt.hooks,
+      pattern: selectedPattern,
+      patternArgs,
+      trace: tracer,
+      pricingOverrides: rt.config.pricing,
+      signal: ac.signal,
+    });
+
+    // 文本流模式：直接复用终端渲染
+    if (format === "text" && !args.maxCostUsd) {
+      await runAgentTurn({
+        client: rt.client,
+        model: preparedRoute.decision.model,
+        fastModel: rt.config.fastModel,
+        messages,
+        tools: preparedRoute.turnTools,
+        hooks: rt.hooks,
+        cwd: rt.config.cwd,
+        maxSteps: effectiveMaxSteps,
+        maxTurnTokens: rt.config.budget.maxTokensPerTurn,
+        reasoningEffort: preparedRoute.decision.reasoningEffort,
+        lane: preparedRoute.decision.lane,
+        pricingOverrides: rt.config.pricing,
+        pattern: selectedPattern,
+        patternArgs,
+        eventStream: routedStream,
+        trace: tracer,
+      });
+      return null;
+    }
+
+    // 结构化 JSON / JSONL 或带 --max-cost 实时守卫的执行循环
+    const startMs = performance.now();
+    let ttftMs: number | null = null;
+    let outputText = "";
+    let steps = 0;
+    let promptTokens = 0;
+    let completionTokens = 0;
+    let cachedInputTokens = 0;
+    let estimatedCostUsd = 0;
+    let cacheSavedUsd = 0;
+    let stopReason: string | undefined;
+    let costError: string | undefined;
+    let activeModel = preparedRoute.decision.model;
+    let activeLane: RouteLane = preparedRoute.decision.lane;
+
+    for await (const event of routedStream) {
+      if (format === "jsonl") {
+        console.log(JSON.stringify(event));
+      }
+
+      if (event.type === "text_delta") {
+        if (ttftMs === null) ttftMs = Math.round(performance.now() - startMs);
+        outputText += event.text;
+        if (format === "text") process.stdout.write(event.text);
+      } else if (event.type === "reasoning_delta") {
+        if (ttftMs === null) ttftMs = Math.round(performance.now() - startMs);
+      } else if (event.type === "step_start") {
+        steps = Math.max(steps, event.step);
+      } else if (event.type === "usage") {
+        const cachedIn = event.usage.cachedInputTokens ?? 0;
+        promptTokens += event.usage.promptTokens;
+        completionTokens += event.usage.completionTokens;
+        cachedInputTokens += cachedIn;
+        estimatedCostUsd += estimateTokenCostUsd(
+          activeModel,
+          event.usage.promptTokens,
+          event.usage.completionTokens,
+          rt.config.pricing,
+          {
+            cachedInputTokens: cachedIn,
+            cacheCreationInputTokens: event.usage.cacheCreationInputTokens,
+          },
+        );
+        if (cachedIn > 0) {
+          cacheSavedUsd += estimateCacheSavingsUsd(
+            activeModel,
+            cachedIn,
+            rt.config.pricing,
+          );
+        }
+        if (args.maxCostUsd && estimatedCostUsd > args.maxCostUsd) {
+          costError = `触发 --max-cost 预算上限 ($${estimatedCostUsd.toFixed(6)} > $${args.maxCostUsd})`;
+          ac.abort();
+          break;
+        }
+      } else if (event.type === "done") {
+        steps = event.steps;
+        stopReason = event.stopReason;
+      } else if (event.type === "phase_start" && event.phase === "escalate") {
+        activeModel = rt.config.model;
+        activeLane = "slow";
+      }
+    }
+
+    const durationMs = Math.round(performance.now() - startMs);
+    const result: HeadlessJsonResult = {
+      ok: !costError,
+      output: outputText.trim(),
+      model: activeModel,
+      lane: activeLane,
+      pattern: selectedPattern?.name ?? "react",
+      steps,
+      durationMs,
+      ttftMs,
+      usage: {
+        promptTokens,
+        completionTokens,
+        cachedInputTokens,
+        totalTokens: promptTokens + completionTokens,
+      },
+      estimatedCostUsd: Math.round(estimatedCostUsd * 1_000_000) / 1_000_000,
+      cacheSavedUsd: Math.round(cacheSavedUsd * 1_000_000) / 1_000_000,
+      ...(stopReason ? { stopReason } : {}),
+      ...(costError ? { error: costError } : {}),
+    };
+
+    if (format === "json") {
+      console.log(JSON.stringify(result, null, 2));
+    } else if (format === "jsonl") {
+      console.log(JSON.stringify({ type: "result", ...result }));
+    } else {
+      if (outputText && !outputText.endsWith("\n")) process.stdout.write("\n");
+      if (costError) console.error(`\n[预算拦截] ${costError}`);
+    }
+
+    if (costError) {
+      process.exitCode = 2;
+    }
+    return result;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    emitHeadlessError(format, msg, {
+      model: rt.config.model,
+      pattern: patternName,
+    });
+    process.exitCode = 1;
+    return null;
+  } finally {
+    await rt.plugins.disposeAll();
+  }
+}

@@ -19,7 +19,9 @@ const ANTHROPIC_THINKING_BUDGETS: Record<string, number> = {
   max: 32768,
 };
 
-function toAnthropicPayload(req: ChatRequest) {
+const EPHEMERAL_CACHE_CONTROL = { type: "ephemeral" } as const;
+
+export function toAnthropicPayload(req: ChatRequest) {
   const systemParts: string[] = [];
   const messages: Array<{ role: "user" | "assistant"; content: unknown }> = [];
 
@@ -96,11 +98,44 @@ function toAnthropicPayload(req: ChatRequest) {
 
   const tools =
     req.tools && req.tools.length > 0
-      ? req.tools.map((t) => ({
+      ? req.tools.map((t, idx, arr) => ({
           name: t.name,
           description: t.description,
           input_schema: t.parameters,
+          ...(idx === arr.length - 1
+            ? { cache_control: EPHEMERAL_CACHE_CONTROL }
+            : {}),
         }))
+      : undefined;
+
+  // 多轮对话中在最后一条 user 消息的最后一个内容块打 ephemeral 缓存断点（总计 ≤ 3 个断点，符合 Anthropic 4 断点上限）
+  if (messages.length >= 2) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i]!;
+      if (m.role !== "user") continue;
+      if (typeof m.content === "string" && m.content.length > 0) {
+        m.content = [
+          { type: "text", text: m.content, cache_control: EPHEMERAL_CACHE_CONTROL },
+        ];
+      } else if (Array.isArray(m.content) && m.content.length > 0) {
+        const last = m.content[m.content.length - 1] as Record<string, unknown>;
+        if (last && typeof last === "object") {
+          last.cache_control = EPHEMERAL_CACHE_CONTROL;
+        }
+      }
+      break;
+    }
+  }
+
+  const systemBlocks =
+    systemParts.length > 0
+      ? [
+          {
+            type: "text",
+            text: systemParts.join("\n\n"),
+            cache_control: EPHEMERAL_CACHE_CONTROL,
+          },
+        ]
       : undefined;
 
   const normalizedEffort = req.reasoningEffort?.trim().toLowerCase();
@@ -121,7 +156,7 @@ function toAnthropicPayload(req: ChatRequest) {
     ...(thinkingBudget
       ? { thinking: { type: "enabled", budget_tokens: thinkingBudget } }
       : {}),
-    ...(systemParts.length > 0 ? { system: systemParts.join("\n\n") } : {}),
+    ...(systemBlocks ? { system: systemBlocks } : {}),
     messages,
     ...(tools ? { tools } : {}),
     stream: true,
@@ -183,6 +218,8 @@ class AnthropicNativeClient implements LLMClient {
     }
 
     let promptTokens = 0;
+    let cachedInputTokens = 0;
+    let cacheCreationInputTokens = 0;
     let completionTokens = 0;
     let finishReason: string | null = null;
     let toolIndex = 0;
@@ -199,9 +236,25 @@ class AnthropicNativeClient implements LLMClient {
 
       const type = String(ev.type ?? "");
       if (type === "message_start") {
-        const msg = ev.message as { usage?: { input_tokens?: number } } | undefined;
-        if (typeof msg?.usage?.input_tokens === "number") {
-          promptTokens = msg.usage.input_tokens;
+        const msg = ev.message as {
+          usage?: {
+            input_tokens?: number;
+            cache_read_input_tokens?: number;
+            cache_creation_input_tokens?: number;
+          };
+        } | undefined;
+        const u = msg?.usage;
+        if (u) {
+          const rawIn = typeof u.input_tokens === "number" ? u.input_tokens : 0;
+          cachedInputTokens =
+            typeof u.cache_read_input_tokens === "number"
+              ? u.cache_read_input_tokens
+              : 0;
+          cacheCreationInputTokens =
+            typeof u.cache_creation_input_tokens === "number"
+              ? u.cache_creation_input_tokens
+              : 0;
+          promptTokens = rawIn + cachedInputTokens + cacheCreationInputTokens;
         }
       } else if (type === "content_block_start") {
         const idx = Number(ev.index ?? 0);
@@ -261,6 +314,8 @@ class AnthropicNativeClient implements LLMClient {
           promptTokens,
           completionTokens,
           totalTokens: promptTokens + completionTokens,
+          ...(cachedInputTokens > 0 ? { cachedInputTokens } : {}),
+          ...(cacheCreationInputTokens > 0 ? { cacheCreationInputTokens } : {}),
         },
       };
     }

@@ -1,0 +1,29 @@
+name: pr-review
+description: 并发收集当前分支 Diff 与测试结果，输出结构化代码审查意见
+steps:
+  - id: collect
+    type: parallel
+    steps:
+      - id: diff_stat
+        type: shell
+        command: git diff --stat HEAD
+        continue_on_error: true
+      - id: diff_body
+        type: shell
+        command: git diff HEAD
+        continue_on_error: true
+      - id: tests
+        type: shell
+        command: bun test
+        continue_on_error: true
+  - id: review
+    type: llm
+    model: brain
+    prompt: |
+      你是资深代码审查专家，请基于以下确定性收集到的变更与测试结果给出简洁、可执行的中文审查报告（按 阻断问题 / 风险建议 / 结论 分节，禁止编造未出现的改动）：
+      - 附加关注点: {{input}}
+      - 变更统计:
+      {{steps.diff_stat.output}}
+      - 测试是否通过: {{steps.tests.ok}}
+      - Diff 节选:
+      {{steps.diff_body.output}}

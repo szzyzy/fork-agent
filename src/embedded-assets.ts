@@ -37,6 +37,9 @@ import draculaTheme from "../themes/dracula.yml" with { type: "text" };
 import minimalTheme from "../themes/minimal.yml" with { type: "text" };
 import tokyoNightTheme from "../themes/tokyo-night.yml" with { type: "text" };
 
+import ciTriageWorkflow from "../workflows/ci-triage.yml" with { type: "text" };
+import prReviewWorkflow from "../workflows/pr-review.yml" with { type: "text" };
+import releaseCheckWorkflow from "../workflows/release-check.yml" with { type: "text" };
 import repoCheckWorkflow from "../workflows/repo-check.yml" with { type: "text" };
 
 export const EMBEDDED_VERSION: string = (() => {
@@ -81,6 +84,9 @@ export const EMBEDDED_FILES: Record<string, string> = {
   "themes/catppuccin.yml": catppuccinTheme,
   "themes/dracula.yml": draculaTheme,
   "themes/minimal.yml": minimalTheme,
+  "workflows/ci-triage.yml": ciTriageWorkflow,
+  "workflows/pr-review.yml": prReviewWorkflow,
+  "workflows/release-check.yml": releaseCheckWorkflow,
   "workflows/repo-check.yml": repoCheckWorkflow,
 };
 

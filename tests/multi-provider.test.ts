@@ -205,7 +205,13 @@ describe("多模型提供商与按需协议架构 (provider.yml + MultiProviderL
       expect(seenHeaders?.get("x-api-key")).toBe("sk-ant-test");
       expect(seenHeaders?.get("anthropic-version")).toBe("2023-06-01");
       expect(seenBody?.model).toBe("claude-sonnet-4-20250514");
-      expect(seenBody?.system).toBe("你是助手");
+      expect(seenBody?.system).toEqual([
+        {
+          type: "text",
+          text: "你是助手",
+          cache_control: { type: "ephemeral" },
+        },
+      ]);
 
       expect(events.some((e) => e.type === "reasoning_delta" && e.text === "先查文件")).toBe(true);
       expect(events.some((e) => e.type === "text_delta" && e.text === "好的，我来读取")).toBe(true);

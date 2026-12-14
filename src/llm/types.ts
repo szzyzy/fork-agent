@@ -34,6 +34,10 @@ export interface TokenUsage {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  /** 命中 Prompt Cache 的输入 Token 数（包含在 promptTokens 内） */
+  cachedInputTokens?: number;
+  /** 写入 Prompt Cache 的输入 Token 数（如 Anthropic cache_creation_input_tokens） */
+  cacheCreationInputTokens?: number;
 }
 
 /**

@@ -314,6 +314,11 @@ export async function handleSessionSlashCommand(
       if (traceSummary.turns > 0) {
         usageLines.push(
           `  本会话估算费用: ${formatUsd(traceSummary.estimatedCostUsd)} | 车道: fast=${traceSummary.fastTurns} slow=${traceSummary.slowTurns} (升档=${traceSummary.escalatedTurns} 降级=${traceSummary.degradedTurns})`,
+          ...(traceSummary.totalCachedInputTokens > 0
+            ? [
+                `  Prompt 缓存命中: ${traceSummary.totalCachedInputTokens.toLocaleString()} tokens (${traceSummary.cacheHitRate}% · 已省 ${formatUsd(traceSummary.cacheSavedUsd)})`,
+              ]
+            : []),
           `  TTFT 延迟分布:  avg=${traceSummary.avgTtftMs}ms | P50=${traceSummary.p50TtftMs}ms | P95=${traceSummary.p95TtftMs}ms`,
           `  耗时瓶颈剖析:   ${formatTraceBottleneckReport(traceSummary)}`,
         );

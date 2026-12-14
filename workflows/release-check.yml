@@ -1,0 +1,32 @@
+name: release-check
+description: 发版前并发自检流水线（工作区状态 + 全量单测 + 路由评测 + 门禁）
+steps:
+  - id: checks
+    type: parallel
+    steps:
+      - id: git_status
+        type: shell
+        command: git status --short
+      - id: unit_tests
+        type: shell
+        command: bun test
+        continue_on_error: true
+      - id: routing_eval
+        type: shell
+        command: bun run eval
+        continue_on_error: true
+  - id: test_gate
+    type: gate
+    prompt: "{{steps.unit_tests.ok}} == true"
+  - id: eval_gate
+    type: gate
+    prompt: "{{steps.routing_eval.ok}} == true"
+  - id: report
+    type: llm
+    model: fast
+    prompt: |
+      基于发版前并发检查结果，用 4 行以内中文输出发版就绪结论：
+      - 目标版本/说明: {{input}}
+      - Git 状态: {{steps.git_status.output}}
+      - 单元测试: {{steps.unit_tests.ok}}
+      - 路由评测: {{steps.routing_eval.ok}}

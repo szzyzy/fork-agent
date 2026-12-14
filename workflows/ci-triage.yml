@@ -1,0 +1,19 @@
+name: ci-triage
+description: CI 失败自动归因流水线（运行指定命令 -> 仅在失败时调用大脑定位根因）
+steps:
+  - id: run_cmd
+    type: shell
+    command: "{{vars.cmd}}"
+    retry: 1
+    retry_delay_ms: 500
+    continue_on_error: true
+  - id: diagnose
+    type: llm
+    model: brain
+    when: "{{steps.run_cmd.ok}} == false"
+    prompt: |
+      CI 命令执行失败，请根据错误输出快速定位根因并给出最小修复方案：
+      - 执行命令: {{vars.cmd}}
+      - 附加信息: {{input}}
+      - 错误输出:
+      {{steps.run_cmd.output}}

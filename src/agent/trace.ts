@@ -7,6 +7,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import {
+  estimateCacheSavingsUsd,
   estimateTokenCostUsd,
   type ModelPricing,
 } from "../llm/pricing.ts";
@@ -68,6 +69,8 @@ export type TraceRecord =
       sessionId: string;
       promptTokens: number;
       completionTokens: number;
+      cachedInputTokens?: number;
+      cacheCreationInputTokens?: number;
       windowTokens: number;
     }
   | {
@@ -81,6 +84,8 @@ export type TraceRecord =
       fallbackUsed?: boolean;
       promptTokens?: number;
       completionTokens?: number;
+      cachedInputTokens?: number;
+      cacheSavedUsd?: number;
       estimatedCostUsd?: number;
       steps: number;
       durationMs: number;
@@ -111,6 +116,9 @@ export interface TraceSummary {
   escalationCount: number;
   totalPromptTokens: number;
   totalCompletionTokens: number;
+  totalCachedInputTokens: number;
+  cacheHitRate: number;
+  cacheSavedUsd: number;
   estimatedCostUsd: number;
   avgTtftMs: number;
   p50TtftMs: number;
@@ -138,6 +146,9 @@ export interface DailyTraceSummary {
   degradedTurns: number;
   totalPromptTokens: number;
   totalCompletionTokens: number;
+  totalCachedInputTokens: number;
+  cacheHitRate: number;
+  cacheSavedUsd: number;
   estimatedCostUsd: number;
   p50TtftMs: number;
   p95TtftMs: number;
@@ -158,6 +169,8 @@ export class TraceRecorder {
   private turnFallbackUsed = false;
   private turnPromptTokens = 0;
   private turnCompletionTokens = 0;
+  private turnCachedInputTokens = 0;
+  private turnCacheSavedUsd = 0;
   private turnCostUsd = 0;
   private readonly turnSeenCalls = new Set<string>();
   private readonly pricingOverrides?: Record<string, ModelPricing>;
@@ -204,6 +217,8 @@ export class TraceRecorder {
     this.turnFallbackUsed = false;
     this.turnPromptTokens = 0;
     this.turnCompletionTokens = 0;
+    this.turnCachedInputTokens = 0;
+    this.turnCacheSavedUsd = 0;
     this.turnCostUsd = 0;
     this.turnSeenCalls.clear();
     this.write({
@@ -295,21 +310,37 @@ export class TraceRecorder {
         const windowTokens =
           event.usage.promptTokens + event.usage.completionTokens;
         if (windowTokens > 0) this.lastWindowTokens = windowTokens;
+        const cachedIn = event.usage.cachedInputTokens ?? 0;
+        const cacheCreateIn = event.usage.cacheCreationInputTokens ?? 0;
         this.turnPromptTokens += event.usage.promptTokens;
         this.turnCompletionTokens += event.usage.completionTokens;
+        this.turnCachedInputTokens += cachedIn;
         // 按当前生效模型实时累计费用，确保升档/容灾切换模型时前后两段分别按各自单价精确入账
         this.turnCostUsd += estimateTokenCostUsd(
           this.turnModel,
           event.usage.promptTokens,
           event.usage.completionTokens,
           this.pricingOverrides,
+          {
+            cachedInputTokens: cachedIn,
+            cacheCreationInputTokens: cacheCreateIn,
+          },
         );
+        if (cachedIn > 0) {
+          this.turnCacheSavedUsd += estimateCacheSavingsUsd(
+            this.turnModel,
+            cachedIn,
+            this.pricingOverrides,
+          );
+        }
         this.write({
           type: "usage",
           ts: new Date().toISOString(),
           sessionId: this.sessionId,
           promptTokens: event.usage.promptTokens,
           completionTokens: event.usage.completionTokens,
+          ...(cachedIn > 0 ? { cachedInputTokens: cachedIn } : {}),
+          ...(cacheCreateIn > 0 ? { cacheCreationInputTokens: cacheCreateIn } : {}),
           windowTokens,
         });
         break;
@@ -321,6 +352,8 @@ export class TraceRecorder {
         const llmDurationMs = Math.max(0, durationMs - this.turnToolDurationMs);
         const estimatedCostUsd =
           Math.round(this.turnCostUsd * 1_000_000) / 1_000_000;
+        const cacheSavedUsd =
+          Math.round(this.turnCacheSavedUsd * 1_000_000) / 1_000_000;
         this.write({
           type: "turn_end",
           ts: new Date().toISOString(),
@@ -332,6 +365,10 @@ export class TraceRecorder {
           ...(this.turnFallbackUsed ? { fallbackUsed: true } : {}),
           promptTokens: this.turnPromptTokens,
           completionTokens: this.turnCompletionTokens,
+          ...(this.turnCachedInputTokens > 0
+            ? { cachedInputTokens: this.turnCachedInputTokens }
+            : {}),
+          ...(cacheSavedUsd > 0 ? { cacheSavedUsd } : {}),
           estimatedCostUsd,
           steps: event.steps,
           durationMs,
@@ -417,6 +454,9 @@ export function summarizeTrace(
     escalationCount: 0,
     totalPromptTokens: 0,
     totalCompletionTokens: 0,
+    totalCachedInputTokens: 0,
+    cacheHitRate: 0,
+    cacheSavedUsd: 0,
     estimatedCostUsd: 0,
     avgTtftMs: 0,
     p50TtftMs: 0,
@@ -472,6 +512,9 @@ export function summarizeTrace(
         case "usage":
           summary.totalPromptTokens += rec.promptTokens;
           summary.totalCompletionTokens += rec.completionTokens;
+          if (typeof rec.cachedInputTokens === "number") {
+            summary.totalCachedInputTokens += rec.cachedInputTokens;
+          }
           if (rec.windowTokens > summary.maxWindowTokens) {
             summary.maxWindowTokens = rec.windowTokens;
           }
@@ -482,6 +525,9 @@ export function summarizeTrace(
           if (rec.escalated) summary.escalatedTurns++;
           if (rec.degraded) summary.degradedTurns++;
           if (rec.fallbackUsed) summary.fallbackUsedTurns++;
+          if (typeof rec.cacheSavedUsd === "number") {
+            summary.cacheSavedUsd += rec.cacheSavedUsd;
+          }
           if (typeof rec.estimatedCostUsd === "number") {
             hasTurnEndCost = true;
             summary.estimatedCostUsd += rec.estimatedCostUsd;
@@ -517,6 +563,11 @@ export function summarizeTrace(
     );
   }
   summary.estimatedCostUsd = Math.round(summary.estimatedCostUsd * 1_000_000) / 1_000_000;
+  summary.cacheSavedUsd = Math.round(summary.cacheSavedUsd * 1_000_000) / 1_000_000;
+  summary.cacheHitRate =
+    summary.totalPromptTokens > 0
+      ? Math.min(100, Math.round((summary.totalCachedInputTokens / summary.totalPromptTokens) * 100))
+      : 0;
 
   if (!hasTurnEndBreakdown) {
     summary.toolDurationMs = toolDurationFallbackMs;
@@ -567,6 +618,9 @@ export function summarizeDailyTraces(
     degradedTurns: 0,
     totalPromptTokens: 0,
     totalCompletionTokens: 0,
+    totalCachedInputTokens: 0,
+    cacheHitRate: 0,
+    cacheSavedUsd: 0,
     estimatedCostUsd: 0,
     p50TtftMs: 0,
     p95TtftMs: 0,
@@ -607,12 +661,19 @@ export function summarizeDailyTraces(
         if (rec.degraded) result.degradedTurns++;
         const inTok = rec.promptTokens ?? 0;
         const outTok = rec.completionTokens ?? 0;
+        const cachedIn = rec.cachedInputTokens ?? 0;
         result.totalPromptTokens += inTok;
         result.totalCompletionTokens += outTok;
+        result.totalCachedInputTokens += cachedIn;
+        if (typeof rec.cacheSavedUsd === "number") {
+          result.cacheSavedUsd += rec.cacheSavedUsd;
+        }
         const cost =
           typeof rec.estimatedCostUsd === "number"
             ? rec.estimatedCostUsd
-            : estimateTokenCostUsd(rec.model ?? lastModel, inTok, outTok, pricingOverrides);
+            : estimateTokenCostUsd(rec.model ?? lastModel, inTok, outTok, pricingOverrides, {
+                cachedInputTokens: cachedIn,
+              });
         result.estimatedCostUsd += cost;
         if (typeof rec.ttftMs === "number") {
           ttftSamples.push(rec.ttftMs);
@@ -625,6 +686,12 @@ export function summarizeDailyTraces(
 
   result.estimatedCostUsd =
     Math.round(result.estimatedCostUsd * 1_000_000) / 1_000_000;
+  result.cacheSavedUsd =
+    Math.round(result.cacheSavedUsd * 1_000_000) / 1_000_000;
+  result.cacheHitRate =
+    result.totalPromptTokens > 0
+      ? Math.min(100, Math.round((result.totalCachedInputTokens / result.totalPromptTokens) * 100))
+      : 0;
   result.p50TtftMs = percentile(ttftSamples, 50);
   result.p95TtftMs = percentile(ttftSamples, 95);
   return result;

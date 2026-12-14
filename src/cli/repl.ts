@@ -169,6 +169,8 @@ import {
 import { createAskUserTool } from "../tools/ask-user.ts";
 import type { ToolRegistry } from "../tools/types.ts";
 import { promptInteractiveChoice } from "./choice-picker.ts";
+import { createToolApprovalPrompter } from "./repl-approval.ts";
+import { handleReplGoalCommand } from "./repl-goal.ts";
 import { runCommandSelector } from "./selector-engine.ts";
 import {
   ANSI,
@@ -256,49 +258,13 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   let aiSpinnerFrame = 0;
   let bottomDock: BottomDock | null = null;
 
-  const askToolApproval = (call: {
-    name: string;
-    arguments: string;
-  }): Promise<ApprovalDecision> => {
-    if (!input.isTTY) return Promise.resolve("allow_once");
-    const prevActivity = currentAiActivity;
-    currentAiActivity = {
-      label: `等待审批 [${call.name}]`,
-      startedAt: prevActivity?.startedAt ?? performance.now(),
-      showAbortHint: false,
-    };
-    bottomDock?.refresh();
-    const preview = formatToolArgsPreview(call.arguments);
-    output.write(
-      `\n${ANSI.yellow}🛡 [审批] 允许执行 [${call.name}] ${preview} ?${ANSI.reset} ${ANSI.dim}(y 放行一次 / a 本会话放行 / n 拒绝)${ANSI.reset} `,
-    );
-    return new Promise<ApprovalDecision>((resolve) => {
-      const wasRaw = input.isRaw;
-      input.setRawMode(true);
-      input.resume();
-      const onKey = (chunk: Buffer | string) => {
-        const key = (typeof chunk === "string" ? chunk : chunk.toString("utf-8"))
-          .trim()
-          .toLowerCase();
-        input.off("data", onKey);
-        if (!wasRaw) input.setRawMode(false);
-        input.pause();
-        currentAiActivity = prevActivity;
-        bottomDock?.refresh();
-        if (key === "a") {
-          output.write(`${ANSI.green}→ 本会话自动放行 ${call.name}${ANSI.reset}\n`);
-          resolve("allow_session");
-        } else if (key === "y" || key === "") {
-          output.write(`${ANSI.green}→ 放行一次${ANSI.reset}\n`);
-          resolve("allow_once");
-        } else {
-          output.write(`${ANSI.red}→ 已拒绝${ANSI.reset}\n`);
-          resolve("deny");
-        }
-      };
-      input.on("data", onKey);
-    });
-  };
+  const askToolApproval = createToolApprovalPrompter({
+    getActivity: () => currentAiActivity,
+    setActivity: (next) => {
+      currentAiActivity = next;
+    },
+    getBottomDock: () => bottomDock,
+  });
 
   const permissionHook = createPermissionHook({
     getMode: () => permissionMode,
@@ -903,385 +869,27 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         firstTok!.toLowerCase() === "/task"
       ) {
         const rawGoalArg = trimmed.slice(firstTok!.length).trim();
-        const parsedGoal = parseGoalArgs(rawGoalArg);
-        const goalsDir = join(config.cwd, ".forkagent", "goals");
-
-        if (parsedGoal.subcommand === "list") {
-          const recs = listGoalRecords(goalsDir);
-          if (recs.length === 0) {
-            console.log(
-              `${ANSI.dim}暂无自治目标记录。用法: /goal [--verify "bun test"] [--max-rounds 10] <目标>${ANSI.reset}\n`,
-            );
-          } else {
-            console.log(`\n自治目标记录 (${recs.length}) — 目录: ${goalsDir}`);
-            for (const r of recs.slice(0, 15)) {
-              const badge =
-                r.status === "done"
-                  ? `${ANSI.green}[done]${ANSI.reset}`
-                  : r.status === "stopped"
-                    ? `${ANSI.yellow}[stopped]${ANSI.reset}`
-                    : r.status === "failed"
-                      ? `${ANSI.red}[failed]${ANSI.reset}`
-                      : `${ANSI.cyan}[running]${ANSI.reset}`;
-              const rem =
-                r.status === "done"
-                  ? `剩余 ${r.remainingHours}h`
-                  : `剩余 ${r.remainingDays} 天`;
-              console.log(
-                `  - ${ANSI.cyan}${r.fileName}${ANSI.reset} ${badge} (${r.rounds}/${r.maxRounds}轮 · ${rem}) — ${r.goal}`,
-              );
-            }
-            console.log("");
-          }
-          continue;
-        }
-
-        if (parsedGoal.subcommand === "clean") {
-          const n = cleanAllGoals(goalsDir);
-          console.log(`${ANSI.green}已清理 ${n} 个自治目标记录文件。${ANSI.reset}\n`);
-          continue;
-        }
-
-        if (parsedGoal.subcommand === "show") {
-          const recs = listGoalRecords(goalsDir);
-          if (recs.length === 0) {
-            console.log(`${ANSI.dim}暂无自治目标记录。${ANSI.reset}\n`);
-            continue;
-          }
-          const hit = parsedGoal.target
-            ? recs.find(
-                (r) =>
-                  r.fileName === parsedGoal.target ||
-                  r.fileName.includes(parsedGoal.target!),
-              )
-            : recs[0];
-          if (!hit) {
-            console.log(
-              `${ANSI.yellow}未找到匹配的 Goal 记录: ${parsedGoal.target}（用 /goal list 查看）${ANSI.reset}\n`,
-            );
-            continue;
-          }
-          console.log(`\n${ANSI.cyan}── ${hit.fileName} ──${ANSI.reset}`);
-          console.log(readFileSync(hit.filePath, "utf-8").trim());
-          console.log("");
-          continue;
-        }
-
-        if (!parsedGoal.goal) {
-          console.log(
-            `${ANSI.yellow}用法: /goal [--verify "bun test"] [--max-rounds 10] <总目标>${ANSI.reset}\n`,
-          );
-          continue;
-        }
-        if (!config.llmConfigured) {
-          console.log(
-            `${ANSI.yellow}⚠ 尚未配置大模型（${config.llmMissingReason ?? "未配置"}），请先输入 /init 完成配置后再启动 /goal。${ANSI.reset}\n`,
-          );
-          continue;
-        }
-
-        // 若此前停在只读 Plan 模式，启动 /goal 时自动切回 auto 放开执行权限
-        if (permissionMode === "plan") {
-          permissionMode = "auto";
-          permissionHook.resetSessionApprovals();
-        }
-
-        // Goal = Skill + Loop：若目标文本中带 $skill-name，自动继承该 Skill 的 SOP / verify / max_rounds / done_criteria
-        const goalSkills = extractInlineSkillMentions(
-          parsedGoal.goal,
-          config.skills,
-        );
-        const primarySkill = goalSkills[0];
-        let skillSopBody: string | undefined;
-        if (primarySkill && existsSync(primarySkill.filePath)) {
-          try {
-            skillSopBody = parseSkillFrontmatter(
-              readFileSync(primarySkill.filePath, "utf-8"),
-            ).body;
-          } catch {
-            // 忽略读取异常
-          }
-        }
-        const effectiveVerifyCmd = parsedGoal.verifyCmd ?? primarySkill?.verify;
-        const effectiveMaxRounds = rawGoalArg.includes("--max-rounds")
-          ? parsedGoal.maxRounds
-          : (primarySkill?.maxRounds ?? parsedGoal.maxRounds);
-        const effectiveDoneCriteria = primarySkill?.doneCriteria ?? [];
-
-        const goalStart = performance.now();
-        const goalRec = createGoalRecord(goalsDir, {
-          sessionId: session.sessionId,
-          goal: parsedGoal.goal,
-          verifyCmd: effectiveVerifyCmd,
-          maxRounds: effectiveMaxRounds,
+        await handleReplGoalCommand(rawGoalArg, {
+          config,
+          client,
+          session,
+          tools: opts.tools,
+          hooks: hookManager,
+          copyBuffer,
+          currentModel,
+          currentFastModel,
+          lastReportedWindowTokens,
+          getEffectiveContextMaxTokens,
+          syncWindowTokensFromSession,
+          getPermissionMode: () => permissionMode,
+          unlockPlanMode: () => {
+            permissionMode = "auto";
+            permissionHook.resetSessionApprovals();
+          },
+          recordTurnUsage,
+          bindTurnActivity,
+          bindTurnUsageUpdates,
         });
-
-        const { colors: gc } = T();
-        const skillTag = primarySkill ? ` · Skill: $${primarySkill.name}` : "";
-        const dodTag =
-          effectiveDoneCriteria.length > 0
-            ? ` · DoD: ${effectiveDoneCriteria.length} 条`
-            : "";
-        console.log(
-          `${gc.primary}╭─ 🎯 启动持久自治目标 (/goal)${gc.reset} ${gc.muted}(最多 ${effectiveMaxRounds} 轮${skillTag}${effectiveVerifyCmd ? ` · 验收: ${effectiveVerifyCmd}` : ""}${dodTag})${gc.reset}\n` +
-            `${gc.primary}╰─${gc.reset} ${parsedGoal.goal} ${gc.muted}(随时按 Ctrl+C 安全刹车)${gc.reset}\n`,
-        );
-
-        let roundPrompt = buildGoalInitialPrompt(
-          parsedGoal.goal,
-          effectiveVerifyCmd,
-          effectiveMaxRounds,
-          primarySkill
-            ? {
-                skillName: primarySkill.name,
-                sopBody: skillSopBody,
-                doneCriteria: effectiveDoneCriteria,
-              }
-            : undefined,
-        );
-        let totalGoalSteps = 0;
-        let idleRounds = 0;
-        let finalStatus: "done" | "stopped" | "failed" = "stopped";
-        let completedRounds = 0;
-        let lastVerifyFailureFp = "";
-        let sameVerifyFailureCount = 0;
-        let lastCriteriaFailureFp = "";
-        let sameCriteriaFailureCount = 0;
-
-        for (let round = 1; round <= effectiveMaxRounds; round++) {
-          completedRounds = round;
-          console.log(
-            `${ANSI.dim}──── 🎯 [Goal 第 ${round}/${effectiveMaxRounds} 轮] ────${ANSI.reset}`,
-          );
-
-          // 每轮自动检查上下文预算，必要时小脑无损压缩防爆窗（统一复用 API 实测 / 含 Tool Schema 估算口径）
-          const goalCompact = await maybeAutoCompact({
-            session,
-            client,
-            fastModel: currentFastModel,
-            systemPrompt: config.systemPrompt,
-            toolDefinitions: opts.tools.list().map((t) => t.definition),
-            lastReportedWindowTokens,
-            maxTokens: getEffectiveContextMaxTokens(),
-            compactThreshold: config.contextCompactThreshold,
-            keepRecentMessages: config.contextKeepRecent,
-            onBeforeCompact: ({ usedTokens, source }) => {
-              const prefix = source === "api" ? "" : "~";
-              console.log(
-                `${ANSI.dim}🗜️ [Goal 自动压缩上下文] ${prefix}${usedTokens} tokens，小脑无损压缩中...${ANSI.reset}`,
-              );
-            },
-            onCompacted: (compacted) => {
-              console.log(
-                `${ANSI.green}✓ 压缩完成${ANSI.reset} ${ANSI.dim}(~${compacted.tokensBefore} -> ~${compacted.tokensAfter} tokens)${ANSI.reset}`,
-              );
-            },
-          });
-          if (goalCompact.compacted) {
-            syncWindowTokensFromSession();
-          }
-          const goalMessages = goalCompact.activeMessages;
-
-          goalMessages.push({ role: "user", content: roundPrompt });
-          const prevLen = goalMessages.length;
-
-          const roundAbort = new AbortController();
-          const onGoalSigint = () => roundAbort.abort();
-          process.once("SIGINT", onGoalSigint);
-
-          try {
-            const turnRes = await runAgentTurn({
-              client,
-              model: currentModel,
-              messages: goalMessages,
-              tools: opts.tools,
-              hooks: hookManager,
-              cwd: config.cwd,
-              maxSteps: config.maxSteps,
-              copyBuffer,
-              signal: roundAbort.signal,
-              showMeta: true,
-              onActivityChange: bindTurnActivity(`目标 #${round} · `),
-              onUsageUpdate: bindTurnUsageUpdates(),
-            });
-            totalGoalSteps += turnRes.steps;
-            recordTurnUsage(turnRes);
-
-            session.appendMessage({ role: "user", content: roundPrompt });
-            const added = goalMessages.slice(prevLen);
-            appendTurnMessagesWithWindowTokens(
-              session,
-              added,
-              turnRes.lastWindowTokens,
-            );
-
-            const lastAssistant = [...added]
-              .reverse()
-              .find((m) => m.role === "assistant" && m.content.trim().length > 0);
-            const replyText = lastAssistant?.content ?? "";
-            const hadToolCall = added.some(
-              (m) =>
-                m.role === "tool" ||
-                (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0),
-            );
-
-            if (hasGoalDoneSignal(replyText)) {
-              if (effectiveVerifyCmd) {
-                console.log(
-                  `${ANSI.dim}🔍 [Goal 硬验收门禁] 正在执行: ${effectiveVerifyCmd}${ANSI.reset}`,
-                );
-                const verifyRes = await runGoalVerifyCommand(
-                  effectiveVerifyCmd,
-                  config.cwd,
-                  roundAbort.signal,
-                );
-                if (!verifyRes.ok) {
-                  const verifyFp = computeVerifyFailureFingerprint(
-                    verifyRes.output,
-                  );
-                  sameVerifyFailureCount =
-                    verifyFp && verifyFp === lastVerifyFailureFp
-                      ? sameVerifyFailureCount + 1
-                      : 1;
-                  lastVerifyFailureFp = verifyFp;
-                  const escalateTag =
-                    sameVerifyFailureCount >= 2
-                      ? ` · ⚡ 同错第 ${sameVerifyFailureCount} 次，强制升维换路`
-                      : "";
-                  console.log(
-                    `${ANSI.red}✗ [硬验收未通过] exit_code=${verifyRes.exitCode}${escalateTag}，自动驳回并进入下一轮修复...${ANSI.reset}\n`,
-                  );
-                  idleRounds = 0;
-                  roundPrompt = buildGoalContinuePrompt({
-                    round: round + 1,
-                    maxRounds: effectiveMaxRounds,
-                    goal: parsedGoal.goal,
-                    verifyFailure: verifyRes.output,
-                    repeatedFailureCount: sameVerifyFailureCount,
-                    rollbackHint:
-                      "可先用 git diff / 快照审视已改动文件，必要时撤销失效补丁后换方案",
-                  });
-                  continue;
-                }
-                lastVerifyFailureFp = "";
-                sameVerifyFailureCount = 0;
-                console.log(
-                  `${ANSI.green}✓ [硬验收通过] exit_code=0${ANSI.reset}`,
-                );
-              }
-              if (effectiveDoneCriteria.length > 0) {
-                console.log(
-                  `${ANSI.dim}🧠 [Goal DoD 软验收] 正在由小脑 (${currentFastModel}) 逐条核验 ${effectiveDoneCriteria.length} 项完成标准...${ANSI.reset}`,
-                );
-                const evalRes = await evaluateGoalDoneCriteria({
-                  client,
-                  fastModel: currentFastModel,
-                  goal: parsedGoal.goal,
-                  doneCriteria: effectiveDoneCriteria,
-                  finalReply: replyText,
-                  signal: roundAbort.signal,
-                });
-                if (!evalRes.passed) {
-                  const criteriaFp = evalRes.missing
-                    .map((s) => s.trim())
-                    .sort()
-                    .join("||");
-                  sameCriteriaFailureCount =
-                    criteriaFp && criteriaFp === lastCriteriaFailureFp
-                      ? sameCriteriaFailureCount + 1
-                      : 1;
-                  lastCriteriaFailureFp = criteriaFp;
-                  const escalateTag =
-                    sameCriteriaFailureCount >= 2
-                      ? ` · ⚡ 同项第 ${sameCriteriaFailureCount} 次缺失，强制升维`
-                      : "";
-                  console.log(
-                    `${ANSI.red}✗ [DoD 审核未通过] 缺失项: ${evalRes.missing.join("；")}${escalateTag}，自动驳回继续补齐...${ANSI.reset}\n`,
-                  );
-                  idleRounds = 0;
-                  roundPrompt = buildGoalContinuePrompt({
-                    round: round + 1,
-                    maxRounds: effectiveMaxRounds,
-                    goal: parsedGoal.goal,
-                    criteriaMissing: evalRes.missing,
-                    repeatedFailureCount: sameCriteriaFailureCount,
-                  });
-                  continue;
-                }
-                lastCriteriaFailureFp = "";
-                sameCriteriaFailureCount = 0;
-                console.log(
-                  `${ANSI.green}✓ [DoD 软验收通过] 所有完成标准已核验达标${ANSI.reset}`,
-                );
-              }
-              finalStatus = "done";
-              break;
-            }
-
-            // 停滞保护：连续 2 轮无工具调用且未标记完成，说明卡住或等待人类输入
-            if (!hadToolCall) {
-              idleRounds++;
-              if (idleRounds >= 2) {
-                console.log(
-                  `${ANSI.yellow}⏸ [Goal 自动暂停] 连续 2 轮无工具进展且未完成，已交还控制权给你。${ANSI.reset}\n`,
-                );
-                finalStatus = "stopped";
-                break;
-              }
-            } else {
-              idleRounds = 0;
-            }
-
-            roundPrompt = buildGoalContinuePrompt({
-              round: round + 1,
-              maxRounds: effectiveMaxRounds,
-              goal: parsedGoal.goal,
-            });
-          } catch (err) {
-            if (roundAbort.signal.aborted) {
-              console.log(
-                `\n${ANSI.yellow}⏹ [Goal 已由用户 Ctrl+C 刹车] 已保留前 ${round} 轮所有进度。${ANSI.reset}\n`,
-              );
-              finalStatus = "stopped";
-            } else {
-              console.error(
-                `\n${ANSI.red}[Goal 异常中止] ${err instanceof Error ? err.message : String(err)}${ANSI.reset}\n`,
-              );
-              finalStatus = "failed";
-            }
-            break;
-          } finally {
-            process.off("SIGINT", onGoalSigint);
-            updateGoalRecord(goalRec.filePath, {
-              status: finalStatus === "done" ? "done" : "running",
-              goal: parsedGoal.goal,
-              verifyCmd: effectiveVerifyCmd,
-              rounds: completedRounds,
-              maxRounds: effectiveMaxRounds,
-              createdAt: goalRec.createdAt,
-            });
-          }
-        }
-
-        updateGoalRecord(goalRec.filePath, {
-          status: finalStatus,
-          goal: parsedGoal.goal,
-          verifyCmd: effectiveVerifyCmd,
-          rounds: completedRounds,
-          maxRounds: effectiveMaxRounds,
-          createdAt: goalRec.createdAt,
-        });
-
-        const elapsedSec = ((performance.now() - goalStart) / 1000).toFixed(1);
-        if (finalStatus === "done") {
-          console.log(
-            `${ANSI.green}🏁 [Goal 目标已彻底达成]${ANSI.reset} ${ANSI.dim}共 ${completedRounds} 轮 · ${totalGoalSteps} 步 · ${elapsedSec}s（记录保留 ${DEFAULT_GOAL_DONE_RETENTION_HOURS}h 后自动清理）${ANSI.reset}\n`,
-          );
-        } else if (completedRounds >= effectiveMaxRounds && finalStatus !== "failed") {
-          console.log(
-            `${ANSI.yellow}⚠ [Goal 达到最大轮次上限 (${effectiveMaxRounds})]${ANSI.reset} ${ANSI.dim}共 ${totalGoalSteps} 步 · ${elapsedSec}s，可增大 --max-rounds 继续推进。${ANSI.reset}\n`,
-          );
-        }
         continue;
       } else if (
         firstTok!.toLowerCase() === "/pattern" ||

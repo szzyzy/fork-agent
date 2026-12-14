@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { parseYaml, type YamlValue } from "../../config/yaml.ts";
 import { getBuiltinAssetsRoot } from "../../embedded-assets.ts";
 import { completeText } from "../../llm/complete.ts";
@@ -8,7 +8,7 @@ import type { AgentPattern, PatternEvent, PatternRunContext } from "./types.ts";
 
 export interface WorkflowStepDef {
   id: string;
-  type: "tool" | "shell" | "llm" | "gate";
+  type: "tool" | "shell" | "llm" | "gate" | "parallel";
   /** 可选执行条件，如 "{{steps.tests.ok}} == true" 或 "{{steps.status.output}} contains src/" */
   when?: string;
   /** type=tool 时必填：内置或 MCP 工具名 */
@@ -21,6 +21,12 @@ export interface WorkflowStepDef {
   prompt?: string;
   /** type=llm 时指定 "fast" 使用小脑模型，默认大脑模型 */
   model?: "brain" | "fast" | string;
+  /** type=parallel 时的并发子步骤 */
+  steps?: WorkflowStepDef[];
+  /** 失败后的自动重试次数（默认 0，不含首次执行） */
+  retry?: number;
+  /** 重试间隔毫秒数（默认 300） */
+  retryDelayMs?: number;
   /** 失败时是否继续后续节点（默认 false，遇到失败立即中止） */
   continueOnError?: boolean;
   /** shell 节点超时毫秒数（默认 60000） */
@@ -48,21 +54,27 @@ function asObj(v: YamlValue | undefined): Record<string, YamlValue> | undefined 
     : undefined;
 }
 
+export interface WorkflowTemplateVars {
+  input: string;
+  cwd: string;
+  steps: Record<string, WorkflowStepResult>;
+  customVars?: Record<string, string>;
+}
+
 /**
- * 纯函数：支持 `{{input}}`、`{{cwd}}`、`{{steps.<id>.output}}`、`{{steps.<id>.ok}}` 模板插值
+ * 纯函数：支持 `{{input}}`、`{{cwd}}`、`{{vars.<key>}}`、`{{steps.<id>.output}}`、`{{steps.<id>.ok}}` 模板插值
  */
 export function interpolateTemplate(
   template: string,
-  vars: {
-    input: string;
-    cwd: string;
-    steps: Record<string, WorkflowStepResult>;
-  },
+  vars: WorkflowTemplateVars,
 ): string {
   return template.replace(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g, (_full, expr: string) => {
-    if (expr === "input") return vars.input;
+    if (expr === "input") return vars.input || vars.customVars?.input || "";
     if (expr === "cwd") return vars.cwd;
     const parts = expr.split(".");
+    if (parts[0] === "vars" && parts.length >= 2) {
+      return vars.customVars?.[parts.slice(1).join(".")] ?? "";
+    }
     if (parts[0] === "steps" && parts.length >= 3) {
       const stepRes = vars.steps[parts[1]!];
       if (!stepRes) return "";
@@ -77,11 +89,7 @@ export function interpolateTemplate(
 
 function interpolateArgs(
   value: YamlValue,
-  vars: {
-    input: string;
-    cwd: string;
-    steps: Record<string, WorkflowStepResult>;
-  },
+  vars: WorkflowTemplateVars,
 ): unknown {
   if (typeof value === "string") return interpolateTemplate(value, vars);
   if (Array.isArray(value)) return value.map((item) => interpolateArgs(item, vars));
@@ -100,11 +108,7 @@ function interpolateArgs(
  */
 export function evaluateCondition(
   expr: string,
-  vars: {
-    input: string;
-    cwd: string;
-    steps: Record<string, WorkflowStepResult>;
-  },
+  vars: WorkflowTemplateVars,
 ): boolean {
   const rendered = interpolateTemplate(expr, vars).trim();
   const eq = rendered.match(/^([\s\S]*?)\s*==\s*([\s\S]*)$/);
@@ -120,6 +124,60 @@ export function evaluateCondition(
     rendered.toLowerCase() !== "false" &&
     rendered !== "0"
   );
+}
+
+function parseStepList(rawSteps: YamlValue[]): WorkflowStepDef[] {
+  const steps: WorkflowStepDef[] = [];
+  for (let i = 0; i < rawSteps.length; i++) {
+    const obj = asObj(rawSteps[i]);
+    if (!obj) continue;
+    const rawType = typeof obj.type === "string" ? obj.type.trim().toLowerCase() : "";
+    const hasSubSteps = Array.isArray(obj.steps) && obj.steps.length > 0;
+    const type: WorkflowStepDef["type"] =
+      rawType === "tool" ||
+      rawType === "shell" ||
+      rawType === "llm" ||
+      rawType === "gate" ||
+      rawType === "parallel"
+        ? rawType
+        : hasSubSteps
+          ? "parallel"
+          : obj.command
+            ? "shell"
+            : obj.tool
+              ? "tool"
+              : "llm";
+    const id =
+      typeof obj.id === "string" && obj.id.trim()
+        ? obj.id.trim()
+        : `step_${i + 1}`;
+    const retryVal =
+      typeof obj.retry === "number" && Number.isInteger(obj.retry) && obj.retry > 0
+        ? Math.min(5, obj.retry)
+        : undefined;
+    const retryDelayVal =
+      typeof obj.retry_delay_ms === "number" && obj.retry_delay_ms >= 0
+        ? obj.retry_delay_ms
+        : typeof obj.retryDelayMs === "number" && obj.retryDelayMs >= 0
+          ? obj.retryDelayMs
+          : undefined;
+    steps.push({
+      id,
+      type,
+      when: typeof obj.when === "string" ? obj.when : undefined,
+      tool: typeof obj.tool === "string" ? obj.tool.trim() : undefined,
+      args: asObj(obj.args),
+      command: typeof obj.command === "string" ? obj.command : undefined,
+      prompt: typeof obj.prompt === "string" ? obj.prompt : undefined,
+      model: typeof obj.model === "string" ? obj.model.trim() : undefined,
+      steps: hasSubSteps ? parseStepList(obj.steps as YamlValue[]) : undefined,
+      retry: retryVal,
+      retryDelayMs: retryDelayVal,
+      continueOnError: obj.continue_on_error === true || obj.continueOnError === true,
+      timeoutMs: typeof obj.timeout_ms === "number" ? obj.timeout_ms : undefined,
+    });
+  }
+  return steps;
 }
 
 /**
@@ -141,39 +199,7 @@ export function loadWorkflowFile(
       : `确定性工作流 (${basename(filePath)})`;
 
   const rawSteps = Array.isArray(doc.steps) ? doc.steps : [];
-  const steps: WorkflowStepDef[] = [];
-  for (let i = 0; i < rawSteps.length; i++) {
-    const obj = asObj(rawSteps[i]);
-    if (!obj) continue;
-    const rawType = typeof obj.type === "string" ? obj.type.trim().toLowerCase() : "";
-    const type: WorkflowStepDef["type"] =
-      rawType === "tool" ||
-      rawType === "shell" ||
-      rawType === "llm" ||
-      rawType === "gate"
-        ? rawType
-        : obj.command
-          ? "shell"
-          : obj.tool
-            ? "tool"
-            : "llm";
-    const id =
-      typeof obj.id === "string" && obj.id.trim()
-        ? obj.id.trim()
-        : `step_${i + 1}`;
-    steps.push({
-      id,
-      type,
-      when: typeof obj.when === "string" ? obj.when : undefined,
-      tool: typeof obj.tool === "string" ? obj.tool.trim() : undefined,
-      args: asObj(obj.args),
-      command: typeof obj.command === "string" ? obj.command : undefined,
-      prompt: typeof obj.prompt === "string" ? obj.prompt : undefined,
-      model: typeof obj.model === "string" ? obj.model.trim() : undefined,
-      continueOnError: obj.continue_on_error === true || obj.continueOnError === true,
-      timeoutMs: typeof obj.timeout_ms === "number" ? obj.timeout_ms : undefined,
-    });
-  }
+  const steps = parseStepList(rawSteps);
 
   return { name, description, filePath, source, steps };
 }
@@ -262,30 +288,181 @@ async function runShellNode(
   }
 }
 
+function parseWorkflowInvocation(rawSpec: string): {
+  wfName: string;
+  wfInput: string;
+  customVars: Record<string, string>;
+} {
+  const trimmed = rawSpec.trim();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        name?: string;
+        vars?: Record<string, string>;
+      };
+      if (typeof parsed.name === "string") {
+        const inner = parsed.name.trim();
+        const sp = inner.indexOf(" ");
+        return {
+          wfName: (sp === -1 ? inner : inner.slice(0, sp)).trim(),
+          wfInput: (sp === -1 ? "" : inner.slice(sp + 1)).trim(),
+          customVars: parsed.vars ?? {},
+        };
+      }
+    } catch {
+      // 回退纯文本解析
+    }
+  }
+  const firstSpace = trimmed.indexOf(" ");
+  return {
+    wfName: (firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace)).trim(),
+    wfInput: (firstSpace === -1 ? "" : trimmed.slice(firstSpace + 1)).trim(),
+    customVars: {},
+  };
+}
+
+interface AtomicStepOutcome {
+  result: WorkflowStepResult;
+  events: PatternEvent[];
+}
+
+async function runAtomicStepOnce(
+  node: WorkflowStepDef,
+  idx: number,
+  vars: WorkflowTemplateVars,
+  ctx: PatternRunContext,
+): Promise<AtomicStepOutcome> {
+  const events: PatternEvent[] = [];
+
+  if (node.type === "tool") {
+    if (!node.tool) {
+      return {
+        result: { id: node.id, ok: false, output: "缺少 tool 字段" },
+        events,
+      };
+    }
+    const renderedArgs = node.args ? interpolateArgs(node.args, vars) : {};
+    const call: ToolCall = {
+      id: `wf_${node.id}_${idx}`,
+      name: node.tool,
+      arguments: JSON.stringify(renderedArgs),
+    };
+    events.push({ type: "tool_call_start", call });
+    const t0 = performance.now();
+    const res = await ctx.tools.execute(call.name, call.arguments, {
+      cwd: ctx.cwd,
+      signal: ctx.signal,
+    });
+    const durationMs = Math.round(performance.now() - t0);
+    events.push({ type: "tool_call_end", call, result: res, durationMs });
+    return {
+      result: { id: node.id, ok: !res.isError, output: res.output },
+      events,
+    };
+  }
+
+  if (node.type === "shell") {
+    const cmd = interpolateTemplate(node.command ?? "", vars);
+    const call: ToolCall = {
+      id: `wf_${node.id}_${idx}`,
+      name: "workflow:shell",
+      arguments: JSON.stringify({ command: cmd }),
+    };
+    events.push({ type: "tool_call_start", call });
+    const t0 = performance.now();
+    const res = await runShellNode(cmd, ctx.cwd, ctx.signal, node.timeoutMs);
+    const durationMs = Math.round(performance.now() - t0);
+    events.push({
+      type: "tool_call_end",
+      call,
+      result: { output: res.output, isError: !res.ok },
+      durationMs,
+    });
+    return {
+      result: { id: node.id, ok: res.ok, output: res.output },
+      events,
+    };
+  }
+
+  if (node.type === "gate") {
+    const passed = node.prompt ? evaluateCondition(node.prompt, vars) : true;
+    return {
+      result: {
+        id: node.id,
+        ok: passed,
+        output: passed ? "门禁通过" : `门禁未通过: ${node.prompt ?? ""}`,
+      },
+      events,
+    };
+  }
+
+  // llm
+  const renderedPrompt = interpolateTemplate(node.prompt ?? "", vars);
+  const targetModel =
+    node.model === "fast"
+      ? (ctx.fastModel ?? ctx.model)
+      : node.model && node.model !== "brain"
+        ? node.model
+        : ctx.model;
+  const llmRes = await completeText({
+    client: ctx.client,
+    model: targetModel,
+    prompt: renderedPrompt,
+    temperature: 0.2,
+    signal: ctx.signal,
+  });
+  if (llmRes.usage) events.push({ type: "usage", usage: llmRes.usage });
+  events.push({ type: "text_delta", text: `${llmRes.text}\n` });
+  return {
+    result: { id: node.id, ok: true, output: llmRes.text },
+    events,
+  };
+}
+
+async function runAtomicStepWithRetry(
+  node: WorkflowStepDef,
+  idx: number,
+  vars: WorkflowTemplateVars,
+  ctx: PatternRunContext,
+): Promise<AtomicStepOutcome> {
+  const maxAttempts = 1 + (node.retry ?? 0);
+  const delayMs = node.retryDelayMs ?? 300;
+  let lastOutcome: AtomicStepOutcome | undefined;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    lastOutcome = await runAtomicStepOnce(node, idx, vars, ctx);
+    if (lastOutcome.result.ok || attempt >= maxAttempts || ctx.signal?.aborted) {
+      return lastOutcome;
+    }
+    if (delayMs > 0) {
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+  return lastOutcome!;
+}
+
 /**
  * Workflow / Deterministic Tool Use（确定性编排工作流）执行范式：
  * 读取 `.forkagent/workflows/*.yml` 或内置 `workflows/*.yml`，按声明式 DAG/流水线
- * 顺序执行 tool / shell / gate / llm 节点——tool 与 shell 节点完全不经过 LLM，零幻觉、可复现。
+ * 执行 tool / shell / parallel / gate / llm 节点——tool 与 shell 节点完全不经过 LLM，零幻觉、可复现。
  */
 export const workflowPattern: AgentPattern = {
   name: "workflow",
   label: "Workflow",
   icon: "⛓",
-  description: "YAML 确定性流水线（tool / shell / gate 零幻觉直调 + 可选 llm 汇总节点）",
+  description: "YAML 确定性流水线（tool / shell / parallel / gate 零幻觉直调 + 重试与变量注入 + 可选 llm 汇总）",
   source: "builtin",
   async *run(ctx: PatternRunContext): AsyncGenerator<PatternEvent> {
     const lastUser =
       [...ctx.messages].reverse().find((m) => m.role === "user")?.content.trim() ?? "";
     const rawSpec = (ctx.patternArgs?.trim() || lastUser).trim();
-    const firstSpace = rawSpec.indexOf(" ");
-    const wfName = (firstSpace === -1 ? rawSpec : rawSpec.slice(0, firstSpace)).trim();
-    const wfInput = (firstSpace === -1 ? "" : rawSpec.slice(firstSpace + 1)).trim();
+    const { wfName, wfInput, customVars } = parseWorkflowInvocation(rawSpec);
 
     const workflows = discoverWorkflows(ctx.cwd);
     const wf =
       workflows.find((w) => w.name === wfName) ??
-      (wfName && existsSync(join(ctx.cwd, wfName))
-        ? loadWorkflowFile(join(ctx.cwd, wfName), "project")
+      (wfName && existsSync(resolve(ctx.cwd, wfName))
+        ? loadWorkflowFile(resolve(ctx.cwd, wfName), "project")
         : undefined);
 
     if (!wf) {
@@ -312,7 +489,12 @@ export const workflowPattern: AgentPattern = {
     };
 
     const stepResults: Record<string, WorkflowStepResult> = {};
-    const vars = { input: wfInput, cwd: ctx.cwd, steps: stepResults };
+    const vars: WorkflowTemplateVars = {
+      input: wfInput,
+      cwd: ctx.cwd,
+      steps: stepResults,
+      customVars,
+    };
     let executedCount = 0;
     const summaryLines: string[] = [`### Workflow \`${wf.name}\` 执行报告`];
 
@@ -339,73 +521,37 @@ export const workflowPattern: AgentPattern = {
         phase: `节点 [${i + 1}/${wf.steps.length}] ${node.id} (${node.type})`,
       };
 
-      if (node.type === "tool") {
-        if (!node.tool) {
-          stepResults[node.id] = { id: node.id, ok: false, output: "缺少 tool 字段" };
-        } else {
-          const renderedArgs = node.args ? interpolateArgs(node.args, vars) : {};
-          const call: ToolCall = {
-            id: `wf_${node.id}_${i}`,
-            name: node.tool,
-            arguments: JSON.stringify(renderedArgs),
-          };
-          yield { type: "tool_call_start", call };
-          const t0 = performance.now();
-          const result = await ctx.tools.execute(call.name, call.arguments, {
-            cwd: ctx.cwd,
-            signal: ctx.signal,
-          });
-          const durationMs = Math.round(performance.now() - t0);
-          yield { type: "tool_call_end", call, result, durationMs };
-          stepResults[node.id] = {
-            id: node.id,
-            ok: !result.isError,
-            output: result.output,
-          };
+      if (node.type === "parallel") {
+        const subSteps = node.steps ?? [];
+        const outcomes = await Promise.all(
+          subSteps.map(async (sub, subIdx) => {
+            if (sub.when && !evaluateCondition(sub.when, vars)) {
+              return {
+                result: { id: sub.id, ok: true, output: "", skipped: true },
+                events: [] as PatternEvent[],
+              };
+            }
+            return runAtomicStepWithRetry(sub, i * 100 + subIdx, vars, ctx);
+          }),
+        );
+        const allOk = outcomes.every(
+          (o, idx) => o.result.ok || Boolean(subSteps[idx]?.continueOnError),
+        );
+        const combinedOut: string[] = [];
+        for (const outcome of outcomes) {
+          stepResults[outcome.result.id] = outcome.result;
+          for (const ev of outcome.events) yield ev;
+          combinedOut.push(`[${outcome.result.id}] ${outcome.result.ok ? "ok" : "fail"}: ${outcome.result.output}`);
         }
-      } else if (node.type === "shell") {
-        const cmd = interpolateTemplate(node.command ?? "", vars);
-        const call: ToolCall = {
-          id: `wf_${node.id}_${i}`,
-          name: "workflow:shell",
-          arguments: JSON.stringify({ command: cmd }),
-        };
-        yield { type: "tool_call_start", call };
-        const t0 = performance.now();
-        const res = await runShellNode(cmd, ctx.cwd, ctx.signal, node.timeoutMs);
-        const durationMs = Math.round(performance.now() - t0);
-        yield {
-          type: "tool_call_end",
-          call,
-          result: { output: res.output, isError: !res.ok },
-          durationMs,
-        };
-        stepResults[node.id] = { id: node.id, ok: res.ok, output: res.output };
-      } else if (node.type === "gate") {
-        const passed = node.prompt ? evaluateCondition(node.prompt, vars) : true;
         stepResults[node.id] = {
           id: node.id,
-          ok: passed,
-          output: passed ? "门禁通过" : `门禁未通过: ${node.prompt ?? ""}`,
+          ok: allOk,
+          output: combinedOut.join("\n"),
         };
-      } else if (node.type === "llm") {
-        const renderedPrompt = interpolateTemplate(node.prompt ?? "", vars);
-        const targetModel =
-          node.model === "fast"
-            ? (ctx.fastModel ?? ctx.model)
-            : node.model && node.model !== "brain"
-              ? node.model
-              : ctx.model;
-        const llmRes = await completeText({
-          client: ctx.client,
-          model: targetModel,
-          prompt: renderedPrompt,
-          temperature: 0.2,
-          signal: ctx.signal,
-        });
-        if (llmRes.usage) yield { type: "usage", usage: llmRes.usage };
-        stepResults[node.id] = { id: node.id, ok: true, output: llmRes.text };
-        yield { type: "text_delta", text: `${llmRes.text}\n` };
+      } else {
+        const outcome = await runAtomicStepWithRetry(node, i, vars, ctx);
+        stepResults[node.id] = outcome.result;
+        for (const ev of outcome.events) yield ev;
       }
 
       const cur = stepResults[node.id]!;

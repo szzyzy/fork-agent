@@ -326,7 +326,7 @@ describe("多范式 Agent 执行引擎 (PatternRegistry + 4 大模式)", () => {
     expect(r2.completions).toEqual(["react", "reflexion"]);
 
     const r3 = computeSlashCompletions("/pattern workflow re", ctx);
-    expect(r3.completions).toEqual(["repo-check "]);
+    expect(r3.completions).toEqual(["release-check ", "repo-check ", "pr-review "]);
 
     const skill = parseSkillFrontmatter(
       "---\nname: deep-review\ndescription: 深度评审\npattern: reflexion\n---\n\n正文",
