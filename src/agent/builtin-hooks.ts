@@ -21,6 +21,18 @@ const DANGEROUS_BASH_PATTERNS: Array<{ pattern: RegExp; label: string }> = [
     pattern: /(^|[;&|]\s*)git\s+push\s+.*(--force|-f)(\s|$)/,
     label: "默认拦截 git push --force，防止覆盖远端历史",
   },
+  {
+    pattern: /(^|[;&|]\s*)git\s+reset\s+--hard(\s|$)/,
+    label: "默认拦截 git reset --hard，防止不可逆丢弃未提交改动（请优先使用 /undo）",
+  },
+  {
+    pattern: /(^|[;&|]\s*)chmod\s+-R\s+777\s+(\/|~|\$HOME)(\s|$)/,
+    label: "禁止对系统或主目录递归开放 777 权限",
+  },
+  {
+    pattern: /\b(curl|wget)\b[^|;\n]*\|\s*(sudo\s+)?(sh|bash|zsh)\b/,
+    label: "默认拦截 curl/wget 管道直接执行远程脚本，请先下载审阅内容",
+  },
 ];
 
 /**
@@ -67,6 +79,21 @@ const SECRET_PATTERNS: Array<{ regex: RegExp; replacement: string }> = [
   {
     regex: /\bAKIA[0-9A-Z]{16}\b/g,
     replacement: "[REDACTED:AWS_KEY]",
+  },
+  // Google API Key
+  {
+    regex: /\bAIza[0-9A-Za-z_-]{30,}\b/g,
+    replacement: "[REDACTED:GOOGLE_API_KEY]",
+  },
+  // Authorization Bearer Token / JWT
+  {
+    regex: /(Bearer\s+)[A-Za-z0-9._~+/=-]{20,}/g,
+    replacement: "$1[REDACTED:BEARER_TOKEN]",
+  },
+  // PEM 私钥块
+  {
+    regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    replacement: "[REDACTED:PRIVATE_KEY]",
   },
   // .env 常见密钥赋值（保留变量名，隐藏值）
   {

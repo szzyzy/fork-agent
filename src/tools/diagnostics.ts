@@ -1,4 +1,5 @@
 import { extname } from "node:path";
+import { parseYaml } from "../config/yaml.ts";
 
 const EXT_TO_LOADER: Record<string, "ts" | "tsx" | "js" | "jsx"> = {
   ".ts": "ts",
@@ -11,9 +12,27 @@ const EXT_TO_LOADER: Record<string, "ts" | "tsx" | "js" | "jsx"> = {
   ".jsx": "jsx",
 };
 
+function checkYamlSyntax(content: string): string | null {
+  const lines = content.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (/^\t+/.test(line)) {
+      return `⚠ [语法诊断] YAML 第 ${i + 1} 行使用了 Tab 缩进，请改为空格缩进`;
+    }
+  }
+  try {
+    parseYaml(content);
+    return null;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return `⚠ [语法诊断] YAML 解析失败: ${msg}`;
+  }
+}
+
 /**
  * 零子进程、<1ms 轻量语法诊断（在 write / edit 成功后立即运行）：
  * - .json: JSON.parse 校验
+ * - .yml / .yaml: Tab 缩进与 YAML 结构校验
  * - .ts / .tsx / .js / .jsx: Bun.Transpiler 语法解析
  * 返回 null 表示无语法错误；否则返回精简的诊断提示供模型当场自纠。
  */
@@ -30,6 +49,9 @@ export function runQuickSyntaxCheck(
       const msg = err instanceof Error ? err.message : String(err);
       return `⚠ [语法诊断] JSON 解析失败: ${msg}`;
     }
+  }
+  if (ext === ".yml" || ext === ".yaml") {
+    return checkYamlSyntax(content);
   }
 
   const loader = EXT_TO_LOADER[ext];

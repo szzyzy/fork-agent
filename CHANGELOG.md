@@ -1,6 +1,10 @@
 # Changelog
 
 ## [2026-12-14]
+### 新增（写后 YAML 语法诊断、生产安全护栏增强与 Web UI 一键导出 Markdown）
+- **写后 `<1ms` YAML 语法诊断**（`src/tools/diagnostics.ts`）：`runQuickSyntaxCheck` 扩展支持 `.yml` / `.yaml` 文件（检测 Tab 缩进与 YAML 解析错误），与 JSON/TS/JS 形成完整写后即时自纠闭环
+- **生产安全护栏与密钥脱敏增强**（`src/agent/builtin-hooks.ts`）：`bash-guard` 新增拦截 `git reset --hard`、`chmod -R 777 /` 及 `curl/wget | sh/bash` 远程盲执行；`secret-redactor` 新增脱敏 Google API Key（`AIza...`）、`Bearer <token>` 与 PEM 私钥块
+- **RPC & Web UI 一键导出 Markdown**（`src/rpc/{engine,web-ui}.ts`、`tests/wave5-optimizations.test.ts`）：新增 `session.export` RPC 接口，Web UI 顶栏新增 `⬇ 导出` 按钮一键下载当前分支纯净 Markdown 对话记录
 ### 优化（小脑硬故障路由自动旁路、离线压缩文件锚点、Git 快道与 Web UI 侧边栏检索）
 - **小脑硬故障自动旁路保护双控路由**（`src/agent/routed-turn.ts`）：当 `FastModelHealthTracker` 检测到小脑处于确定硬故障（如 404/401/402）时，`prepareRoutedTurn` 自动跳过小脑分类并把快车道目标安全回退至主模型，避免每轮白撞墙浪费 TTFT；切换 `/fast-model` 或恢复后自动切回快慢双车道
 - **离线压缩降级摘要增强**（`src/agent/compactor.ts`）：升级 `buildFallbackSummary`，小脑离线/超时时零依赖提取已修改文件、已查阅文件与历史工具调用统计，保留上下文关键锚点

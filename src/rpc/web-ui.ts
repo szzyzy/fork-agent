@@ -253,6 +253,7 @@ export const WEB_UI_HTML = `<!doctype html>
       <button class="btn-icon" id="btn-diff" title="审阅最近一次工作区文件改动 (/diff)">± Diff</button>
       <button class="btn-icon" id="btn-undo" title="一键回滚最近一步 AI 文件改动 (/undo)">⏪ Undo</button>
       <button class="btn-icon" id="btn-tree" title="查看会话分支树 / Fork 分叉 / Checkout">🌳 分支树</button>
+      <button class="btn-icon" id="btn-export" title="将当前会话分支导出为 Markdown 文件 (/export)">⬇ 导出</button>
     </div>
   </header>
 
@@ -385,6 +386,30 @@ const diffModal = document.getElementById("diff-modal");
 const diffPre = document.getElementById("diff-pre");
 const btnDiffClose = document.getElementById("btn-diff-close");
 const btnTree = document.getElementById("btn-tree");
+const btnExport = document.getElementById("btn-export");
+if (btnExport) {
+  btnExport.onclick = async () => {
+    try {
+      const res = await callRpc("session.export");
+      const md = (res && res.markdown) || "";
+      if (!md.trim()) {
+        alert("当前会话暂无可导出的对话内容。");
+        return;
+      }
+      const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = (res && res.fileName) || "forkagent-session.md";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      alert("导出失败: " + err.message);
+    }
+  };
+}
 const treeModal = document.getElementById("tree-modal");
 const treePre = document.getElementById("tree-pre");
 const treeTarget = document.getElementById("tree-target");

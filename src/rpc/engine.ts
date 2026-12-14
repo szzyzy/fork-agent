@@ -677,6 +677,12 @@ export class RpcEngine {
         };
       },
 
+      "session.export": () => ({
+        sessionId: this.session.sessionId,
+        fileName: `forkagent-${this.session.sessionId}.md`,
+        markdown: this.session.exportBranchMarkdown(this.currentUserName),
+      }),
+
       "tools.list": () => ({ tools: this.opts.tools.definitions() }),
 
       "plugins.list": () => ({ plugins: this.opts.plugins.list() }),
