@@ -72,26 +72,90 @@ steps:
 
 ---
 
-## 3. 规划、设计拷问与权限边界（`/mode` · `/plan` · `/grill-me` · `/proceed`）
+## 3. 规划、设计拷问与权限引擎（`/mode` · `/permissions` · `/plan` · `/grill-me` · `/proceed`）
 
-- **三种权限模式**：
-  - `/mode auto`（默认）：自动执行工具（仍受 `bash-guard` 高危黑名单与 `permissions.deny` 规则保护）。
-  - `/mode plan`（只读规划）：放行 `read` / `grep` / `glob` / 语义索引与只读 `bash`，硬拦截写操作。
-  - `/mode ask`（逐次审批）：写文件前展示内联彩色 Diff，询问 `y 同意一次 / p 改范围放行 / a 本会话放行 / s 跳过 / q 结束本轮`。
-- **声明式权限引擎（`/permissions`）**：
-  - 支持在 `forkagent.yml` / `forkagent.local.yml` 中配置 `permissions.allow` / `permissions.deny`（如 `bash(bun test*)`、`write(docs/)`、`read(.env*)`），自动归一化项目内外路径防止绝对路径与 `./` 绕过；
-  - 交互式终端命中 `deny` 规则时弹出人工判定（`y` 同意一次 / `p` **修改同意路径范围**，如将 `xxx/xx1` 改为 `xxx` 放行整个目录 / `s` 跳过 / `q` 结束本轮）；
-  - 子命令：`/permissions [list | allow <规则> [--save] | deny <规则> [--save] | remove <规则> [--save] | check <工具> [目标] | report [--tool write|edit|read] | log [N] | reset [--all]]`（均支持全层级 Tab 补全）。
-- **行内 `@file` / `@dir/` 路径引用**：
-  - 输入 `@` 自动补全工作区文件与文件夹（选文件夹 `@src/` 不加空格无缝逐层钻取，输入 `@.` 显示隐藏项，支持 `@../` 与 `@~/`）；
-  - 发送前自动预装载小文件内容与目录一级清单（强制经由权限引擎读检查，命中 `deny` 同样弹出人工判定）。
+### 3.1 三种权限模式（`/mode`）
+
+- `/mode auto`（默认）：自动执行工具，但仍受 `bash-guard` 高危黑名单与 `permissions.deny` 规则保护。
+- `/mode plan`（只读规划）：放行 `read` / `grep` / `glob` / 语义索引与只读 `bash`（自动拦截换行多命令、重定向、管道、`find -delete/-exec` 与 `git branch -D`），硬拦截写操作。
+- `/mode ask`（逐次审批）：每次执行写操作前展示内联彩色 Diff 或参数预览，由用户按键判定。
+
+### 3.2 声明式权限引擎（`PermissionEngine` · `/permissions`）
+
+ForkAgent 内置预编译分桶权限引擎（按工具名 `Map` 分桶，热路径零正则编译），统一覆盖 **REPL、Headless `-p` 与 `@file` 预装载** 三端：
+
+#### 规则语法与路径归一化
+- 支持 `工具名`（如 `write`、`edit`）或 `工具名(glob模式)`（如 `bash(bun test*)`、`write(docs/*)`、`read(.env*)`、`*(.env*)`）。
+- **目录自动识别**：规则以 `/` 结尾（如 `write(docs/)`）自动等价于 `write(docs/*)`，匹配该目录下所有文件与子目录。
+- **项目路径边界与防绕过**：文件类工具（`write`/`edit`/`read`/`glob`/`grep`）自动识别路径与当前项目根目录的关系（`inside_project` / `outside_project`），并将项目内的绝对路径（如 `/abs/path/.env.local`）或 `./` 前缀统一归一化为 POSIX 相对路径（`.env.local`）参与匹配，彻底防止绝对路径或 `./` 绕过 `deny` 规则。
+
+#### 判定优先级（从高到低）
+1. **本会话人工范围覆盖（`user_override`）**：拦截弹窗中按 `p` 键临时放宽的目录/范围（最高优先级，仅当前会话生效，`/permissions remove` 或 `/permissions reset --all` 可随时撤销）。
+2. **`permissions.deny` 规则**：在 `auto` / `ask` / `plan` 所有模式下均触发拦截。
+3. **`/mode plan` 只读拦截**：拦截非只读写操作。
+4. **`permissions.allow` 规则 & 本会话临时放行**：在 `ask` 模式下免弹窗直接放行。
+5. **交互审批 / 默认放行**：`ask` 模式下弹窗询问；`auto` 模式下直接放行。
+
+#### 拦截后的人工判定弹窗（覆盖 `deny`、`ask` 与 `@file`）
+当交互式终端（TTY）触发 `deny` 拦截或 `ask` 审批时，终端会醒目打印 `⛔ [REJECT]` / `🛡 [审批]` 并展示内联彩色 Diff，由你按键判定：
+- **`y`（同意一次）**：人工覆盖本次拦截，仅放行这一次操作。
+- **`p` / `m`（修改同意路径范围）**：打开**预填当前路径的可编辑输入框**，可直接删改放宽范围（例如拦截 `xxx/xx1` 时删成 `xxx`，自动生成 `write(xxx/*)` 加入本会话覆盖层，后续 `xxx/xx2`、`xxx/sub/xx3` 全部直接放行不再重复弹窗；`bash` 自动补 `*`）。
+- **`a`（仅 `ask` 模式）**：本会话放行该工具。
+- **`s` / `n`（跳过此操作）**：保持拦截，拒绝本次工具调用并把原因回传给模型，让模型换路继续。
+- **`q` / `e` / `Esc` / `Ctrl+C`（结束本轮）**：通过 Hook `abort: true` 立即中止整轮执行并安全补齐占位消息，交还控制权。
+
+> 非 TTY / Headless `-p` 环境下无法人工交互，命中 `deny` 规则时保持硬拦截（`skip`），绝不自动放行。
+
+#### `/permissions` 完整子命令与 Tab 补全
+
+| 命令 | 别名 | 选项 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `/permissions` / `/permissions list` | `ls` | — | 查看引擎状态（模式、项目根目录、已加载规则数与编译耗时、本会话 `ACCEPT/REJECT/ASK` 统计、规则与覆盖列表） |
+| `/permissions allow <规则>` | `add-allow` | `--save` / `-s` | 添加 `ask` 免审批放行规则（支持括号内工作区目录/文件补全；加 `--save` 原子写入 `forkagent.local.yml`） |
+| `/permissions deny <规则>` | `add-deny` | `--save` / `-s` | 添加最高优先级拦截规则（支持模板与括号内路径补全；加 `--save` 持久化） |
+| `/permissions remove <规则>` | `rm`, `del` | `--save` / `-s` | 移除指定规则（同步清理 `allow` / `deny` / 本会话人工 `override`，Tab 动态补全当前生效规则） |
+| `/permissions check <工具> [目标]` | `test` | `--mode auto\|plan\|ask` | 极速模拟判定指定操作会被 `✓ ALLOW`、`⛔ REJECT` 还是 `🛡 ASK`，附带 `[项目内]`/`[项目外路径]` 标记与耗时（路径类工具自动补全目录与文件） |
+| `/permissions report` | `impact`, `scan` | `--tool write\|edit\|read`, `--mode ...` | 扫描当前项目所有关联路径，统计总路径数（目录/文件）及 **ACCEPT / REJECT / ASK** 分布与样本路径 |
+| `/permissions log [N]` | `audit`, `history` | — | 查看本会话最近 N 条运行时权限判定审计日志（含项目内/外标记、命中规则与耗时） |
+| `/permissions reset` | `clear` | `--all` | 清空本会话临时放行；加 `--all` 同步撤销本会话动态增删与 `p` 键人工覆盖规则，恢复配置文件基线 |
+
+**配置示例（`forkagent.yml` 或 `forkagent.local.yml`）：**
+
+```yaml
+permissions:
+  allow:
+    - "bash(bun test*)"
+    - "bash(git status*)"
+    - "write(docs/)"
+  deny:
+    - "write(.env*)"
+    - "edit(.env*)"
+    - "read(.env*)"
+    - "bash(rm -rf*)"
+```
+
+### 3.3 行内 `@file` / `@dir/` 路径引用（L2 闭环）
+
+- **交互补全体验**：
+  - 词边界输入 `@` 或 `@src/` 自动弹出补全菜单，同时支持工作区文件（`📄`）、目录（`📁`）、`@subagent` 与 `@技能名` / `@skill:`；
+  - **文件夹逐层钻取**：选中 `📁 目录` 补全为 `@src/`（**不加尾随空格**）并立即刷新该目录的直接子项；选中 `📄 文件` 补全为 `@src/index.ts `（加空格结束本次引用）；
+  - **智能排序与边界**：按“文件名开头 > 路径前缀 > 文件名包含 > 路径包含 > 跳字子序列模糊（如 `@perm` → `@src/agent/permission-engine.ts`）”排序；平时隐藏 `.` 开头项，输入 `@.` 显示隐藏项；输入 `@../`、`@~/`、`@./` 实时走文件系统补全；工具修改文件后自动清空扫描缓存。
+- **发送前预装载与安全联动**：
+  - 自动解析真实存在的 `@文件` 与 `@目录/`（词边界匹配，不误伤邮箱 `foo@bar.com` 与 `@subagent`）：
+    - **小文件（≤ 8KB，单轮总预算 ≤ 20KB，非二进制）**：只读预装载至 `<referenced_workspace_paths>`（不写入持久化会话历史），省掉模型多跑 1 轮 `read`；
+    - **大文件 / 二进制文件**：仅注入路径与体积元信息，防爆上下文；
+    - **目录（如 `@docs/`）**：注入一级目录清单（最多 30 项，跳过 `.git`/`node_modules`），省掉模型多跑 1 轮 `glob`/`ls`；
+  - **强制权限检查**：预装载前自动经由 `PermissionEngine` 校验 `read` 权限，若命中 `deny`（如 `read(.env*)`），交互式终端弹出同样的人工判定（`y` 同意本次 / `p` 改范围放行 / `s` 跳过 / `q` 取消发送）。
+
+### 3.4 Plan → Proceed 与意图清晰度门禁（`/plan` · `/grill-me` · `/proceed` · `/gate`）
+
 - **Plan → Proceed 闭环**：
   - `/plan <任务>`：进入只读调研并输出方案，自动按「会话 ID + 节点 ID」隔离落盘至 `.forkagent/plans/`；
   - `/grill-me <需求>` 或 `/plan /grill-me <需求>`：一次只问一个关键设计问题，弹出支持**鼠标点击 + `↑/↓` + 自定义输入**的选择题卡片，逐步收敛后再出最终方案；
   - `/proceed [--ask] [文件名] [补充范围]`（别名 `/plando` / `/go`）：批准方案、解除只读并立即按计划执行（支持 Plan 文件名 Tab 补全）；执行完毕标记 `done` 并保留 12 小时供复盘，未理睬/已拒绝方案默认 3 天后自动清理。
   - `/plan list` / `/plan reject` / `/plan clean`：查看、拒绝或清空方案。
 - **首轮意图清晰度门禁（Intent Gate · `/gate`）**：
-  - 在交互式终端的会话首轮遇到非琐碎需求时，小脑自动快速判定意图清晰度（超时或异常兜底直放）：`clear` 直接执行；`ambiguous` 回显复述并弹出 1 题澄清卡片，把你的选择拼回需求后再开跑；`vague-risky`（高模糊或含删除/强推/重置等高风险动作）建议一键转入 `/grill-me` 只读逐题拷问。
+  - 在交互式终端的会话首轮遇到非琐碎或短模糊需求（如 `帮我看看用什么技能来做`、`用skill来做`）时，小脑结合当前可用技能 Top-16 清单快速判定意图清晰度（超时或异常兜底直放）：`clear` 直接执行；`ambiguous` 回显复述并弹出 1 题澄清卡片（选项可直接绑定真实技能），把你的选择拼回需求后再开跑；`vague-risky`（高模糊或含删除/强推/重置等高风险动作）建议一键转入 `/grill-me` 只读逐题拷问。
   - 运行时可通过 `/gate [status|on|off|strict]` 实时切换（仅当前会话生效）；持久化请在 `forkagent.yml` 配置 `agent.intent_gate: auto | off | strict`（默认 `auto`）。
 
 ---
@@ -119,17 +183,22 @@ steps:
 
 ---
 
-## 5. 工作区后悔药与内联 Diff（`/undo` · `/diff` · `/rewind` · `/snapshots` · `/restore`）
+## 5. 工作区后悔药、内联 Diff 与同步回溯（`/undo` · `/diff` · `/rewind` · `/snapshots` · `/restore`）
 
-内置 `workspace-snapshot` Hook 会在 `write` / `edit` / `bash` 改文件前后自动记录轻量快照（Git 仓走独立隐藏 ref，绝不污染 `HEAD` 和 `git status`；非 Git 目录自动回退文件副本），并在审批与编辑完成后即时展示终端内联彩色 Diff：
+内置 `workspace-snapshot` Hook 会在 `write` / `edit` / `bash` 改文件前后自动记录轻量快照（Git 仓走独立隐藏 ref，绝不污染 `HEAD` 和 `git status`；非 Git 目录自动回退文件副本）。每次工具落盘后会自动把本轮非基线快照回填绑定到本轮落盘的会话节点 `headId`（首次修改前基线保留对应 `root`）。
 
-| 命令 | 说明 |
-| :--- | :--- |
-| `/diff [fromId] [toId]` | 无参自动展示最近一次 AI 改动（或未捕获工作区改动）的彩色 unified diff |
-| `/undo [N]` | 一键回滚最近 `N` 步文件改动（默认 1 步） |
-| `/rewind <ID\|标签\|root> [--force]` | **对话节点 + 工作区快照同步回溯**（自动检测未归档手改防误覆盖，加 `--force` 强制还原） |
-| `/restore <快照ID>` | 还原到任意历史快照点（支持 `/undo` 后前进救回，带 Tab 补全） |
-| `/snapshots [clean]` | 列出所有快照（含 `+A ~M -D` 统计与触发工具）或清空 |
+| 命令 | 影响范围 | 说明 |
+| :--- | :--- | :--- |
+| `/diff [fromId] [toId]` | 仅查看 | 无参自动展示最近一次 AI 改动（或未捕获工作区改动）的彩色 unified diff |
+| `/undo [N]` | 仅文件 | 一键回滚最近 `N` 步文件改动（默认 1 步；历史快照不删除，可 `/restore` 救回） |
+| `/checkout <ID\|标签\|root>` | 仅对话 | 切换对话树 `HEAD` 到历史节点或分支，**不动工作区文件** |
+| `/rewind <ID\|标签\|root> [--force]` | **对话 + 文件同步** | 沿目标节点祖先链定位对应快照，**同步还原对话节点与工作区文件**；若检测到相对当前 head 快照有未归档手工修改，默认拦截提示先 `/diff` 检查，确认丢弃手改时加 `--force` / `-f` |
+| `/restore <快照ID>` | 仅文件 | 还原到任意历史快照点（支持 `/undo` 后前进救回，带 Tab 补全） |
+| `/snapshots [clean]` | 管理 | 列出所有快照（含 `+A ~M -D` 统计、关联节点与触发工具）或清空 |
+
+- **内联彩色 Diff 渲染**：
+  - `/mode ask` 审批或 `deny` 拦截弹窗中，对 `edit` / `write` 直接展示行级 LCS 彩色 Diff（新文件标注 `(新文件)`，覆盖文件读取原文件精准对比，超 24 行自动截断并提示 `/diff` 查看全文）；
+  - `edit` / `write` 执行成功后，在工具结果 `✓` 下方紧跟输出简洁内联 Diff，无需手动切去跑 `git diff`。
 
 ---
 
@@ -216,24 +285,64 @@ $ bun start -- -s        # 下次启动上下键选择历史会话恢复，直�
 
 ---
 
-## 8. 技能、三轨触发与可持久化自学习
+## 8. 技能、4 层自适应感知与可持久化自学习
 
-- **四级发现（支持外部技能库）**：内置 `skills/`、外部扩展 `skills.extra_dirs`（在 `forkagent.yml` 配置，支持 `~` 与软链，如 `~/.agents/skills/tools`）、全局 `~/.forkagent/skills/`、项目 `skills/`（同名项目优先）。
-- **统一三轨触发与 4 层感知**：
-  1. **`$` 主通道（行内）**：输入 `$` 弹出纯技能列表（按自适应学习热度置顶常用技能），如 `$feature-delivery`；
-  2. **`@` 兼容通道（行内）**：除 `@subagent` 与 `@file`/`@dir/` 外，同步兼容 `@技能名`（标注 `[skill]`）与 `@skill:` 过滤；
-  3. **`/` 命令与自然语言**：`/skill <名>` 多轮粘性挂载（`/skill off` 卸载并自动记纠偏反馈）、`/技能名` 行首快捷调用；首轮空问「帮我看看用什么技能来做」「有哪些技能」触发 **L0 0ms 交互式技能选择卡片**（0 token 不调大脑）；技能数超过 `skills.router_threshold` 自动启用「本地粗筛 + 自学加权 + 小脑精准装配」。
-- **可持久化、防一根筋、可复制的自学习引擎（`AdaptiveLearner`）**：
-  - **双层作用域 + CLI 环境感知**：项目层 `<cwd>/.forkagent/adaptive-routing.json`（2x 权重）+ 全局层 `~/.forkagent/adaptive-routing.json`（1x 权重）隔离防串台；自动识别当前项目技术栈（`bun`/`node`/`typescript`/`go`/`rust`/`python`/`git`）优化冷启动；
-  - **防一根筋机制**：14 天半衰期自然衰减、技能连续失败 ≥ 2 次触发熔断降权、快车道欠拟合带 7 天冷却恢复，绝不永久锁死；
-  - **实战沉淀与便携管理**：
-    - `/learn [主题]` / `/learn -u <旧技能名>`（加 `-g` 写全局）：从对话提炼或增量更新 Skill（复杂多步成功回合结束后自动给出 1 行非侵入提示）；
-    - `/learn stats`：查看 CLI 环境栈、双层路径、高频技能成功率/熔断状态与路由纠偏统计；
-    - `/learn pin <名>` / `/learn mute <名>` / `/learn unpin <名>`：随时人工置顶/屏蔽/恢复自动学习；
-    - `/learn export [路径.json] [--project|--global]` & `/learn import <路径.json> [--replace] [--global]`：导出/无损合并导入**脱敏便携学习包**（不含密钥与本机绝对路径，可跨机与团队复制）；
-    - `/learn reset [--project|--global]`：一键重置学习账本。
-- **内置 P0 工程技能**：默认附带 `diagnosing-bugs`（系统排障）、`tdd`（垂直切片红绿循环）、`codebase-design`（深度模块设计）、`grilling`（设计树分轮拷问，仅手动触发）、`handoff`（脱敏跨会话交接，仅手动触发）、`feature-delivery`、`git-commit-review`、`skill-creator`。
+### 8.1 四级技能发现与外部技能库复用
+
+按优先级从低到高扫描（同名高优先级覆盖低优先级）：
+1. **内置技能**：ForkAgent 自带 `skills/`（含 `diagnosing-bugs`、`tdd`、`codebase-design`、`grilling`、`handoff`、`feature-delivery`、`git-commit-review`、`skill-creator`）；
+2. **外部扩展目录（`skills.extra_dirs`）**：在 `forkagent.yml` 配置外部技能库路径（支持 `~` 展开与软链，零拷贝复用本机已有技能库）：
+   ```yaml
+   skills:
+     extra_dirs:
+       - "~/.agents/skills/tools"
+       - "~/.agents/skills/projects"
+   ```
+3. **用户全局技能**：`~/.forkagent/skills/`；
+4. **当前项目技能**：`<cwd>/skills/`。
+
 - **`SKILL.md` Frontmatter 扩展字段**：支持 `allowed_tools`、`verify`、`max_rounds`、`done_criteria`、`pattern`、`disable_model_invocation`（设为 `true` 时仅允许用户显式调用，零上下文占用）。
+
+### 8.2 三轨触发与 4 层感知管线
+
+| 触发方式 | 适用场景 | 交互行为 |
+| :--- | :--- | :--- |
+| **`$`（行内主入口）** | 精准指定技能（如 `$tdd`） | 输入 `$` 弹出纯技能列表，按自适应学习热度置顶常用技能 |
+| **`@`（行内兼容入口）** | 习惯 Cursor / Claude Code 肌肉记忆 | 在 `@subagent` 与 `@file`/`@dir/` 基础上兼容 `@技能名`（标注 `[skill]`）与 `@skill:` 过滤，行内点名同步生效 |
+| **`/` 命令** | 粘性挂载与管理 | `/skill <名>` 多轮保持、`/skill off` 卸载并自动记纠偏反馈、`/技能名` 行首快捷触发 |
+| **自然语言（L0–L3）** | 不记得技能名或口语提问 | 按 L0 → L1 → L2 → L3 自动分流，兼顾 0ms 响应与精准路由 |
+
+**4 层感知分流机制**：
+- **L0 · 0ms 本地元意图直答**：首轮空问「帮我看看用什么技能来做」「有哪些技能」时 **0ms、0 token 不调 LLM**，直接弹出按自学热度排序的交互式技能选择卡片（选技能即挂载，选「其他」直接输入任务；非 TTY 则输出技能清单）。
+- **L1 · 技能感知 Intent Gate**：首轮模糊需求交给小脑澄清时，自动附带 Top-16 可用技能清单，澄清选项可直接绑定真实技能。
+- **L2 · `chat_only` 无工具极速档（`toolFilter: "none"`）**：纯概念问答、翻译、无文件锚点元咨询直接走小脑 + 关闭深度思考 + **空工具集**，彻底消除“1 句话能答完却机械调工具空转”的惯性。
+- **L3 · 小脑两阶段路由**：技能数超过 `skills.router_threshold` 时，结合最近 4 轮对话摘要与自适应历史权重粗筛 Top-15，再由小脑精准装配 1~3 个技能。
+
+### 8.3 可持久化、防一根筋、可复制的自学习引擎（`AdaptiveLearner`）
+
+- **双层作用域 + CLI 环境感知**：
+  - 项目层 `<cwd>/.forkagent/adaptive-routing.json`（**2x 权重**）与全局层 `~/.forkagent/adaptive-routing.json`（**1x 权重**）隔离存储，切换 Go / Rust / Python / Bun 仓库互不串台；
+  - 0ms 探测当前目录技术栈特征（`bun`/`node`/`typescript`/`go`/`rust`/`python`/`git`），冷启动时自动给匹配当前技术栈的技能加权。
+- **防一根筋机制（可随时纠偏、不永久锁死）**：
+  - **14 天半衰期自然衰减**：历史热度随时间平滑衰减，新任务快速上位；
+  - **连续失误熔断**：记录 `recentStreak`（连胜/连败），技能连续失败 ≥ 2 次直接触发熔断降权（`-25`），不会凭旧热度霸榜；
+  - **快慢车道净分 + 7 天冷却恢复**：慢车道连续 0 工具短答 ≥ 2 次形成快车道偏置；快车道报错欠拟合仅在 7 天冷却期内保守回切慢车道，后续正向积累可重新恢复快车道；
+  - **人工即时纠偏**：`/skill off <名>` 卸载自动挂载技能时自动记负反馈；随时可用 `/learn pin` / `/learn mute` / `/learn unpin` 覆盖权重。
+- **脱敏便携包（跨机与团队复制）**：
+  - 导出的 `forkagent-adaptive-bundle`（v2）**严格不含任何本机绝对路径、用户名、密钥或原始对话正文**，仅含脱敏技能偏好、关键词共现计数、路由特征与环境栈标签，可直接放进项目仓库或发给同事无损合并导入。
+
+#### `/learn` 完整子命令速查
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `/learn [-g] [-u <名>] [主题]` | 从当前对话由小脑提炼新 Skill，或 `-u` 定向增量更新旧 Skill（复杂多步成功回合结束后自动给出 1 行非侵入提示） |
+| `/learn stats`（别名 `status`） | 查看 CLI 环境栈、项目/全局双层路径、高频技能成功率/连胜熔断/pin-mute 状态与快慢车道纠偏统计 |
+| `/learn pin <技能名>` | 人工置顶推荐指定技能（带技能名 Tab 补全） |
+| `/learn mute <技能名>` | 人工屏蔽指定技能，不再优先推荐 |
+| `/learn unpin <技能名>`（别名 `unmute`） | 取消人工覆盖，恢复自动学习排序 |
+| `/learn export [路径.json] [--project\|--global]` | 导出脱敏便携学习包（默认合并导出至 `forkagent-adaptive-bundle.json`） |
+| `/learn import <路径.json> [--replace] [--global]` | 导入学习包（默认无损合并 `merge` 至项目层；加 `--replace` 替换、`--global` 写入全局层） |
+| `/learn reset [--project\|--global]`（别名 `clear`） | 清空自适应学习账本，恢复初始排序与路由偏置 |
 
 ---
 
@@ -244,11 +353,19 @@ $ bun start -- -s        # 下次启动上下键选择历史会话恢复，直�
 - **双层防死循环护栏（Loop Guard）、同错升维与成本路由**：
   - 内置三项自动熔断保护（触发即追加一次无工具收尾总结并明确提示原因）：**重复调用熔断**（相同 `tool + args` 近窗重复 ≥ 3 次）、**连续报错熔断**（连续 5 步工具全部报错）、**无进展空转熔断**（基于信息增益判定：连续 6 步既无成功写入、又无任何新的非空工具输出时自动收尾，正常多步只读调研/验证绝不误杀）；同类报错连续 2 次触发 L1 根因诊断指令，第 3 次升至 L2 强制换路/回滚；
   - 支持快慢车道双控路由（`routing`，纯概念问答/翻译/元咨询走 `chat_only` 无工具极速档消灭工具惯性）、备用模型容灾（`fallback`）与日预算熔断（`budget`），可通过 `bun run eval` 离线回归评测路由准确率与成本/延迟收益；
-  - **SQLite FTS5 记忆全文检索 + 每轮自动召回**：内置记忆库自动启用 FTS5（`unicode61`）BM25 排序与中文多词互补召回，每轮自动将高相关长期记忆只读注入上下文（不污染会话历史）；
-  - **长任务桌面完成通知**：单轮耗时 ≥ 15s 或 `/goal` 结束时自动触发跨平台系统通知（macOS `osascript` / Linux `notify-send`，CI/测试/非 TTY 自动静默，可设 `FORKAGENT_NOTIFY=0` 关闭）；
+  - **SQLite FTS5 记忆全文检索 + 每轮自动召回**：
+    - 内置 `MemoryStore` 自动创建 `memories_fts`（`unicode61`）虚表与增删改触发器（首次建表自动 `rebuild` 回填旧数据，不支持 FTS5 的构建自动降级 `LIKE`）；英文走 BM25 相关度排序，中文自动补充多词 `LIKE` 召回，跨 `project`/`global` 合并时保留相关度权重；
+    - 每轮用户提问长度 ≥ 4 字时，自动召回 Top-3 高置信度记忆（`confidence >= 0.35`，总长 ≤ 750 字）以 `<auto_recalled_memory>` 只读块前置注入，**不写入持久化会话历史**；
+  - **长任务桌面完成通知**：
+    - 单轮耗时 ≥ 15s 或 `/goal` 完成/失败/达轮次上限时，异步非阻塞触发系统通知（macOS 走 `osascript`，Linux 走 `notify-send`，其他终端兜底 BEL `\x07`）；
+    - 在 CI、测试环境或非 TTY 管道下自动静默，也可通过环境变量 `FORKAGENT_NOTIFY=0` 手动关闭；
   - `forkagent.yml` 的 `agent.max_steps`（默认 `50`）作为单轮绝对步数硬顶兜底，避免正常多步开发被误杀，同时保持 `researcher`（10）/ `reviewer`（8）/ `coder`（30）等子代理步数语义精确不变。
-- `/model` / `/fast-model` / `/model-detection` / `/prompt` / `/plugin` / `/hooks` / `/tools`：运行时查看、能力探测与热切换。
-  - `/model-detection [show|list|reset] [模型ID] [--deep] [--force]`：按纯模型名探测并持久化能力档案（`~/.forkagent/model-profiles.json`，跨提供商复用），自动调优工具下发、思考档位、视觉拦截、小脑路由与压缩阈值；重复探测默认先展示旧档案并要求确认。
+- **模型能力主动探测与自适应调优（`/model-detection`）**：
+  - **分层并发探针**：L0 元数据先验（0 token）+ L1 协议硬能力快测（工具调用/Schema、并行工具、思考流与 `none` 开关、严格纯 JSON、32×32 PNG 视觉输入）+ `--deep` 可选 L2 Agent 实战探针（抗工具惯性、工具报错自纠、局部精准编辑）；
+  - **跨提供商复用**：剥离网关/厂商前缀后按纯模型名持久化至 `~/.forkagent/model-profiles.json`，切换中转/提供商 0ms 复用；
+  - **内核自动调优**：依据实测档案自动关闭无工具模型 `tools` 下发、屏蔽不支持的 `reasoning_effort`、小脑 JSON 不稳时切 0ms 规则快路径、拦截无视觉模型贴图、小窗口（≤32k）提前至 65% 压缩；
+  - **子命令**：`/model-detection [模型ID] [--deep] [--force]` | `show [模型ID]` | `list` | `reset [模型ID]`（切到未探测模型时自动提示；重复探测先展示旧档案并确认，已有 L1 执行 `--deep` 可仅补跑 L2）。
+- `/model` / `/fast-model` / `/prompt` / `/plugin` / `/hooks` / `/tools`：运行时查看与热切换。
 - 修改保存 `forkagent.yml`、`AGENTS.md`、`prompts/*.md`、`themes/*.yml` 后**无需重启，下一轮自动热更新**。
 
 ---
