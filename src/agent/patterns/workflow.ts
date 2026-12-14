@@ -68,22 +68,31 @@ export function interpolateTemplate(
   template: string,
   vars: WorkflowTemplateVars,
 ): string {
-  return template.replace(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g, (_full, expr: string) => {
-    if (expr === "input") return vars.input || vars.customVars?.input || "";
-    if (expr === "cwd") return vars.cwd;
-    const parts = expr.split(".");
-    if (parts[0] === "vars" && parts.length >= 2) {
-      return vars.customVars?.[parts.slice(1).join(".")] ?? "";
+  return template.replace(/\{\{\s*([^}]+?)\s*\}\}/g, (_full, rawExpr: string) => {
+    const pipeIdx = rawExpr.indexOf("|");
+    const expr = (pipeIdx === -1 ? rawExpr : rawExpr.slice(0, pipeIdx)).trim();
+    const fallback = pipeIdx === -1 ? "" : rawExpr.slice(pipeIdx + 1).trim();
+
+    let resolved = "";
+    if (expr === "input") {
+      resolved = vars.input || vars.customVars?.input || "";
+    } else if (expr === "cwd") {
+      resolved = vars.cwd;
+    } else {
+      const parts = expr.split(".");
+      if (parts[0] === "vars" && parts.length >= 2) {
+        resolved = vars.customVars?.[parts.slice(1).join(".")] ?? "";
+      } else if (parts[0] === "steps" && parts.length >= 3) {
+        const stepRes = vars.steps[parts[1]!];
+        if (stepRes) {
+          const field = parts[2]!;
+          if (field === "output") resolved = stepRes.output;
+          else if (field === "ok") resolved = String(stepRes.ok);
+          else if (field === "skipped") resolved = String(Boolean(stepRes.skipped));
+        }
+      }
     }
-    if (parts[0] === "steps" && parts.length >= 3) {
-      const stepRes = vars.steps[parts[1]!];
-      if (!stepRes) return "";
-      const field = parts[2]!;
-      if (field === "output") return stepRes.output;
-      if (field === "ok") return String(stepRes.ok);
-      if (field === "skipped") return String(Boolean(stepRes.skipped));
-    }
-    return "";
+    return resolved || fallback;
   });
 }
 
@@ -496,6 +505,7 @@ export const workflowPattern: AgentPattern = {
       customVars,
     };
     let executedCount = 0;
+    let workflowFailed = false;
     const summaryLines: string[] = [`### Workflow \`${wf.name}\` 执行报告`];
 
     for (let i = 0; i < wf.steps.length; i++) {
@@ -559,6 +569,7 @@ export const workflowPattern: AgentPattern = {
         `- ${cur.ok ? "✓" : "✗"} **${node.id}** (${node.type}): ${cur.ok ? "成功" : "失败"}`,
       );
       if (!cur.ok && !node.continueOnError) {
+        workflowFailed = true;
         yield {
           type: "pattern_phase",
           pattern: "workflow",
@@ -582,7 +593,11 @@ export const workflowPattern: AgentPattern = {
     yield {
       type: "done",
       steps: executedCount,
-      finishReason: ctx.signal?.aborted ? "aborted" : "stop",
+      finishReason: ctx.signal?.aborted
+        ? "aborted"
+        : workflowFailed
+          ? "workflow_failed"
+          : "stop",
       hitMaxSteps: false,
     };
   },

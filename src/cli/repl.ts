@@ -15,20 +15,6 @@ import {
   resolveContextWindowInfo,
 } from "../agent/session-runtime.ts";
 import { TraceRecorder } from "../agent/trace.ts";
-import {
-  buildGoalContinuePrompt,
-  buildGoalInitialPrompt,
-  cleanAllGoals,
-  computeVerifyFailureFingerprint,
-  createGoalRecord,
-  DEFAULT_GOAL_DONE_RETENTION_HOURS,
-  evaluateGoalDoneCriteria,
-  hasGoalDoneSignal,
-  listGoalRecords,
-  parseGoalArgs,
-  runGoalVerifyCommand,
-  updateGoalRecord,
-} from "../agent/goal-runner.ts";
 import type { ContextHook, HookManager } from "../agent/hooks.ts";
 import {
   createDefaultPatternRegistry,
@@ -38,7 +24,6 @@ import type { AgentPattern } from "../agent/patterns/types.ts";
 import { discoverWorkflows } from "../agent/patterns/workflow.ts";
 import {
   createPermissionHook,
-  type ApprovalDecision,
   type PermissionMode,
 } from "../agent/permission.ts";
 import {
@@ -878,7 +863,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           copyBuffer,
           currentModel,
           currentFastModel,
-          lastReportedWindowTokens,
+          getLastReportedWindowTokens: () => lastReportedWindowTokens,
           getEffectiveContextMaxTokens,
           syncWindowTokensFromSession,
           getPermissionMode: () => permissionMode,

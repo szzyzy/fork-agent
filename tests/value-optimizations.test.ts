@@ -160,7 +160,7 @@ describe("确定性 YAML Workflow 引擎增强 (parallel + retry + vars + 内置
     expect(names).toContain("ci-triage");
   });
 
-  test("interpolateTemplate 支持 {{vars.key}} 与 {{input}} 回退", () => {
+  test("interpolateTemplate 支持 {{vars.key}}、默认值 {{vars.key | fallback}} 与 {{input}} 回退", () => {
     expect(
       interpolateTemplate("run {{vars.cmd}} on {{input}}", {
         input: "",
@@ -169,6 +169,14 @@ describe("确定性 YAML Workflow 引擎增强 (parallel + retry + vars + 内置
         customVars: { cmd: "bun test", input: "piped" },
       }),
     ).toBe("run bun test on piped");
+    expect(
+      interpolateTemplate("run {{vars.cmd | bun test}}", {
+        input: "",
+        cwd: "/tmp",
+        steps: {},
+        customVars: {},
+      }),
+    ).toBe("run bun test");
   });
 
   test("Workflow 执行 parallel 并发节点、retry 重试与 --var 变量注入", async () => {

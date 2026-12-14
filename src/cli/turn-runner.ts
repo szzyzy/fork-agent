@@ -155,6 +155,7 @@ export async function runAgentTurn(options: {
   toolCalls: number;
   promptTokens: number;
   completionTokens: number;
+  cachedInputTokens: number;
   /** 本轮最近一步 API 真实回传的窗口占用（prompt+completion），无 usage 事件时为 0 */
   lastWindowTokens: number;
   durationMs: number;
@@ -163,17 +164,23 @@ export async function runAgentTurn(options: {
   assistantText: string;
   /** 本轮估算费用（USD） */
   estimatedCostUsd: number;
+  finishReason?: string | null;
+  stopReason?: AgentStopReason;
 }> {
   let inReasoning = false;
   let wroteTextInStep = false;
   let totalPrompt = 0;
   let totalCompletion = 0;
+  let totalCachedInput = 0;
+  let totalCacheCreationInput = 0;
   let hasUsage = false;
   let lastWindowTokens = 0;
   let steps = 0;
   let toolCalls = 0;
   let hadToolError = false;
   let assistantText = "";
+  let finishReason: string | null = null;
+  let stopReason: AgentStopReason | undefined;
   let mdRenderer: StreamingMarkdownRenderer | null = null;
 
   const turnStart = performance.now();
@@ -345,6 +352,8 @@ export async function runAgentTurn(options: {
           hasUsage = true;
           totalPrompt += event.usage.promptTokens;
           totalCompletion += event.usage.completionTokens;
+          totalCachedInput += event.usage.cachedInputTokens ?? 0;
+          totalCacheCreationInput += event.usage.cacheCreationInputTokens ?? 0;
           // 底栏实时窗口占用 = 最近一步 prompt+completion（不跨步累加，否则多步 Tool Loop 会虚高数倍）
           lastWindowTokens =
             event.usage.promptTokens + event.usage.completionTokens;
@@ -354,6 +363,8 @@ export async function runAgentTurn(options: {
         case "done":
           stopSpinner();
           options.onActivityChange?.(null);
+          finishReason = event.finishReason;
+          stopReason = event.stopReason;
           steps = event.steps;
           if (inReasoning) {
             output.write(ANSI.reset);
@@ -391,10 +402,16 @@ export async function runAgentTurn(options: {
                   totalPrompt,
                   totalCompletion,
                   options.pricingOverrides,
+                  {
+                    cachedInputTokens: totalCachedInput,
+                    cacheCreationInputTokens: totalCacheCreationInput,
+                  },
                 )
               : 0;
+            const cacheTag =
+              totalCachedInput > 0 ? ` cached=${totalCachedInput}` : "";
             const tokenInfo = hasUsage
-              ? ` | tokens: in=${totalPrompt} out=${totalCompletion} | cost=${formatUsd(costUsd)}`
+              ? ` | tokens: in=${totalPrompt}${cacheTag} out=${totalCompletion} | cost=${formatUsd(costUsd)}`
               : "";
             output.write(
               `${ANSI.dim}[${laneInfo}steps=${event.steps}${ttftInfo} | total=${totalSec}s${tokenInfo}]${ANSI.reset}\n`,
@@ -413,6 +430,10 @@ export async function runAgentTurn(options: {
     totalPrompt,
     totalCompletion,
     options.pricingOverrides,
+    {
+      cachedInputTokens: totalCachedInput,
+      cacheCreationInputTokens: totalCacheCreationInput,
+    },
   );
 
   return {
@@ -420,10 +441,13 @@ export async function runAgentTurn(options: {
     toolCalls,
     promptTokens: totalPrompt,
     completionTokens: totalCompletion,
+    cachedInputTokens: totalCachedInput,
     lastWindowTokens,
     durationMs: Math.round(performance.now() - turnStart),
     hadToolError,
     assistantText,
     estimatedCostUsd,
+    finishReason,
+    stopReason,
   };
 }

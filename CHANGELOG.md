@@ -11,9 +11,10 @@
   - 新增 `bun run typecheck`（`scripts/typecheck.ts`）标准化静态类型检查门禁
 - **确定性 YAML Workflow 引擎增强与工程模板库**（`src/agent/patterns/workflow.ts`、`workflows/{pr-review,release-check,ci-triage}.yml`、`src/embedded-assets.ts`）：
   - 新增 `parallel` 并发子步骤、`retry` / `retry_delay_ms` 失败自动重试、`{{vars.<key>}}` 变量插值与绝对路径解析，内置 4 套工程流水线模板（`repo-check` / `pr-review` / `release-check` / `ci-triage`）并同步内嵌单文件二进制
-- **架构重构与 Web UI 遥测对齐**（`src/rpc/{engine,web-ui}.ts`、`src/cli/{repl,repl-goal,repl-approval}.ts`、`tests/value-optimizations.test.ts`）：
+- **架构重构与 Web UI 遥测对齐**（`src/rpc/{engine,web-ui}.ts`、`src/cli/{repl,repl-goal,repl-approval,turn-runner}.ts`、`tests/value-optimizations.test.ts`）：
   - `RpcEngine.dispatch` 由 25 分支大 `switch` 重构为表驱动 Handler Registry，新增 `usage.summary` 接口；内嵌 Web UI 顶栏新增实时费用/缓存命中率徽章与 `/usage` 遥测面板
-  - 将 `src/cli/repl.ts` 中的 `/goal` 持久自治循环与交互式审批提示拆离为 `src/cli/repl-goal.ts` 与 `src/cli/repl-approval.ts`（`repl.ts` 净减 ~390 行），并补齐 10 项专项单测
+  - 将 `src/cli/repl.ts` 中的 `/goal` 持久自治循环与交互式审批提示拆离为 `src/cli/repl-goal.ts` 与 `src/cli/repl-approval.ts`（`repl.ts` 净减 ~400 行），并补齐 10 项专项单测
+  - 核查闭环修复：`-p` 模式 `--max-steps` 透传至双控路由快慢双车道、升档/容灾回调实时同步 JSON 报告的模型与车道、Workflow 节点/门禁失败返回 `workflow_failed` 及非零退出码、`{{vars.k | default}}` 默认值语法、`turn-runner` 终端底栏同步 Prompt Cache 折扣费用与命中量、`repl-goal` 改为实时读取最新窗口 Token
 ### 优化（README 产品价值阐述与 Git Commit 信息规范）
 - 优化 `README.md`：将「为什么做 ForkAgent」升级为「核心产品价值」与面向人群价值对照表，明确呈现打破厂商锁定降本提速、生产级可控可回滚验收、长期工程资产沉淀及零黑盒可审计二开四大产品价值
 - 补充 `AGENTS.md` 与内置技能 `skills/git-commit-review/SKILL.md` 的 Git 提交信息规范：明确 commit message 必须基于实际解决的问题与代码变更编写客观精炼的工程化描述，禁止照搬口语化对话内容

@@ -293,6 +293,15 @@ export async function runHeadlessPrintMode(
 
     const effectiveMaxSteps =
       args.maxSteps ?? preparedRoute.decision.maxSteps;
+    preparedRoute.decision.maxSteps = effectiveMaxSteps;
+    const effectiveRouting = args.maxSteps
+      ? {
+          ...rt.config.routing,
+          fastMaxSteps: effectiveMaxSteps,
+          slowMaxSteps: effectiveMaxSteps,
+        }
+      : rt.config.routing;
+
     const messages: Array<{ role: "system" | "user"; content: string }> = [
       { role: "system", content: rt.config.systemPrompt },
       { role: "user", content: userContent },
@@ -312,13 +321,15 @@ export async function runHeadlessPrintMode(
       toolCount: preparedRoute.turnTools.list().length,
     });
 
+    let activeModel = preparedRoute.decision.model;
+    let activeLane: RouteLane = preparedRoute.decision.lane;
     const ac = new AbortController();
     const routedStream = executeRoutedTurnStream({
       client: rt.client,
       prepared: preparedRoute,
       mainModel: rt.config.model,
       fastModel: rt.config.fastModel,
-      routing: rt.config.routing,
+      routing: effectiveRouting,
       reasoningEffort: rt.config.reasoningEffort,
       modelReasoning: rt.config.modelReasoning,
       modelCapabilities,
@@ -332,11 +343,18 @@ export async function runHeadlessPrintMode(
       trace: tracer,
       pricingOverrides: rt.config.pricing,
       signal: ac.signal,
+      onFallback: (info) => {
+        activeModel = info.toModel;
+      },
+      onEscalate: (info) => {
+        activeModel = info.toModel;
+        activeLane = "slow";
+      },
     });
 
     // 文本流模式：直接复用终端渲染
     if (format === "text" && !args.maxCostUsd) {
-      await runAgentTurn({
+      const turnRes = await runAgentTurn({
         client: rt.client,
         model: preparedRoute.decision.model,
         fastModel: rt.config.fastModel,
@@ -354,6 +372,11 @@ export async function runHeadlessPrintMode(
         eventStream: routedStream,
         trace: tracer,
       });
+      if (turnRes.finishReason === "workflow_failed") {
+        process.exitCode = 1;
+      } else if (turnRes.stopReason === "budget_exceeded") {
+        process.exitCode = 2;
+      }
       return null;
     }
 
@@ -368,9 +391,8 @@ export async function runHeadlessPrintMode(
     let estimatedCostUsd = 0;
     let cacheSavedUsd = 0;
     let stopReason: string | undefined;
+    let finishReason: string | null = null;
     let costError: string | undefined;
-    let activeModel = preparedRoute.decision.model;
-    let activeLane: RouteLane = preparedRoute.decision.lane;
 
     for await (const event of routedStream) {
       if (format === "jsonl") {
@@ -415,15 +437,23 @@ export async function runHeadlessPrintMode(
       } else if (event.type === "done") {
         steps = event.steps;
         stopReason = event.stopReason;
-      } else if (event.type === "phase_start" && event.phase === "escalate") {
-        activeModel = rt.config.model;
-        activeLane = "slow";
+        finishReason = event.finishReason;
       }
     }
 
+    const workflowFailed = finishReason === "workflow_failed";
+    const budgetExceeded = stopReason === "budget_exceeded";
+    const finalError =
+      costError ??
+      (workflowFailed
+        ? "确定性工作流执行未通过（节点或门禁失败）"
+        : budgetExceeded
+          ? "单轮 Token 预算已达上限"
+          : undefined);
+
     const durationMs = Math.round(performance.now() - startMs);
     const result: HeadlessJsonResult = {
-      ok: !costError,
+      ok: !finalError,
       output: outputText.trim(),
       model: activeModel,
       lane: activeLane,
@@ -440,7 +470,7 @@ export async function runHeadlessPrintMode(
       estimatedCostUsd: Math.round(estimatedCostUsd * 1_000_000) / 1_000_000,
       cacheSavedUsd: Math.round(cacheSavedUsd * 1_000_000) / 1_000_000,
       ...(stopReason ? { stopReason } : {}),
-      ...(costError ? { error: costError } : {}),
+      ...(finalError ? { error: finalError } : {}),
     };
 
     if (format === "json") {
@@ -449,11 +479,13 @@ export async function runHeadlessPrintMode(
       console.log(JSON.stringify({ type: "result", ...result }));
     } else {
       if (outputText && !outputText.endsWith("\n")) process.stdout.write("\n");
-      if (costError) console.error(`\n[预算拦截] ${costError}`);
+      if (finalError) console.error(`\n[执行中止] ${finalError}`);
     }
 
-    if (costError) {
+    if (costError || budgetExceeded) {
       process.exitCode = 2;
+    } else if (workflowFailed) {
+      process.exitCode = 1;
     }
     return result;
   } catch (err) {

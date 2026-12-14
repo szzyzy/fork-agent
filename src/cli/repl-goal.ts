@@ -39,7 +39,7 @@ export interface ReplGoalHandlerContext {
   copyBuffer: CopyBuffer;
   currentModel: string;
   currentFastModel: string;
-  lastReportedWindowTokens: number | null;
+  getLastReportedWindowTokens: () => number | null;
   getEffectiveContextMaxTokens: () => number;
   syncWindowTokensFromSession: () => void;
   getPermissionMode: () => PermissionMode;
@@ -213,7 +213,7 @@ export async function handleReplGoalCommand(
       fastModel: ctx.currentFastModel,
       systemPrompt: config.systemPrompt,
       toolDefinitions: ctx.tools.list().map((t) => t.definition),
-      lastReportedWindowTokens: ctx.lastReportedWindowTokens,
+      lastReportedWindowTokens: ctx.getLastReportedWindowTokens(),
       maxTokens: ctx.getEffectiveContextMaxTokens(),
       compactThreshold: config.contextCompactThreshold,
       keepRecentMessages: config.contextKeepRecent,
