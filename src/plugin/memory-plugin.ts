@@ -183,6 +183,7 @@ export function createMemoryPlugin(
       });
 
       ctx.registerTool({
+        readOnly: true,
         definition: {
           name: "memory_search",
           description: "按关键词检索跨会话长期记忆（支持项目库与全局库）。",

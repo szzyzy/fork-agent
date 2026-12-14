@@ -1,6 +1,13 @@
 # Changelog
 
 ## [2026-12-14]
+### 优化与修复（10 轮全域深度审计：RPC 超限自愈、只读工具补全、批量读容错、工作流可中断退避与附件鉴权闭环）
+- **核心内核与多端一致性升级**（`src/agent/runtime.ts`、`src/tools/{web-search,batch-read}.ts`、`src/plugin/memory-plugin.ts`、`src/agent/patterns/workflow.ts`、`src/rpc/{http-server,web-ui}.ts`、`src/cli/args.ts`、`tests/session-closure-audit.test.ts`）：
+  - **RPC / Web UI 上下文超限自愈对齐**：`AgentRuntime.runTurn()` 补齐 `context_overflow` 单次自动压缩重试（失败时保留原错误不吞异常），与 REPL 保持三端一致；
+  - **修复 `web_search` 与 `memory_search` 漏标 `readOnly: true`**：Plan 只读模式、`/grill-me`、快车道与只读子代理不再误拦截联网搜索与记忆检索；
+  - **增强 `batch_read` 单项容错**：并发读取遇到目录或不可读路径时返回单项错误段落而不崩溃整批 `Promise.all`；
+  - **Workflow 重试退避支持即时中断**：`retry_delay_ms` 睡眠接入 `AbortSignal`，`Ctrl+C` / `agent.abort` 毫秒级取消不卡等待；
+  - **HTTP `/api/attachments/` 安全与 Web UI 鉴权闭环**：启用 `--token` 时强制校验 `?token=` 或 `Bearer`（Web UI 图片地址自动附带 `?token=`），并对畸形 URL 编码返回 `400` 防止 `URIError` 500。
 ### 新增与修复（上下文超限自动压缩自愈、`/doctor` MCP 识别修复、版本号统一与内嵌资源门禁）
 - **新增上下文超限自动自愈重试闭环**（`src/cli/repl-turn-pipeline.ts`）：当单轮对话触发 `context_overflow`（`maximum context length exceeded` 等）且会话存在可压缩历史时，自动执行一次无损压缩（小脑故障时 0ms 降级离线摘要）并原地重发本轮请求，同时保留 `executingPlanFile` 状态不丢失，告别手动 `/compact` 重贴提示词。
 - **修复 `/doctor` 与启动横幅 3 项细节缺陷**（`src/cli/{doctor,repl}.ts`、`src/cli/slash-handlers/config.ts`、`tests/session-closure-audit.test.ts`）：

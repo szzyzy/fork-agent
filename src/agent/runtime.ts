@@ -22,11 +22,13 @@ import {
   DEFAULT_BUDGET_CONFIG,
   type BudgetConfig,
 } from "./budget-guard.ts";
+import { compactHistoryWithFastModel } from "./compactor.ts";
 import {
   runContextPipeline,
   type ContextFileAttribution,
 } from "./context-pipeline.ts";
 import type { ContextBudgetBreakdown } from "./context.ts";
+import { classifyErrorByRules } from "./error-analyzer.ts";
 import type { HookManager } from "./hooks.ts";
 import {
   createHeadlessInteractionPort,
@@ -299,6 +301,7 @@ export class AgentRuntime {
   async runTurn(
     params: RuntimeTurnParams,
     onEvent?: (event: PatternEvent) => void,
+    retriedAfterOverflow = false,
   ): Promise<RuntimeTurnResult> {
     const model = params.model?.trim() || this.model;
     const maxSteps = params.maxSteps ?? this.opts.maxSteps;
@@ -427,35 +430,70 @@ export class AgentRuntime {
       pricingOverrides: this.pricing,
     });
 
-    for await (const event of stream) {
-      onEvent?.(event);
+    try {
+      for await (const event of stream) {
+        onEvent?.(event);
 
-      switch (event.type) {
-        case "step_start":
-          steps = event.step;
-          stepText = "";
-          break;
-        case "text_delta":
-          stepText += event.text;
-          lastAssistantText = stepText;
-          break;
-        case "usage":
-          hasUsage = true;
-          promptTokens += event.usage.promptTokens;
-          completionTokens += event.usage.completionTokens;
-          totalTokens += event.usage.totalTokens;
-          lastWindowTokens =
-            event.usage.promptTokens + event.usage.completionTokens;
-          if (lastWindowTokens > 0) {
-            this.lastReportedWindowTokens = lastWindowTokens;
-          }
-          break;
-        case "done":
-          steps = event.steps;
-          finishReason = event.finishReason;
-          hitMaxSteps = event.hitMaxSteps;
-          break;
+        switch (event.type) {
+          case "step_start":
+            steps = event.step;
+            stepText = "";
+            break;
+          case "text_delta":
+            stepText += event.text;
+            lastAssistantText = stepText;
+            break;
+          case "usage":
+            hasUsage = true;
+            promptTokens += event.usage.promptTokens;
+            completionTokens += event.usage.completionTokens;
+            totalTokens += event.usage.totalTokens;
+            lastWindowTokens =
+              event.usage.promptTokens + event.usage.completionTokens;
+            if (lastWindowTokens > 0) {
+              this.lastReportedWindowTokens = lastWindowTokens;
+            }
+            break;
+          case "done":
+            steps = event.steps;
+            finishReason = event.finishReason;
+            hitMaxSteps = event.hitMaxSteps;
+            break;
+        }
       }
+    } catch (err) {
+      const historyOnly = compactRes.activeMessages.filter(
+        (m) => m.role !== "system",
+      );
+      const canAutoCompactRetry =
+        !retriedAfterOverflow &&
+        !params.signal?.aborted &&
+        classifyErrorByRules(err).diagnosis.category === "context_overflow" &&
+        historyOnly.length > 2;
+      if (canAutoCompactRetry) {
+        const keepRecent = Math.max(
+          2,
+          Math.min(this.opts.contextKeepRecent, Math.floor(historyOnly.length / 2)),
+        );
+        try {
+          const compacted = await compactHistoryWithFastModel({
+            client: this.opts.client,
+            fastModel: this.fastModel,
+            historyMessages: historyOnly,
+            keepRecentMessages: keepRecent,
+          });
+          this.session.appendCompaction({
+            summary: compacted.summary,
+            compactedCount: compacted.compactedCount,
+            keptMessages: compacted.keptMessages,
+          });
+          this.syncWindowTokensFromSession();
+          return this.runTurn(params, onEvent, true);
+        } catch {
+          throw err;
+        }
+      }
+      throw err;
     }
 
     // 原子落盘 user + 本轮新增 assistant/tool（末尾 assistant 附带真实 windowTokens）

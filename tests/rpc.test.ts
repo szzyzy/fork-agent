@@ -230,7 +230,11 @@ describe("Stage 7: Headless RPC（stdio JSON-RPC 2.0 + HTTP/SSE + Web UI）", ()
       const savedPath = msgs[0]?.images?.[0]?.filePath;
       expect(savedPath).toBeTruthy();
       const fname = savedPath!.split(/[\\/]/).pop()!;
-      const imgFetch = await fetch(`${handle.url}/api/attachments/${fname}`);
+      const imgUnauth = await fetch(`${handle.url}/api/attachments/${fname}`);
+      expect(imgUnauth.status).toBe(401);
+      const imgFetch = await fetch(
+        `${handle.url}/api/attachments/${fname}?token=secret-123`,
+      );
       expect(imgFetch.status).toBe(200);
 
       // 7. 验证模型/Prompt 切换与 session.tree / session.fork

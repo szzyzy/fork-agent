@@ -27,9 +27,12 @@ import type { ChatRequest, LLMClient, StreamChunk } from "../src/llm/types.ts";
 import { PluginKernel } from "../src/plugin/kernel.ts";
 import { createMemoryPlugin } from "../src/plugin/memory-plugin.ts";
 import { RpcEngine } from "../src/rpc/engine.ts";
+import { startHttpRpcServer } from "../src/rpc/http-server.ts";
 import { WEB_UI_HTML } from "../src/rpc/web-ui.ts";
 import { SessionTree } from "../src/session/tree.ts";
 import { SnapshotManager } from "../src/snapshot/manager.ts";
+import { createBatchReadTool } from "../src/tools/batch-read.ts";
+import { createWebSearchTool } from "../src/tools/web-search.ts";
 import { ToolRegistry } from "../src/tools/types.ts";
 
 const tempDirs: string[] = [];
@@ -775,6 +778,94 @@ describe("本地改动核查与三端闭环验证", () => {
         const rel = `${d}/${file}`;
         expect(EMBEDDED_FILES[rel]).toBeDefined();
       }
+    }
+  });
+
+  test("15. web_search & memory_search 标记 readOnly，batch_read 遇目录不崩溃整批并发读", async () => {
+    const dir = makeTmpDir();
+    const okFile = join(dir, "hello.txt");
+    writeFileSync(okFile, "line1\nline2", "utf-8");
+
+    expect(createWebSearchTool().readOnly).toBe(true);
+
+    const tools = new ToolRegistry();
+    const hooks = new HookManager();
+    const plugins = new PluginKernel({ cwd: dir, tools, hooks });
+    await plugins.register(
+      createMemoryPlugin({
+        projectDbPath: join(dir, "p.db"),
+        globalDbPath: join(dir, "g.db"),
+      }),
+    );
+    expect(tools.get("memory_search")?.readOnly).toBe(true);
+    await plugins.disposeAll();
+
+    const batchTool = createBatchReadTool();
+    const res = await batchTool.execute(
+      { files: [{ path: dir }, { path: okFile }] },
+      { cwd: dir },
+    );
+    expect(res.isError).toBeUndefined();
+    expect(res.output).toContain("目标是目录而非文件");
+    expect(res.output).toContain("1: line1");
+  });
+
+  test("16. AgentRuntime 上下文超限自动压缩重试 & HTTP /api/attachments 畸形 URL 与 Token 鉴权保护", async () => {
+    const dir = makeTmpDir();
+    const sessionsDir = join(dir, "sessions");
+    const session = SessionTree.create(sessionsDir, dir);
+    session.appendMessage({ role: "user", content: "h1" });
+    session.appendMessage({ role: "assistant", content: "a1" });
+    session.appendMessage({ role: "user", content: "h2" });
+    session.appendMessage({ role: "assistant", content: "a2" });
+    session.appendMessage({ role: "user", content: "h3" });
+    session.appendMessage({ role: "assistant", content: "a3" });
+
+    let calls = 0;
+    const client: LLMClient = {
+      async *streamChat(req: ChatRequest): AsyncGenerator<StreamChunk> {
+        if (req.model === "base-fast") {
+          yield { type: "text_delta", text: "### RPC 压缩摘要\n- h1~h2" };
+          yield { type: "done", finishReason: "stop" };
+          return;
+        }
+        calls++;
+        if (calls === 1) throw new Error("context_length_exceeded");
+        yield { type: "text_delta", text: "rpc-recovered" };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+    const tools = new ToolRegistry();
+    const hooks = new HookManager();
+    const plugins = new PluginKernel({ cwd: dir, tools, hooks });
+    const engine = new RpcEngine({
+      client,
+      config: createMockConfig(dir),
+      tools,
+      hooks,
+      plugins,
+      sessionsDir,
+      session,
+      patterns: createDefaultPatternRegistry(),
+      snapshots: new SnapshotManager({ cwd: dir }),
+    });
+
+    const turn = await engine.runPrompt({ prompt: "继续" });
+    expect(calls).toBe(2);
+    expect(turn.text).toBe("rpc-recovered");
+
+    // HTTP /api/attachments 鉴权与畸形 URI 400 保护 + Web UI 携带 ?token=
+    expect(WEB_UI_HTML).toContain('"?token=" + encodeURIComponent(tk)');
+    const srv = startHttpRpcServer({ engine, port: 0, token: "secret-123" });
+    try {
+      const unauth = await fetch(`${srv.url}/api/attachments/foo.png`);
+      expect(unauth.status).toBe(401);
+      const badUri = await fetch(`${srv.url}/api/attachments/%ZZ?token=secret-123`);
+      expect(badUri.status).toBe(400);
+      const missing = await fetch(`${srv.url}/api/attachments/none.png?token=secret-123`);
+      expect(missing.status).toBe(404);
+    } finally {
+      srv.stop();
     }
   });
 });

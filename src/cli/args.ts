@@ -287,7 +287,7 @@ export function printUsage(): void {
 用法:
   bun run src/index.ts                   启动交互式 Agent REPL（自动创建树形 JSONL 会话）
   bun run src/index.ts -s                弹出交互式列表（↑/↓ + Enter）选择最近 3 天会话恢复
-  bun run src/index.ts -s <id前缀>       直接恢复指定 ID 的历史会话（兼容 --session / --resume / -r）
+  bun run src/index.ts -s <id前缀>       直接恢复指定 ID 的历史会话（兼容 --session / --resume / -r，支持配合 -p 续聊）
   bun run src/index.ts --sessions        列出 .forkagent/sessions/ 下所有未过期历史会话
   bun run src/index.ts --completions zsh 输出 Zsh 补全脚本（支持 forkagent -s <Tab> 补全会话）
   bun run src/index.ts -p "你的任务"      单次执行模式（支持 stdin 管道输入，如 git diff | forkagent -p "审查"）

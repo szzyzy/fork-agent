@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { join } from "node:path";
 import { spillLargeToolOutput } from "./output-spill.ts";
 import { resolveToolPath, type Tool } from "./types.ts";
@@ -53,21 +54,30 @@ export function createBatchReadTool(): Tool {
             return "## [无效条目] 缺少 path 参数";
           }
           const absPath = resolveToolPath(ctx.cwd, targetPath);
-          const file = Bun.file(absPath);
-          if (!(await file.exists())) {
+          try {
+            const st = statSync(absPath);
+            if (st.isDirectory()) {
+              return `## [${absPath}]\nError: 目标是目录而非文件`;
+            }
+          } catch {
             return `## [${absPath}]\nError: 文件不存在`;
           }
-          const content = await file.text();
-          const lines = content.split(/\r?\n/);
-          const offset = Math.max(1, Number(obj.offset) || 1);
-          const limit = Math.max(1, Number(obj.limit) || 120);
-          const startIdx = offset - 1;
-          const slice = lines.slice(startIdx, startIdx + limit);
-          const endLine = Math.min(lines.length, startIdx + slice.length);
-          const numbered = slice
-            .map((line, i) => `${offset + i}: ${line}`)
-            .join("\n");
-          return `## [${absPath}] 第 ${offset}-${endLine} 行（共 ${lines.length} 行）\n${numbered}`;
+          try {
+            const content = await Bun.file(absPath).text();
+            const lines = content.split(/\r?\n/);
+            const offset = Math.max(1, Number(obj.offset) || 1);
+            const limit = Math.max(1, Number(obj.limit) || 120);
+            const startIdx = offset - 1;
+            const slice = lines.slice(startIdx, startIdx + limit);
+            const endLine = Math.min(lines.length, startIdx + slice.length);
+            const numbered = slice
+              .map((line, i) => `${offset + i}: ${line}`)
+              .join("\n");
+            return `## [${absPath}] 第 ${offset}-${endLine} 行（共 ${lines.length} 行）\n${numbered}`;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            return `## [${absPath}]\nError: 读取失败 (${msg})`;
+          }
         }),
       );
 

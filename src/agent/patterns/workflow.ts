@@ -445,7 +445,22 @@ async function runAtomicStepWithRetry(
       return lastOutcome;
     }
     if (delayMs > 0) {
-      await new Promise((r) => setTimeout(r, delayMs));
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          ctx.signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, delayMs);
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        if (ctx.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        ctx.signal?.addEventListener("abort", onAbort, { once: true });
+      });
+      if (ctx.signal?.aborted) return lastOutcome;
     }
   }
   return lastOutcome!;

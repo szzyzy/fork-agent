@@ -910,7 +910,8 @@ function appendUser(text, imgs) {
         el.src = "data:" + img.mimeType + ";base64," + img.dataBase64;
       } else if (img.filePath) {
         const fname = img.filePath.split(/[\\\\/]/).pop();
-        el.src = "/api/attachments/" + encodeURIComponent(fname);
+        const tk = new URLSearchParams(location.search).get("token") || "";
+        el.src = "/api/attachments/" + encodeURIComponent(fname) + (tk ? "?token=" + encodeURIComponent(tk) : "");
       }
       el.alt = img.label || "image";
       wrap.appendChild(el);

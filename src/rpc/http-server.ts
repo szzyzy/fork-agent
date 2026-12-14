@@ -80,9 +80,24 @@ export function startHttpRpcServer(
         req.method === "GET" &&
         url.pathname.startsWith("/api/attachments/")
       ) {
-        const rawName = decodeURIComponent(
-          url.pathname.slice("/api/attachments/".length),
-        );
+        if (options.token) {
+          const queryToken = url.searchParams.get("token");
+          const headerAuth = req.headers.get("authorization") ?? "";
+          if (
+            queryToken !== options.token &&
+            headerAuth !== `Bearer ${options.token}`
+          ) {
+            return jsonResponse({ error: "Unauthorized: invalid token" }, 401);
+          }
+        }
+        let rawName: string;
+        try {
+          rawName = decodeURIComponent(
+            url.pathname.slice("/api/attachments/".length),
+          );
+        } catch {
+          return jsonResponse({ error: "Invalid attachment path" }, 400);
+        }
         const safeName = basename(rawName);
         const cwd = options.engine.getInfo().cwd;
         const filePath = join(cwd, ".forkagent", "attachments", safeName);

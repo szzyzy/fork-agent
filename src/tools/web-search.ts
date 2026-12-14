@@ -158,6 +158,7 @@ async function searchViaCustomEndpoint(
  */
 export function createWebSearchTool(): Tool {
   return {
+    readOnly: true,
     definition: {
       name: "web_search",
       description:
