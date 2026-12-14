@@ -1,4 +1,5 @@
 import { completeText } from "../llm/complete.ts";
+import { isFastModelFatallyUnhealthy } from "../llm/health.ts";
 import type { LLMClient } from "../llm/types.ts";
 
 export type ErrorDiagnosisCategory =
@@ -257,7 +258,8 @@ export async function analyzeErrorWithFastModel(
     skipFastModel ||
     !options.client ||
     !options.fastModel ||
-    options.llmConfigured === false
+    options.llmConfigured === false ||
+    isFastModelFatallyUnhealthy(options.client)
   ) {
     return ruleDiag;
   }

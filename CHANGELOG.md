@@ -1,6 +1,10 @@
 # Changelog
 
 ## [2026-12-14]
+### 优化（全链路小脑硬故障 0ms 统一熔断保护）
+- **统一沉淀小脑硬故障熔断原语并全链路接入 9 大消费者**（`src/llm/health.ts`、`src/agent/{routed-turn,intent-gate,skill-router,compactor,error-analyzer}.ts`、`src/session/namer.ts`、`src/agent/patterns/{plan-execute,reflexion,workflow}.ts`、`tests/fast-model-health.test.ts`）：
+  - 在 `src/llm/health.ts` 新增 `isFastModelFatallyUnhealthy()` 与 `resolveHealthyFastModel()`；
+  - 当小脑模型处于确定硬故障（401/403 鉴权、402 余额、404 模型不存在）时，意图门禁、技能路由、上下文压缩（直走离线文件锚点摘要）、会话命名、错误诊断、双控路由及 `plan-execute`/`reflexion`/`workflow` 三大执行范式全部 0ms 熔断降级或回退主模型，彻底消除小脑失效时每轮 2~25s 的白撞墙阻塞；切换 `/fast-model` 后自动即时恢复。
 ### 优化与闭环（`/goal` 全链路遥测/预算/思考深度/上下文管道闭环 + Web UI 思考深度选择器）
 - **`/goal` 自治循环补齐核心内核闭环**（`src/cli/{repl-goal,repl-slash-bridge}.ts`）：
   - 接入 `TraceRecorder` 与 `BudgetGuard`（每轮落盘费用与 Token 至 `.forkagent/traces/` 并受每日预算上限保护，不再在 `/usage` 与日预算统计中漏记）；

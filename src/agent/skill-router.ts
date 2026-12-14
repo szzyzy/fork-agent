@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { completeText } from "../llm/complete.ts";
+import { isFastModelFatallyUnhealthy } from "../llm/health.ts";
 import type { LLMClient } from "../llm/types.ts";
 import { parseSkillFrontmatter, type SkillMeta } from "./skills.ts";
 
@@ -160,10 +161,10 @@ export async function routeSkillsWithFastModel(
     options.maxCandidates ?? 15,
   );
 
-  if (candidates.length === 0) {
+  if (candidates.length === 0 || isFastModelFatallyUnhealthy(options.client)) {
     return {
       selected: [],
-      candidateCount: 0,
+      candidateCount: candidates.length,
       durationMs: Math.round(performance.now() - start),
       usedFastModel: false,
     };

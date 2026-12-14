@@ -1,5 +1,5 @@
 import { FallbackLLMClient, type FallbackEventInfo } from "../llm/fallback-client.ts";
-import { getFastModelHealthTracker } from "../llm/health.ts";
+import { isFastModelFatallyUnhealthy } from "../llm/health.ts";
 import type { ModelPricing } from "../llm/pricing.ts";
 import {
   getModelSupportedReasoningLevels,
@@ -65,10 +65,7 @@ export async function prepareRoutedTurn(
 ): Promise<PreparedRoutedTurn> {
   const budgetOverride = options.budgetGuard?.toRouteOverride();
   // 若小脑已确认硬故障（如 404/401/402），跳过小脑分类并把快车道安全回退到主模型，避免每轮白撞墙浪费 TTFT
-  const fastHealth = getFastModelHealthTracker(options.client)?.getSnapshot();
-  const fastModelBroken = Boolean(
-    fastHealth?.status === "error" && fastHealth.isFatal,
-  );
+  const fastModelBroken = isFastModelFatallyUnhealthy(options.client);
   const effectiveFastModel = fastModelBroken
     ? options.mainModel
     : options.fastModel;

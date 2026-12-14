@@ -3,6 +3,7 @@ import { basename, join, resolve } from "node:path";
 import { parseYaml, type YamlValue } from "../../config/yaml.ts";
 import { getBuiltinAssetsRoot } from "../../embedded-assets.ts";
 import { completeText } from "../../llm/complete.ts";
+import { resolveHealthyFastModel } from "../../llm/health.ts";
 import type { ToolCall } from "../../llm/types.ts";
 import type { AgentPattern, PatternEvent, PatternRunContext } from "./types.ts";
 
@@ -409,7 +410,7 @@ async function runAtomicStepOnce(
   const renderedPrompt = interpolateTemplate(node.prompt ?? "", vars);
   const targetModel =
     node.model === "fast"
-      ? (ctx.fastModel ?? ctx.model)
+      ? resolveHealthyFastModel(ctx.client, ctx.fastModel, ctx.model)
       : node.model && node.model !== "brain"
         ? node.model
         : ctx.model;

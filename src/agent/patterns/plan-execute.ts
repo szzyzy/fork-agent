@@ -1,4 +1,5 @@
 import { completeText } from "../../llm/complete.ts";
+import { resolveHealthyFastModel } from "../../llm/health.ts";
 import type { Message } from "../../llm/types.ts";
 import { runAgentLoop } from "../loop.ts";
 import type { AgentPattern, PatternEvent, PatternRunContext } from "./types.ts";
@@ -226,7 +227,7 @@ export const planExecutePattern: AgentPattern = {
         try {
           const replanRes = await completeText({
             client: ctx.client,
-            model: ctx.fastModel ?? ctx.model,
+            model: resolveHealthyFastModel(ctx.client, ctx.fastModel, ctx.model),
             prompt: [
               "你是任务重规划器（Re-planner）。刚才的步骤出现工具异常，请根据已完成进度修订剩余步骤。",
               '仅输出修订后的剩余步骤 JSON 数组：[{"title":"...","objective":"..."}]',

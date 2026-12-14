@@ -331,3 +331,26 @@ export function getFastModelHealthTracker(
     ? client.tracker
     : undefined;
 }
+
+/**
+ * 小脑确定硬故障熔断判断（401/403 鉴权、402 余额、404 模型不存在）：
+ * 供意图门禁、技能路由、压缩、命名、错误分析、双控路由与各执行范式统一复用，
+ * 避免小脑已确定不可用时每轮仍白白撞墙等待超时浪费 TTFT。
+ */
+export function isFastModelFatallyUnhealthy(client?: LLMClient): boolean {
+  if (!client) return false;
+  const snap = getFastModelHealthTracker(client)?.getSnapshot();
+  return Boolean(snap?.status === "error" && snap.isFatal);
+}
+
+/** 若小脑处于确定硬故障态，安全回退到 fallbackModel（通常为主大脑模型） */
+export function resolveHealthyFastModel(
+  client: LLMClient,
+  fastModel: string | undefined,
+  fallbackModel: string,
+): string {
+  if (!fastModel || isFastModelFatallyUnhealthy(client)) {
+    return fallbackModel;
+  }
+  return fastModel;
+}

@@ -1,4 +1,5 @@
 import { completeText } from "../../llm/complete.ts";
+import { resolveHealthyFastModel } from "../../llm/health.ts";
 import type { Message } from "../../llm/types.ts";
 import { runAgentLoop } from "../loop.ts";
 import type { AgentPattern, PatternEvent, PatternRunContext } from "./types.ts";
@@ -177,7 +178,7 @@ export const reflexionPattern: AgentPattern = {
       try {
         const evalRes = await completeText({
           client: ctx.client,
-          model: ctx.fastModel ?? ctx.model,
+          model: resolveHealthyFastModel(ctx.client, ctx.fastModel, ctx.model),
           prompt: criticPrompt,
           temperature: 0,
           signal: ctx.signal,

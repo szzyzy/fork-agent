@@ -1,4 +1,5 @@
 import { completeText } from "../llm/complete.ts";
+import { isFastModelFatallyUnhealthy } from "../llm/health.ts";
 import type { LLMClient } from "../llm/types.ts";
 
 /**
@@ -12,6 +13,9 @@ export async function generateShortTitle(options: {
   timeoutMs?: number;
 }): Promise<string> {
   const fallback = options.text.replace(/\s+/g, " ").trim().slice(0, 14) || "新会话";
+  if (isFastModelFatallyUnhealthy(options.client)) {
+    return fallback;
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 5000);
 

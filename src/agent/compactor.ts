@@ -1,4 +1,5 @@
 import { completeText } from "../llm/complete.ts";
+import { isFastModelFatallyUnhealthy } from "../llm/health.ts";
 import type { LLMClient, Message } from "../llm/types.ts";
 import { formatCompactionBoundaryMessage } from "../session/compaction-format.ts";
 import { analyzeContextBudget } from "./context.ts";
@@ -169,38 +170,41 @@ export async function compactHistoryWithFastModel(
   const tokensBefore = analyzeContextBudget(options.historyMessages).totalTokens;
   const transcript = formatMessagesForCompactor(toCompact);
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 25_000);
-
   let summary: string;
-  try {
-    const { text } = await completeText({
-      client: options.client,
-      model: options.fastModel,
-      systemPrompt: [
-        "你是 Coding Agent 的上下文压缩专家（Compactor）。",
-        "请将以下较早的对话与工具调用记录浓缩为一份**高密度、无废话的中文 Markdown 交接摘要**，供主模型无缝继续工作。",
-        "必须包含以下 4 个小节（无内容可简写“无”）：",
-        "1. **已完成目标与结论**",
-        "2. **涉及的文件路径、符号与关键代码变更**",
-        "3. **已确认的约束、用户偏好与踩过的坑**",
-        "4. **当前未完成事项 / 下一步**",
-        "严禁编造未出现过的文件名或命令结果。",
-      ].join("\n"),
-      prompt: [
-        options.focusHint ? `用户要求重点保留：${options.focusHint}\n` : "",
-        `待压缩历史（共 ${toCompact.length} 条消息）：\n${transcript}`,
-      ]
-        .filter(Boolean)
-        .join("\n"),
-      temperature: 0.1,
-      signal: controller.signal,
-    });
-    summary = text.trim() || buildFallbackSummary(toCompact);
-  } catch {
+  if (isFastModelFatallyUnhealthy(options.client)) {
     summary = buildFallbackSummary(toCompact);
-  } finally {
-    clearTimeout(timer);
+  } else {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 25_000);
+    try {
+      const { text } = await completeText({
+        client: options.client,
+        model: options.fastModel,
+        systemPrompt: [
+          "你是 Coding Agent 的上下文压缩专家（Compactor）。",
+          "请将以下较早的对话与工具调用记录浓缩为一份**高密度、无废话的中文 Markdown 交接摘要**，供主模型无缝继续工作。",
+          "必须包含以下 4 个小节（无内容可简写“无”）：",
+          "1. **已完成目标与结论**",
+          "2. **涉及的文件路径、符号与关键代码变更**",
+          "3. **已确认的约束、用户偏好与踩过的坑**",
+          "4. **当前未完成事项 / 下一步**",
+          "严禁编造未出现过的文件名或命令结果。",
+        ].join("\n"),
+        prompt: [
+          options.focusHint ? `用户要求重点保留：${options.focusHint}\n` : "",
+          `待压缩历史（共 ${toCompact.length} 条消息）：\n${transcript}`,
+        ]
+          .filter(Boolean)
+          .join("\n"),
+        temperature: 0.1,
+        signal: controller.signal,
+      });
+      summary = text.trim() || buildFallbackSummary(toCompact);
+    } catch {
+      summary = buildFallbackSummary(toCompact);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   const compactedPreview: Message[] = [

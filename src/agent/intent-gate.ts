@@ -1,4 +1,5 @@
 import { completeText } from "../llm/complete.ts";
+import { isFastModelFatallyUnhealthy } from "../llm/health.ts";
 import type { LLMClient } from "../llm/types.ts";
 
 /** 意图清晰度门禁模式：auto=智能分档 / off=关闭 / strict=严格对齐 */
@@ -124,6 +125,9 @@ export async function classifyIntentClarity(
   if (mode === "off") return makePassthrough(false);
   if (mode === "auto" && isClearlyAnchoredQuery(opts.userQuery)) {
     return makePassthrough(false);
+  }
+  if (isFastModelFatallyUnhealthy(opts.client)) {
+    return makePassthrough(false, true);
   }
 
   const controller = new AbortController();
