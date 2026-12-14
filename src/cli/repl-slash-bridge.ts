@@ -174,13 +174,29 @@ export function buildSlashCommandContext(
         return count;
       }
       const before = state.activeSkills.length;
+      const source = state.activeSkillSources.get(name);
+      if (source === "router") {
+        // 主动卸载小脑自动挂载的技能时，自动记一笔纠偏负反馈（避免一根筋反复错推）
+        state.adaptiveLearner.recordSkillUse(name, "", "failure");
+      }
       state.activeSkills = state.activeSkills.filter((s) => s.name !== name);
       state.activeSkillSources.delete(name);
       return before - state.activeSkills.length;
     },
     refreshConfigNow: () => state.applyFreshConfig(),
     getAdaptiveLearnerSummary: () => state.adaptiveLearner.getSummary(),
-    resetAdaptiveLearner: () => state.adaptiveLearner.reset(),
+    setAdaptiveSkillOverride: (skillName, override) =>
+      state.adaptiveLearner.setSkillOverride(skillName, override),
+    exportAdaptiveBundle: (outPath, scope) => {
+      const b = state.adaptiveLearner.exportToFile(outPath, scope);
+      return {
+        skillsCount: Object.keys(b.skills).length,
+        routesCount: Object.keys(b.routeSignatures).length,
+      };
+    },
+    importAdaptiveBundle: (inPath, opts) =>
+      state.adaptiveLearner.importFromFile(inPath, opts),
+    resetAdaptiveLearner: (scope) => state.adaptiveLearner.reset(scope),
     switchTheme: (spec: string) => {
       const nextTheme = loadTheme(state.config.cwd, spec);
       setActiveTheme(nextTheme);

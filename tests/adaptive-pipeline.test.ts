@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AdaptiveLearner } from "../src/agent/adaptive-learner.ts";
+import { AdaptiveLearner, detectCliEnvironment } from "../src/agent/adaptive-learner.ts";
 import { detectMetaIntent } from "../src/agent/meta-intent.ts";
 import {
   classifyByRules,
@@ -98,12 +98,84 @@ describe("自适应学习引擎 (AdaptiveLearner) 与持久化进化", () => {
     expect(routed.tier).toBe("simple");
 
     // 快车道报错后立刻纠偏回慢车道
-    learner.recordRouteOutcome(query, "fast", {
-      toolCalls: 1,
-      hadToolError: true,
-      outputChars: 120,
+    const now = Date.now();
+    learner.recordRouteOutcome(
+      query,
+      "fast",
+      {
+        toolCalls: 1,
+        hadToolError: true,
+        outputChars: 120,
+      },
+      now,
+    );
+    expect(learner.getRouteBias(query, now)).toBe("slow");
+
+    // 7 天冷却期后不永久锁死，可随新的正向慢车道 overkill 恢复快车道
+    const afterCooldown = now + 8 * 24 * 3600 * 1000;
+    learner.recordRouteOutcome(
+      query,
+      "slow",
+      { toolCalls: 0, hadToolError: false, outputChars: 180 },
+      afterCooldown,
+    );
+    expect(learner.getRouteBias(query, afterCooldown)).toBe("fast");
+  });
+
+  test("防一根筋（连续失误熔断 + pin/mute 人工纠偏）、双层项目隔离、CLI 环境感知与脱敏导入导出", () => {
+    const dirA = makeTempDir("forkagent-proj-go-");
+    const dirB = makeTempDir("forkagent-proj-bun-");
+    const globalFile = join(makeTempDir("forkagent-global-"), "global.json");
+
+    writeFileSync(join(dirA, "go.mod"), "module demo\n", "utf-8");
+    writeFileSync(join(dirB, "bun.lock"), "", "utf-8");
+    writeFileSync(join(dirB, "tsconfig.json"), "{}\n", "utf-8");
+
+    expect(detectCliEnvironment(dirA)).toContain("go");
+    expect(detectCliEnvironment(dirB)).toEqual(["bun", "typescript"]);
+
+    const skills = [
+      makeMockSkill("go-helper", "Go 语言编译与排障"),
+      makeMockSkill("bun-helper", "Bun TypeScript 开发与测试"),
+      makeMockSkill("legacy-hot", "历史热门但最近坏掉的技能"),
+    ];
+
+    // 1. 连续失误熔断：即使历史 hits 很高，连续失败 2 次立刻熔断降权
+    const learnerA = new AdaptiveLearner({ cwd: dirA, globalFilePath: globalFile });
+    for (let i = 0; i < 5; i++) {
+      learnerA.recordSkillUse("legacy-hot", "日常任务", "success");
+    }
+    expect(learnerA.rankSkills(skills)[0]?.name).toBe("legacy-hot");
+    learnerA.recordSkillUse("legacy-hot", "日常任务", "failure");
+    learnerA.recordSkillUse("legacy-hot", "日常任务", "failure");
+    expect(learnerA.rankSkills(skills)[0]?.name).not.toBe("legacy-hot");
+
+    // 2. 人工 pin / mute 纠偏
+    learnerA.setSkillOverride("go-helper", "pin");
+    expect(learnerA.rankSkills(skills)[0]?.name).toBe("go-helper");
+    learnerA.setSkillOverride("go-helper", "mute");
+    expect(learnerA.scoreSkill(skills[0]!)).toBeLessThan(0);
+    learnerA.setSkillOverride("go-helper", null);
+
+    // 3. 项目层 2x 隔离 + CLI 环境栈冷启动加成
+    const learnerB = new AdaptiveLearner({ cwd: dirB, globalFilePath: globalFile });
+    learnerB.recordSkillUse("bun-helper", "运行测试", "success");
+    expect(learnerB.rankSkills(skills)[0]?.name).toBe("bun-helper");
+
+    // 4. 脱敏便携导出 + 跨项目无损合并导入
+    const bundlePath = join(dirB, "team-bundle.json");
+    const exported = learnerB.exportToFile(bundlePath, "project");
+    expect(exported.format).toBe("forkagent-adaptive-bundle");
+    expect(JSON.stringify(exported)).not.toContain(dirB); // 不含本机绝对路径
+
+    const freshDir = makeTempDir("forkagent-fresh-");
+    const freshLearner = new AdaptiveLearner({
+      cwd: freshDir,
+      globalFilePath: join(freshDir, "g.json"),
     });
-    expect(learner.getRouteBias(query)).toBe("slow");
+    const imp = freshLearner.importFromFile(bundlePath, { mode: "merge", scope: "project" });
+    expect(imp.skillsImported).toBeGreaterThanOrEqual(1);
+    expect(freshLearner.rankSkills(skills)[0]?.name).toBe("bun-helper");
   });
 });
 
@@ -189,6 +261,10 @@ describe("4 层感知管线（L0 元意图 / L2 无工具极速档 / L3 extra_di
       getCachedModels: () => [],
     });
     expect(learnComp.candidates.map((c) => c.value.trim())).toContain("stats");
+    expect(learnComp.candidates.map((c) => c.value.trim())).toContain("pin");
+    expect(learnComp.candidates.map((c) => c.value.trim())).toContain("mute");
+    expect(learnComp.candidates.map((c) => c.value.trim())).toContain("export");
+    expect(learnComp.candidates.map((c) => c.value.trim())).toContain("import");
     expect(learnComp.candidates.map((c) => c.value.trim())).toContain("reset");
   });
 });

@@ -1,4 +1,7 @@
-import type { AdaptiveLearnerSummary } from "../../agent/adaptive-learner.ts";
+import type {
+  AdaptiveLearnerSummary,
+  SkillManualOverride,
+} from "../../agent/adaptive-learner.ts";
 import type { HookManager } from "../../agent/hooks.ts";
 import type {
   PermissionCheckResult,
@@ -88,7 +91,19 @@ export interface SlashCommandContext {
   activateSkill: (name: string) => SkillMeta;
   deactivateSkill: (name?: string) => number;
   getAdaptiveLearnerSummary?: () => AdaptiveLearnerSummary;
-  resetAdaptiveLearner?: () => void;
+  setAdaptiveSkillOverride?: (
+    skillName: string,
+    override: SkillManualOverride | null,
+  ) => void;
+  exportAdaptiveBundle?: (
+    outPath: string,
+    scope?: "project" | "global" | "merged",
+  ) => { skillsCount: number; routesCount: number };
+  importAdaptiveBundle?: (
+    inPath: string,
+    opts?: { mode?: "merge" | "replace"; scope?: "project" | "global" | "both" },
+  ) => { skillsImported: number; routesImported: number };
+  resetAdaptiveLearner?: (scope?: "both" | "project" | "global") => void;
   refreshConfigNow: () => void;
   switchTheme: (spec: string) => Theme;
   switchUserName: (spec: string) => string;

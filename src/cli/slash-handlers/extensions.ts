@@ -34,38 +34,145 @@ export async function handleExtensionsSlashCommand(
 
   switch (cmd) {
     case "/learn": {
-      const subCmd = rest[0]?.toLowerCase();
-      if (subCmd === "stats" || subCmd === "status") {
-        const sum = ctx.getAdaptiveLearnerSummary?.();
-        if (!sum) {
-          console.log(`${ANSI.dim}当前环境未启用自适应学习账本。${ANSI.reset}\n`);
+      const subCmd = rest[0]?.toLowerCase() ?? "";
+      const learnSubHandlers: Record<string, () => boolean> = {
+        stats: () => {
+          const sum = ctx.getAdaptiveLearnerSummary?.();
+          if (!sum) {
+            console.log(`${ANSI.dim}当前环境未启用自适应学习账本。${ANSI.reset}\n`);
+            return false;
+          }
+          const envLabel = sum.envTags.length > 0 ? sum.envTags.join(", ") : "(未识别)";
+          console.log(
+            `\n${ANSI.cyan}🧠 自适应学习账本${ANSI.reset} ${ANSI.dim}(CLI 环境栈: ${envLabel})${ANSI.reset}`,
+          );
+          if (sum.projectFilePath) {
+            console.log(`  ${ANSI.dim}项目层 (2x)${ANSI.reset}: ${sum.projectFilePath}`);
+          }
+          console.log(`  ${ANSI.dim}全局层 (1x)${ANSI.reset}: ${sum.globalFilePath}`);
+          console.log(
+            `  已追踪技能: ${sum.trackedSkills} 个 · 路由纠偏特征: ${sum.trackedRouteSignatures} 条 ` +
+              `${ANSI.dim}(快车道偏置 ${sum.fastBiasCount} / 慢车道偏置 ${sum.slowBiasCount})${ANSI.reset}`,
+          );
+          if (sum.topSkills.length > 0) {
+            console.log(`  ${ANSI.green}高频常用技能:${ANSI.reset}`);
+            for (const s of sum.topSkills) {
+              const badge =
+                s.override === "pin"
+                  ? " 📌pin"
+                  : s.override === "mute"
+                    ? " 🔇mute"
+                    : s.recentStreak <= -2
+                      ? " ⚠熔断"
+                      : "";
+              console.log(
+                `    $${s.name}${badge} ${ANSI.dim}(使用 ${s.hits} 次 · 成功率 ${Math.round(s.successRate * 100)}%)${ANSI.reset}`,
+              );
+            }
+          }
+          console.log(
+            `${ANSI.dim}子命令: /learn stats | pin <名> | mute <名> | unpin <名> | export [路径] | import <路径> | reset${ANSI.reset}\n`,
+          );
           return false;
-        }
-        console.log(
-          `\n${ANSI.cyan}🧠 自适应学习账本${ANSI.reset} ${ANSI.dim}(${sum.filePath})${ANSI.reset}`,
-        );
-        console.log(
-          `  已追踪技能: ${sum.trackedSkills} 个 · 路由纠偏特征: ${sum.trackedRouteSignatures} 条 ` +
-            `${ANSI.dim}(快车道偏置 ${sum.fastBiasCount} / 慢车道偏置 ${sum.slowBiasCount})${ANSI.reset}`,
-        );
-        if (sum.topSkills.length > 0) {
-          console.log(`  ${ANSI.green}高频常用技能:${ANSI.reset}`);
-          for (const s of sum.topSkills) {
+        },
+        pin: () => {
+          const name = rest[1]?.trim().replace(/^\$/, "");
+          if (!name) {
+            console.log(`${ANSI.yellow}用法: /learn pin <技能名>（人工置顶推荐该技能）${ANSI.reset}\n`);
+            return false;
+          }
+          ctx.setAdaptiveSkillOverride?.(name, "pin");
+          console.log(`${ANSI.green}📌 已置顶技能 [$${name}]（下次推荐与路由将优先展示）。${ANSI.reset}\n`);
+          return false;
+        },
+        mute: () => {
+          const name = rest[1]?.trim().replace(/^\$/, "");
+          if (!name) {
+            console.log(`${ANSI.yellow}用法: /learn mute <技能名>（人工屏蔽该技能，不再优先推荐）${ANSI.reset}\n`);
+            return false;
+          }
+          ctx.setAdaptiveSkillOverride?.(name, "mute");
+          console.log(`${ANSI.yellow}🔇 已屏蔽技能 [$${name}]（可用 /learn unpin ${name} 恢复）。${ANSI.reset}\n`);
+          return false;
+        },
+        unpin: () => {
+          const name = rest[1]?.trim().replace(/^\$/, "");
+          if (!name) {
+            console.log(`${ANSI.yellow}用法: /learn unpin <技能名>（取消 pin/mute 人工覆盖）${ANSI.reset}\n`);
+            return false;
+          }
+          ctx.setAdaptiveSkillOverride?.(name, null);
+          console.log(`${ANSI.green}✓ 已取消技能 [$${name}] 的人工覆盖，恢复自动学习排序。${ANSI.reset}\n`);
+          return false;
+        },
+        export: () => {
+          const isGlobal = rest.includes("--global") || rest.includes("-g");
+          const isProject = rest.includes("--project") || rest.includes("-p");
+          const fileArg = rest
+            .slice(1)
+            .find((t) => !t.startsWith("-"))
+            ?.trim();
+          const outPath = fileArg || "forkagent-adaptive-bundle.json";
+          const scope = isGlobal ? "global" : isProject ? "project" : "merged";
+          try {
+            const res = ctx.exportAdaptiveBundle?.(outPath, scope);
             console.log(
-              `    $${s.name} ${ANSI.dim}(使用 ${s.hits} 次 · 成功率 ${Math.round(s.successRate * 100)}%)${ANSI.reset}`,
+              `${ANSI.green}✓ 已导出脱敏学习包至 ${outPath}${ANSI.reset} ` +
+                `${ANSI.dim}(scope=${scope} · ${res?.skillsCount ?? 0} 个技能偏好 / ${res?.routesCount ?? 0} 条路由特征，不含密钥与本机路径)${ANSI.reset}\n`,
+            );
+          } catch (err) {
+            console.error(
+              `${ANSI.red}[导出失败] ${err instanceof Error ? err.message : String(err)}${ANSI.reset}\n`,
             );
           }
-        }
-        console.log(
-          `${ANSI.dim}提示: 输入 /learn reset 可重置账本；/learn [主题] 从当前对话提炼新 Skill。${ANSI.reset}\n`,
-        );
-        return false;
-      }
-      if (subCmd === "reset" || subCmd === "clear") {
-        ctx.resetAdaptiveLearner?.();
-        console.log(`${ANSI.green}✓ 已清空自适应学习账本，恢复初始排序与路由偏置。${ANSI.reset}\n`);
-        return false;
-      }
+          return false;
+        },
+        import: () => {
+          const isReplace = rest.includes("--replace");
+          const isGlobal = rest.includes("--global") || rest.includes("-g");
+          const fileArg = rest
+            .slice(1)
+            .find((t) => !t.startsWith("-"))
+            ?.trim();
+          if (!fileArg) {
+            console.log(
+              `${ANSI.yellow}用法: /learn import <路径.json> [--replace] [--global]${ANSI.reset}\n`,
+            );
+            return false;
+          }
+          try {
+            const res = ctx.importAdaptiveBundle?.(fileArg, {
+              mode: isReplace ? "replace" : "merge",
+              scope: isGlobal ? "global" : "project",
+            });
+            console.log(
+              `${ANSI.green}✓ 已${isReplace ? "替换" : "合并"}导入学习包 ${fileArg}${ANSI.reset} ` +
+                `${ANSI.dim}(${res?.skillsImported ?? 0} 个技能偏好 / ${res?.routesImported ?? 0} 条路由特征)${ANSI.reset}\n`,
+            );
+          } catch (err) {
+            console.error(
+              `${ANSI.red}[导入失败] ${err instanceof Error ? err.message : String(err)}${ANSI.reset}\n`,
+            );
+          }
+          return false;
+        },
+        reset: () => {
+          const isGlobal = rest.includes("--global") || rest.includes("-g");
+          const isProject = rest.includes("--project") || rest.includes("-p");
+          const scope = isGlobal ? "global" : isProject ? "project" : "both";
+          ctx.resetAdaptiveLearner?.(scope);
+          console.log(
+            `${ANSI.green}✓ 已清空自适应学习账本 (scope=${scope})，恢复初始排序与路由偏置。${ANSI.reset}\n`,
+          );
+          return false;
+        },
+      };
+      learnSubHandlers.status = learnSubHandlers.stats!;
+      learnSubHandlers.clear = learnSubHandlers.reset!;
+      learnSubHandlers.unmute = learnSubHandlers.unpin!;
+
+      const subHandler = learnSubHandlers[subCmd];
+      if (subHandler) return subHandler();
 
       const cfg = ctx.getConfig();
       let isGlobal = false;

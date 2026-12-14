@@ -203,7 +203,7 @@ export class ReplSessionState {
       this.config.budget,
       this.config.pricing,
     );
-    this.adaptiveLearner = new AdaptiveLearner();
+    this.adaptiveLearner = new AdaptiveLearner({ cwd: this.config.cwd });
     this.debugMode = Boolean(opts.debugMode);
     this.permissionMode = opts.initialMode ?? "auto";
     this.patternRegistry = opts.patterns ?? createDefaultPatternRegistry();

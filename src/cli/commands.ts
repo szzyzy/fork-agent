@@ -420,22 +420,102 @@ const SKILL_COMMANDS: CommandNode[] = [
   },
   {
     name: "/learn",
-    usage: "/learn [stats | reset | [-g] [-u <名>] [主题]]",
-    desc: "由小脑从当前对话提炼新 Skill、更新旧 Skill，或查看/重置自适应学习账本",
+    usage: "/learn [stats | pin | mute | unpin | export | import | reset | [-g] [-u <名>] [主题]]",
+    desc: "由小脑提炼/更新 Skill，或管理可持久化的自适应学习账本（纠偏、导出/导入、重置）",
     group: "skill",
     takesArgs: true,
     subcommands: [
       {
         name: "stats",
         usage: "/learn stats",
-        desc: "查看持久化自适应学习账本（高频技能命中率与快慢车道纠偏统计）",
+        desc: "查看双层自适应学习账本（CLI 环境栈、高频技能、连胜/熔断与路由纠偏）",
         aliases: ["status"],
       },
       {
+        name: "pin",
+        usage: "/learn pin <技能名>",
+        desc: "人工置顶推荐指定技能（纠偏）",
+        args: [
+          {
+            name: "技能名",
+            desc: "要置顶的技能名",
+            required: true,
+            complete: (ctx) =>
+              (getHostCtx(ctx).getSkills?.() ?? []).map((s) => ({
+                value: s.name,
+                label: s.name,
+                desc: s.description,
+                submitOnEnter: true,
+              })),
+          },
+        ],
+      },
+      {
+        name: "mute",
+        usage: "/learn mute <技能名>",
+        desc: "人工屏蔽指定技能，不再优先推荐（纠偏）",
+        args: [
+          {
+            name: "技能名",
+            desc: "要屏蔽的技能名",
+            required: true,
+            complete: (ctx) =>
+              (getHostCtx(ctx).getSkills?.() ?? []).map((s) => ({
+                value: s.name,
+                label: s.name,
+                desc: s.description,
+                submitOnEnter: true,
+              })),
+          },
+        ],
+      },
+      {
+        name: "unpin",
+        usage: "/learn unpin <技能名>",
+        desc: "取消指定技能的 pin/mute 人工覆盖，恢复自动学习（别名 unmute）",
+        aliases: ["unmute"],
+        args: [
+          {
+            name: "技能名",
+            desc: "要恢复自动学习的技能名",
+            required: true,
+            complete: (ctx) =>
+              (getHostCtx(ctx).getSkills?.() ?? []).map((s) => ({
+                value: s.name,
+                label: s.name,
+                desc: s.description,
+                submitOnEnter: true,
+              })),
+          },
+        ],
+      },
+      {
+        name: "export",
+        usage: "/learn export [路径.json] [--project|--global]",
+        desc: "导出脱敏便携学习包（不含密钥与绝对路径，可跨机/团队复制）",
+        options: [
+          { flag: "--project", aliases: ["-p"], desc: "仅导出当前项目层学习经验" },
+          { flag: "--global", aliases: ["-g"], desc: "仅导出全局层学习经验" },
+        ],
+      },
+      {
+        name: "import",
+        usage: "/learn import <路径.json> [--replace] [--global]",
+        desc: "从脱敏学习包导入经验（默认无损合并 merge，--replace 覆盖）",
+        options: [
+          { flag: "--replace", desc: "替换当前账本而非合并" },
+          { flag: "--global", aliases: ["-g"], desc: "导入到全局层（默认导入当前项目层）" },
+        ],
+      },
+      {
         name: "reset",
-        usage: "/learn reset",
+        usage: "/learn reset [--project|--global]",
         desc: "清空自适应学习账本（恢复初始排序与路由偏置）",
         aliases: ["clear"],
+        options: [
+          { flag: "--project", aliases: ["-p"], desc: "仅清空当前项目层" },
+          { flag: "--global", aliases: ["-g"], desc: "仅清空全局层" },
+        ],
       },
     ],
     options: [
