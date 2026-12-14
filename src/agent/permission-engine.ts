@@ -1,0 +1,615 @@
+import { readdirSync } from "node:fs";
+import { isAbsolute, join, relative, resolve } from "node:path";
+import type { ToolCall } from "../llm/types.ts";
+import {
+  isReadOnlyBashCommand,
+  type PermissionCheckAction,
+  type PermissionCheckResult,
+  type PermissionCheckSource,
+  type PermissionMode,
+  type PermissionRulesConfig,
+} from "./permission.ts";
+
+export type PathRelation =
+  | "inside_project"
+  | "outside_project"
+  | "non_path";
+
+export interface PathAnalysis {
+  relation: PathRelation;
+  /** 项目内时为 POSIX 风格相对路径（如 `src/index.ts`），项目外时为解析后的绝对路径 */
+  normalized: string;
+  isSensitive: boolean;
+}
+
+export interface PermissionDecisionRecord {
+  ts: number;
+  tool: string;
+  target: string;
+  pathRelation: PathRelation;
+  action: PermissionCheckAction;
+  source: PermissionCheckSource;
+  matchedRule?: string;
+  elapsedMs: number;
+}
+
+export interface PermissionEngineStats {
+  cwd: string;
+  ruleCounts: { allow: number; deny: number; total: number };
+  compileMs: number;
+  decisions: {
+    total: number;
+    accepted: number;
+    rejected: number;
+    asked: number;
+  };
+}
+
+export interface ProjectPathImpactItem {
+  path: string;
+  isDir: boolean;
+  action: PermissionCheckAction;
+  source: PermissionCheckSource;
+  matchedRule?: string;
+}
+
+export interface ProjectImpactReport {
+  cwd: string;
+  tool: string;
+  mode: PermissionMode;
+  totalPaths: number;
+  dirCount: number;
+  fileCount: number;
+  acceptedCount: number;
+  rejectedCount: number;
+  askedCount: number;
+  rejectedSamples: ProjectPathImpactItem[];
+  acceptedByRuleSamples: ProjectPathImpactItem[];
+  askedSamples: ProjectPathImpactItem[];
+  elapsedMs: number;
+}
+
+interface CompiledRule {
+  raw: string;
+  tool: string;
+  regex: RegExp | null;
+}
+
+interface CompiledRuleIndex {
+  byTool: Map<string, CompiledRule[]>;
+  wildcard: CompiledRule[];
+}
+
+const WRITE_TOOL_NAMES = new Set(["write", "edit", "bash"]);
+const PATH_TOOL_NAMES = new Set(["write", "edit", "read", "glob", "grep"]);
+const IGNORED_SCAN_DIRS = new Set([
+  "node_modules",
+  ".git",
+  ".forkagent",
+  "dist",
+  "build",
+  "coverage",
+  ".next",
+  ".turbo",
+]);
+const SENSITIVE_PATH_REGEX =
+  /(?:^|\/)(?:\.env(?:\..+)?|id_rsa|id_ed25519|.*\.pem|.*\.key|credentials\.json|secrets?\.(?:ya?ml|json))$/i;
+const MAX_AUDIT_RECORDS = 50;
+const MAX_IMPACT_SCAN_PATHS = 1200;
+
+function toPosix(p: string): string {
+  return p.replace(/\\/g, "/");
+}
+
+function compileGlobRegex(pattern: string): RegExp {
+  const normalized = toPosix(pattern.trim()).replace(/^\.\//, "");
+  const effective = normalized.endsWith("/") ? `${normalized}*` : normalized;
+  const escaped = effective
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*/g, ".*")
+    .replace(/\?/g, ".");
+  return new RegExp(`^${escaped}$`, "i");
+}
+
+export function compilePermissionRule(rule: string): CompiledRule | null {
+  const trimmed = rule.trim();
+  if (!trimmed) return null;
+  const m = trimmed.match(/^(\*|[a-zA-Z0-9_.-]+)(?:\((.*)\))?$/);
+  if (!m) return null;
+  const tool = m[1]!;
+  const pattern = m[2]?.trim();
+  const regex = !pattern || pattern === "*" ? null : compileGlobRegex(pattern);
+  return { raw: trimmed, tool, regex };
+}
+
+function buildRuleIndex(rules: string[]): CompiledRuleIndex {
+  const byTool = new Map<string, CompiledRule[]>();
+  const wildcard: CompiledRule[] = [];
+  for (const r of rules) {
+    const compiled = compilePermissionRule(r);
+    if (!compiled) continue;
+    if (compiled.tool === "*") {
+      wildcard.push(compiled);
+      continue;
+    }
+    const bucket = byTool.get(compiled.tool);
+    if (bucket) {
+      bucket.push(compiled);
+    } else {
+      byTool.set(compiled.tool, [compiled]);
+    }
+  }
+  return { byTool, wildcard };
+}
+
+/**
+ * 分析目标路径与当前项目根目录的关系：
+ * - 项目内：统一归一化为 POSIX 相对路径（如 `src/index.ts`），防止绝对路径或 `./` 绕过规则
+ * - 项目外：标记 `outside_project` 并保留规范化绝对路径
+ */
+export function analyzeProjectPath(rawPath: string, cwd: string): PathAnalysis {
+  const trimmed = rawPath.trim();
+  if (!trimmed) {
+    return { relation: "non_path", normalized: "", isSensitive: false };
+  }
+  const root = resolve(cwd);
+  const abs = isAbsolute(trimmed) ? resolve(trimmed) : resolve(root, trimmed);
+  const rel = toPosix(relative(root, abs));
+  const isOutside = rel === ".." || rel.startsWith("../") || isAbsolute(rel);
+  const normalized = isOutside ? toPosix(abs) : rel || ".";
+  return {
+    relation: isOutside ? "outside_project" : "inside_project",
+    normalized,
+    isSensitive: SENSITIVE_PATH_REGEX.test(normalized),
+  };
+}
+
+function extractRawTarget(call: ToolCall): { raw: string; isPathTool: boolean } {
+  const argsText = call.arguments || "";
+  if (call.name === "bash") {
+    try {
+      const parsed = JSON.parse(argsText || "{}") as Record<string, unknown>;
+      return {
+        raw: typeof parsed.command === "string" ? parsed.command.trim() : "",
+        isPathTool: false,
+      };
+    } catch {
+      return { raw: argsText, isPathTool: false };
+    }
+  }
+  if (PATH_TOOL_NAMES.has(call.name)) {
+    try {
+      const parsed = JSON.parse(argsText || "{}") as Record<string, unknown>;
+      const p =
+        typeof parsed.path === "string"
+          ? parsed.path
+          : typeof parsed.file_path === "string"
+            ? parsed.file_path
+            : "";
+      return { raw: p.trim(), isPathTool: true };
+    } catch {
+      return { raw: argsText.trim(), isPathTool: true };
+    }
+  }
+  return { raw: argsText, isPathTool: false };
+}
+
+function findMatchedRule(
+  index: CompiledRuleIndex,
+  toolName: string,
+  candidatesToTest: string[],
+): string | null {
+  const testList = (list: CompiledRule[] | undefined): string | null => {
+    if (!list || list.length === 0) return null;
+    for (const rule of list) {
+      if (!rule.regex) return rule.raw;
+      for (const candidate of candidatesToTest) {
+        if (rule.regex.test(candidate)) return rule.raw;
+      }
+    }
+    return null;
+  };
+  return testList(index.byTool.get(toolName)) ?? testList(index.wildcard);
+}
+
+export interface PermissionEngineOptions {
+  cwd?: string;
+  getMode: () => PermissionMode;
+  getRules?: () => PermissionRulesConfig | undefined;
+}
+
+/**
+ * 独立的权限判定与项目路径影响分析引擎（PermissionEngine）：
+ * - 预编译按工具名分桶的 O(1) 规则索引（规则未变时热路径 0 次正则编译）
+ * - 自动识别项目内/外路径并归一化相对路径，防止绝对路径与 `./` 绕过
+ * - 记录运行时 accept/reject/ask 审计账本，并支持全项目关联路径影响扫描
+ */
+export class PermissionEngine {
+  private readonly getModeFn: () => PermissionMode;
+  private readonly getRulesFn?: () => PermissionRulesConfig | undefined;
+  private readonly cwd: string;
+
+  private readonly sessionAllowed = new Set<string>();
+  private readonly runtimeAllowAdd = new Set<string>();
+  private readonly runtimeDenyAdd = new Set<string>();
+  private readonly runtimeRemovedAllow = new Set<string>();
+  private readonly runtimeRemovedDeny = new Set<string>();
+  private runtimeVersion = 0;
+
+  private cachedConfigRef: PermissionRulesConfig | undefined;
+  private cachedConfigSig = "";
+  private cachedVersion = -1;
+  private cachedCompileMs = 0;
+  private cachedRules: PermissionRulesConfig = { allow: [], deny: [] };
+  private cachedAllowIndex: CompiledRuleIndex = { byTool: new Map(), wildcard: [] };
+  private cachedDenyIndex: CompiledRuleIndex = { byTool: new Map(), wildcard: [] };
+
+  private readonly auditLog: PermissionDecisionRecord[] = [];
+  private decisionCounts = { total: 0, accepted: 0, rejected: 0, asked: 0 };
+
+  constructor(options: PermissionEngineOptions) {
+    this.cwd = resolve(options.cwd ?? process.cwd());
+    this.getModeFn = options.getMode;
+    this.getRulesFn = options.getRules;
+  }
+
+  private ensureCompiled(): {
+    rules: PermissionRulesConfig;
+    allowIndex: CompiledRuleIndex;
+    denyIndex: CompiledRuleIndex;
+  } {
+    const raw = this.getRulesFn?.();
+    const sig =
+      raw === this.cachedConfigRef
+        ? this.cachedConfigSig
+        : `${(raw?.allow ?? []).join("\u0000")}||${(raw?.deny ?? []).join("\u0000")}`;
+    if (
+      raw === this.cachedConfigRef &&
+      sig === this.cachedConfigSig &&
+      this.cachedVersion === this.runtimeVersion
+    ) {
+      return {
+        rules: this.cachedRules,
+        allowIndex: this.cachedAllowIndex,
+        denyIndex: this.cachedDenyIndex,
+      };
+    }
+
+    const t0 = performance.now();
+    const allowSet = new Set<string>();
+    for (const r of raw?.allow ?? []) {
+      if (!this.runtimeRemovedAllow.has(r)) allowSet.add(r);
+    }
+    for (const r of this.runtimeAllowAdd) allowSet.add(r);
+
+    const denySet = new Set<string>();
+    for (const r of raw?.deny ?? []) {
+      if (!this.runtimeRemovedDeny.has(r)) denySet.add(r);
+    }
+    for (const r of this.runtimeDenyAdd) denySet.add(r);
+
+    this.cachedConfigRef = raw;
+    this.cachedConfigSig = sig;
+    this.cachedVersion = this.runtimeVersion;
+    this.cachedRules = { allow: [...allowSet], deny: [...denySet] };
+    this.cachedAllowIndex = buildRuleIndex(this.cachedRules.allow);
+    this.cachedDenyIndex = buildRuleIndex(this.cachedRules.deny);
+    this.cachedCompileMs = Number((performance.now() - t0).toFixed(3));
+    return {
+      rules: this.cachedRules,
+      allowIndex: this.cachedAllowIndex,
+      denyIndex: this.cachedDenyIndex,
+    };
+  }
+
+  getRules(): PermissionRulesConfig {
+    const { rules } = this.ensureCompiled();
+    return { allow: [...rules.allow], deny: [...rules.deny] };
+  }
+
+  getSessionApprovals(): string[] {
+    return [...this.sessionAllowed];
+  }
+
+  allowForSession(toolName: string): void {
+    this.sessionAllowed.add(toolName);
+  }
+
+  resetSessionApprovals(): void {
+    this.sessionAllowed.clear();
+  }
+
+  resetRuntimeRules(): void {
+    this.runtimeAllowAdd.clear();
+    this.runtimeDenyAdd.clear();
+    this.runtimeRemovedAllow.clear();
+    this.runtimeRemovedDeny.clear();
+    this.runtimeVersion++;
+  }
+
+  addRule(kind: "allow" | "deny", rule: string): { added: boolean; rule: string } {
+    const normalized = rule.trim();
+    const cur = this.ensureCompiled().rules;
+    const targetList = kind === "allow" ? cur.allow : cur.deny;
+    const already = targetList.includes(normalized);
+    if (kind === "allow") {
+      this.runtimeRemovedAllow.delete(normalized);
+      this.runtimeAllowAdd.add(normalized);
+    } else {
+      this.runtimeRemovedDeny.delete(normalized);
+      this.runtimeDenyAdd.add(normalized);
+    }
+    this.runtimeVersion++;
+    return { added: !already, rule: normalized };
+  }
+
+  removeRule(rule: string): { removedFrom: Array<"allow" | "deny"> } {
+    const normalized = rule.trim();
+    const cur = this.ensureCompiled().rules;
+    const removedFrom: Array<"allow" | "deny"> = [];
+    if (cur.allow.includes(normalized)) {
+      this.runtimeAllowAdd.delete(normalized);
+      this.runtimeRemovedAllow.add(normalized);
+      removedFrom.push("allow");
+    }
+    if (cur.deny.includes(normalized)) {
+      this.runtimeDenyAdd.delete(normalized);
+      this.runtimeRemovedDeny.add(normalized);
+      removedFrom.push("deny");
+    }
+    if (removedFrom.length > 0) this.runtimeVersion++;
+    return { removedFrom };
+  }
+
+  getStats(): PermissionEngineStats {
+    const { rules } = this.ensureCompiled();
+    return {
+      cwd: this.cwd,
+      ruleCounts: {
+        allow: rules.allow.length,
+        deny: rules.deny.length,
+        total: rules.allow.length + rules.deny.length,
+      },
+      compileMs: this.cachedCompileMs,
+      decisions: { ...this.decisionCounts },
+    };
+  }
+
+  getRecentDecisions(limit = 20): PermissionDecisionRecord[] {
+    return this.auditLog.slice(-Math.max(1, limit)).reverse();
+  }
+
+  /**
+   * 极速判定单次工具调用。
+   * `recordAudit = true` 时记入运行时审计账本（真实工具执行时开启，check/report 模拟时不污染账本）。
+   */
+  evaluate(
+    call: ToolCall,
+    opts?: { modeOverride?: PermissionMode; recordAudit?: boolean },
+  ): PermissionCheckResult {
+    const t0 = performance.now();
+    const { allowIndex, denyIndex } = this.ensureCompiled();
+    const extracted = extractRawTarget(call);
+    const pathInfo = extracted.isPathTool
+      ? analyzeProjectPath(extracted.raw, this.cwd)
+      : { relation: "non_path" as PathRelation, normalized: extracted.raw, isSensitive: false };
+
+    const matchTargets: string[] = [];
+    if (pathInfo.normalized) matchTargets.push(pathInfo.normalized);
+    if (extracted.raw && extracted.raw !== pathInfo.normalized) {
+      matchTargets.push(extracted.raw.replace(/^\.\//, ""));
+    }
+    if (matchTargets.length === 0) matchTargets.push("");
+
+    const finalize = (
+      action: PermissionCheckAction,
+      source: PermissionCheckSource,
+      reason: string,
+      matchedRule?: string,
+    ): PermissionCheckResult => {
+      const elapsedMs = Number((performance.now() - t0).toFixed(3));
+      if (opts?.recordAudit) {
+        this.decisionCounts.total++;
+        const counterKey: Record<PermissionCheckAction, "accepted" | "rejected" | "asked"> = {
+          allow: "accepted",
+          deny: "rejected",
+          ask: "asked",
+        };
+        this.decisionCounts[counterKey[action]]++;
+        this.auditLog.push({
+          ts: Date.now(),
+          tool: call.name,
+          target: pathInfo.normalized || extracted.raw,
+          pathRelation: pathInfo.relation,
+          action,
+          source,
+          ...(matchedRule ? { matchedRule } : {}),
+          elapsedMs,
+        });
+        if (this.auditLog.length > MAX_AUDIT_RECORDS) {
+          this.auditLog.splice(0, this.auditLog.length - MAX_AUDIT_RECORDS);
+        }
+      }
+      return {
+        action,
+        source,
+        ...(matchedRule ? { matchedRule } : {}),
+        pathRelation: pathInfo.relation,
+        normalizedTarget: pathInfo.normalized,
+        reason,
+        elapsedMs,
+      };
+    };
+
+    const matchedDeny = findMatchedRule(denyIndex, call.name, matchTargets);
+    if (matchedDeny) {
+      return finalize(
+        "deny",
+        "deny_rule",
+        `[权限规则拒绝] 工具 "${call.name}" 命中了 deny 规则 "${matchedDeny}"，已拦截。`,
+        matchedDeny,
+      );
+    }
+
+    const mode = opts?.modeOverride ?? this.getModeFn();
+    if (mode === "auto") {
+      const scopeHint =
+        pathInfo.relation === "outside_project" ? "（注意：目标位于项目目录之外）" : "";
+      return finalize(
+        "allow",
+        "auto_mode",
+        `当前为 auto 模式且未命中 deny 规则，直接放行${scopeHint}。`,
+      );
+    }
+
+    if (!WRITE_TOOL_NAMES.has(call.name)) {
+      return finalize(
+        "allow",
+        "readonly_tool",
+        `工具 "${call.name}" 为只读/非写工具，直接放行。`,
+      );
+    }
+
+    if (call.name === "bash" && isReadOnlyBashCommand(extracted.raw)) {
+      return finalize(
+        "allow",
+        "readonly_bash",
+        `只读 bash 命令，在 ${mode} 模式下直接放行。`,
+      );
+    }
+
+    if (mode === "plan") {
+      return finalize(
+        "deny",
+        "plan_mode",
+        `[Plan 只读模式] 当前处于只读规划模式，已拦截写操作工具 "${call.name}"。请先给出完整方案与修改计划，待用户输入 /mode auto（或 /plan 关闭只读模式）后再动手执行。`,
+      );
+    }
+
+    const matchedAllow = findMatchedRule(allowIndex, call.name, matchTargets);
+    if (matchedAllow) {
+      return finalize(
+        "allow",
+        "allow_rule",
+        `命中 allow 规则 "${matchedAllow}"，ask 模式下免审批放行。`,
+        matchedAllow,
+      );
+    }
+
+    if (this.sessionAllowed.has(call.name)) {
+      return finalize(
+        "allow",
+        "session_allowed",
+        `工具 "${call.name}" 已在本会话临时放行列表中，直接放行。`,
+      );
+    }
+
+    return finalize(
+      "ask",
+      "ask_prompt",
+      `当前为 ask 模式且未命中 allow 规则，执行前需用户交互审批。`,
+    );
+  }
+
+  /**
+   * 扫描当前项目所有关联路径，批量通过预编译引擎判定，
+   * 汇报总路径数以及哪些是 REJECT / ACCEPT / ASK。
+   */
+  scanProjectImpact(opts?: {
+    tool?: string;
+    modeOverride?: PermissionMode;
+    maxSamples?: number;
+  }): ProjectImpactReport {
+    const t0 = performance.now();
+    const tool = (opts?.tool ?? "write").trim() || "write";
+    const mode = opts?.modeOverride ?? this.getModeFn();
+    const maxSamples = opts?.maxSamples ?? 15;
+
+    const entries: Array<{ rel: string; isDir: boolean }> = [];
+    const walk = (dir: string, relPrefix: string, depth: number): void => {
+      if (depth > 5 || entries.length >= MAX_IMPACT_SCAN_PATHS) return;
+      let items;
+      try {
+        items = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const item of items) {
+        if (entries.length >= MAX_IMPACT_SCAN_PATHS) break;
+        if (IGNORED_SCAN_DIRS.has(item.name) || item.name === ".DS_Store") {
+          continue;
+        }
+        const rel = relPrefix ? `${relPrefix}/${item.name}` : item.name;
+        if (item.isDirectory()) {
+          entries.push({ rel: `${rel}/`, isDir: true });
+          walk(join(dir, item.name), rel, depth + 1);
+        } else if (item.isFile()) {
+          entries.push({ rel, isDir: false });
+        }
+      }
+    };
+    walk(this.cwd, "", 0);
+
+    let dirCount = 0;
+    let fileCount = 0;
+    let acceptedCount = 0;
+    let rejectedCount = 0;
+    let askedCount = 0;
+    const rejectedSamples: ProjectPathImpactItem[] = [];
+    const acceptedByRuleSamples: ProjectPathImpactItem[] = [];
+    const askedSamples: ProjectPathImpactItem[] = [];
+
+    for (const entry of entries) {
+      if (entry.isDir) dirCount++;
+      else fileCount++;
+      const verdict = this.evaluate(
+        {
+          id: "impact-scan",
+          name: tool,
+          arguments: JSON.stringify({ path: entry.rel }),
+        },
+        { modeOverride: mode, recordAudit: false },
+      );
+      const record: ProjectPathImpactItem = {
+        path: entry.rel,
+        isDir: entry.isDir,
+        action: verdict.action,
+        source: verdict.source,
+        ...(verdict.matchedRule ? { matchedRule: verdict.matchedRule } : {}),
+      };
+      const onAction: Record<PermissionCheckAction, () => void> = {
+        deny: () => {
+          rejectedCount++;
+          if (rejectedSamples.length < maxSamples) rejectedSamples.push(record);
+        },
+        allow: () => {
+          acceptedCount++;
+          if (verdict.matchedRule && acceptedByRuleSamples.length < maxSamples) {
+            acceptedByRuleSamples.push(record);
+          }
+        },
+        ask: () => {
+          askedCount++;
+          if (askedSamples.length < maxSamples) askedSamples.push(record);
+        },
+      };
+      onAction[verdict.action]();
+    }
+
+    return {
+      cwd: this.cwd,
+      tool,
+      mode,
+      totalPaths: entries.length,
+      dirCount,
+      fileCount,
+      acceptedCount,
+      rejectedCount,
+      askedCount,
+      rejectedSamples,
+      acceptedByRuleSamples,
+      askedSamples,
+      elapsedMs: Number((performance.now() - t0).toFixed(2)),
+    };
+  }
+}

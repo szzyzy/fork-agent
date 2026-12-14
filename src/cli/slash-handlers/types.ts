@@ -1,8 +1,11 @@
 import type { HookManager } from "../../agent/hooks.ts";
 import type {
   PermissionCheckResult,
+  PermissionDecisionRecord,
+  PermissionEngineStats,
   PermissionMode,
   PermissionRulesConfig,
+  ProjectImpactReport,
 } from "../../agent/permission.ts";
 import type { ToolCall } from "../../llm/types.ts";
 import type { SkillMeta } from "../../agent/skills.ts";
@@ -46,6 +49,13 @@ export interface SlashCommandContext {
     addRule: (kind: "allow" | "deny", rule: string) => { added: boolean; rule: string };
     removeRule: (rule: string) => { removedFrom: Array<"allow" | "deny"> };
     check: (call: ToolCall, modeOverride?: PermissionMode) => PermissionCheckResult;
+    getStats: () => PermissionEngineStats;
+    getRecentDecisions: (limit?: number) => PermissionDecisionRecord[];
+    scanProjectImpact: (opts?: {
+      tool?: string;
+      modeOverride?: PermissionMode;
+      maxSamples?: number;
+    }) => ProjectImpactReport;
   };
   getReasoningEffort: () => ReasoningEffortSetting;
   setReasoningEffort: (level: ReasoningEffortSetting, persist?: boolean) => void;

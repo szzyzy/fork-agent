@@ -109,6 +109,9 @@ export function buildSlashCommandContext(
       addRule: (kind, rule) => state.permissionHook.addRule(kind, rule),
       removeRule: (rule) => state.permissionHook.removeRule(rule),
       check: (call, modeOverride) => state.permissionHook.check(call, modeOverride),
+      getStats: () => state.permissionHook.getStats(),
+      getRecentDecisions: (limit) => state.permissionHook.getRecentDecisions(limit),
+      scanProjectImpact: (opts) => state.permissionHook.scanProjectImpact(opts),
     }),
     getReasoningEffort: () => state.getCurrentReasoningEffort(),
     setReasoningEffort: (level, persist = true) => {

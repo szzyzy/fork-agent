@@ -679,9 +679,20 @@ export async function handleConfigSlashCommand(
         const rules = summary?.rules ??
           ctx.getConfig().permissions ?? { allow: [], deny: [] };
         const sessionAllowed = summary?.sessionAllowed ?? [];
+        const stats = summary?.getStats();
         console.log(
-          `\n${ANSI.cyan}🛡 权限策略概览${ANSI.reset} ${ANSI.dim}(当前模式: ${mode})${ANSI.reset}`,
+          `\n${ANSI.cyan}🛡 权限引擎概览${ANSI.reset} ${ANSI.dim}(模式: ${mode} · 规则: ${rules.allow.length + rules.deny.length} 条${stats ? ` · 编译 ${stats.compileMs}ms` : ""})${ANSI.reset}`,
         );
+        if (stats) {
+          console.log(
+            `  ${ANSI.dim}项目根目录${ANSI.reset}: ${stats.cwd}`,
+          );
+          console.log(
+            `  ${ANSI.dim}本会话判定${ANSI.reset}: ${ANSI.green}ACCEPT ${stats.decisions.accepted}${ANSI.reset} · ` +
+              `${ANSI.red}REJECT ${stats.decisions.rejected}${ANSI.reset} · ` +
+              `${ANSI.yellow}ASK ${stats.decisions.asked}${ANSI.reset} ${ANSI.dim}(共 ${stats.decisions.total} 次)${ANSI.reset}`,
+          );
+        }
         console.log(
           `  ${ANSI.green}allow (${rules.allow.length})${ANSI.reset}: ${rules.allow.length > 0 ? rules.allow.join(", ") : `${ANSI.dim}(无)${ANSI.reset}`}`,
         );
@@ -692,7 +703,7 @@ export async function handleConfigSlashCommand(
           `  ${ANSI.yellow}本会话临时放行${ANSI.reset}: ${sessionAllowed.length > 0 ? sessionAllowed.join(", ") : `${ANSI.dim}(无)${ANSI.reset}`}`,
         );
         console.log(
-          `${ANSI.dim}子命令: /permissions allow <规则> [--save] | deny <规则> [--save] | remove <规则> [--save] | check <工具> [目标] [--mode auto|plan|ask] | reset [--all]${ANSI.reset}\n`,
+          `${ANSI.dim}子命令: allow | deny | remove | check <工具> [目标] | report [--tool write|edit|read] | log [N] | reset [--all]${ANSI.reset}\n`,
         );
       };
 
@@ -776,11 +787,106 @@ export async function handleConfigSlashCommand(
           };
           const effMode = modeOverride ?? ctx.getPermissionMode();
           const ruleInfo = verdict.matchedRule ? ` · 命中规则: ${verdict.matchedRule}` : "";
+          const scopeTag =
+            verdict.pathRelation === "outside_project"
+              ? ` ${ANSI.yellow}[项目外路径]${ANSI.reset}`
+              : verdict.pathRelation === "inside_project"
+                ? ` ${ANSI.dim}[项目内]${ANSI.reset}`
+                : "";
           console.log(
-            `\n${badgeMap[verdict.action]} ${ANSI.cyan}[${toolName}]${ANSI.reset} ${targetArg || `${ANSI.dim}(无参数)${ANSI.reset}`} ` +
+            `\n${badgeMap[verdict.action]} ${ANSI.cyan}[${toolName}]${ANSI.reset} ${verdict.normalizedTarget || targetArg || `${ANSI.dim}(无参数)${ANSI.reset}`}${scopeTag} ` +
               `${ANSI.dim}(mode=${effMode} · ${verdict.elapsedMs}ms${ruleInfo})${ANSI.reset}`,
           );
           console.log(`  ${ANSI.dim}${verdict.reason}${ANSI.reset}\n`);
+        },
+        report: () => {
+          if (!summary) return;
+          const argsTokens = rest.slice(1);
+          let toolName = "write";
+          let modeOverride: PermissionMode | undefined;
+          for (let i = 0; i < argsTokens.length; i++) {
+            const tok = argsTokens[i]!;
+            if (tok === "--tool" || tok === "-t") {
+              const v = argsTokens[i + 1]?.trim();
+              if (v) {
+                toolName = v;
+                i++;
+              }
+              continue;
+            }
+            if (tok === "--mode" || tok === "-m") {
+              const v = argsTokens[i + 1]?.toLowerCase();
+              if (v === "auto" || v === "plan" || v === "ask") {
+                modeOverride = v;
+                i++;
+              }
+            }
+          }
+          const rep = summary.scanProjectImpact({
+            tool: toolName,
+            modeOverride,
+            maxSamples: 12,
+          });
+          console.log(
+            `\n${ANSI.cyan}📊 项目关联路径权限影响报告${ANSI.reset} ` +
+              `${ANSI.dim}(tool=${rep.tool} · mode=${rep.mode} · 共扫描 ${rep.totalPaths} 条路径 [${rep.dirCount} 目录 / ${rep.fileCount} 文件] · ${rep.elapsedMs}ms)${ANSI.reset}`,
+          );
+          console.log(
+            `  汇总: ${ANSI.green}✓ ACCEPT ${rep.acceptedCount}${ANSI.reset} · ` +
+              `${ANSI.red}⛔ REJECT ${rep.rejectedCount}${ANSI.reset} · ` +
+              `${ANSI.yellow}🛡 ASK ${rep.askedCount}${ANSI.reset}`,
+          );
+          if (rep.rejectedSamples.length > 0) {
+            console.log(`  ${ANSI.red}⛔ 被拒绝 (REJECT) 路径样本:${ANSI.reset}`);
+            for (const item of rep.rejectedSamples) {
+              const icon = item.isDir ? "📁" : "📄";
+              const rule = item.matchedRule ? ` ← ${item.matchedRule}` : ` (${item.source})`;
+              console.log(`    ${icon} ${ANSI.red}${item.path}${ANSI.reset}${ANSI.dim}${rule}${ANSI.reset}`);
+            }
+            if (rep.rejectedCount > rep.rejectedSamples.length) {
+              console.log(
+                `    ${ANSI.dim}... 另有 ${rep.rejectedCount - rep.rejectedSamples.length} 条 REJECT 路径${ANSI.reset}`,
+              );
+            }
+          }
+          if (rep.acceptedByRuleSamples.length > 0) {
+            console.log(`  ${ANSI.green}✓ 命中 allow 规则 (ACCEPT) 路径样本:${ANSI.reset}`);
+            for (const item of rep.acceptedByRuleSamples) {
+              const icon = item.isDir ? "📁" : "📄";
+              console.log(
+                `    ${icon} ${ANSI.green}${item.path}${ANSI.reset}${ANSI.dim} ← ${item.matchedRule}${ANSI.reset}`,
+              );
+            }
+          }
+          console.log();
+        },
+        log: () => {
+          if (!summary) return;
+          const limitNum = Number(rest[1] ?? "15");
+          const limit = Number.isFinite(limitNum) && limitNum > 0 ? Math.min(50, Math.floor(limitNum)) : 15;
+          const logs = summary.getRecentDecisions(limit);
+          if (logs.length === 0) {
+            console.log(`${ANSI.dim}本会话暂无工具权限判定记录。${ANSI.reset}\n`);
+            return;
+          }
+          console.log(`\n${ANSI.cyan}🧾 最近 ${logs.length} 条权限判定审计日志${ANSI.reset}`);
+          const badgeMap: Record<PermissionCheckAction, string> = {
+            allow: `${ANSI.green}✓ ACCEPT${ANSI.reset}`,
+            deny: `${ANSI.red}⛔ REJECT${ANSI.reset}`,
+            ask: `${ANSI.yellow}🛡 ASK   ${ANSI.reset}`,
+          };
+          for (const rec of logs) {
+            const scope =
+              rec.pathRelation === "outside_project"
+                ? `${ANSI.yellow}[外]${ANSI.reset} `
+                : "";
+            const rule = rec.matchedRule ? ` ← ${rec.matchedRule}` : ` (${rec.source})`;
+            console.log(
+              `  ${badgeMap[rec.action]} ${ANSI.cyan}[${rec.tool}]${ANSI.reset} ${scope}${rec.target || "(无参数)"}` +
+                `${ANSI.dim}${rule} · ${rec.elapsedMs}ms${ANSI.reset}`,
+            );
+          }
+          console.log();
         },
         reset: () => {
           summary?.resetSessionApprovals();
@@ -796,11 +902,15 @@ export async function handleConfigSlashCommand(
       handlers.del = handlers.remove!;
       handlers.clear = handlers.reset!;
       handlers.test = handlers.check!;
+      handlers.impact = handlers.report!;
+      handlers.scan = handlers.report!;
+      handlers.audit = handlers.log!;
+      handlers.history = handlers.log!;
 
       const run = handlers[sub];
       if (!run) {
         console.log(
-          `${ANSI.yellow}未知子命令 "${sub}"。可用: list | allow <规则> | deny <规则> | remove <规则> | check <工具> [目标] | reset${ANSI.reset}\n`,
+          `${ANSI.yellow}未知子命令 "${sub}"。可用: list | allow | deny | remove | check | report | log | reset${ANSI.reset}\n`,
         );
         return false;
       }

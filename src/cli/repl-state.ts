@@ -214,6 +214,7 @@ export class ReplSessionState {
       getCwd: () => this.config.cwd,
     });
     this.permissionHook = createPermissionHook({
+      cwd: this.config.cwd,
       getMode: () => this.permissionMode,
       askApproval: askToolApproval,
       getRules: () => this.config.permissions,

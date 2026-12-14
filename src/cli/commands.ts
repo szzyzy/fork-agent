@@ -862,8 +862,8 @@ const GENERAL_COMMANDS: CommandNode[] = [
   },
   {
     name: "/permissions",
-    usage: "/permissions [list | allow <规则> [--save] | deny <规则> [--save] | remove <规则> [--save] | check <工具> [目标] | reset [--all]]",
-    desc: "查看、动态增删、模拟测试（check/test）与持久化工具权限 allow/deny 规则",
+    usage: "/permissions [list | allow | deny | remove | check | report | log | reset]",
+    desc: "权限引擎管理：查看状态、增删规则、模拟 check/test、全项目路径 report 与审计 log",
     group: "general",
     takesArgs: true,
     subcommands: [
@@ -1033,6 +1033,42 @@ const GENERAL_COMMANDS: CommandNode[] = [
             },
           },
         ],
+      },
+      {
+        name: "report",
+        usage: "/permissions report [--tool write|edit|read] [--mode auto|plan|ask]",
+        desc: "扫描当前项目关联路径，统计总路径数及 REJECT / ACCEPT / ASK 分布（别名 impact / scan）",
+        aliases: ["impact", "scan"],
+        options: [
+          {
+            flag: "--tool",
+            aliases: ["-t"],
+            valueHint: "<write|edit|read>",
+            desc: "要评估的工具类型（默认 write）",
+            choices: [
+              { value: "write", label: "write", desc: "评估写文件权限" },
+              { value: "edit", label: "edit", desc: "评估编辑文件权限" },
+              { value: "read", label: "read", desc: "评估读文件权限" },
+            ],
+          },
+          {
+            flag: "--mode",
+            aliases: ["-m"],
+            valueHint: "<auto|plan|ask>",
+            desc: "模拟指定权限模式（默认使用当前模式）",
+            choices: [
+              { value: "auto", label: "auto", desc: "模拟自动模式" },
+              { value: "plan", label: "plan", desc: "模拟只读规划模式" },
+              { value: "ask", label: "ask", desc: "模拟交互审批模式" },
+            ],
+          },
+        ],
+      },
+      {
+        name: "log",
+        usage: "/permissions log [N]",
+        desc: "查看本会话最近 N 条权限判定审计记录（ACCEPT / REJECT / ASK，别名 audit / history）",
+        aliases: ["audit", "history"],
       },
       {
         name: "reset",

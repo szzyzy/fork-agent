@@ -280,6 +280,7 @@ export async function runHeadlessPrintMode(
   ) {
     rt.hooks.use(
       createPermissionHook({
+        cwd: rt.config.cwd,
         getMode: () => args.mode ?? "auto",
         getRules: () => rt.config.permissions,
         askApproval: async () => "allow_once",

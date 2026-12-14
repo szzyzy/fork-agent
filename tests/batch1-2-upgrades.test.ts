@@ -3,9 +3,11 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  analyzeProjectPath,
   buildSyntheticToolCall,
   createPermissionHook,
   matchPermissionRule,
+  PermissionEngine,
   savePermissionRulesToFile,
   validatePermissionRule,
 } from "../src/agent/permission.ts";
@@ -294,6 +296,9 @@ describe("Batch 1-2: 声明式权限规则与 /permissions", () => {
     expect(subValues).toContain("allow");
     expect(subValues).toContain("deny");
     expect(subValues).toContain("remove");
+    expect(subValues).toContain("check");
+    expect(subValues).toContain("report");
+    expect(subValues).toContain("log");
     expect(subValues).toContain("reset");
 
     const allowComp = computeSlashCompletions("/permissions allow ", {
@@ -353,6 +358,64 @@ describe("Batch 1-2: 声明式权限规则与 /permissions", () => {
       hook.check(probe, "ask");
     }
     expect(performance.now() - t0).toBeLessThan(100);
+  });
+
+  test("PermissionEngine 识别项目内外路径、防绝对路径绕过、扫描项目影响并记录审计日志", async () => {
+    const dir = makeTempDir("forkagent-perm-engine-");
+    mkdirSync(join(dir, "docs"), { recursive: true });
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, ".env.local"), "KEY=1\n", "utf-8");
+    writeFileSync(join(dir, "docs", "guide.md"), "# doc\n", "utf-8");
+    writeFileSync(join(dir, "src", "app.ts"), "export {};\n", "utf-8");
+
+    const inside = analyzeProjectPath(join(dir, ".env.local"), dir);
+    expect(inside.relation).toBe("inside_project");
+    expect(inside.normalized).toBe(".env.local");
+    expect(inside.isSensitive).toBe(true);
+
+    const outside = analyzeProjectPath(join(dir, "..", "outside.txt"), dir);
+    expect(outside.relation).toBe("outside_project");
+
+    const engine = new PermissionEngine({
+      cwd: dir,
+      getMode: () => "ask",
+      getRules: () => ({
+        allow: ["write(docs/)"],
+        deny: ["write(.env*)"],
+      }),
+    });
+
+    // 传入绝对路径同样归一化为项目相对路径并命中 write(.env*)
+    const absDeny = engine.evaluate(
+      buildSyntheticToolCall("write", join(dir, ".env.local")),
+      { recordAudit: true },
+    );
+    expect(absDeny.action).toBe("deny");
+    expect(absDeny.pathRelation).toBe("inside_project");
+    expect(absDeny.normalizedTarget).toBe(".env.local");
+
+    const docAllow = engine.evaluate(
+      buildSyntheticToolCall("write", "docs/guide.md"),
+      { recordAudit: true },
+    );
+    expect(docAllow.action).toBe("allow");
+
+    // 审计统计与日志闭环
+    const stats = engine.getStats();
+    expect(stats.decisions.total).toBe(2);
+    expect(stats.decisions.rejected).toBe(1);
+    expect(stats.decisions.accepted).toBe(1);
+    expect(engine.getRecentDecisions(5)).toHaveLength(2);
+
+    // 全项目关联路径影响报告
+    const report = engine.scanProjectImpact({ tool: "write", modeOverride: "ask" });
+    expect(report.totalPaths).toBe(5); // docs/, src/, .env.local, docs/guide.md, src/app.ts
+    expect(report.dirCount).toBe(2);
+    expect(report.fileCount).toBe(3);
+    expect(report.rejectedCount).toBe(1);
+    expect(report.rejectedSamples[0]?.path).toBe(".env.local");
+    expect(report.acceptedCount).toBe(2); // docs/ 与 docs/guide.md
+    expect(report.askedCount).toBe(2); // src/ 与 src/app.ts
   });
 });
 
