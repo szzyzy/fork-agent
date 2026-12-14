@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import type { FastModelHealthSnapshot } from "../llm/health.ts";
 import { clipByTerminalWidth, terminalWidth } from "./prompt-input.ts";
 import { getActiveTheme } from "./theme.ts";
 
@@ -48,6 +49,8 @@ export interface StatusBarInfo {
   patternBadge?: string;
   /** AI 正在执行时的实时过程状态（非空时以最高优先级融合在状态栏最左侧） */
   aiActivity?: AiActivityInfo | null;
+  /** 小脑模型健康状态（仅在确认故障时于底栏醒目展示，健康态零噪声） */
+  fastModelHealth?: FastModelHealthSnapshot | null;
 }
 
 /**
@@ -154,6 +157,18 @@ export function renderStatusBar(info: StatusBarInfo, maxCols = 100): string {
 
   // 1. 模型名（仅次于 AI 实时过程的高优先级）
   segments.push(`${bg}${c.statusAccent}${ic.model} ${info.model}${fg}`);
+
+  // 1.5 小脑异常醒目告警（仅确认故障时显示，硬故障用 error 色，软故障用 warning 色）
+  if (info.fastModelHealth?.status === "error") {
+    const h = info.fastModelHealth;
+    const reason = h.shortReason ?? "异常";
+    const countSuffix =
+      h.consecutiveFailures > 1 ? `×${h.consecutiveFailures}` : "";
+    const badgeColor = h.isFatal ? c.error : c.warning;
+    segments.push(
+      `${bg}${badgeColor}${c.bold}⚠ 小脑异常(${reason}${countSuffix})${c.reset}${bg}${fg}`,
+    );
+  }
 
   // 2. AI 执行态时紧跟紧凑中断提示，确保中等宽度终端也能看到 Ctrl+C 中断
   if (info.aiActivity && info.aiActivity.showAbortHint !== false) {

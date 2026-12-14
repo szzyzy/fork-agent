@@ -144,6 +144,8 @@ export interface StreamChatOptions {
   temperature?: number;
   maxTokens?: number;
   reasoningEffort?: ReasoningEffort;
+  /** 可选调用用途标记（供健康监测精准区分大脑/小脑归属，避免同模错报） */
+  purpose?: "main" | "fast";
   signal?: AbortSignal;
 }
 

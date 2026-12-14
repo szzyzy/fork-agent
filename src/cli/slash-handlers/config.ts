@@ -15,6 +15,10 @@ import {
   type ModelInfo,
   type ReasoningEffortSetting,
 } from "../../llm/types.ts";
+import {
+  getFastModelHealthTracker,
+  type FastModelHealthSnapshot,
+} from "../../llm/health.ts";
 import { formatDoctorReport, runDoctorChecks } from "../doctor.ts";
 import {
   getGlobalProviderConfigPath,
@@ -384,13 +388,16 @@ export async function handleConfigSlashCommand(
     }
 
     case "/doctor": {
-      const report = runDoctorChecks(ctx.getConfig());
+      const fastHealth = getFastModelHealthTracker(ctx.getClient())?.getSnapshot();
+      const report = runDoctorChecks(ctx.getConfig(), { fastModelHealth: fastHealth });
       console.log(formatDoctorReport(report));
       return false;
     }
 
     case "/config": {
       const cfg = ctx.getConfig();
+      const fastHealth: FastModelHealthSnapshot | undefined =
+        getFastModelHealthTracker(ctx.getClient())?.getSnapshot();
       const files =
         cfg.configFiles.length > 0
           ? cfg.configFiles.join(", ")
@@ -422,6 +429,11 @@ export async function handleConfigSlashCommand(
           `${ANSI.dim}当前生效配置与运行态:${ANSI.reset}`,
           `  配置文件:   ${files}`,
           `  模型状态:   ${llmStatus}`,
+          ...(fastHealth?.status === "error"
+            ? [
+                `  小脑健康:   ${ANSI.red}⚠ 异常 (${fastHealth.shortReason ?? "错误"} · 连续 ${fastHealth.consecutiveFailures} 次)${ANSI.reset} — ${fastHealth.lastError ?? ""}`,
+              ]
+            : []),
           `  提供商列表: ${providersSummary || "(无)"} (独立配置: ${getGlobalProviderFilePath()})`,
           `  用户称呼:   ${cfg.userName} (全局记忆，用 /name <新称呼> 修改)`,
           `  配色主题:   ${cfg.themeName}${cfg.themeFile ? ` (${cfg.themeFile})` : ""}`,

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { discoverWorkflows } from "../agent/patterns/workflow.ts";
 import type { AppConfig } from "../config.ts";
 import { getForkAgentHome } from "../embedded-assets.ts";
+import type { FastModelHealthSnapshot } from "../llm/health.ts";
 import { SnapshotManager } from "../snapshot/manager.ts";
 import { ANSI } from "./turn-runner.ts";
 
@@ -66,7 +67,10 @@ function checkSubagentClis(): DoctorCheckItem {
 /**
  * 执行 ForkAgent 环境、配置、模型、存储与扩展健康体检（零网络阻塞，表驱动）
  */
-export function runDoctorChecks(config: AppConfig): DoctorReport {
+export function runDoctorChecks(
+  config: AppConfig,
+  runtime?: { fastModelHealth?: FastModelHealthSnapshot },
+): DoctorReport {
   const homeDir = getForkAgentHome();
   const providerFile = join(homeDir, "provider.yml");
   const userProfileFile = join(homeDir, "USER.md");
@@ -84,17 +88,29 @@ export function runDoctorChecks(config: AppConfig): DoctorReport {
         ...(ok ? {} : { hint: "需要 Bun >= 1.2，请升级 Bun" }),
       };
     },
-    () => ({
-      id: "llm",
-      label: "大模型配置",
-      status: config.llmConfigured ? "pass" : "fail",
-      detail: config.llmConfigured
-        ? `大脑=${config.model} · 小脑=${config.fastModel} · 路由=${config.routing.mode}`
-        : `未就绪 (${config.llmMissingReason ?? "缺少 API Key 或 Base URL"})`,
-      ...(config.llmConfigured
-        ? {}
-        : { hint: "运行 `forkagent --init` 或配置 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL" }),
-    }),
+    () => {
+      const fh = runtime?.fastModelHealth;
+      if (fh?.status === "error") {
+        return {
+          id: "llm",
+          label: "大模型配置",
+          status: fh.isFatal ? "fail" : "warn",
+          detail: `大脑=${config.model} · 小脑=${config.fastModel} [⚠ 异常: ${fh.shortReason ?? "调用失败"}×${fh.consecutiveFailures}]`,
+          hint: `最近报错: ${fh.lastError ?? "未知"}；可用 /fast-model 切换小脑模型`,
+        };
+      }
+      return {
+        id: "llm",
+        label: "大模型配置",
+        status: config.llmConfigured ? "pass" : "fail",
+        detail: config.llmConfigured
+          ? `大脑=${config.model} · 小脑=${config.fastModel} · 路由=${config.routing.mode}`
+          : `未就绪 (${config.llmMissingReason ?? "缺少 API Key 或 Base URL"})`,
+        ...(config.llmConfigured
+          ? {}
+          : { hint: "运行 `forkagent --init` 或配置 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL" }),
+      };
+    },
     () => ({
       id: "providers",
       label: "多厂商 Provider",

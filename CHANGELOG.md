@@ -1,6 +1,13 @@
 # Changelog
 
 ## [2026-12-14]
+### 新增（小脑模型健康监测与底栏实时告警，严格防误报/错报）
+- **新增协议层小脑健康监测装饰器与底栏告警闭环**（`src/llm/{health,types}.ts`、`src/cli/{status-bar,repl,bootstrap,doctor}.ts`、`src/cli/slash-handlers/config.ts`、`src/rpc/engine.ts`、`tests/fast-model-health.test.ts`）：
+  - 新增 `FastModelHealthTracker` + `HealthObservingLLMClient`，零侵入观测全部发往小脑（`fastModel`）的调用，并严格防误报/错报：
+    - 忽略用户主动中断（`AbortSignal` / `AbortError`）与单次请求负载错误（`context_length` / `content_filter`），不追踪大脑主模型及 `purpose: "main"` 请求；
+    - 硬故障（401/403 鉴权、402 余额、404 模型不存在）首次即亮灯；软故障（429 限流、网络/超时、5xx）需连续失败 ≥2 次才亮灯且 5 分钟自动过期；
+    - 任意一次小脑成功或通过 `/fast-model` / 配置热更新切换模型立即自愈清零；
+  - 底栏状态栏仅在确认故障时高优先级展示 `⚠ 小脑异常(<原因>)`（健康态与未配置态零噪声），后台报错即时刷新底栏；`/config`、`/doctor` 与 `RpcEngine.getInfo()` 同步暴露完整报错详情供排查
 ### 新增（运行态零 `process.exit` 弹性护盾与小脑分级错误根因分析）
 - **运行态绝不因报错强退 + 小脑自动介入分析根因**（`src/agent/error-analyzer.ts`、`src/cli/{repl,repl-goal,headless,bootstrap,entry-commands}.ts`、`src/rpc/engine.ts`、`src/index.ts`、`tests/{error-analyzer,code-quality}.test.ts`）：
   - 全量移除 `src/` 中的 `process.exit()` 强杀调用，统一改为 `process.exitCode` 优雅退出与资源释放，并在 `tests/code-quality.test.ts` 固化自动化门禁禁止回归

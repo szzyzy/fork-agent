@@ -145,6 +145,10 @@ import {
   type CachedModelCapabilities,
 } from "../config/preferences.ts";
 import {
+  FastModelHealthTracker,
+  HealthObservingLLMClient,
+} from "../llm/health.ts";
+import {
   getModelSupportedReasoningLevels,
   type ReasoningEffortSetting,
 } from "../llm/types.ts";
@@ -198,11 +202,22 @@ export interface StartReplOptions {
  * 交互式终端 REPL（Stage 3：接入树形 JSONL 会话持久化 + /fork 分叉 + 小脑自动命名）
  */
 export async function startRepl(opts: StartReplOptions): Promise<void> {
-  let client = opts.client;
   let config = opts.config;
   let hookManager = opts.hooks;
   let session = opts.session;
   let currentModel = config.model;
+  let currentFastModel = config.fastModel;
+  const fastModelHealth = new FastModelHealthTracker({
+    getFastModel: () => currentFastModel,
+  });
+  const wrapObservedClient = (raw: LLMClient): LLMClient => {
+    const inner =
+      raw instanceof HealthObservingLLMClient
+        ? (raw as unknown as { inner: LLMClient }).inner
+        : raw;
+    return new HealthObservingLLMClient(inner, fastModelHealth);
+  };
+  let client = wrapObservedClient(opts.client);
   const modelReasoning: Record<string, ReasoningEffortSetting> = {
     ...config.modelReasoning,
   };
@@ -210,7 +225,6 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     modelReasoning[currentModel] ?? config.reasoningEffort ?? "auto";
   const tracesDir = join(config.cwd, ".forkagent", "traces");
   const budgetGuard = new BudgetGuard(tracesDir, config.budget, config.pricing);
-  let currentFastModel = config.fastModel;
   let debugMode = Boolean(opts.debugMode);
   let permissionMode: PermissionMode = opts.initialMode ?? "auto";
   const patternRegistry = opts.patterns ?? createDefaultPatternRegistry();
@@ -403,7 +417,8 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     config = next;
     currentModel = next.model;
     currentFastModel = next.fastModel;
-    client = createLLMClientFromConfig(next);
+    fastModelHealth.reset();
+    client = wrapObservedClient(createLLMClientFromConfig(next));
     syncSubagentRuntime();
     configFingerprint = getConfigFingerprint(
       next.cwd,
@@ -523,7 +538,8 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       config = next;
       currentModel = next.model;
       currentFastModel = next.fastModel;
-      client = createLLMClientFromConfig(next);
+      fastModelHealth.reset();
+      client = wrapObservedClient(createLLMClientFromConfig(next));
       syncSubagentRuntime();
       const disabledHookSet = new Set(
         next.disabledHooks.map((n) => n.toLowerCase()),
@@ -620,6 +636,9 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
             ? `${activePat.icon} ${activePat.label}`
             : undefined,
         aiActivity,
+        fastModelHealth: config.llmConfigured
+          ? fastModelHealth.getSnapshot()
+          : null,
       },
       termCols,
     );
@@ -627,6 +646,9 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
 
   bottomDock = new BottomDock({
     renderLine: renderCurrentStatusBar,
+  });
+  const unsubFastHealth = fastModelHealth.subscribe(() => {
+    bottomDock?.refresh();
   });
 
   const bindTurnActivity = (prefix?: string) => {
@@ -950,6 +972,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           getFastModel: () => currentFastModel,
           setFastModel: (m) => {
             currentFastModel = m;
+            fastModelHealth.reset();
             syncSubagentRuntime();
           },
           refreshFingerprint: () => {
@@ -1635,6 +1658,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     }
   }
   } finally {
+    unsubFastHealth();
     process.off("uncaughtException", onUncaughtRuntimeError);
     process.off("unhandledRejection", onUncaughtRuntimeError);
     closeInteractiveInput();

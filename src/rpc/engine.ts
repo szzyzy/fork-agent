@@ -27,6 +27,7 @@ import {
   saveUserPreferences,
 } from "../config/preferences.ts";
 import { EMBEDDED_VERSION } from "../embedded-assets.ts";
+import { getFastModelHealthTracker } from "../llm/health.ts";
 import {
   parseReasoningEffortSetting,
   type ImageAttachment,
@@ -222,6 +223,13 @@ export class RpcEngine {
       cwd: this.opts.config.cwd,
       model: this.currentModel,
       fastModel: this.opts.config.fastModel,
+      fastModelHealth: getFastModelHealthTracker(this.opts.client)?.getSnapshot() ?? {
+        status: "healthy" as const,
+        model: this.opts.config.fastModel,
+        consecutiveFailures: 0,
+        isFatal: false,
+        lastFailedAt: 0,
+      },
       reasoningEffort: this.runtime.getEffectiveReasoningSetting(this.currentModel),
       reasoningLevels: this.runtime.getModelReasoningLevels(this.currentModel),
       modelReasoning: { ...this.runtime.modelReasoning },

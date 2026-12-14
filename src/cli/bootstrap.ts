@@ -12,6 +12,10 @@ import {
   type PatternRegistry,
 } from "../agent/patterns/registry.ts";
 import { createLLMClientFromConfig, type AppConfig } from "../config.ts";
+import {
+  FastModelHealthTracker,
+  HealthObservingLLMClient,
+} from "../llm/health.ts";
 import type { LLMClient } from "../llm/types.ts";
 import { createCoreGuardrailsPlugin } from "../plugin/builtin-plugins.ts";
 import { discoverPlugins, PluginKernel } from "../plugin/kernel.ts";
@@ -54,7 +58,13 @@ export async function bootstrapRuntime(
   config: AppConfig,
 ): Promise<BootstrappedRuntime> {
   const sessionsDir = pruneWorkspaceArtifacts(config);
-  const client = createLLMClientFromConfig(config);
+  const fastHealthTracker = new FastModelHealthTracker({
+    getFastModel: () => config.fastModel,
+  });
+  const client = new HealthObservingLLMClient(
+    createLLMClientFromConfig(config),
+    fastHealthTracker,
+  );
   const tools = createBuiltinRegistry();
   const hooks = new HookManager();
   const patterns = createDefaultPatternRegistry();
