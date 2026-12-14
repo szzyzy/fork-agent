@@ -1,6 +1,9 @@
 # Changelog
 
 ## [2026-12-14]
+### 优化（README 产品价值阐述与 Git Commit 信息规范）
+- 优化 `README.md`：将「为什么做 ForkAgent」升级为「核心产品价值」与面向人群价值对照表，明确呈现打破厂商锁定降本提速、生产级可控可回滚验收、长期工程资产沉淀及零黑盒可审计二开四大产品价值
+- 补充 `AGENTS.md` 与内置技能 `skills/git-commit-review/SKILL.md` 的 Git 提交信息规范：明确 commit message 必须基于实际解决的问题与代码变更编写客观精炼的工程化描述，禁止照搬口语化对话内容
 ### 优化（GitHub 开源发布文档与安装脚本）
 - 完善 `README.md` 开源首页文档（核心价值主张、能力全景表、三步安装与实战示例、无环分层架构与 CLI 速查），并将 `scripts/install.sh` 默认仓库与 `forkagent.yml` 示例更新为 `szzyzy/fork-agent`
 ### 修复（非 TTY 管道输入卡死与文档同步）
