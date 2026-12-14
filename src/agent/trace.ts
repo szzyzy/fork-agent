@@ -195,30 +195,35 @@ export function summarizeTrace(filePath: string): TraceSummary {
   for (const line of lines) {
     try {
       const rec = JSON.parse(line) as TraceRecord;
-      if (rec.type === "turn_start") {
-        summary.turns++;
-      } else if (rec.type === "tool_call") {
-        summary.totalToolCalls++;
-        if (rec.isError) summary.toolErrors++;
-        if (
-          !summary.slowestTool ||
-          rec.durationMs > summary.slowestTool.durationMs
-        ) {
-          summary.slowestTool = { name: rec.tool, durationMs: rec.durationMs };
-        }
-      } else if (rec.type === "usage") {
-        if (rec.windowTokens > summary.maxWindowTokens) {
-          summary.maxWindowTokens = rec.windowTokens;
-        }
-      } else if (rec.type === "turn_end") {
-        summary.totalSteps += rec.steps;
-        if (typeof rec.ttftMs === "number") {
-          ttftSum += rec.ttftMs;
-          ttftCount++;
-        }
-        if (rec.lastWindowTokens > summary.maxWindowTokens) {
-          summary.maxWindowTokens = rec.lastWindowTokens;
-        }
+      switch (rec.type) {
+        case "turn_start":
+          summary.turns++;
+          break;
+        case "tool_call":
+          summary.totalToolCalls++;
+          if (rec.isError) summary.toolErrors++;
+          if (
+            !summary.slowestTool ||
+            rec.durationMs > summary.slowestTool.durationMs
+          ) {
+            summary.slowestTool = { name: rec.tool, durationMs: rec.durationMs };
+          }
+          break;
+        case "usage":
+          if (rec.windowTokens > summary.maxWindowTokens) {
+            summary.maxWindowTokens = rec.windowTokens;
+          }
+          break;
+        case "turn_end":
+          summary.totalSteps += rec.steps;
+          if (typeof rec.ttftMs === "number") {
+            ttftSum += rec.ttftMs;
+            ttftCount++;
+          }
+          if (rec.lastWindowTokens > summary.maxWindowTokens) {
+            summary.maxWindowTokens = rec.lastWindowTokens;
+          }
+          break;
       }
     } catch {
       // 忽略单行损坏记录

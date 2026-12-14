@@ -686,42 +686,73 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
             const cliArgs: string[] = [];
             let collectingCliArgs = false;
 
-            for (let i = 1; i < restTokens.length; i++) {
-              const tok = restTokens[i]!;
-              if (tok === "--global" || tok === "-g") {
+            const flagHandlers: Record<string, (idx: number) => number> = {
+              "--global": (idx) => {
                 scope = "global";
                 collectingCliArgs = false;
-              } else if (tok === "--json") {
+                return idx;
+              },
+              "-g": (idx) => {
+                scope = "global";
+                collectingCliArgs = false;
+                return idx;
+              },
+              "--json": (idx) => {
                 entry.outputMode = "json";
                 collectingCliArgs = false;
-              } else if (tok === "--stdin") {
+                return idx;
+              },
+              "--stdin": (idx) => {
                 entry.inputMode = "stdin";
                 collectingCliArgs = false;
-              } else if (tok === "--worktree") {
+                return idx;
+              },
+              "--worktree": (idx) => {
                 entry.worktree = true;
                 collectingCliArgs = false;
-              } else if (tok === "--cli") {
+                return idx;
+              },
+              "--cli": (idx) => {
                 entry.backend = "cli";
-                entry.command = restTokens[++i];
+                entry.command = restTokens[idx + 1];
                 collectingCliArgs = true;
-              } else if (tok === "--native") {
+                return idx + 1;
+              },
+              "--native": (idx) => {
                 entry.backend = "native";
                 collectingCliArgs = false;
-              } else if (tok === "--prompt") {
-                entry.promptProfile = restTokens[++i];
+                return idx;
+              },
+              "--prompt": (idx) => {
+                entry.promptProfile = restTokens[idx + 1];
                 collectingCliArgs = false;
-              } else if (tok === "--model") {
-                entry.model = restTokens[++i];
+                return idx + 1;
+              },
+              "--model": (idx) => {
+                entry.model = restTokens[idx + 1];
                 collectingCliArgs = false;
-              } else if (tok === "--tools") {
-                entry.tools = (restTokens[++i] ?? "")
+                return idx + 1;
+              },
+              "--tools": (idx) => {
+                entry.tools = (restTokens[idx + 1] ?? "")
                   .split(",")
                   .map((s) => s.trim())
                   .filter(Boolean);
                 collectingCliArgs = false;
-              } else if (tok === "--desc") {
-                entry.description = restTokens[++i];
+                return idx + 1;
+              },
+              "--desc": (idx) => {
+                entry.description = restTokens[idx + 1];
                 collectingCliArgs = false;
+                return idx + 1;
+              },
+            };
+
+            for (let i = 1; i < restTokens.length; i++) {
+              const tok = restTokens[i]!;
+              const handler = flagHandlers[tok];
+              if (handler) {
+                i = handler(i);
               } else if (collectingCliArgs) {
                 cliArgs.push(tok);
               }

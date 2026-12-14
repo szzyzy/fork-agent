@@ -1,6 +1,11 @@
 # Changelog
 
 ## [2026-12-13]
+### 新增（工程规范与自动门禁）
+- **新增 Anti `if/else` 链规范与架构自动质量门禁**（`AGENTS.md`、`tests/code-quality.test.ts`、`src/plugin/subagent-plugin.ts`、`src/agent/{runtime,trace,loop}.ts`、`src/cli/debugger.ts`、`src/cli/slash-handlers/extensions.ts`）：
+  - 在 `AGENTS.md` 固化「≥3 分支 `if / else if` 链必须改用表驱动 / 策略注册表 / 卫语句」工程约束与豁免边界
+  - 重构全仓 6 处重度 `if / else if` 链（含 `subagent-plugin.ts` 11 分支参数解析、`debugger.ts` 按键映射、`extensions.ts` diff 着色及 `runtime` / `trace` / `loop` 事件分派）
+  - 新增 `tests/code-quality.test.ts` 随 `bun test` 自动校验：① 严格无环分层零反向依赖；② 禁止新增 ≥3 分支 `if / else if` 链（棘轮门禁）与禁止 ≥7 分支巨型链
 ### 优化（入口表驱动重构）
 - **重构 `src/index.ts`（735 → 45 行），彻底消除 28 分支 `if/else` 参数解析链与 16 分支 `main()` 瀑布**（`src/index.ts`、`src/cli/args.ts`、`src/cli/entry-commands.ts`、`src/cli/bootstrap.ts`、`tests/cli-args.test.ts`）：
   - `src/cli/args.ts`：声明式 `FLAG_SPECS` 规格表 + `Map` 查表解析 `parseArgs`（新增参数只需追加 1 条规格）

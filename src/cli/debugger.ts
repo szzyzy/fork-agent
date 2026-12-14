@@ -67,17 +67,26 @@ async function waitForDebugKey(promptText: string): Promise<DebugAction> {
       resolve(action);
     };
 
+    const keyActionMap: Record<string, [DebugAction, string]> = {
+      "\r": ["next", "→ 下一步"],
+      "\n": ["next", "→ 下一步"],
+      " ": ["next", "→ 下一步"],
+      n: ["next", "→ 下一步"],
+      N: ["next", "→ 下一步"],
+      m: ["inspect", "→ 展开详情"],
+      M: ["inspect", "→ 展开详情"],
+      c: ["skip", "→ 放行本轮剩余断点"],
+      C: ["skip", "→ 放行本轮剩余断点"],
+      q: ["abort", "→ 中止本轮"],
+      Q: ["abort", "→ 中止本轮"],
+      "\x03": ["abort", "→ 中止本轮"],
+      "\x1b": ["abort", "→ 中止本轮"],
+    };
+
     const onData = (chunk: Buffer | string) => {
       const s = typeof chunk === "string" ? chunk : chunk.toString("utf-8");
-      if (s === "\r" || s === "\n" || s === " " || s === "n" || s === "N") {
-        finish("next", "→ 下一步");
-      } else if (s === "m" || s === "M") {
-        finish("inspect", "→ 展开详情");
-      } else if (s === "c" || s === "C") {
-        finish("skip", "→ 放行本轮剩余断点");
-      } else if (s === "q" || s === "Q" || s === "\x03" || s === "\x1b") {
-        finish("abort", "→ 中止本轮");
-      }
+      const hit = keyActionMap[s];
+      if (hit) finish(hit[0], hit[1]);
     };
 
     input.setRawMode(true);

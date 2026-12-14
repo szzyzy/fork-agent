@@ -380,18 +380,20 @@ export async function handleExtensionsSlashCommand(
         }
         if (diffRes.patch.trim()) {
           console.log();
+          const diffColorRules: Array<[string, () => string]> = [
+            ["+++", () => ANSI.bold],
+            ["---", () => ANSI.bold],
+            ["+", () => ANSI.green],
+            ["-", () => ANSI.red],
+            ["@@", () => ANSI.cyan],
+          ];
           for (const line of diffRes.patch.split("\n")) {
-            if (line.startsWith("+++") || line.startsWith("---")) {
-              console.log(`${ANSI.bold}${line}${ANSI.reset}`);
-            } else if (line.startsWith("+")) {
-              console.log(`${ANSI.green}${line}${ANSI.reset}`);
-            } else if (line.startsWith("-")) {
-              console.log(`${ANSI.red}${line}${ANSI.reset}`);
-            } else if (line.startsWith("@@")) {
-              console.log(`${ANSI.cyan}${line}${ANSI.reset}`);
-            } else {
-              console.log(line);
-            }
+            const matched = diffColorRules.find(([prefix]) =>
+              line.startsWith(prefix),
+            );
+            console.log(
+              matched ? `${matched[1]()}${line}${ANSI.reset}` : line,
+            );
           }
         }
         if (diffRes.truncated) {

@@ -512,15 +512,18 @@ export async function* runAgentLoop(
       tools: [],
       signal: options.signal,
     })) {
-      if (event.type === "reasoning_delta") {
-        yield event;
-      } else if (event.type === "text_delta") {
-        finalText += event.text;
-        yield event;
-      } else if (event.type === "usage") {
-        yield event;
-      } else if (event.type === "done") {
-        lastFinishReason = event.finishReason;
+      switch (event.type) {
+        case "reasoning_delta":
+        case "usage":
+          yield event;
+          break;
+        case "text_delta":
+          finalText += event.text;
+          yield event;
+          break;
+        case "done":
+          lastFinishReason = event.finishReason;
+          break;
       }
     }
     if (finalText.trim()) {

@@ -8,6 +8,13 @@
   - `llm/`（协议层）→ `tools/` / `session/` / `snapshot/`（基础能力层）→ `agent/` / `plugin/`（引擎与插件内核层）→ `cli/` / `rpc/`（表现与接入层）。
 - **核心正交解耦约定**：
   - 权限边界（`/mode`）、角色人设（`/prompt`）、单轮执行范式（`/pattern`）、多轮持久验收目标（`/goal`）保持正交独立，**不将 `/pattern` 与 `/goal` 强耦合嵌套**，各自解决不同形态任务。
+- **控制流与分支复杂度规范（Anti `if/else` 链，由 `tests/code-quality.test.ts` 自动门禁）**：
+  - **硬阈值**：同一逻辑块出现 **≥ 3 个分支的 `if / else if` 链**，或巨型 `switch` 内嵌大段业务逻辑时，**必须重构，禁止继续追加 `else if`**。
+  - **优先替代方案**：
+    1. **表驱动（`Map` / `Record` / 规格数组 `SPECS[]`）**：适用于参数解析、命令路由、类型/状态映射（参考 `src/cli/args.ts`）；
+    2. **策略注册表（`{ match, run }[]`）**：适用于带条件谓词的模式分发（参考 `src/cli/entry-commands.ts`、`src/cli/bootstrap.ts`）；
+    3. **卫语句早返回（Early Return）**：适用于前置校验与边界拦截，用扁平 `if (!ok) return;` 替代嵌套 `else`。
+  - **豁免边界**：独立的扁平卫语句校验不计入 `if/else` 链；简单的 2 分支二选一保持 `if / else` 即可，不强行建表。
 
 ## 2. 二次开发扩展点（按推荐优先级）
 优先通过扩展点增量接入，尽量少改动核心循环：

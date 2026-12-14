@@ -280,26 +280,31 @@ export class AgentRuntime {
       tracer.recordEvent(event);
       onEvent?.(event);
 
-      if (event.type === "step_start") {
-        steps = event.step;
-        stepText = "";
-      } else if (event.type === "text_delta") {
-        stepText += event.text;
-        lastAssistantText = stepText;
-      } else if (event.type === "usage") {
-        hasUsage = true;
-        promptTokens += event.usage.promptTokens;
-        completionTokens += event.usage.completionTokens;
-        totalTokens += event.usage.totalTokens;
-        lastWindowTokens =
-          event.usage.promptTokens + event.usage.completionTokens;
-        if (lastWindowTokens > 0) {
-          this.lastReportedWindowTokens = lastWindowTokens;
-        }
-      } else if (event.type === "done") {
-        steps = event.steps;
-        finishReason = event.finishReason;
-        hitMaxSteps = event.hitMaxSteps;
+      switch (event.type) {
+        case "step_start":
+          steps = event.step;
+          stepText = "";
+          break;
+        case "text_delta":
+          stepText += event.text;
+          lastAssistantText = stepText;
+          break;
+        case "usage":
+          hasUsage = true;
+          promptTokens += event.usage.promptTokens;
+          completionTokens += event.usage.completionTokens;
+          totalTokens += event.usage.totalTokens;
+          lastWindowTokens =
+            event.usage.promptTokens + event.usage.completionTokens;
+          if (lastWindowTokens > 0) {
+            this.lastReportedWindowTokens = lastWindowTokens;
+          }
+          break;
+        case "done":
+          steps = event.steps;
+          finishReason = event.finishReason;
+          hitMaxSteps = event.hitMaxSteps;
+          break;
       }
     }
 
