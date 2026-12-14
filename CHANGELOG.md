@@ -2,6 +2,10 @@
 
 ## [2026-12-14]
 ### 新增（v0.2.0 核心闭环与体验升级）
+- **AI-Native Loop P0 升级：证据驱动验收器、`GoalEngine` 下沉内核、无头 `--goal` 与交付卡**（`src/agent/{goal-verifier,goal-engine,goal-runner}.ts`、`src/cli/{repl-goal,headless-goal,args,bootstrap}.ts`、`tests/goal-engine.test.ts`）：
+  - **证据驱动多门禁验收与防作弊扫描**：支持重复传入多条 `--verify "<cmd>"` 顺序验收并提取测试通过计数；验收时自动采集 `git status` / `git diff --stat` 与测试防作弊信号（删除测试文件、新增 `.skip`/`xtest`、净删大量 `expect()` 断言），强制注入小脑 DoD 裁判 Prompt 防“口头宣称完工”，小脑不可用时标记 `degraded: true` 并于交付卡告警；
+  - **`GoalEngine` 统一内核与决策级交付卡（Delivery Brief）**：将 `/goal` 多轮编排、预算熔断、自动压缩、硬验收与 DoD 软验收整体下沉至 `src/agent/goal-engine.ts`；结束时自动生成并落盘结构化交付卡（状态、轮次/步数/耗时/费用、硬验收明细、变更文件分类统计与需人工关注的风险点），`/goal show` 可随时回看；
+  - **无头自治目标模式 `--goal`**：CLI 新增 `--goal "<目标>" [--verify "<cmd>"] [--max-rounds N] [-o text|json|jsonl]`，让自治编码闭环脱离交互式 REPL，可直接运行于脚本、CI 与无人值守任务。
 - **模型能力主动探测与自适应调优闭环 `/model-detection`**（`src/llm/model-probe.ts`、`src/config/model-profiles.ts`、`src/agent/model-adapter.ts`、`src/agent/{model-router,routed-turn}.ts`、`src/cli/slash-handlers/{model-detection,config,index}.ts`、`src/cli/{commands,doctor,repl-state,repl-turn-pipeline}.ts`）：
   - **按模型主键持久化（跨提供商复用）**：剥离厂商/网关前缀归一化为纯模型名落盘 `~/.forkagent/model-profiles.json`，同一模型切换提供商 0ms 复用，无需重复探测；
   - **分层并发探针引擎**：L0 元数据先验（0 token）+ L1 协议硬能力快测（工具调用/Schema 遵循、并行工具、思考流与 `none` 关闭开关、严格纯 JSON、32×32 PNG 视觉输入）+ `--deep` 可选 L2 Agent 实战行为探针（抗工具惯性、工具报错自纠、局部精准编辑）；

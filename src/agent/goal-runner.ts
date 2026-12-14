@@ -12,6 +12,11 @@ import { parseYaml } from "../config/yaml.ts";
 import { completeText } from "../llm/complete.ts";
 import { resolveHealthyFastModel } from "../llm/health.ts";
 import type { LLMClient } from "../llm/types.ts";
+import {
+  formatEvidenceForDodJudge,
+  type VerifyCommandResult,
+  type WorkspaceEvidence,
+} from "./goal-verifier.ts";
 
 export type GoalStatus = "running" | "done" | "stopped" | "failed";
 
@@ -24,6 +29,7 @@ export interface ParsedGoalArgs {
   target?: string;
   goal: string;
   verifyCmd?: string;
+  verifyCmds?: string[];
   maxRounds: number;
 }
 
@@ -61,21 +67,23 @@ export function parseGoalArgs(raw: string): ParsedGoalArgs {
     };
   }
 
-  let verifyCmd: string | undefined;
+  const verifyCmds: string[] = [];
   let maxRounds = DEFAULT_GOAL_MAX_ROUNDS;
   let rest = trimmed;
 
-  // 循环提取前缀选项（支持任意顺序的 --verify "..." 与 --max-rounds N）
+  // 循环提取前缀选项（支持任意顺序与重复 --verify "..." 及 --max-rounds N）
   while (true) {
     const verifyQuoted = rest.match(/^--verify\s+(?:"([^"]+)"|'([^']+)')\s*/);
     if (verifyQuoted) {
-      verifyCmd = (verifyQuoted[1] ?? verifyQuoted[2] ?? "").trim() || undefined;
+      const cmd = (verifyQuoted[1] ?? verifyQuoted[2] ?? "").trim();
+      if (cmd) verifyCmds.push(cmd);
       rest = rest.slice(verifyQuoted[0].length);
       continue;
     }
     const verifySimple = rest.match(/^--verify\s+(\S+)\s*/);
     if (verifySimple) {
-      verifyCmd = verifySimple[1]!.trim();
+      const cmd = verifySimple[1]!.trim();
+      if (cmd) verifyCmds.push(cmd);
       rest = rest.slice(verifySimple[0].length);
       continue;
     }
@@ -93,7 +101,8 @@ export function parseGoalArgs(raw: string): ParsedGoalArgs {
 
   return {
     goal: rest.trim(),
-    verifyCmd,
+    verifyCmd: verifyCmds[0],
+    ...(verifyCmds.length > 0 ? { verifyCmds } : {}),
     maxRounds,
   };
 }
@@ -110,7 +119,7 @@ export function hasGoalDoneSignal(text: string): boolean {
  */
 export function buildGoalInitialPrompt(
   goal: string,
-  verifyCmd?: string,
+  verifyCmd?: string | string[],
   maxRounds: number = DEFAULT_GOAL_MAX_ROUNDS,
   skillContract?: {
     skillName: string;
@@ -118,9 +127,17 @@ export function buildGoalInitialPrompt(
     doneCriteria?: string[];
   },
 ): string {
-  const verifyRule = verifyCmd
-    ? `- **硬性验收门禁**：你宣称完工后，系统会自动执行 \`${verifyCmd}\`，只有退出码为 0 才算真正完成；失败会自动退回给你继续修复。\n`
-    : "";
+  const verifyList = Array.isArray(verifyCmd)
+    ? verifyCmd.map((c) => c.trim()).filter(Boolean)
+    : verifyCmd?.trim()
+      ? [verifyCmd.trim()]
+      : [];
+  const verifyRule =
+    verifyList.length === 1
+      ? `- **硬性验收门禁**：你宣称完工后，系统会自动执行 \`${verifyList[0]}\`，只有退出码为 0 才算真正完成；失败会自动退回给你继续修复。\n`
+      : verifyList.length > 1
+        ? `- **硬性验收门禁（全部须通过）**：你宣称完工后，系统会依次执行 ${verifyList.map((c) => `\`${c}\``).join("、")}，全部退出码为 0 才算真正完成；任一失败会自动退回修复。\n`
+        : "";
   const criteriaBlock =
     skillContract?.doneCriteria && skillContract.doneCriteria.length > 0
       ? `- **完成判定标准 (DoD · 小脑将逐条审核)**：\n${skillContract.doneCriteria.map((c, i) => `  ${i + 1}. ${c}`).join("\n")}\n`
@@ -205,10 +222,19 @@ export function buildGoalContinuePrompt(params: {
   );
 }
 
+export interface DodEvaluationResult {
+  passed: boolean;
+  missing: string[];
+  /** 小脑不可用或输出无法解析时标记降级放行（交付卡将显式提醒人工复核） */
+  degraded?: boolean;
+  warning?: string;
+}
+
 /**
- * 小脑软验收门禁（DoD Evaluator）：
- * 对照 Skill 声明的 done_criteria 逐条检查大脑声称 `<GOAL_DONE>` 的总结是否真已达标。
- * 解析失败或网络异常时优雅放行，绝不阻塞主循环。
+ * 证据驱动的小脑软验收门禁（Evidence-based DoD Evaluator）：
+ * 结合客观证据（实际变更文件、git diff --stat、硬验收结果、工具调用次数、防作弊告警）
+ * 对照 Skill 声明的 done_criteria 逐条核验，防止大脑“口头宣称完工”。
+ * 解析失败或网络异常时标记 degraded=true 并在交付卡告警，绝不默默伪装绿灯。
  */
 export async function evaluateGoalDoneCriteria(params: {
   client: LLMClient;
@@ -218,8 +244,11 @@ export async function evaluateGoalDoneCriteria(params: {
   goal: string;
   doneCriteria: string[];
   finalReply: string;
+  evidence?: WorkspaceEvidence;
+  verifyResults?: VerifyCommandResult[];
+  toolCallCount?: number;
   signal?: AbortSignal;
-}): Promise<{ passed: boolean; missing: string[] }> {
+}): Promise<DodEvaluationResult> {
   if (params.doneCriteria.length === 0) {
     return { passed: true, missing: [] };
   }
@@ -227,13 +256,20 @@ export async function evaluateGoalDoneCriteria(params: {
   const criteriaList = params.doneCriteria
     .map((c, i) => `${i + 1}. ${c}`)
     .join("\n");
+  const evidenceBlock = formatEvidenceForDodJudge({
+    evidence: params.evidence,
+    verifyResults: params.verifyResults,
+    toolCallCount: params.toolCallCount,
+  });
   const prompt = [
-    "你是一名严格的交付验收裁判。请根据总目标、完成标准清单(DoD)以及执行者的最终汇报，判断是否所有标准都已明确完成。",
+    "你是一名严格的交付验收裁判。请优先依据【客观执行证据】（实际变更文件、硬验收命令结果、防作弊扫描告警）核对【完成标准清单(DoD)】，不要轻信执行者的口头汇报。",
+    "如果执行者声称完成了某项要求，但客观证据显示对应文件未改动、或出现防作弊告警且未合理解释，必须判定为未通过并列出具体缺失项。",
     "仅输出合法 JSON（不要 markdown 代码块或多余文字）：{\"passed\": true/false, \"missing\": [\"未满足项1\"]}",
     "",
     `总目标：${params.goal}`,
     `完成标准清单：\n${criteriaList}`,
-    `执行者最终汇报：\n${params.finalReply.slice(0, 3000)}`,
+    ...(evidenceBlock ? [`\n客观执行证据：\n${evidenceBlock}`] : []),
+    `\n执行者最终汇报：\n${params.finalReply.slice(0, 3000)}`,
   ].join("\n");
 
   try {
@@ -250,7 +286,14 @@ export async function evaluateGoalDoneCriteria(params: {
       signal: params.signal,
     });
     const jsonMatch = raw.match(/\{[\s\S]*\}/);
-    if (!jsonMatch) return { passed: true, missing: [] };
+    if (!jsonMatch) {
+      return {
+        passed: true,
+        missing: [],
+        degraded: true,
+        warning: "DoD 软验收裁判未返回合法 JSON，已降级放行（请人工复核）",
+      };
+    }
     const parsed = JSON.parse(jsonMatch[0]) as {
       passed?: boolean;
       missing?: unknown;
@@ -264,8 +307,14 @@ export async function evaluateGoalDoneCriteria(params: {
       return { passed: false, missing };
     }
     return { passed: true, missing: [] };
-  } catch {
-    return { passed: true, missing: [] };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      passed: true,
+      missing: [],
+      degraded: true,
+      warning: `DoD 软验收调用异常（${msg.slice(0, 80)}），已降级放行（请人工复核）`,
+    };
   }
 }
 

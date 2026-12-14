@@ -1,0 +1,764 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { PricingTable } from "../llm/pricing.ts";
+import { estimateTokenCostUsd, formatUsd } from "../llm/pricing.ts";
+import type { LLMClient, Message, TokenUsage } from "../llm/types.ts";
+import type { SessionTree } from "../session/tree.ts";
+import type { ToolRegistry } from "../tools/types.ts";
+import type { BudgetGuard } from "./budget-guard.ts";
+import { runContextPipeline } from "./context-pipeline.ts";
+import {
+  analyzeErrorWithFastModel,
+  type ErrorDiagnosis,
+} from "./error-analyzer.ts";
+import {
+  buildGoalContinuePrompt,
+  buildGoalInitialPrompt,
+  computeVerifyFailureFingerprint,
+  createGoalRecord,
+  evaluateGoalDoneCriteria,
+  hasGoalDoneSignal,
+  runGoalVerifyCommand,
+  updateGoalRecord,
+  type DodEvaluationResult,
+  type GoalStatus,
+} from "./goal-runner.ts";
+import {
+  captureWorkspaceBaseline,
+  captureWorkspaceEvidence,
+  runGoalVerifySuite,
+  type ChangedFileEntry,
+  type VerifyCommandResult,
+  type WorkspaceEvidence,
+} from "./goal-verifier.ts";
+import type { HookManager } from "./hooks.ts";
+import {
+  appendTurnMessagesWithWindowTokens,
+  maybeAutoCompact,
+} from "./session-runtime.ts";
+import { extractInlineSkillMentions } from "./skill-router.ts";
+import { parseSkillFrontmatter, type SkillMeta } from "./skills.ts";
+import { TraceRecorder } from "./trace.ts";
+
+export type GoalStopReason =
+  | "completed"
+  | "budget_blocked"
+  | "idle_stopped"
+  | "max_rounds"
+  | "aborted"
+  | "error";
+
+export interface GoalRoundExecutionResult {
+  steps: number;
+  hadToolError: boolean;
+  lastWindowTokens?: number;
+  usage?: TokenUsage;
+  addedMessages: Message[];
+}
+
+export interface GoalDeliveryBrief {
+  goal: string;
+  skillName?: string;
+  status: GoalStatus;
+  stopReason: GoalStopReason;
+  rounds: number;
+  maxRounds: number;
+  totalSteps: number;
+  durationMs: number;
+  model: string;
+  usage: {
+    promptTokens: number;
+    completionTokens: number;
+    cachedInputTokens: number;
+    totalTokens: number;
+  };
+  estimatedCostUsd: number;
+  verifyResults: VerifyCommandResult[];
+  dodResult: {
+    checked: boolean;
+    passed: boolean;
+    degraded: boolean;
+    missing: string[];
+    warning?: string;
+  };
+  changedFiles: ChangedFileEntry[];
+  tamperWarnings: string[];
+  risks: string[];
+  finalSummary: string;
+  recordFilePath: string;
+  diagnosis?: ErrorDiagnosis;
+}
+
+export type GoalEngineEvent =
+  | {
+      type: "start";
+      goal: string;
+      maxRounds: number;
+      verifyCmds: string[];
+      doneCriteria: string[];
+      skillName?: string;
+    }
+  | { type: "round_start"; round: number; maxRounds: number }
+  | { type: "compact_start"; usedTokens: number; source: "api" | "estimate" }
+  | { type: "compact_done"; tokensBefore: number; tokensAfter: number }
+  | { type: "verify_start"; commands: string[] }
+  | { type: "verify_pass"; results: VerifyCommandResult[] }
+  | {
+      type: "verify_fail";
+      results: VerifyCommandResult[];
+      repeatedCount: number;
+    }
+  | { type: "tamper_warning"; warnings: string[] }
+  | { type: "dod_start"; count: number; fastModel: string }
+  | { type: "dod_pass"; degraded?: boolean; warning?: string }
+  | { type: "dod_fail"; missing: string[]; repeatedCount: number }
+  | { type: "budget_blocked"; spentUsd: number; dailyLimitUsd: number }
+  | { type: "idle_stopped"; round: number }
+  | { type: "aborted"; round: number }
+  | { type: "error"; round: number; message: string; diagnosis: ErrorDiagnosis };
+
+export interface GoalEngineOptions {
+  goal: string;
+  verifyCmds?: string[];
+  maxRounds: number;
+  hasExplicitMaxRounds?: boolean;
+  cwd: string;
+  goalsDir: string;
+  tracesDir?: string;
+  skills: SkillMeta[];
+  client: LLMClient;
+  model: string;
+  fastModel: string;
+  llmConfigured: boolean;
+  systemPrompt: string;
+  session: SessionTree;
+  tools: ToolRegistry;
+  hooks: HookManager;
+  pricing?: PricingTable;
+  contextCompactThreshold: number;
+  contextKeepRecent: number;
+  getLastReportedWindowTokens: () => number | null;
+  getEffectiveContextMaxTokens: () => number;
+  syncWindowTokensFromSession?: () => void;
+  budgetGuard?: BudgetGuard;
+  evaluateBudget?: () => {
+    status: "ok" | "warning" | "blocked";
+    spentUsd: number;
+    dailyLimitUsd: number;
+  } | null;
+  /** 注入单轮执行器（REPL 用流式 runAgentTurn，无头模式用 runAgentLoop） */
+  executeRound: (params: {
+    round: number;
+    maxRounds: number;
+    messages: Message[];
+    tracer: TraceRecorder;
+    signal: AbortSignal;
+  }) => Promise<GoalRoundExecutionResult>;
+  /** 可选自定义硬验收命令执行器（便于测试注入） */
+  verifyRunner?: typeof runGoalVerifyCommand;
+  /** 可选外部中止信号 */
+  signal?: AbortSignal;
+  /** 可选注册/清理每轮 SIGINT 绑定（REPL 交互刹车用） */
+  bindRoundAbort?: (controller: AbortController) => () => void;
+  onEvent?: (event: GoalEngineEvent) => void;
+}
+
+function summarizeFinalReply(reply: string): string {
+  const cleaned = reply
+    .replace(/<(?:GOAL_DONE|TASK_DONE)>/gi, "")
+    .trim();
+  if (!cleaned) return "(无最终文字总结)";
+  return cleaned.length > 600 ? `${cleaned.slice(0, 600)}...` : cleaned;
+}
+
+function buildDeliveryRisks(params: {
+  status: GoalStatus;
+  stopReason: GoalStopReason;
+  verifyCmds: string[];
+  verifyResults: VerifyCommandResult[];
+  dodResult: GoalDeliveryBrief["dodResult"];
+  tamperWarnings: string[];
+  changedFiles: ChangedFileEntry[];
+}): string[] {
+  const risks: string[] = [];
+  if (params.status !== "done") {
+    const reasonMap: Record<GoalStopReason, string> = {
+      completed: "",
+      budget_blocked: "因触及每日预算上限中止，目标可能尚未完整交付",
+      idle_stopped: "连续 2 轮无工具进展自动暂停，需人工介入确认方向",
+      max_rounds: "达到最大轮次上限仍未通过全部验收，请检查未完成项",
+      aborted: "由用户中断停止，工作区可能处于半成品状态",
+      error: "执行期发生异常中止，请核对错误诊断与工作区状态",
+    };
+    const msg = reasonMap[params.stopReason];
+    if (msg) risks.push(msg);
+  }
+  if (params.verifyCmds.length === 0) {
+    risks.push("未配置 --verify 硬验收命令，本次仅依赖模型自查（建议人工跑测试）");
+  }
+  if (params.verifyResults.some((r) => !r.ok)) {
+    risks.push("存在未通过的硬验收命令");
+  }
+  if (params.dodResult.degraded && params.dodResult.warning) {
+    risks.push(params.dodResult.warning);
+  }
+  for (const w of params.tamperWarnings) {
+    risks.push(w);
+  }
+  if (params.status === "done" && params.changedFiles.length === 0) {
+    risks.push("目标标记完成但未检测到新增工作区文件变更（如为纯调研任务可忽略）");
+  }
+  return risks;
+}
+
+/**
+ * 统一核心 Goal 自治执行引擎（位于 src/agent/ 内核，供 REPL / CLI --goal / RPC / 测试共用）
+ */
+export async function runGoalEngine(
+  opts: GoalEngineOptions,
+): Promise<GoalDeliveryBrief> {
+  const goalStart = performance.now();
+  const baseline = captureWorkspaceBaseline(opts.cwd);
+  const verifyRunner = opts.verifyRunner ?? runGoalVerifyCommand;
+
+  // Goal = Skill + Loop：若目标文本中带 $skill-name，自动继承该 Skill 的 SOP / verify / max_rounds / done_criteria
+  const goalSkills = extractInlineSkillMentions(opts.goal, opts.skills);
+  const primarySkill = goalSkills[0];
+  let skillSopBody: string | undefined;
+  if (primarySkill && existsSync(primarySkill.filePath)) {
+    try {
+      skillSopBody = parseSkillFrontmatter(
+        readFileSync(primarySkill.filePath, "utf-8"),
+      ).body;
+    } catch {
+      // 忽略读取异常
+    }
+  }
+
+  const cliVerifyCmds = (opts.verifyCmds ?? []).map((c) => c.trim()).filter(Boolean);
+  const effectiveVerifyCmds =
+    cliVerifyCmds.length > 0
+      ? cliVerifyCmds
+      : primarySkill?.verify
+        ? [primarySkill.verify]
+        : [];
+  const primaryVerifyLabel =
+    effectiveVerifyCmds.length > 0 ? effectiveVerifyCmds.join(" && ") : undefined;
+  const effectiveMaxRounds = opts.hasExplicitMaxRounds
+    ? opts.maxRounds
+    : (primarySkill?.maxRounds ?? opts.maxRounds);
+  const effectiveDoneCriteria = primarySkill?.doneCriteria ?? [];
+
+  const goalRec = createGoalRecord(opts.goalsDir, {
+    sessionId: opts.session.sessionId,
+    goal: opts.goal,
+    verifyCmd: primaryVerifyLabel,
+    maxRounds: effectiveMaxRounds,
+  });
+
+  opts.onEvent?.({
+    type: "start",
+    goal: opts.goal,
+    maxRounds: effectiveMaxRounds,
+    verifyCmds: effectiveVerifyCmds,
+    doneCriteria: effectiveDoneCriteria,
+    skillName: primarySkill?.name,
+  });
+
+  let roundPrompt = buildGoalInitialPrompt(
+    opts.goal,
+    effectiveVerifyCmds,
+    effectiveMaxRounds,
+    primarySkill
+      ? {
+          skillName: primarySkill.name,
+          sopBody: skillSopBody,
+          doneCriteria: effectiveDoneCriteria,
+        }
+      : undefined,
+  );
+
+  let totalSteps = 0;
+  let idleRounds = 0;
+  let finalStatus: GoalStatus = "stopped";
+  let stopReason: GoalStopReason = "max_rounds";
+  let completedRounds = 0;
+  let lastVerifyFailureFp = "";
+  let sameVerifyFailureCount = 0;
+  let lastCriteriaFailureFp = "";
+  let sameCriteriaFailureCount = 0;
+  let lastReplyText = "";
+  let lastVerifyResults: VerifyCommandResult[] = [];
+  let lastEvidence: WorkspaceEvidence | undefined;
+  let lastDod: DodEvaluationResult | undefined;
+  let finalDiagnosis: ErrorDiagnosis | undefined;
+
+  const usageTotals = {
+    promptTokens: 0,
+    completionTokens: 0,
+    cachedInputTokens: 0,
+    totalTokens: 0,
+  };
+
+  for (let round = 1; round <= effectiveMaxRounds; round++) {
+    if (opts.signal?.aborted) {
+      stopReason = "aborted";
+      finalStatus = "stopped";
+      opts.onEvent?.({ type: "aborted", round });
+      break;
+    }
+
+    const budgetSnap = opts.evaluateBudget
+      ? opts.evaluateBudget()
+      : opts.budgetGuard
+        ? opts.budgetGuard.evaluate()
+        : null;
+    if (budgetSnap && budgetSnap.status === "blocked") {
+      opts.onEvent?.({
+        type: "budget_blocked",
+        spentUsd: budgetSnap.spentUsd,
+        dailyLimitUsd: budgetSnap.dailyLimitUsd,
+      });
+      finalStatus = "stopped";
+      stopReason = "budget_blocked";
+      break;
+    }
+
+    completedRounds = round;
+    opts.onEvent?.({ type: "round_start", round, maxRounds: effectiveMaxRounds });
+
+    const goalCompact = await maybeAutoCompact({
+      session: opts.session,
+      client: opts.client,
+      fastModel: opts.fastModel,
+      systemPrompt: opts.systemPrompt,
+      toolDefinitions: opts.tools.list().map((t) => t.definition),
+      lastReportedWindowTokens: opts.getLastReportedWindowTokens(),
+      maxTokens: opts.getEffectiveContextMaxTokens(),
+      compactThreshold: opts.contextCompactThreshold,
+      keepRecentMessages: opts.contextKeepRecent,
+      onBeforeCompact: ({ usedTokens, source }) => {
+        opts.onEvent?.({ type: "compact_start", usedTokens, source });
+      },
+      onCompacted: (compacted) => {
+        opts.onEvent?.({
+          type: "compact_done",
+          tokensBefore: compacted.tokensBefore,
+          tokensAfter: compacted.tokensAfter,
+        });
+      },
+    });
+    if (goalCompact.compacted) {
+      opts.syncWindowTokensFromSession?.();
+    }
+
+    const rawGoalMessages: Message[] = [
+      ...goalCompact.activeMessages,
+      { role: "user", content: roundPrompt },
+    ];
+    const pipeRes = runContextPipeline({
+      messages: rawGoalMessages,
+      toolDefinitions: opts.tools.definitions(),
+      foldDuplicateReads: true,
+    });
+    const goalMessages = pipeRes.messages;
+
+    const tracesDir = opts.tracesDir ?? join(opts.cwd, ".forkagent", "traces");
+    const tracer = new TraceRecorder(
+      opts.session.sessionId,
+      tracesDir,
+      opts.pricing,
+    );
+    tracer.startTurn({
+      model: opts.model,
+      pattern: "goal",
+      lane: "slow",
+      readonly: false,
+      toolCount: opts.tools.list().length,
+      foldedReadCount: pipeRes.foldedReadCount,
+      savedTokens: pipeRes.savedTokens,
+    });
+
+    const roundAbort = new AbortController();
+    const onExternalAbort = () => roundAbort.abort();
+    opts.signal?.addEventListener("abort", onExternalAbort, { once: true });
+    const unbindAbort = opts.bindRoundAbort?.(roundAbort);
+
+    try {
+      const turnRes = await opts.executeRound({
+        round,
+        maxRounds: effectiveMaxRounds,
+        messages: goalMessages,
+        tracer,
+        signal: roundAbort.signal,
+      });
+
+      totalSteps += turnRes.steps;
+      if (turnRes.usage) {
+        usageTotals.promptTokens += turnRes.usage.promptTokens;
+        usageTotals.completionTokens += turnRes.usage.completionTokens;
+        usageTotals.cachedInputTokens += turnRes.usage.cachedInputTokens ?? 0;
+        usageTotals.totalTokens += turnRes.usage.totalTokens;
+      }
+
+      opts.session.appendMessage({ role: "user", content: roundPrompt });
+      const added = turnRes.addedMessages;
+      appendTurnMessagesWithWindowTokens(
+        opts.session,
+        added,
+        turnRes.lastWindowTokens,
+      );
+      await opts.hooks.runAfterTurn({
+        steps: turnRes.steps,
+        hadToolError: turnRes.hadToolError,
+        newMessages: [{ role: "user", content: roundPrompt }, ...added],
+        cwd: opts.cwd,
+      });
+
+      const lastAssistant = [...added]
+        .reverse()
+        .find((m) => m.role === "assistant" && m.content.trim().length > 0);
+      const replyText = lastAssistant?.content ?? "";
+      lastReplyText = replyText;
+      const toolCallCount = added.filter(
+        (m) =>
+          m.role === "tool" ||
+          (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0),
+      ).length;
+
+      if (hasGoalDoneSignal(replyText)) {
+        if (effectiveVerifyCmds.length > 0) {
+          opts.onEvent?.({ type: "verify_start", commands: effectiveVerifyCmds });
+          const suiteRes = await runGoalVerifySuite({
+            commands: effectiveVerifyCmds,
+            cwd: opts.cwd,
+            signal: roundAbort.signal,
+            runner: verifyRunner,
+          });
+          lastVerifyResults = suiteRes.results;
+          if (!suiteRes.ok) {
+            const verifyFp = computeVerifyFailureFingerprint(
+              suiteRes.combinedFailureOutput,
+            );
+            sameVerifyFailureCount =
+              verifyFp && verifyFp === lastVerifyFailureFp
+                ? sameVerifyFailureCount + 1
+                : 1;
+            lastVerifyFailureFp = verifyFp;
+            opts.onEvent?.({
+              type: "verify_fail",
+              results: suiteRes.results,
+              repeatedCount: sameVerifyFailureCount,
+            });
+            idleRounds = 0;
+            roundPrompt = buildGoalContinuePrompt({
+              round: round + 1,
+              maxRounds: effectiveMaxRounds,
+              goal: opts.goal,
+              verifyFailure: suiteRes.combinedFailureOutput,
+              repeatedFailureCount: sameVerifyFailureCount,
+              rollbackHint:
+                "可先用 git diff / 快照审视已改动文件，必要时撤销失效补丁后换方案",
+            });
+            continue;
+          }
+          lastVerifyFailureFp = "";
+          sameVerifyFailureCount = 0;
+          opts.onEvent?.({ type: "verify_pass", results: suiteRes.results });
+        }
+
+        // 采集客观工作区证据与防作弊扫描
+        lastEvidence = captureWorkspaceEvidence(opts.cwd, baseline);
+        if (lastEvidence.tamperWarnings.length > 0) {
+          opts.onEvent?.({
+            type: "tamper_warning",
+            warnings: lastEvidence.tamperWarnings,
+          });
+        }
+
+        if (effectiveDoneCriteria.length > 0) {
+          opts.onEvent?.({
+            type: "dod_start",
+            count: effectiveDoneCriteria.length,
+            fastModel: opts.fastModel,
+          });
+          const evalRes = await evaluateGoalDoneCriteria({
+            client: opts.client,
+            fastModel: opts.fastModel,
+            fallbackModel: opts.model,
+            goal: opts.goal,
+            doneCriteria: effectiveDoneCriteria,
+            finalReply: replyText,
+            evidence: lastEvidence,
+            verifyResults: lastVerifyResults,
+            toolCallCount,
+            signal: roundAbort.signal,
+          });
+          lastDod = evalRes;
+          if (!evalRes.passed) {
+            const criteriaFp = evalRes.missing
+              .map((s) => s.trim())
+              .sort()
+              .join("||");
+            sameCriteriaFailureCount =
+              criteriaFp && criteriaFp === lastCriteriaFailureFp
+                ? sameCriteriaFailureCount + 1
+                : 1;
+            lastCriteriaFailureFp = criteriaFp;
+            opts.onEvent?.({
+              type: "dod_fail",
+              missing: evalRes.missing,
+              repeatedCount: sameCriteriaFailureCount,
+            });
+            idleRounds = 0;
+            roundPrompt = buildGoalContinuePrompt({
+              round: round + 1,
+              maxRounds: effectiveMaxRounds,
+              goal: opts.goal,
+              criteriaMissing: evalRes.missing,
+              repeatedFailureCount: sameCriteriaFailureCount,
+            });
+            continue;
+          }
+          lastCriteriaFailureFp = "";
+          sameCriteriaFailureCount = 0;
+          opts.onEvent?.({
+            type: "dod_pass",
+            degraded: evalRes.degraded,
+            warning: evalRes.warning,
+          });
+        }
+
+        finalStatus = "done";
+        stopReason = "completed";
+        break;
+      }
+
+      if (toolCallCount === 0) {
+        idleRounds++;
+        if (idleRounds >= 2) {
+          opts.onEvent?.({ type: "idle_stopped", round });
+          finalStatus = "stopped";
+          stopReason = "idle_stopped";
+          break;
+        }
+      } else {
+        idleRounds = 0;
+      }
+
+      roundPrompt = buildGoalContinuePrompt({
+        round: round + 1,
+        maxRounds: effectiveMaxRounds,
+        goal: opts.goal,
+      });
+    } catch (err) {
+      if (roundAbort.signal.aborted) {
+        opts.onEvent?.({ type: "aborted", round });
+        finalStatus = "stopped";
+        stopReason = "aborted";
+      } else {
+        const message = err instanceof Error ? err.message : String(err);
+        const diag = await analyzeErrorWithFastModel({
+          error: err,
+          stage: "goal",
+          client: opts.client,
+          fastModel: opts.fastModel,
+          llmConfigured: opts.llmConfigured,
+          activeModel: opts.model,
+          contextHint: `Goal 第 ${round}/${effectiveMaxRounds} 轮: ${opts.goal.slice(0, 100)}`,
+        });
+        finalDiagnosis = diag;
+        opts.onEvent?.({ type: "error", round, message, diagnosis: diag });
+        finalStatus = "failed";
+        stopReason = "error";
+      }
+      break;
+    } finally {
+      opts.signal?.removeEventListener("abort", onExternalAbort);
+      unbindAbort?.();
+      updateGoalRecord(goalRec.filePath, {
+        status: finalStatus === "done" ? "done" : "running",
+        goal: opts.goal,
+        verifyCmd: primaryVerifyLabel,
+        rounds: completedRounds,
+        maxRounds: effectiveMaxRounds,
+        createdAt: goalRec.createdAt,
+      });
+    }
+  }
+
+  const finalEvidence = lastEvidence ?? captureWorkspaceEvidence(opts.cwd, baseline);
+  const durationMs = Math.round(performance.now() - goalStart);
+  const estimatedCostUsd = estimateTokenCostUsd(
+    opts.model,
+    usageTotals.promptTokens,
+    usageTotals.completionTokens,
+    opts.pricing,
+    usageTotals.cachedInputTokens,
+  );
+
+  const dodResult: GoalDeliveryBrief["dodResult"] = {
+    checked: effectiveDoneCriteria.length > 0 && lastDod !== undefined,
+    passed: lastDod ? lastDod.passed : effectiveDoneCriteria.length === 0,
+    degraded: Boolean(lastDod?.degraded),
+    missing: lastDod?.missing ?? [],
+    ...(lastDod?.warning ? { warning: lastDod.warning } : {}),
+  };
+
+  const risks = buildDeliveryRisks({
+    status: finalStatus,
+    stopReason,
+    verifyCmds: effectiveVerifyCmds,
+    verifyResults: lastVerifyResults,
+    dodResult,
+    tamperWarnings: finalEvidence.tamperWarnings,
+    changedFiles: finalEvidence.changedFiles,
+  });
+
+  const brief: GoalDeliveryBrief = {
+    goal: opts.goal,
+    ...(primarySkill ? { skillName: primarySkill.name } : {}),
+    status: finalStatus,
+    stopReason,
+    rounds: completedRounds,
+    maxRounds: effectiveMaxRounds,
+    totalSteps,
+    durationMs,
+    model: opts.model,
+    usage: usageTotals,
+    estimatedCostUsd,
+    verifyResults: lastVerifyResults,
+    dodResult,
+    changedFiles: finalEvidence.changedFiles,
+    tamperWarnings: finalEvidence.tamperWarnings,
+    risks,
+    finalSummary: summarizeFinalReply(lastReplyText),
+    recordFilePath: goalRec.filePath,
+    ...(finalDiagnosis ? { diagnosis: finalDiagnosis } : {}),
+  };
+
+  updateGoalRecord(goalRec.filePath, {
+    status: finalStatus,
+    goal: opts.goal,
+    verifyCmd: primaryVerifyLabel,
+    rounds: completedRounds,
+    maxRounds: effectiveMaxRounds,
+    createdAt: goalRec.createdAt,
+    notes: formatGoalDeliveryBriefMarkdown(brief),
+  });
+
+  return brief;
+}
+
+/**
+ * 格式化决策级交付包（Markdown 版，落盘至 .forkagent/goals/goal-*.md，供 /goal show 查阅）
+ */
+export function formatGoalDeliveryBriefMarkdown(brief: GoalDeliveryBrief): string {
+  const sec = (brief.durationMs / 1000).toFixed(1);
+  const lines: string[] = [
+    "## 交付摘要 (Delivery Brief)",
+    `- 状态: **${brief.status}** (${brief.stopReason})`,
+    `- 轮次/步数/耗时: ${brief.rounds}/${brief.maxRounds} 轮 · ${brief.totalSteps} 步 · ${sec}s`,
+    `- 模型与成本: \`${brief.model}\` · ${brief.usage.totalTokens} tokens · ${formatUsd(brief.estimatedCostUsd)}`,
+  ];
+
+  if (brief.verifyResults.length > 0) {
+    lines.push("", "### 硬验收门禁");
+    for (const r of brief.verifyResults) {
+      const countStr = r.testCounts
+        ? ` (pass=${r.testCounts.passed ?? "?"}, fail=${r.testCounts.failed ?? 0})`
+        : "";
+      lines.push(
+        `- [${r.ok ? "PASS" : "FAIL"}] \`${r.command}\` (${r.durationMs}ms)${countStr}`,
+      );
+    }
+  }
+
+  if (brief.dodResult.checked) {
+    const dodStatus = brief.dodResult.degraded
+      ? "降级放行（需人工复核）"
+      : brief.dodResult.passed
+        ? "全部达标"
+        : `未通过（缺失 ${brief.dodResult.missing.length} 项）`;
+    lines.push("", `### DoD 软验收: ${dodStatus}`);
+    for (const m of brief.dodResult.missing) {
+      lines.push(`- 缺失: ${m}`);
+    }
+  }
+
+  if (brief.changedFiles.length > 0) {
+    lines.push("", `### 变更文件 (${brief.changedFiles.length})`);
+    for (const f of brief.changedFiles.slice(0, 25)) {
+      lines.push(`- \`${f.status}\` ${f.path} (${f.kind})`);
+    }
+    if (brief.changedFiles.length > 25) {
+      lines.push(`- ... 其余 ${brief.changedFiles.length - 25} 个文件`);
+    }
+  }
+
+  if (brief.risks.length > 0) {
+    lines.push("", "### 需人工关注的风险与拍板项");
+    for (const r of brief.risks) {
+      lines.push(`- ⚠ ${r}`);
+    }
+  }
+
+  lines.push("", "### 执行者总结", brief.finalSummary);
+  return lines.join("\n");
+}
+
+/**
+ * 格式化决策级交付包（紧凑终端展示版，供 REPL 与无头文本模式共用）
+ */
+export function formatGoalDeliveryBriefText(brief: GoalDeliveryBrief): string {
+  const sec = (brief.durationMs / 1000).toFixed(1);
+  const statusIcon: Record<GoalStatus, string> = {
+    done: "🏁 已达成",
+    stopped: "⏸ 已停止",
+    failed: "✗ 异常中止",
+    running: "▶ 运行中",
+  };
+  const lines: string[] = [
+    `╭─ 📦 Goal 交付卡 (${statusIcon[brief.status]} · ${brief.rounds}/${brief.maxRounds} 轮 · ${brief.totalSteps} 步 · ${sec}s · ${formatUsd(brief.estimatedCostUsd)})`,
+    `│ 目标: ${brief.goal}`,
+  ];
+
+  if (brief.verifyResults.length > 0) {
+    const summary = brief.verifyResults
+      .map((r) => `${r.ok ? "✓" : "✗"} ${r.command} (${r.durationMs}ms)`)
+      .join(" | ");
+    lines.push(`│ 验收: ${summary}`);
+  } else {
+    lines.push("│ 验收: (未配置 --verify 硬验收)");
+  }
+
+  if (brief.dodResult.checked) {
+    const dodText = brief.dodResult.degraded
+      ? `⚠ 降级放行 (${brief.dodResult.warning ?? "请人工复核"})`
+      : brief.dodResult.passed
+        ? "✓ 全部达标"
+        : `✗ 未通过 (${brief.dodResult.missing.join("；")})`;
+    lines.push(`│ DoD:  ${dodText}`);
+  }
+
+  if (brief.changedFiles.length > 0) {
+    const byKind = { code: 0, test: 0, doc: 0, config: 0 };
+    for (const f of brief.changedFiles) byKind[f.kind]++;
+    const preview = brief.changedFiles
+      .slice(0, 6)
+      .map((f) => f.path)
+      .join(", ");
+    const more = brief.changedFiles.length > 6 ? ` 等 ${brief.changedFiles.length} 个` : "";
+    lines.push(
+      `│ 变更: code=${byKind.code} test=${byKind.test} doc=${byKind.doc} config=${byKind.config} (${preview}${more})`,
+    );
+  } else {
+    lines.push("│ 变更: (无新增工作区文件变更)");
+  }
+
+  if (brief.risks.length > 0) {
+    lines.push(`│ 风险: ⚠ ${brief.risks.join("；")}`);
+  }
+  lines.push(`╰─ 台账: ${brief.recordFilePath}`);
+  return lines.join("\n");
+}

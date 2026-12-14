@@ -1,43 +1,29 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { BudgetGuard } from "../agent/budget-guard.ts";
-import { runContextPipeline } from "../agent/context-pipeline.ts";
+import { formatErrorDiagnosisLines } from "../agent/error-analyzer.ts";
 import {
-  analyzeErrorWithFastModel,
-  formatErrorDiagnosisLines,
-} from "../agent/error-analyzer.ts";
+  formatGoalDeliveryBriefText,
+  runGoalEngine,
+  type GoalEngineEvent,
+} from "../agent/goal-engine.ts";
 import {
-  buildGoalContinuePrompt,
-  buildGoalInitialPrompt,
   cleanAllGoals,
-  computeVerifyFailureFingerprint,
-  createGoalRecord,
   DEFAULT_GOAL_DONE_RETENTION_HOURS,
-  evaluateGoalDoneCriteria,
-  hasGoalDoneSignal,
   listGoalRecords,
   parseGoalArgs,
-  runGoalVerifyCommand,
-  updateGoalRecord,
 } from "../agent/goal-runner.ts";
 import type { HookManager } from "../agent/hooks.ts";
 import type { PermissionMode } from "../agent/permission.ts";
-import {
-  appendTurnMessagesWithWindowTokens,
-  maybeAutoCompact,
-} from "../agent/session-runtime.ts";
-import { extractInlineSkillMentions } from "../agent/skill-router.ts";
-import { parseSkillFrontmatter } from "../agent/skills.ts";
-import { TraceRecorder } from "../agent/trace.ts";
 import type { AppConfig } from "../config.ts";
 import type { LLMClient, ReasoningEffort, TokenUsage } from "../llm/types.ts";
 import type { SessionTree } from "../session/tree.ts";
 import type { ToolRegistry } from "../tools/types.ts";
+import { sendDesktopNotification } from "./desktop-notify.ts";
 import type { CopyBuffer } from "./markdown.ts";
 import type { AiActivityInfo } from "./status-bar.ts";
 import { getActiveTheme as T } from "./theme.ts";
 import { ANSI, runAgentTurn, type RunTurnResult } from "./turn-runner.ts";
-import { sendDesktopNotification } from "./desktop-notify.ts";
 
 export interface ReplGoalHandlerContext {
   config: AppConfig;
@@ -66,9 +52,136 @@ export interface ReplGoalHandlerContext {
   ) => void;
 }
 
+function renderGoalEvent(event: GoalEngineEvent): void {
+  const { colors: gc } = T();
+  const handlers: Record<GoalEngineEvent["type"], () => void> = {
+    start: () => {
+      if (event.type !== "start") return;
+      const skillTag = event.skillName ? ` · Skill: $${event.skillName}` : "";
+      const verifyTag =
+        event.verifyCmds.length > 0
+          ? ` · 验收: ${event.verifyCmds.join(" && ")}`
+          : "";
+      const dodTag =
+        event.doneCriteria.length > 0
+          ? ` · DoD: ${event.doneCriteria.length} 条`
+          : "";
+      console.log(
+        `${gc.primary}╭─ 🎯 启动持久自治目标 (/goal)${gc.reset} ${gc.muted}(最多 ${event.maxRounds} 轮${skillTag}${verifyTag}${dodTag})${gc.reset}\n` +
+          `${gc.primary}╰─${gc.reset} ${event.goal} ${gc.muted}(随时按 Ctrl+C 安全刹车)${gc.reset}\n`,
+      );
+    },
+    round_start: () => {
+      if (event.type !== "round_start") return;
+      console.log(
+        `${ANSI.dim}──── 🎯 [Goal 第 ${event.round}/${event.maxRounds} 轮] ────${ANSI.reset}`,
+      );
+    },
+    compact_start: () => {
+      if (event.type !== "compact_start") return;
+      const prefix = event.source === "api" ? "" : "~";
+      console.log(
+        `${ANSI.dim}🗜️ [Goal 自动压缩上下文] ${prefix}${event.usedTokens} tokens，小脑无损压缩中...${ANSI.reset}`,
+      );
+    },
+    compact_done: () => {
+      if (event.type !== "compact_done") return;
+      console.log(
+        `${ANSI.green}✓ 压缩完成${ANSI.reset} ${ANSI.dim}(~${event.tokensBefore} -> ~${event.tokensAfter} tokens)${ANSI.reset}`,
+      );
+    },
+    verify_start: () => {
+      if (event.type !== "verify_start") return;
+      console.log(
+        `${ANSI.dim}🔍 [Goal 硬验收门禁] 正在执行 (${event.commands.length}): ${event.commands.join(" && ")}${ANSI.reset}`,
+      );
+    },
+    verify_pass: () => {
+      if (event.type !== "verify_pass") return;
+      const summary = event.results
+        .map((r) => `${r.command} (${r.durationMs}ms)`)
+        .join(" | ");
+      console.log(`${ANSI.green}✓ [硬验收通过] ${summary}${ANSI.reset}`);
+    },
+    verify_fail: () => {
+      if (event.type !== "verify_fail") return;
+      const failed = event.results
+        .filter((r) => !r.ok)
+        .map((r) => `${r.command} (exit=${r.exitCode})`)
+        .join(", ");
+      const escalateTag =
+        event.repeatedCount >= 2
+          ? ` · ⚡ 同错第 ${event.repeatedCount} 次，强制升维换路`
+          : "";
+      console.log(
+        `${ANSI.red}✗ [硬验收未通过] ${failed}${escalateTag}，自动驳回并进入下一轮修复...${ANSI.reset}\n`,
+      );
+    },
+    tamper_warning: () => {
+      if (event.type !== "tamper_warning") return;
+      for (const w of event.warnings) {
+        console.log(`${ANSI.yellow}⚠ [防作弊扫描] ${w}${ANSI.reset}`);
+      }
+    },
+    dod_start: () => {
+      if (event.type !== "dod_start") return;
+      console.log(
+        `${ANSI.dim}🧠 [Goal 证据驱动 DoD 软验收] 正在由小脑 (${event.fastModel}) 核验 ${event.count} 项完成标准...${ANSI.reset}`,
+      );
+    },
+    dod_pass: () => {
+      if (event.type !== "dod_pass") return;
+      if (event.degraded) {
+        console.log(
+          `${ANSI.yellow}⚠ [DoD 软验收降级放行] ${event.warning ?? "请人工复核"}${ANSI.reset}`,
+        );
+        return;
+      }
+      console.log(
+        `${ANSI.green}✓ [DoD 软验收通过] 所有完成标准已结合客观证据核验达标${ANSI.reset}`,
+      );
+    },
+    dod_fail: () => {
+      if (event.type !== "dod_fail") return;
+      const escalateTag =
+        event.repeatedCount >= 2
+          ? ` · ⚡ 同项第 ${event.repeatedCount} 次缺失，强制升维`
+          : "";
+      console.log(
+        `${ANSI.red}✗ [DoD 审核未通过] 缺失项: ${event.missing.join("；")}${escalateTag}，自动驳回继续补齐...${ANSI.reset}\n`,
+      );
+    },
+    budget_blocked: () => {
+      if (event.type !== "budget_blocked") return;
+      console.log(
+        `${ANSI.yellow}⚠ [Goal 预算熔断] 今日费用已达每日预算上限（$${event.spentUsd.toFixed(4)} / $${event.dailyLimitUsd.toFixed(2)}），已安全停止推进。${ANSI.reset}\n`,
+      );
+    },
+    idle_stopped: () => {
+      console.log(
+        `${ANSI.yellow}⏸ [Goal 自动暂停] 连续 2 轮无工具进展且未完成，已交还控制权给你。${ANSI.reset}\n`,
+      );
+    },
+    aborted: () => {
+      if (event.type !== "aborted") return;
+      console.log(
+        `\n${ANSI.yellow}⏹ [Goal 已由用户 Ctrl+C 刹车] 已保留前 ${event.round} 轮所有进度。${ANSI.reset}\n`,
+      );
+    },
+    error: () => {
+      if (event.type !== "error") return;
+      console.error(`\n${ANSI.red}[Goal 异常中止] ${event.message}${ANSI.reset}`);
+      for (const line of formatErrorDiagnosisLines(event.diagnosis)) {
+        console.error(`${ANSI.yellow}${line}${ANSI.reset}`);
+      }
+      console.error("");
+    },
+  };
+  handlers[event.type]();
+}
+
 /**
- * 执行 `/goal` 与 `/task` 持久自治目标循环（含 list / clean / show 子命令、
- * Skill SOP 继承、自动 Compaction、--verify 硬验收与小脑 DoD 软验收）
+ * 执行 `/goal` 与 `/task` 持久自治目标循环（薄表现层，核心编排已下沉至 src/agent/goal-engine.ts）
  */
 export async function handleReplGoalCommand(
   rawGoalArg: string,
@@ -155,142 +268,49 @@ export async function handleReplGoalCommand(
     ctx.unlockPlanMode();
   }
 
-  // Goal = Skill + Loop：若目标文本中带 $skill-name，自动继承该 Skill 的 SOP / verify / max_rounds / done_criteria
-  const goalSkills = extractInlineSkillMentions(parsedGoal.goal, config.skills);
-  const primarySkill = goalSkills[0];
-  let skillSopBody: string | undefined;
-  if (primarySkill && existsSync(primarySkill.filePath)) {
-    try {
-      skillSopBody = parseSkillFrontmatter(
-        readFileSync(primarySkill.filePath, "utf-8"),
-      ).body;
-    } catch {
-      // 忽略读取异常
-    }
-  }
-  const effectiveVerifyCmd = parsedGoal.verifyCmd ?? primarySkill?.verify;
-  const effectiveMaxRounds = rawGoalArg.includes("--max-rounds")
-    ? parsedGoal.maxRounds
-    : (primarySkill?.maxRounds ?? parsedGoal.maxRounds);
-  const effectiveDoneCriteria = primarySkill?.doneCriteria ?? [];
+  const verifyCmds = parsedGoal.verifyCmds ?? (parsedGoal.verifyCmd ? [parsedGoal.verifyCmd] : []);
 
-  const goalStart = performance.now();
-  const goalRec = createGoalRecord(goalsDir, {
-    sessionId: session.sessionId,
+  const brief = await runGoalEngine({
     goal: parsedGoal.goal,
-    verifyCmd: effectiveVerifyCmd,
-    maxRounds: effectiveMaxRounds,
-  });
-
-  const { colors: gc } = T();
-  const skillTag = primarySkill ? ` · Skill: $${primarySkill.name}` : "";
-  const dodTag =
-    effectiveDoneCriteria.length > 0
-      ? ` · DoD: ${effectiveDoneCriteria.length} 条`
-      : "";
-  console.log(
-    `${gc.primary}╭─ 🎯 启动持久自治目标 (/goal)${gc.reset} ${gc.muted}(最多 ${effectiveMaxRounds} 轮${skillTag}${effectiveVerifyCmd ? ` · 验收: ${effectiveVerifyCmd}` : ""}${dodTag})${gc.reset}\n` +
-      `${gc.primary}╰─${gc.reset} ${parsedGoal.goal} ${gc.muted}(随时按 Ctrl+C 安全刹车)${gc.reset}\n`,
-  );
-
-  let roundPrompt = buildGoalInitialPrompt(
-    parsedGoal.goal,
-    effectiveVerifyCmd,
-    effectiveMaxRounds,
-    primarySkill
-      ? {
-          skillName: primarySkill.name,
-          sopBody: skillSopBody,
-          doneCriteria: effectiveDoneCriteria,
-        }
-      : undefined,
-  );
-  let totalGoalSteps = 0;
-  let idleRounds = 0;
-  let finalStatus: "done" | "stopped" | "failed" = "stopped";
-  let completedRounds = 0;
-  let lastVerifyFailureFp = "";
-  let sameVerifyFailureCount = 0;
-  let lastCriteriaFailureFp = "";
-  let sameCriteriaFailureCount = 0;
-
-  for (let round = 1; round <= effectiveMaxRounds; round++) {
-    if (ctx.budgetGuard) {
+    verifyCmds,
+    maxRounds: parsedGoal.maxRounds,
+    hasExplicitMaxRounds: rawGoalArg.includes("--max-rounds"),
+    cwd: config.cwd,
+    goalsDir,
+    tracesDir: ctx.tracesDir,
+    skills: config.skills,
+    client,
+    model: ctx.currentModel,
+    fastModel: ctx.currentFastModel,
+    llmConfigured: config.llmConfigured,
+    systemPrompt: config.systemPrompt,
+    session,
+    tools: ctx.tools,
+    hooks: ctx.hooks,
+    pricing: config.pricing,
+    contextCompactThreshold: config.contextCompactThreshold,
+    contextKeepRecent: config.contextKeepRecent,
+    getLastReportedWindowTokens: ctx.getLastReportedWindowTokens,
+    getEffectiveContextMaxTokens: ctx.getEffectiveContextMaxTokens,
+    syncWindowTokensFromSession: ctx.syncWindowTokensFromSession,
+    evaluateBudget: () => {
+      if (!ctx.budgetGuard) return null;
       ctx.budgetGuard.updateConfig(config.budget);
-      const budgetSnap = ctx.budgetGuard.evaluate();
-      if (budgetSnap.status === "blocked") {
-        console.log(
-          `${ANSI.yellow}⚠ [Goal 预算熔断] 今日费用已达每日预算上限（$${budgetSnap.spentUsd.toFixed(4)} / $${budgetSnap.dailyLimitUsd.toFixed(2)}），已安全停止推进。${ANSI.reset}\n`,
-        );
-        finalStatus = "stopped";
-        break;
-      }
-    }
-
-    completedRounds = round;
-    console.log(
-      `${ANSI.dim}──── 🎯 [Goal 第 ${round}/${effectiveMaxRounds} 轮] ────${ANSI.reset}`,
-    );
-
-    const goalCompact = await maybeAutoCompact({
-      session,
-      client,
-      fastModel: ctx.currentFastModel,
-      systemPrompt: config.systemPrompt,
-      toolDefinitions: ctx.tools.list().map((t) => t.definition),
-      lastReportedWindowTokens: ctx.getLastReportedWindowTokens(),
-      maxTokens: ctx.getEffectiveContextMaxTokens(),
-      compactThreshold: config.contextCompactThreshold,
-      keepRecentMessages: config.contextKeepRecent,
-      onBeforeCompact: ({ usedTokens, source }) => {
-        const prefix = source === "api" ? "" : "~";
-        console.log(
-          `${ANSI.dim}🗜️ [Goal 自动压缩上下文] ${prefix}${usedTokens} tokens，小脑无损压缩中...${ANSI.reset}`,
-        );
-      },
-      onCompacted: (compacted) => {
-        console.log(
-          `${ANSI.green}✓ 压缩完成${ANSI.reset} ${ANSI.dim}(~${compacted.tokensBefore} -> ~${compacted.tokensAfter} tokens)${ANSI.reset}`,
-        );
-      },
-    });
-    if (goalCompact.compacted) {
-      ctx.syncWindowTokensFromSession();
-    }
-    const rawGoalMessages = [
-      ...goalCompact.activeMessages,
-      { role: "user" as const, content: roundPrompt },
-    ];
-    const pipeRes = runContextPipeline({
-      messages: rawGoalMessages,
-      toolDefinitions: ctx.tools.definitions(),
-      foldDuplicateReads: true,
-    });
-    const goalMessages = pipeRes.messages;
-    const prevLen = goalMessages.length;
-    const tracesDir =
-      ctx.tracesDir ?? join(config.cwd, ".forkagent", "traces");
-    const tracer = new TraceRecorder(session.sessionId, tracesDir, config.pricing);
-    tracer.startTurn({
-      model: ctx.currentModel,
-      pattern: "goal",
-      lane: "slow",
-      readonly: false,
-      toolCount: ctx.tools.list().length,
-      foldedReadCount: pipeRes.foldedReadCount,
-      savedTokens: pipeRes.savedTokens,
-    });
-
-    const roundAbort = new AbortController();
-    const onGoalSigint = () => roundAbort.abort();
-    process.once("SIGINT", onGoalSigint);
-
-    try {
+      return ctx.budgetGuard.evaluate();
+    },
+    bindRoundAbort: (controller) => {
+      const onSigint = () => controller.abort();
+      process.once("SIGINT", onSigint);
+      return () => process.off("SIGINT", onSigint);
+    },
+    onEvent: renderGoalEvent,
+    executeRound: async ({ round, messages, tracer, signal }) => {
+      const prevLen = messages.length;
       const turnRes = await runAgentTurn({
         client,
         model: ctx.currentModel,
         fastModel: ctx.currentFastModel,
-        messages: goalMessages,
+        messages,
         tools: ctx.tools,
         hooks: ctx.hooks,
         cwd: config.cwd,
@@ -300,220 +320,47 @@ export async function handleReplGoalCommand(
         lane: "slow",
         pricingOverrides: config.pricing,
         copyBuffer: ctx.copyBuffer,
-        signal: roundAbort.signal,
+        signal,
         showMeta: true,
         trace: tracer,
         onActivityChange: ctx.bindTurnActivity(`目标 #${round} · `),
         onUsageUpdate: ctx.bindTurnUsageUpdates(),
       });
-      totalGoalSteps += turnRes.steps;
       ctx.recordTurnUsage(turnRes);
-
-      session.appendMessage({ role: "user", content: roundPrompt });
-      const added = goalMessages.slice(prevLen);
-      appendTurnMessagesWithWindowTokens(
-        session,
-        added,
-        turnRes.lastWindowTokens,
-      );
-      await ctx.hooks.runAfterTurn({
+      return {
         steps: turnRes.steps,
         hadToolError: turnRes.hadToolError,
-        newMessages: [{ role: "user", content: roundPrompt }, ...added],
-        cwd: config.cwd,
-      });
-
-      const lastAssistant = [...added]
-        .reverse()
-        .find((m) => m.role === "assistant" && m.content.trim().length > 0);
-      const replyText = lastAssistant?.content ?? "";
-      const hadToolCall = added.some(
-        (m) =>
-          m.role === "tool" ||
-          (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0),
-      );
-
-      if (hasGoalDoneSignal(replyText)) {
-        if (effectiveVerifyCmd) {
-          console.log(
-            `${ANSI.dim}🔍 [Goal 硬验收门禁] 正在执行: ${effectiveVerifyCmd}${ANSI.reset}`,
-          );
-          const verifyRes = await runGoalVerifyCommand(
-            effectiveVerifyCmd,
-            config.cwd,
-            roundAbort.signal,
-          );
-          if (!verifyRes.ok) {
-            const verifyFp = computeVerifyFailureFingerprint(verifyRes.output);
-            sameVerifyFailureCount =
-              verifyFp && verifyFp === lastVerifyFailureFp
-                ? sameVerifyFailureCount + 1
-                : 1;
-            lastVerifyFailureFp = verifyFp;
-            const escalateTag =
-              sameVerifyFailureCount >= 2
-                ? ` · ⚡ 同错第 ${sameVerifyFailureCount} 次，强制升维换路`
-                : "";
-            console.log(
-              `${ANSI.red}✗ [硬验收未通过] exit_code=${verifyRes.exitCode}${escalateTag}，自动驳回并进入下一轮修复...${ANSI.reset}\n`,
-            );
-            idleRounds = 0;
-            roundPrompt = buildGoalContinuePrompt({
-              round: round + 1,
-              maxRounds: effectiveMaxRounds,
-              goal: parsedGoal.goal,
-              verifyFailure: verifyRes.output,
-              repeatedFailureCount: sameVerifyFailureCount,
-              rollbackHint:
-                "可先用 git diff / 快照审视已改动文件，必要时撤销失效补丁后换方案",
-            });
-            continue;
-          }
-          lastVerifyFailureFp = "";
-          sameVerifyFailureCount = 0;
-          console.log(`${ANSI.green}✓ [硬验收通过] exit_code=0${ANSI.reset}`);
-        }
-        if (effectiveDoneCriteria.length > 0) {
-          console.log(
-            `${ANSI.dim}🧠 [Goal DoD 软验收] 正在由小脑 (${ctx.currentFastModel}) 逐条核验 ${effectiveDoneCriteria.length} 项完成标准...${ANSI.reset}`,
-          );
-          const evalRes = await evaluateGoalDoneCriteria({
-            client,
-            fastModel: ctx.currentFastModel,
-            fallbackModel: ctx.currentModel,
-            goal: parsedGoal.goal,
-            doneCriteria: effectiveDoneCriteria,
-            finalReply: replyText,
-            signal: roundAbort.signal,
-          });
-          if (!evalRes.passed) {
-            const criteriaFp = evalRes.missing
-              .map((s) => s.trim())
-              .sort()
-              .join("||");
-            sameCriteriaFailureCount =
-              criteriaFp && criteriaFp === lastCriteriaFailureFp
-                ? sameCriteriaFailureCount + 1
-                : 1;
-            lastCriteriaFailureFp = criteriaFp;
-            const escalateTag =
-              sameCriteriaFailureCount >= 2
-                ? ` · ⚡ 同项第 ${sameCriteriaFailureCount} 次缺失，强制升维`
-                : "";
-            console.log(
-              `${ANSI.red}✗ [DoD 审核未通过] 缺失项: ${evalRes.missing.join("；")}${escalateTag}，自动驳回继续补齐...${ANSI.reset}\n`,
-            );
-            idleRounds = 0;
-            roundPrompt = buildGoalContinuePrompt({
-              round: round + 1,
-              maxRounds: effectiveMaxRounds,
-              goal: parsedGoal.goal,
-              criteriaMissing: evalRes.missing,
-              repeatedFailureCount: sameCriteriaFailureCount,
-            });
-            continue;
-          }
-          lastCriteriaFailureFp = "";
-          sameCriteriaFailureCount = 0;
-          console.log(
-            `${ANSI.green}✓ [DoD 软验收通过] 所有完成标准已核验达标${ANSI.reset}`,
-          );
-        }
-        finalStatus = "done";
-        break;
-      }
-
-      if (!hadToolCall) {
-        idleRounds++;
-        if (idleRounds >= 2) {
-          console.log(
-            `${ANSI.yellow}⏸ [Goal 自动暂停] 连续 2 轮无工具进展且未完成，已交还控制权给你。${ANSI.reset}\n`,
-          );
-          finalStatus = "stopped";
-          break;
-        }
-      } else {
-        idleRounds = 0;
-      }
-
-      roundPrompt = buildGoalContinuePrompt({
-        round: round + 1,
-        maxRounds: effectiveMaxRounds,
-        goal: parsedGoal.goal,
-      });
-    } catch (err) {
-      if (roundAbort.signal.aborted) {
-        console.log(
-          `\n${ANSI.yellow}⏹ [Goal 已由用户 Ctrl+C 刹车] 已保留前 ${round} 轮所有进度。${ANSI.reset}\n`,
-        );
-        finalStatus = "stopped";
-      } else {
-        console.error(
-          `\n${ANSI.red}[Goal 异常中止] ${err instanceof Error ? err.message : String(err)}${ANSI.reset}`,
-        );
-        const diag = await analyzeErrorWithFastModel({
-          error: err,
-          stage: "goal",
-          client,
-          fastModel: ctx.currentFastModel,
-          llmConfigured: config.llmConfigured,
-          activeModel: ctx.currentModel,
-          contextHint: `Goal 第 ${round}/${effectiveMaxRounds} 轮: ${parsedGoal.goal.slice(0, 100)}`,
-        });
-        for (const line of formatErrorDiagnosisLines(diag)) {
-          console.error(`${ANSI.yellow}${line}${ANSI.reset}`);
-        }
-        console.error("");
-        finalStatus = "failed";
-      }
-      break;
-    } finally {
-      process.off("SIGINT", onGoalSigint);
-      updateGoalRecord(goalRec.filePath, {
-        status: finalStatus === "done" ? "done" : "running",
-        goal: parsedGoal.goal,
-        verifyCmd: effectiveVerifyCmd,
-        rounds: completedRounds,
-        maxRounds: effectiveMaxRounds,
-        createdAt: goalRec.createdAt,
-      });
-    }
-  }
-
-  updateGoalRecord(goalRec.filePath, {
-    status: finalStatus,
-    goal: parsedGoal.goal,
-    verifyCmd: effectiveVerifyCmd,
-    rounds: completedRounds,
-    maxRounds: effectiveMaxRounds,
-    createdAt: goalRec.createdAt,
+        lastWindowTokens: turnRes.lastWindowTokens,
+        usage: turnRes.usage,
+        addedMessages: messages.slice(prevLen),
+      };
+    },
   });
 
-  const elapsedSec = ((performance.now() - goalStart) / 1000).toFixed(1);
-  if (finalStatus === "done") {
+  console.log(`\n${formatGoalDeliveryBriefText(brief)}\n`);
+
+  const elapsedSec = (brief.durationMs / 1000).toFixed(1);
+  if (brief.status === "done") {
     console.log(
-      `${ANSI.green}🏁 [Goal 目标已彻底达成]${ANSI.reset} ${ANSI.dim}共 ${completedRounds} 轮 · ${totalGoalSteps} 步 · ${elapsedSec}s（记录保留 ${DEFAULT_GOAL_DONE_RETENTION_HOURS}h 后自动清理）${ANSI.reset}\n`,
+      `${ANSI.dim}（记录已写入交付卡，保留 ${DEFAULT_GOAL_DONE_RETENTION_HOURS}h 后自动清理，可用 /goal show 随时回看）${ANSI.reset}\n`,
     );
     sendDesktopNotification({
       title: "ForkAgent /goal 已达成",
-      body: `${parsedGoal.goal.slice(0, 80)}（${completedRounds} 轮 · ${elapsedSec}s）`,
+      body: `${brief.goal.slice(0, 80)}（${brief.rounds} 轮 · ${elapsedSec}s）`,
     });
     return;
   }
-  if (finalStatus === "failed") {
+  if (brief.status === "failed") {
     sendDesktopNotification({
       title: "ForkAgent /goal 异常中止",
-      body: `${parsedGoal.goal.slice(0, 80)}（${elapsedSec}s）`,
+      body: `${brief.goal.slice(0, 80)}（${elapsedSec}s）`,
     });
     return;
   }
-  if (completedRounds >= effectiveMaxRounds) {
-    console.log(
-      `${ANSI.yellow}⚠ [Goal 达到最大轮次上限 (${effectiveMaxRounds})]${ANSI.reset} ${ANSI.dim}共 ${totalGoalSteps} 步 · ${elapsedSec}s，可增大 --max-rounds 继续推进。${ANSI.reset}\n`,
-    );
+  if (brief.stopReason === "max_rounds") {
     sendDesktopNotification({
       title: "ForkAgent /goal 达到轮次上限",
-      body: `${parsedGoal.goal.slice(0, 80)}（${completedRounds} 轮 · ${elapsedSec}s）`,
+      body: `${brief.goal.slice(0, 80)}（${brief.rounds} 轮 · ${elapsedSec}s）`,
     });
   }
 }

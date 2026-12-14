@@ -34,6 +34,7 @@ import { createBuiltinRegistry } from "../tools/builtin.ts";
 import type { ToolRegistry } from "../tools/types.ts";
 import type { CliArgs } from "./args.ts";
 import { pruneWorkspaceArtifacts } from "./entry-commands.ts";
+import { runHeadlessGoalMode } from "./headless-goal.ts";
 import { runHeadlessPrintMode } from "./headless.ts";
 import { startRepl } from "./repl.ts";
 import { runCommandSelector } from "./selector-engine.ts";
@@ -260,6 +261,13 @@ async function runPrintMode(
   await runHeadlessPrintMode(args, rt);
 }
 
+async function runGoalMode(
+  args: CliArgs,
+  rt: BootstrappedRuntime,
+): Promise<void> {
+  await runHeadlessGoalMode(args, rt);
+}
+
 async function runReplMode(
   args: CliArgs,
   rt: BootstrappedRuntime,
@@ -326,6 +334,7 @@ const MODE_RUNNERS: Array<{
 }> = [
   { match: (a) => a.rpcMode, run: runRpcMode },
   { match: (a) => a.serveMode, run: runServeMode },
+  { match: (a) => a.goalPrompt !== null, run: runGoalMode },
   { match: (a) => a.printPrompt !== null, run: runPrintMode },
   { match: () => true, run: runReplMode },
 ];
