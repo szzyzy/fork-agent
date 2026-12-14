@@ -130,6 +130,7 @@ export class RpcEngine {
   private currentPromptName: string;
   private currentPatternName: string;
   private currentUserName: string;
+  private currentUserProfileBlock?: string;
   private currentSystemPrompt: string;
   private readonly runtime: AgentRuntime;
   private readonly patterns: PatternRegistry;
@@ -144,6 +145,7 @@ export class RpcEngine {
       this.session.fastModelOverride || opts.config.fastModel;
     this.currentPromptName = opts.config.promptName;
     this.currentUserName = opts.config.userName || DEFAULT_USER_NAME;
+    this.currentUserProfileBlock = opts.config.userProfileBlock;
     this.currentSystemPrompt = opts.config.systemPrompt;
     this.patterns = opts.patterns ?? createDefaultPatternRegistry();
     this.currentPatternName =
@@ -174,8 +176,31 @@ export class RpcEngine {
       budget: opts.config.budget,
       pricing: opts.config.pricing,
     });
+    getFastModelHealthTracker(this.opts.client)?.setFastModelGetter(
+      () => this.currentFastModel,
+    );
+    const memSvc = this.opts.plugins.getService<MemoryService>("memory");
+    memSvc?.onProfileChange?.(() => {
+      this.refreshUserProfileInSystemPrompt();
+    });
     this.applySessionOverrides();
     this.methodHandlers = this.buildMethodHandlers();
+  }
+
+  private refreshUserProfileInSystemPrompt(): void {
+    const memSvc = this.opts.plugins.getService<MemoryService>("memory");
+    const nextProfile = memSvc?.profileStore.formatPromptBlock() || undefined;
+    if (nextProfile === this.currentUserProfileBlock) return;
+    this.currentUserProfileBlock = nextProfile;
+    this.currentSystemPrompt = buildSystemPrompt({
+      cwd: this.opts.config.cwd,
+      prompt: this.currentPromptName,
+      agentsMd: this.opts.config.agentsMdContent,
+      skillsIndex: this.opts.config.skillsIndex,
+      extraInstructions: this.opts.config.extraInstructions,
+      userProfile: nextProfile,
+    });
+    this.runtime.systemPrompt = this.currentSystemPrompt;
   }
 
   private applySessionOverrides(): void {
@@ -200,7 +225,7 @@ export class RpcEngine {
           agentsMd: this.opts.config.agentsMdContent,
           skillsIndex: this.opts.config.skillsIndex,
           extraInstructions: this.opts.config.extraInstructions,
-          userProfile: this.opts.config.userProfileBlock,
+          userProfile: this.currentUserProfileBlock,
         });
         this.runtime.systemPrompt = this.currentSystemPrompt;
       }
@@ -528,7 +553,7 @@ export class RpcEngine {
           agentsMd: this.opts.config.agentsMdContent,
           skillsIndex: this.opts.config.skillsIndex,
           extraInstructions: this.opts.config.extraInstructions,
-          userProfile: this.opts.config.userProfileBlock,
+          userProfile: this.currentUserProfileBlock,
         });
         this.runtime.systemPrompt = this.currentSystemPrompt;
         this.session.setPromptOverride(resolved.name);

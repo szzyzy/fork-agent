@@ -139,10 +139,18 @@ export class FastModelHealthTracker {
   private lastFailedAt = 0;
   private lastObservedModel = "";
 
+  private getFastModelFn: () => string;
+
   constructor(private readonly opts: FastModelHealthTrackerOptions) {
+    this.getFastModelFn = opts.getFastModel;
     this.transientThreshold = opts.transientThreshold ?? 2;
     this.transientTtlMs = opts.transientTtlMs ?? 5 * 60 * 1000;
     this.nowFn = opts.nowFn ?? (() => Date.now());
+  }
+
+  /** 动态重绑小脑模型读取函数（供 RpcEngine / Headless 在切换会话或 agent.setFastModel 后精准追踪） */
+  setFastModelGetter(fn: () => string): void {
+    this.getFastModelFn = fn;
   }
 
   subscribe(listener: (snap: FastModelHealthSnapshot) => void): () => void {
@@ -164,7 +172,7 @@ export class FastModelHealthTracker {
   /** 判断某次请求是否属于小脑监测范围（避免把大脑主对话错报成小脑） */
   isTrackedRequest(options: StreamChatOptions): boolean {
     if (options.purpose === "main") return false;
-    const fastModel = this.opts.getFastModel().trim();
+    const fastModel = this.getFastModelFn().trim();
     if (!fastModel) return false;
     if (options.purpose === "fast") return true;
     return (
@@ -183,7 +191,7 @@ export class FastModelHealthTracker {
     if (!classified) return;
 
     const now = this.nowFn();
-    const curModel = this.opts.getFastModel().trim();
+    const curModel = this.getFastModelFn().trim();
     if (
       this.lastObservedModel &&
       normalizeModelForHealth(this.lastObservedModel) !==
@@ -217,14 +225,14 @@ export class FastModelHealthTracker {
     this.lastError = undefined;
     this.isFatal = false;
     this.lastFailedAt = 0;
-    this.lastObservedModel = this.opts.getFastModel().trim();
+    this.lastObservedModel = this.getFastModelFn().trim();
     if (hadState) {
       this.emit();
     }
   }
 
   getSnapshot(): FastModelHealthSnapshot {
-    const model = this.opts.getFastModel().trim();
+    const model = this.getFastModelFn().trim();
     if (
       this.lastObservedModel &&
       model &&

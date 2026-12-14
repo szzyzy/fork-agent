@@ -24,6 +24,7 @@ import {
 } from "../agent/skill-router.ts";
 import { TraceRecorder, type RouteLane } from "../agent/trace.ts";
 import { loadModelCapabilitiesCache } from "../config/preferences.ts";
+import { getFastModelHealthTracker } from "../llm/health.ts";
 import { estimateCacheSavingsUsd, estimateTokenCostUsd } from "../llm/pricing.ts";
 import type { Message, ReasoningEffortSetting } from "../llm/types.ts";
 import type { MemoryService } from "../plugin/memory-plugin.ts";
@@ -309,6 +310,9 @@ export async function runHeadlessPrintMode(
     args.model || resumedSession?.modelOverride || rt.config.model;
   const effectiveFastModel =
     args.fastModel || resumedSession?.fastModelOverride || rt.config.fastModel;
+  getFastModelHealthTracker(rt.client)?.setFastModelGetter(
+    () => effectiveFastModel,
+  );
   rt.plugins.getService<SubagentManager>("subagent")?.updateRuntimeLLM({
     client: rt.client,
     model: effectiveMainModel,

@@ -601,6 +601,68 @@ describe("本地改动核查与三端闭环验证", () => {
     expect("result" in res).toBe(true);
     expect(engine.getInfo().fastModel).toBe("recovered-fast");
     expect(tracker.getSnapshot().status).toBe("healthy");
+    expect(tracker.getSnapshot().model).toBe("recovered-fast");
     expect(syncedSub?.fastModel).toBe("recovered-fast");
+
+    // 切换后新小脑若发生 404，FastModelHealthTracker 必须按新小脑名称精准追踪并上报
+    expect(
+      tracker.isTrackedRequest({ model: "recovered-fast", messages: [] }),
+    ).toBe(true);
+    expect(
+      tracker.isTrackedRequest({ model: "bad-fast", messages: [] }),
+    ).toBe(false);
+  });
+
+  test("11. RpcEngine 订阅 MemoryService.onProfileChange，USER.md 变更后实时刷新 System Prompt", async () => {
+    const dir = makeTmpDir();
+    const sessionsDir = join(dir, "sessions");
+    const profilePath = join(dir, "USER.md");
+    const tools = new ToolRegistry();
+    const hooks = new HookManager();
+    const plugins = new PluginKernel({ cwd: dir, tools, hooks });
+
+    await plugins.register(
+      createMemoryPlugin({
+        projectDbPath: join(dir, "proj.db"),
+        globalDbPath: join(dir, "global.db"),
+        memoryConfig: { provider: "sqlite", profilePath, autoDistill: false, maxInject: 5 },
+        client: createFakeClient(),
+        fastModel: "base-fast",
+        userName: "you",
+        sessionsDir,
+      }),
+    );
+
+    const capturedSystem: string[] = [];
+    const engine = new RpcEngine({
+      client: createFakeClient((req) => {
+        const sys = req.messages.find((m) => m.role === "system");
+        if (sys) capturedSystem.push(sys.content);
+      }),
+      config: createMockConfig(dir, {
+        userProfileBlock: undefined,
+        systemPrompt: "RPC_INITIAL_SYSTEM",
+      }),
+      tools,
+      hooks,
+      plugins,
+      sessionsDir,
+      patterns: createDefaultPatternRegistry(),
+      snapshots: new SnapshotManager({ cwd: dir }),
+    });
+
+    const profileCmd = plugins.getCommand("/profile");
+    const origLog = console.log;
+    console.log = () => {};
+    try {
+      await profileCmd!.execute("add Web端偏好精简表格输出");
+    } finally {
+      console.log = origLog;
+    }
+
+    await engine.runPrompt({ prompt: "你好" });
+    expect(capturedSystem[0]).toContain("<user_profile>");
+    expect(capturedSystem[0]).toContain("Web端偏好精简表格输出");
+    await plugins.disposeAll();
   });
 });

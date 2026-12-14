@@ -1,6 +1,10 @@
 # Changelog
 
 ## [2026-12-14]
+### 修复（RpcEngine & Headless 小脑健康追踪动态绑定与 Web UI 用户画像热刷新）
+- **修复 `RpcEngine` / `Headless` 切换小脑后 `FastModelHealthTracker` 仍按启动旧模型匹配的 Bug**（`src/llm/health.ts`、`src/rpc/engine.ts`、`src/cli/headless.ts`、`tests/session-closure-audit.test.ts`）：
+  - `FastModelHealthTracker` 新增 `setFastModelGetter()`，在 `RpcEngine` 构造期绑定 `() => this.currentFastModel`，在 `headless.ts` 绑定 `() => effectiveFastModel`，确保 `agent.setFastModel` 与会话 `fastModelOverride` 切换后健康追踪精准跟随新小脑；
+  - `RpcEngine` 同步订阅 `MemoryService.onProfileChange()`，后台画像蒸馏或 `/profile` 修改 `USER.md` 后立即热刷新 `currentSystemPrompt` 与 `runtime.systemPrompt`。
 ### 优化与闭环（`/learn` & `/goal` DoD 小脑硬故障兜底 + RPC `agent.setFastModel` 与三端插件运行态同步）
 - **补齐剩余小脑消费者容灾与 RPC/Headless 插件同步闭环**（`src/agent/{skill-learner,goal-runner}.ts`、`src/cli/{repl-goal,headless}.ts`、`src/cli/slash-handlers/extensions.ts`、`src/rpc/engine.ts`、`tests/session-closure-audit.test.ts`）：
   - `/learn`（`learnSkillFromSession`）与 `/goal` DoD 软验收（`evaluateGoalDoneCriteria`）接入 `resolveHealthyFastModel`，小脑硬故障时自动回退当前主大脑模型，避免提炼与验收失败；
