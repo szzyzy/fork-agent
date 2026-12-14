@@ -75,9 +75,16 @@ steps:
 ## 3. 规划、设计拷问与权限边界（`/mode` · `/plan` · `/grill-me` · `/proceed`）
 
 - **三种权限模式**：
-  - `/mode auto`（默认）：自动执行工具（仍受 `bash-guard` 高危黑名单保护）。
+  - `/mode auto`（默认）：自动执行工具（仍受 `bash-guard` 高危黑名单与 `permissions.deny` 规则保护）。
   - `/mode plan`（只读规划）：放行 `read` / `grep` / `glob` / 语义索引与只读 `bash`，硬拦截写操作。
-  - `/mode ask`（逐次审批）：每次写文件或写命令前询问 `[y] 放行一次 / [a] 本会话放行 / [n] 拒绝`。
+  - `/mode ask`（逐次审批）：写文件前展示内联彩色 Diff，询问 `y 同意一次 / p 改范围放行 / a 本会话放行 / s 跳过 / q 结束本轮`。
+- **声明式权限引擎（`/permissions`）**：
+  - 支持在 `forkagent.yml` / `forkagent.local.yml` 中配置 `permissions.allow` / `permissions.deny`（如 `bash(bun test*)`、`write(docs/)`、`read(.env*)`），自动归一化项目内外路径防止绝对路径与 `./` 绕过；
+  - 交互式终端命中 `deny` 规则时弹出人工判定（`y` 同意一次 / `p` **修改同意路径范围**，如将 `xxx/xx1` 改为 `xxx` 放行整个目录 / `s` 跳过 / `q` 结束本轮）；
+  - 子命令：`/permissions [list | allow <规则> [--save] | deny <规则> [--save] | remove <规则> [--save] | check <工具> [目标] | report [--tool write|edit|read] | log [N] | reset [--all]]`（均支持全层级 Tab 补全）。
+- **行内 `@file` / `@dir/` 路径引用**：
+  - 输入 `@` 自动补全工作区文件与文件夹（选文件夹 `@src/` 不加空格无缝逐层钻取，输入 `@.` 显示隐藏项，支持 `@../` 与 `@~/`）；
+  - 发送前自动预装载小文件内容与目录一级清单（强制经由权限引擎读检查，命中 `deny` 同样弹出人工判定）。
 - **Plan → Proceed 闭环**：
   - `/plan <任务>`：进入只读调研并输出方案，自动按「会话 ID + 节点 ID」隔离落盘至 `.forkagent/plans/`；
   - `/grill-me <需求>` 或 `/plan /grill-me <需求>`：一次只问一个关键设计问题，弹出支持**鼠标点击 + `↑/↓` + 自定义输入**的选择题卡片，逐步收敛后再出最终方案；
@@ -146,6 +153,7 @@ ForkAgent 内置 3 个只读并发语义工具（支持 TS/JS/Python/Go/Rust/Jav
 | `/tree` | 可视化查看当前会话的完整分叉树与 `*HEAD*` |
 | `/fork [节点ID] [标签]` | 在当前或指定节点打分叉点，下一条消息长出新分支（支持节点/标签 Tab 补全） |
 | `/checkout <ID\|标签\|root>`（`/co`） | 切换 `HEAD` 到任意节点、书签或 `root`（支持 Tab 补全） |
+| `/rewind <ID\|标签\|root> [--force]` | **对话节点 + 工作区文件快照同步回溯**（自动检测未归档手改防误覆盖） |
 | `/label <标签名>` | 给当前 `HEAD` 贴书签 |
 | `/clear` | 将 `HEAD` 退回 `root` 开启干净分支，同时清理粘性技能、按需 MCP、待办 Plan、图片与复制缓存（**不删除原历史**，仍在 `/tree` 中） |
 | `/new [标题]` | 原地开启全新独立会话文件（自动保存旧会话；若旧会话为空则自动清理） |

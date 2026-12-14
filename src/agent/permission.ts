@@ -331,7 +331,7 @@ export function createPermissionHook(
   getSessionApprovals: () => string[];
   getRules: () => PermissionRulesConfig;
   addRule: (kind: "allow" | "deny", rule: string) => { added: boolean; rule: string };
-  removeRule: (rule: string) => { removedFrom: Array<"allow" | "deny"> };
+  removeRule: (rule: string) => { removedFrom: Array<"allow" | "deny" | "override"> };
   addOverrideRule: (rule: string) => { added: boolean; rule: string };
   getOverrideRules: () => string[];
   check: (call: ToolCall, modeOverride?: PermissionMode) => PermissionCheckResult;

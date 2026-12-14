@@ -133,6 +133,16 @@ ui:
 #   max_tokens_per_turn: 0
 #   cooldown_minutes: 5
 
+# permissions:
+#   # 声明式权限引擎规则（支持工具名或 <工具名>(<glob模式>)；目录末尾 / 自动按目录前缀匹配）
+#   # deny 优先级最高（auto 模式下也拦截，交互式 REPL 会弹出人工判定：同意/改范围放行/跳过/结束）
+#   allow:
+#     - "bash(bun test*)"
+#     - "write(docs/*)"
+#   deny:
+#     - "write(.env*)"
+#     - "read(.env*)"
+
 # pricing:
 #   # 可选：覆盖或补充私有/网关模型单价（USD / 1M tokens）
 #   # my-custom-model:

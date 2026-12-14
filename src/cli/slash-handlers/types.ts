@@ -48,7 +48,7 @@ export interface SlashCommandContext {
     resetSessionApprovals: () => void;
     resetRuntimeRules: () => void;
     addRule: (kind: "allow" | "deny", rule: string) => { added: boolean; rule: string };
-    removeRule: (rule: string) => { removedFrom: Array<"allow" | "deny"> };
+    removeRule: (rule: string) => { removedFrom: Array<"allow" | "deny" | "override"> };
     check: (call: ToolCall, modeOverride?: PermissionMode) => PermissionCheckResult;
     getStats: () => PermissionEngineStats;
     getRecentDecisions: (limit?: number) => PermissionDecisionRecord[];

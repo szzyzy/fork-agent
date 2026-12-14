@@ -366,10 +366,10 @@ export class PermissionEngine {
     return { added: !already, rule: normalized };
   }
 
-  removeRule(rule: string): { removedFrom: Array<"allow" | "deny"> } {
+  removeRule(rule: string): { removedFrom: Array<"allow" | "deny" | "override"> } {
     const normalized = rule.trim();
     const cur = this.ensureCompiled().rules;
-    const removedFrom: Array<"allow" | "deny"> = [];
+    const removedFrom: Array<"allow" | "deny" | "override"> = [];
     if (cur.allow.includes(normalized)) {
       this.runtimeAllowAdd.delete(normalized);
       this.runtimeRemovedAllow.add(normalized);
@@ -379,6 +379,9 @@ export class PermissionEngine {
       this.runtimeDenyAdd.delete(normalized);
       this.runtimeRemovedDeny.add(normalized);
       removedFrom.push("deny");
+    }
+    if (this.runtimeOverrides.delete(normalized)) {
+      removedFrom.push("override");
     }
     if (removedFrom.length > 0) this.runtimeVersion++;
     return { removedFrom };
