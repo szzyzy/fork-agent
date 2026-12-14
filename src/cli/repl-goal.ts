@@ -1,6 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  analyzeErrorWithFastModel,
+  formatErrorDiagnosisLines,
+} from "../agent/error-analyzer.ts";
+import {
   buildGoalContinuePrompt,
   buildGoalInitialPrompt,
   cleanAllGoals,
@@ -391,8 +395,21 @@ export async function handleReplGoalCommand(
         finalStatus = "stopped";
       } else {
         console.error(
-          `\n${ANSI.red}[Goal 异常中止] ${err instanceof Error ? err.message : String(err)}${ANSI.reset}\n`,
+          `\n${ANSI.red}[Goal 异常中止] ${err instanceof Error ? err.message : String(err)}${ANSI.reset}`,
         );
+        const diag = await analyzeErrorWithFastModel({
+          error: err,
+          stage: "goal",
+          client,
+          fastModel: ctx.currentFastModel,
+          llmConfigured: config.llmConfigured,
+          activeModel: ctx.currentModel,
+          contextHint: `Goal 第 ${round}/${effectiveMaxRounds} 轮: ${parsedGoal.goal.slice(0, 100)}`,
+        });
+        for (const line of formatErrorDiagnosisLines(diag)) {
+          console.error(`${ANSI.yellow}${line}${ANSI.reset}`);
+        }
+        console.error("");
         finalStatus = "failed";
       }
       break;

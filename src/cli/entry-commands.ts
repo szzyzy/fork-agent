@@ -41,7 +41,8 @@ async function handleUpgradeCommand(
     const res = await checkForUpdates({ githubRepo });
     if (res.error) {
       console.error(`检查更新失败: ${res.error}`);
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
     if (!res.hasUpdate) {
       console.log(
@@ -70,7 +71,8 @@ async function handleUpgradeCommand(
     const res = await rollbackUpgrade();
     if (!res.ok) {
       console.error(`回退失败: ${res.message}`);
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
     console.log(`✓ ${res.message}`);
     return;
@@ -78,7 +80,8 @@ async function handleUpgradeCommand(
   const res = await applyUpgrade({ autoStash: args.upgradeStash, githubRepo });
   if (!res.ok) {
     console.error(`升级失败: ${res.message}`);
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
   console.log(`✓ ${res.message}`);
   if (res.commits && res.commits.length > 0) {

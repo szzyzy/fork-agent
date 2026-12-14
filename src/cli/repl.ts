@@ -14,6 +14,11 @@ import {
   maybeAutoCompact,
   resolveContextWindowInfo,
 } from "../agent/session-runtime.ts";
+import {
+  analyzeErrorWithFastModel,
+  formatErrorDiagnosisLines,
+  type ErrorStage,
+} from "../agent/error-analyzer.ts";
 import { TraceRecorder } from "../agent/trace.ts";
 import type { ContextHook, HookManager } from "../agent/hooks.ts";
 import {
@@ -671,8 +676,41 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   refreshStatusMetrics();
   bottomDock.attach();
 
+  /** 统一运行态错误处理器：绝不退出进程，自动分派小脑分析根因并给出恢复建议 */
+  const reportRuntimeError = async (
+    err: unknown,
+    stage: ErrorStage,
+    contextHint?: string,
+  ): Promise<void> => {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(`\n${ANSI.red}[错误] ${msg}${ANSI.reset}`);
+    const diag = await analyzeErrorWithFastModel({
+      error: err,
+      stage,
+      client,
+      fastModel: currentFastModel,
+      llmConfigured: config.llmConfigured,
+      activeModel: currentModel,
+      pattern: activePatternName,
+      contextHint,
+    });
+    for (const line of formatErrorDiagnosisLines(diag)) {
+      console.error(`${ANSI.yellow}${line}${ANSI.reset}`);
+    }
+    console.error(
+      `${ANSI.dim}  (会话保持存活未退出，可直接调整输入或使用上述建议恢复)${ANSI.reset}\n`,
+    );
+  };
+
+  const onUncaughtRuntimeError = (err: unknown) => {
+    void reportRuntimeError(err, "uncaught", "后台异步任务异常");
+  };
+  process.on("uncaughtException", onUncaughtRuntimeError);
+  process.on("unhandledRejection", onUncaughtRuntimeError);
+
   try {
   while (true) {
+    try {
     const { colors: pc, icons: pi } = T();
     const headTag = session.headId
       ? `${pc.muted}@${session.headId}${pc.reset}`
@@ -1584,8 +1622,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           `\n${ANSI.yellow}[已中断当前生成] 输入继续对话，或再按 Ctrl+C 退出并保存 sessionId。${ANSI.reset}`,
         );
       } else {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.error(`\n${ANSI.red}[错误] ${msg}${ANSI.reset}`);
+        await reportRuntimeError(err, "turn", trimmed.slice(0, 120));
       }
     } finally {
       process.off("SIGINT", onTurnSigint);
@@ -1593,8 +1630,13 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
       bottomDock.stopAutoRefresh(true);
     }
     output.write("\n");
+    } catch (loopErr) {
+      await reportRuntimeError(loopErr, "slash_command", "REPL 交互循环异常");
+    }
   }
   } finally {
+    process.off("uncaughtException", onUncaughtRuntimeError);
+    process.off("unhandledRejection", onUncaughtRuntimeError);
     closeInteractiveInput();
     bottomDock.detach();
   }

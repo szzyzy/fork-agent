@@ -1,6 +1,11 @@
 # Changelog
 
 ## [2026-12-14]
+### 新增（运行态零 `process.exit` 弹性护盾与小脑分级错误根因分析）
+- **运行态绝不因报错强退 + 小脑自动介入分析根因**（`src/agent/error-analyzer.ts`、`src/cli/{repl,repl-goal,headless,bootstrap,entry-commands}.ts`、`src/rpc/engine.ts`、`src/index.ts`、`tests/{error-analyzer,code-quality}.test.ts`）：
+  - 全量移除 `src/` 中的 `process.exit()` 强杀调用，统一改为 `process.exitCode` 优雅退出与资源释放，并在 `tests/code-quality.test.ts` 固化自动化门禁禁止回归
+  - 新增 `src/agent/error-analyzer.ts` 分级诊断内核：认证/余额/限流/网络类错误 `0ms` 规则秒判（防止二次调用雪崩），其余运行时/工具/协议/上下文异常自动交由小脑（`fastModel`，带 8s 超时、防递归重入锁与异常静默降级）输出一句话根因与可执行恢复建议
+  - REPL 全循环 `try/catch` + `uncaughtException`/`unhandledRejection` 护盾（含 `--serve` / `--rpc` 守护进程）、`/goal` 异常、`-p` 无头模式与 `RpcEngine` 全链路接入诊断，异常后保持会话与服务存活不退出
 ### 新增（只读高速工具 `git_info` / `batch_read`、`--doctor` 环境体检与 CI 门禁升级）
 - **新增内置只读高速工具**（`src/tools/{git-info,batch-read,builtin}.ts`）：
   - 新增 `git_info`（`readOnly: true`）：支持 `status` / `diff` / `log` / `show` / `blame` / `branch` 六类只读 Git 查询，全程参数数组直传防注入并自动落盘防爆窗，让快车道、`/mode plan`、`/grill-me` 与只读子代理无需调 `bash` 即可安全洞察仓库变更

@@ -1,4 +1,8 @@
 #!/usr/bin/env bun
+import {
+  classifyErrorByRules,
+  formatErrorDiagnosisLines,
+} from "./agent/error-analyzer.ts";
 import { parseArgs, printUsage } from "./cli/args.ts";
 import { bootstrapRuntime, dispatchRunMode } from "./cli/bootstrap.ts";
 import { dispatchEarlyCommand } from "./cli/entry-commands.ts";
@@ -41,6 +45,11 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
-  process.exit(1);
+  const msg = err instanceof Error ? err.message : String(err);
+  console.error(`[启动异常] ${msg}`);
+  const { diagnosis } = classifyErrorByRules(err);
+  for (const line of formatErrorDiagnosisLines(diagnosis)) {
+    console.error(line);
+  }
+  process.exitCode = 1;
 });

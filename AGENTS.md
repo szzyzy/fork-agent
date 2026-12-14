@@ -15,6 +15,9 @@
     2. **策略注册表（`{ match, run }[]`）**：适用于带条件谓词的模式分发（参考 `src/cli/entry-commands.ts`、`src/cli/bootstrap.ts`）；
     3. **卫语句早返回（Early Return）**：适用于前置校验与边界拦截，用扁平 `if (!ok) return;` 替代嵌套 `else`。
   - **豁免边界**：独立的扁平卫语句校验不计入 `if/else` 链；简单的 2 分支二选一保持 `if / else` 即可，不强行建表。
+- **运行态弹性与小脑诊断铁律（由 `tests/code-quality.test.ts` 自动门禁）**：
+  - `src/` 下**禁止直接调用 `process.exit()`**，所有退出路径统一设置 `process.exitCode` 并走正常 `finally` 资源释放；
+  - REPL / `/goal` / `--serve` / `--rpc` 运行中任何异常不得导致进程崩溃，统一交由 `src/agent/error-analyzer.ts` 分级处理（认证/网络/限流/余额 0ms 规则秒判防雪崩，其余异常由小脑 `fastModel` 介入分析根因与恢复建议）。
 
 ## 2. 二次开发扩展点（按推荐优先级）
 优先通过扩展点增量接入，尽量少改动核心循环：

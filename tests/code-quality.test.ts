@@ -123,4 +123,19 @@ describe("架构与代码质量自动门禁（AGENTS.md 强制落地）", () => 
     }
     expect(chains.length).toBeLessThanOrEqual(MAX_LEGACY_CHAINS);
   });
+
+  test("运行态弹性门禁：src/ 全量源码禁止直接调用 process.exit() 强杀进程", () => {
+    const violations: string[] = [];
+    for (const file of walkTsFiles("src")) {
+      const rel = relative(process.cwd(), file);
+      if (rel === "src/rpc/web-ui.ts") continue;
+      const lines = readFileSync(file, "utf-8").split("\n");
+      lines.forEach((line, idx) => {
+        if (/\bprocess\.exit\s*\(/.test(line)) {
+          violations.push(`${rel}:${idx + 1} -> ${line.trim()}`);
+        }
+      });
+    }
+    expect(violations).toEqual([]);
+  });
 });

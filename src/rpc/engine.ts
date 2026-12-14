@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { BudgetGuard } from "../agent/budget-guard.ts";
+import { classifyErrorByRules } from "../agent/error-analyzer.ts";
 import type { HookManager } from "../agent/hooks.ts";
 import {
   createDefaultPatternRegistry,
@@ -704,12 +705,14 @@ export class RpcEngine {
       const result = await handler(params, { id, onEvent });
       return { jsonrpc: "2.0", id, result };
     } catch (err) {
+      const { diagnosis } = classifyErrorByRules(err);
       return {
         jsonrpc: "2.0",
         id,
         error: {
           code: -32000,
           message: err instanceof Error ? err.message : String(err),
+          data: { diagnosis },
         },
       };
     }

@@ -1,5 +1,10 @@
 import { join } from "node:path";
 import { BudgetGuard } from "../agent/budget-guard.ts";
+import {
+  analyzeErrorWithFastModel,
+  formatErrorDiagnosisLines,
+  type ErrorDiagnosis,
+} from "../agent/error-analyzer.ts";
 import { createPermissionHook } from "../agent/permission.ts";
 import {
   executeRoutedTurnStream,
@@ -39,6 +44,7 @@ export interface HeadlessJsonResult {
   cacheSavedUsd: number;
   stopReason?: string;
   error?: string;
+  diagnosis?: ErrorDiagnosis;
 }
 
 /** 读取非 TTY 管道输入（如 `git diff | forkagent -p "审查"`），超限自动安全截断 */
@@ -100,7 +106,7 @@ export function encodeWorkflowPatternArgs(
 function emitHeadlessError(
   format: HeadlessOutputFormat,
   message: string,
-  meta: { model: string; pattern: string },
+  meta: { model: string; pattern: string; diagnosis?: ErrorDiagnosis },
 ): void {
   if (format === "json") {
     const payload: HeadlessJsonResult = {
@@ -121,15 +127,27 @@ function emitHeadlessError(
       estimatedCostUsd: 0,
       cacheSavedUsd: 0,
       error: message,
+      ...(meta.diagnosis ? { diagnosis: meta.diagnosis } : {}),
     };
     console.log(JSON.stringify(payload, null, 2));
     return;
   }
   if (format === "jsonl") {
-    console.log(JSON.stringify({ type: "error", message }));
+    console.log(
+      JSON.stringify({
+        type: "error",
+        message,
+        ...(meta.diagnosis ? { diagnosis: meta.diagnosis } : {}),
+      }),
+    );
     return;
   }
   console.error(message);
+  if (meta.diagnosis) {
+    for (const line of formatErrorDiagnosisLines(meta.diagnosis)) {
+      console.error(line);
+    }
+  }
 }
 
 export interface RunHeadlessOptions {
@@ -490,9 +508,20 @@ export async function runHeadlessPrintMode(
     return result;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    const diagnosis = await analyzeErrorWithFastModel({
+      error: err,
+      stage: "headless",
+      client: rt.client,
+      fastModel: rt.config.fastModel,
+      llmConfigured: rt.config.llmConfigured,
+      activeModel: rt.config.model,
+      pattern: patternName,
+      contextHint: effectivePrompt.slice(0, 120),
+    });
     emitHeadlessError(format, msg, {
       model: rt.config.model,
       pattern: patternName,
+      diagnosis,
     });
     process.exitCode = 1;
     return null;

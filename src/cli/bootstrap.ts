@@ -1,4 +1,8 @@
 import {
+  analyzeErrorWithFastModel,
+  formatErrorDiagnosisLines,
+} from "../agent/error-analyzer.ts";
+import {
   discoverCustomHooks,
   HookManager,
   type ContextHook,
@@ -133,6 +137,35 @@ export async function bootstrapRuntime(
   };
 }
 
+function installDaemonCrashGuards(
+  rt: BootstrappedRuntime,
+  modeName: string,
+): () => void {
+  const onFatal = (err: unknown) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(`[${modeName} 运行时异常已拦截，服务保持存活] ${msg}`);
+    void analyzeErrorWithFastModel({
+      error: err,
+      stage: "uncaught",
+      client: rt.client,
+      fastModel: rt.config.fastModel,
+      llmConfigured: rt.config.llmConfigured,
+      activeModel: rt.config.model,
+      contextHint: `${modeName} daemon`,
+    }).then((diag) => {
+      for (const line of formatErrorDiagnosisLines(diag)) {
+        console.error(line);
+      }
+    });
+  };
+  process.on("uncaughtException", onFatal);
+  process.on("unhandledRejection", onFatal);
+  return () => {
+    process.off("uncaughtException", onFatal);
+    process.off("unhandledRejection", onFatal);
+  };
+}
+
 async function runRpcMode(
   args: CliArgs,
   rt: BootstrappedRuntime,
@@ -148,15 +181,19 @@ async function runRpcMode(
     snapshots: rt.snapshots,
     initialPattern: args.pattern,
   });
+  const uninstallGuards = installDaemonCrashGuards(rt, "RPC");
   const onStop = () => {
     engine.abort();
-    void rt.plugins.disposeAll().finally(() => process.exit(0));
+    process.stdin.destroy();
   };
-  process.on("SIGINT", onStop);
-  process.on("SIGTERM", onStop);
+  process.once("SIGINT", onStop);
+  process.once("SIGTERM", onStop);
   try {
     await startStdioRpcServer({ engine });
   } finally {
+    uninstallGuards();
+    process.off("SIGINT", onStop);
+    process.off("SIGTERM", onStop);
     await rt.plugins.disposeAll();
   }
 }
@@ -176,6 +213,7 @@ async function runServeMode(
     snapshots: rt.snapshots,
     initialPattern: args.pattern,
   });
+  const uninstallGuards = installDaemonCrashGuards(rt, "Web/HTTP");
   const handle = startHttpRpcServer({
     engine,
     port: args.servePort ?? 4321,
@@ -188,15 +226,20 @@ async function runServeMode(
       `   JSON-RPC: POST ${handle.url}/rpc\n` +
       `   按 Ctrl+C 优雅停止服务。`,
   );
-  await new Promise<void>((resolve) => {
-    const shutdown = () => {
-      engine.abort();
-      handle.stop();
-      void rt.plugins.disposeAll().finally(() => resolve());
-    };
-    process.once("SIGINT", shutdown);
-    process.once("SIGTERM", shutdown);
-  });
+  try {
+    await new Promise<void>((resolve) => {
+      const shutdown = () => {
+        engine.abort();
+        handle.stop();
+        resolve();
+      };
+      process.once("SIGINT", shutdown);
+      process.once("SIGTERM", shutdown);
+    });
+  } finally {
+    uninstallGuards();
+    await rt.plugins.disposeAll();
+  }
 }
 
 async function runPrintMode(
@@ -217,10 +260,15 @@ async function runReplMode(
       console.error(
         `暂无可恢复的历史会话（自动保留最近 ${rt.config.sessionRetentionDays} 天）。`,
       );
-      process.exit(1);
+      process.exitCode = 1;
+      await rt.plugins.disposeAll();
+      return;
     }
     const picked = await pickSessionInteractively(list);
-    if (!picked) return;
+    if (!picked) {
+      await rt.plugins.disposeAll();
+      return;
+    }
     session = SessionTree.load(picked.filePath);
   } else if (typeof args.sessionTarget === "string") {
     const found = SessionTree.findSession(rt.sessionsDir, args.sessionTarget);
@@ -228,7 +276,8 @@ async function runReplMode(
       console.error(
         `未找到可恢复的会话: ${args.sessionTarget}（用 -s 不带参数可上下键选择，或用 --sessions 查看列表）。`,
       );
-      process.exit(1);
+      process.exitCode = 1;
+      await rt.plugins.disposeAll();
       return;
     }
     session = SessionTree.load(found.filePath);
