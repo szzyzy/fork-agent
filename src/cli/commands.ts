@@ -1296,6 +1296,29 @@ const GENERAL_COMMANDS: CommandNode[] = [
     ],
   },
   {
+    name: "/eval",
+    usage: '/eval [list | capture [--type task|routing] [--verify "<cmd>"] [--save-repo] [说明]]',
+    desc: "Bad-Case 一键脱敏沉淀为 Eval 回归样本（打通 Loop 3 → Loop 1 闭环）",
+    group: "general",
+    takesArgs: true,
+    subcommands: [
+      { name: "list", desc: "查看所有已沉淀的 Bad-Case 回归样本" },
+      {
+        name: "capture",
+        usage: 'capture [--type task|routing] [--tier simple|complex] [--readonly] [--verify "<cmd>"] [--save-repo] [说明]',
+        desc: "将当前会话脱敏导出为 Task 或 Routing 回归用例",
+        takesArgs: true,
+        options: [
+          { flag: "--type", valueHint: "<task|routing>", desc: "导出类型：task（默认，沙箱编码用例）或 routing（路由回归样本）" },
+          { flag: "--tier", valueHint: "<simple|complex>", desc: "路由样本预期难度级别（仅 routing 生效）" },
+          { flag: "--readonly", desc: "标记路由样本为只读查询（仅 routing 生效）" },
+          { flag: "--verify", valueHint: '"<命令>"', desc: "为 task 回归用例指定硬验收命令（默认 bun test）" },
+          { flag: "--save-repo", desc: "直接写入仓库 eval/ 目录（默认落盘 .forkagent/eval-captured/）" },
+        ],
+      },
+    ],
+  },
+  {
     name: "/pattern",
     usage: "/pattern [react|plan-execute|reflexion|workflow] [任务或工作流名]",
     desc: "查看/切换 Agent 执行范式，或单次以指定范式运行任务（支持插件扩展）",
