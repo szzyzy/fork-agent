@@ -11,7 +11,7 @@
   - **L0 0ms 本地元意图直答**：首轮空问「帮我看看用什么技能来做」「有哪些技能」时 0 token 直接弹出按历史热度排序的交互式技能选择卡片，不再空转大脑深度思考；
   - **L1 轻上下文 Intent Gate + L2 无工具极速档 (`toolFilter: "none"`)**：澄清选项直接感知当前可用技能，纯概念问答/翻译/元咨询直传空工具集消灭“机械调工具惯性”；
   - **L3 全局技能发现 `skills.extra_dirs` + `$` / `@` / `/` 三轨触发**：支持接入外部技能目录（含 `~` 与软链），`@` 补全与行内点名同步兼容 `@技能名` 与 `@skill:`；
-  - **持久化自适应学习（`AdaptiveLearner`）**：原子落盘 `~/.forkagent/adaptive-routing.json`，自动沉淀技能热度/成功率/关键词共现权重与快慢车道纠偏信号；新增 `/learn stats` 与 `/learn reset`。
+  - **持久化自适应学习（`AdaptiveLearner`）**：双层作用域隔离（项目层 2x + 全局层 1x）+ CLI 技术栈环境探测 + 14 天半衰期衰减 / 连续失误熔断 / 7 天欠拟合冷却恢复 + `/skill off` 自动纠偏 + 脱敏便携包导入导出；新增 `/learn [stats | pin | mute | unpin | export | import | reset]` 全子命令与 Tab 补全。
 - **会话↔快照对齐回溯 `/rewind`**（`src/snapshot/manager.ts`、`src/session/tree.ts`、`src/cli/{repl-state,commands}.ts`、`src/cli/slash-handlers/session.ts`）：
   - `SnapshotManager` 绑定当前会话 `headId` 回调，每次文件快照自动关联对话节点；新增 `findForNodeChain`、`findEarliestForSession` 与 `hasUncommittedDrift`；
   - 新增 `/rewind <id|label|root> [--force]` 命令，实现对话树节点与工作区文件快照同步回溯，并自动检测未归档手改防误覆盖。
@@ -20,10 +20,13 @@
 - **记忆 SQLite FTS5 全文检索与每轮自动召回**（`src/memory/store.ts`、`src/cli/repl-turn-pipeline.ts`）：
   - `MemoryStore` 自动初始化 `memories_fts`（`unicode61`）与增删改同步触发器，英文走 BM25 精准排序、中文多词自动互补召回，不支持 FTS5 时无缝降级 `LIKE`；
   - 每轮对话自动召回 Top-K 高置信度长期记忆以 `<auto_recalled_memory>` 只读块注入上下文（不污染持久化会话历史）。
-- **声明式权限规则 `permissions` 与 `/permissions` 命令**（`src/agent/permission.ts`、`src/config.ts`、`src/cli/slash-handlers/config.ts`、`src/cli/commands.ts`）：
-  - `forkagent.yml` 新增 `permissions.allow` / `permissions.deny` 表驱动规则（支持 `tool` 与 `tool(glob*)` 语法，`deny` 最高优先级在 `auto` 模式下同样生效）；新增 `/permissions [reset]` 查看与重置本会话临时放行。
-- **`@file` 工作区文件补全与长任务系统通知**（`src/cli/{commands,desktop-notify,repl-turn-pipeline,repl-goal}.ts`）：
-  - 扩展行内 `@` 补全同时支持 `@subagent` 与工作区 `@file` 路径模糊补全（5s TTL 缓存，自动忽略 `.git`/`node_modules`/`dist`）；
+- **独立权限引擎 `PermissionEngine` 与 `/permissions` 全闭环**（`src/agent/{permission-engine,permission}.ts`、`src/config.ts`、`src/cli/{repl-approval,turn-runner,headless,commands}.ts`、`src/cli/slash-handlers/config.ts`）：
+  - 预编译按工具名分桶 O(1) 规则索引，自动归一化项目内外路径防止绝对路径与 `./` 绕过，目录末尾 `/` 自动按目录前缀匹配；REPL、Headless `-p` 与 `@file` 预装载三端统一生效；
+  - 拦截时醒目输出 `⛔ [REJECT]`，并在交互式终端弹出人工判定（`y` 同意一次 / **`p` 编辑同意路径范围**，如改 `xxx/xx1` 为 `xxx` 放行整个目录 / `s` 跳过 / `q` 结束本轮）；
+  - 完整子命令与全层级 Tab 补全：`/permissions [list | allow <规则> [--save] | deny <规则> [--save] | remove <规则> [--save] | check <工具> [目标] | report [--tool write|edit|read] | log [N] | reset [--all]]`。
+- **`@file`/`@dir/` L2 闭环与长任务桌面通知**（`src/cli/{at-file-resolver,commands,prompt-input,desktop-notify,repl-turn-pipeline,repl-goal}.ts`）：
+  - `@` 补全同时支持 `@subagent`、`@技能名`/`@skill:` 与工作区 `@文件`/`@目录/`（选目录不加空格无缝逐层钻取，支持跳字模糊、隐藏项 `@.`、`@../`/`@~/`，工具改写文件后自动失效缓存）；
+  - 发送前自动预装载小文件内容与目录一级清单（强制经由权限引擎读检查，命中 `deny` 同样弹出人工判定）；
   - 新增零依赖跨平台桌面通知（macOS `osascript` / Linux `notify-send`，CI/测试/非 TTY 自动静默），单轮耗时 ≥ 15s 或 `/goal` 结束时自动提醒。
 ### 新增
 - **底部状态栏新增实时 Token 用量展示**（`src/cli/{status-bar,turn-runner,repl-state,repl-slash-bridge,repl-turn-pipeline,repl-goal}.ts`、`src/cli/slash-handlers/session.ts`、`src/agent/trace.ts`）：

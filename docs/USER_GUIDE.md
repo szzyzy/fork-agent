@@ -119,14 +119,15 @@ steps:
 
 ---
 
-## 5. 工作区后悔药（`/undo` · `/diff` · `/snapshots` · `/restore`）
+## 5. 工作区后悔药与内联 Diff（`/undo` · `/diff` · `/rewind` · `/snapshots` · `/restore`）
 
-内置 `workspace-snapshot` Hook 会在 `write` / `edit` / `bash` 改文件前后自动记录轻量快照（Git 仓走独立隐藏 ref，绝不污染 `HEAD` 和 `git status`；非 Git 目录自动回退文件副本）：
+内置 `workspace-snapshot` Hook 会在 `write` / `edit` / `bash` 改文件前后自动记录轻量快照（Git 仓走独立隐藏 ref，绝不污染 `HEAD` 和 `git status`；非 Git 目录自动回退文件副本），并在审批与编辑完成后即时展示终端内联彩色 Diff：
 
 | 命令 | 说明 |
 | :--- | :--- |
 | `/diff [fromId] [toId]` | 无参自动展示最近一次 AI 改动（或未捕获工作区改动）的彩色 unified diff |
 | `/undo [N]` | 一键回滚最近 `N` 步文件改动（默认 1 步） |
+| `/rewind <ID\|标签\|root> [--force]` | **对话节点 + 工作区快照同步回溯**（自动检测未归档手改防误覆盖，加 `--force` 强制还原） |
 | `/restore <快照ID>` | 还原到任意历史快照点（支持 `/undo` 后前进救回，带 Tab 补全） |
 | `/snapshots [clean]` | 列出所有快照（含 `+A ~M -D` 统计与触发工具）或清空 |
 
@@ -215,14 +216,22 @@ $ bun start -- -s        # 下次启动上下键选择历史会话恢复，直�
 
 ---
 
-## 8. 技能与实战自学习
+## 8. 技能、三轨触发与可持久化自学习
 
-- **三级发现**：内置 `skills/`、全局 `~/.forkagent/skills/`、项目 `skills/`（同名项目优先）。
-- **三种触发方式**：
-  1. 行内点名：对话中直接写 `$feature-delivery` 或 `/git-commit-review`；
-  2. 粘性挂载：`/skill <名>` 多轮保持，`/skill off` 卸载；
-  3. 自动路由：技能数超过 `skills.router_threshold` 自动启用「本地粗筛 + 小脑精准装配」。
-- **从实战学习**：完成复杂排查后输入 `/learn [主题]` 提炼新技能，或 `/learn -u <旧技能名>` 增量修订旧技能（加 `-g` 写入全局目录，默认经准入阀门校验，可加 `--force` 强制写入）。
+- **四级发现（支持外部技能库）**：内置 `skills/`、外部扩展 `skills.extra_dirs`（在 `forkagent.yml` 配置，支持 `~` 与软链，如 `~/.agents/skills/tools`）、全局 `~/.forkagent/skills/`、项目 `skills/`（同名项目优先）。
+- **统一三轨触发与 4 层感知**：
+  1. **`$` 主通道（行内）**：输入 `$` 弹出纯技能列表（按自适应学习热度置顶常用技能），如 `$feature-delivery`；
+  2. **`@` 兼容通道（行内）**：除 `@subagent` 与 `@file`/`@dir/` 外，同步兼容 `@技能名`（标注 `[skill]`）与 `@skill:` 过滤；
+  3. **`/` 命令与自然语言**：`/skill <名>` 多轮粘性挂载（`/skill off` 卸载并自动记纠偏反馈）、`/技能名` 行首快捷调用；首轮空问「帮我看看用什么技能来做」「有哪些技能」触发 **L0 0ms 交互式技能选择卡片**（0 token 不调大脑）；技能数超过 `skills.router_threshold` 自动启用「本地粗筛 + 自学加权 + 小脑精准装配」。
+- **可持久化、防一根筋、可复制的自学习引擎（`AdaptiveLearner`）**：
+  - **双层作用域 + CLI 环境感知**：项目层 `<cwd>/.forkagent/adaptive-routing.json`（2x 权重）+ 全局层 `~/.forkagent/adaptive-routing.json`（1x 权重）隔离防串台；自动识别当前项目技术栈（`bun`/`node`/`typescript`/`go`/`rust`/`python`/`git`）优化冷启动；
+  - **防一根筋机制**：14 天半衰期自然衰减、技能连续失败 ≥ 2 次触发熔断降权、快车道欠拟合带 7 天冷却恢复，绝不永久锁死；
+  - **实战沉淀与便携管理**：
+    - `/learn [主题]` / `/learn -u <旧技能名>`（加 `-g` 写全局）：从对话提炼或增量更新 Skill（复杂多步成功回合结束后自动给出 1 行非侵入提示）；
+    - `/learn stats`：查看 CLI 环境栈、双层路径、高频技能成功率/熔断状态与路由纠偏统计；
+    - `/learn pin <名>` / `/learn mute <名>` / `/learn unpin <名>`：随时人工置顶/屏蔽/恢复自动学习；
+    - `/learn export [路径.json] [--project|--global]` & `/learn import <路径.json> [--replace] [--global]`：导出/无损合并导入**脱敏便携学习包**（不含密钥与本机绝对路径，可跨机与团队复制）；
+    - `/learn reset [--project|--global]`：一键重置学习账本。
 - **内置 P0 工程技能**：默认附带 `diagnosing-bugs`（系统排障）、`tdd`（垂直切片红绿循环）、`codebase-design`（深度模块设计）、`grilling`（设计树分轮拷问，仅手动触发）、`handoff`（脱敏跨会话交接，仅手动触发）、`feature-delivery`、`git-commit-review`、`skill-creator`。
 - **`SKILL.md` Frontmatter 扩展字段**：支持 `allowed_tools`、`verify`、`max_rounds`、`done_criteria`、`pattern`、`disable_model_invocation`（设为 `true` 时仅允许用户显式调用，零上下文占用）。
 
@@ -234,7 +243,9 @@ $ bun start -- -s        # 下次启动上下键选择历史会话恢复，直�
 - `/config`：查看生效配置文件、权限模式、执行范式、模型、Skills、工作流与会话路径。
 - **双层防死循环护栏（Loop Guard）、同错升维与成本路由**：
   - 内置三项自动熔断保护（触发即追加一次无工具收尾总结并明确提示原因）：**重复调用熔断**（相同 `tool + args` 近窗重复 ≥ 3 次）、**连续报错熔断**（连续 5 步工具全部报错）、**无进展空转熔断**（基于信息增益判定：连续 6 步既无成功写入、又无任何新的非空工具输出时自动收尾，正常多步只读调研/验证绝不误杀）；同类报错连续 2 次触发 L1 根因诊断指令，第 3 次升至 L2 强制换路/回滚；
-  - 支持快慢车道双控路由（`routing`）、备用模型容灾（`fallback`）与日预算熔断（`budget`），可通过 `bun run eval` 离线回归评测路由准确率与成本/延迟收益；
+  - 支持快慢车道双控路由（`routing`，纯概念问答/翻译/元咨询走 `chat_only` 无工具极速档消灭工具惯性）、备用模型容灾（`fallback`）与日预算熔断（`budget`），可通过 `bun run eval` 离线回归评测路由准确率与成本/延迟收益；
+  - **SQLite FTS5 记忆全文检索 + 每轮自动召回**：内置记忆库自动启用 FTS5（`unicode61`）BM25 排序与中文多词互补召回，每轮自动将高相关长期记忆只读注入上下文（不污染会话历史）；
+  - **长任务桌面完成通知**：单轮耗时 ≥ 15s 或 `/goal` 结束时自动触发跨平台系统通知（macOS `osascript` / Linux `notify-send`，CI/测试/非 TTY 自动静默，可设 `FORKAGENT_NOTIFY=0` 关闭）；
   - `forkagent.yml` 的 `agent.max_steps`（默认 `50`）作为单轮绝对步数硬顶兜底，避免正常多步开发被误杀，同时保持 `researcher`（10）/ `reviewer`（8）/ `coder`（30）等子代理步数语义精确不变。
 - `/model` / `/fast-model` / `/model-detection` / `/prompt` / `/plugin` / `/hooks` / `/tools`：运行时查看、能力探测与热切换。
   - `/model-detection [show|list|reset] [模型ID] [--deep] [--force]`：按纯模型名探测并持久化能力档案（`~/.forkagent/model-profiles.json`，跨提供商复用），自动调优工具下发、思考档位、视觉拦截、小脑路由与压缩阈值；重复探测默认先展示旧档案并要求确认。
