@@ -39,6 +39,8 @@ const SUPPORTED_EXTS = new Set([
   ".jsx",
   ".mjs",
   ".cjs",
+  ".vue",
+  ".svelte",
   ".py",
   ".go",
   ".rs",
@@ -58,7 +60,42 @@ const SKIP_DIRS = new Set([
   ".venv",
 ]);
 
+const MAX_INDEX_CACHE_ENTRIES = 2000;
 const fileIndexCache = new Map<string, FileIndexEntry>();
+
+/**
+ * 提取 .vue / .svelte 单文件组件中的 <script> 块，非脚本行置空以严格保持 1-based 原始行号
+ */
+function maskSfcNonScriptLines(rawLines: string[]): string[] {
+  const out: string[] = [];
+  let inScript = false;
+  for (const line of rawLines) {
+    if (!inScript) {
+      if (/<script\b[^>]*>/i.test(line)) {
+        inScript = true;
+        // 兼容单行 <script>...</script>
+        if (/<\/script>/i.test(line)) {
+          inScript = false;
+          out.push(
+            line.replace(/^[\s\S]*?<script\b[^>]*>/i, "").replace(/<\/script>[\s\S]*$/i, ""),
+          );
+        } else {
+          out.push("");
+        }
+      } else {
+        out.push("");
+      }
+      continue;
+    }
+    if (/<\/script>/i.test(line)) {
+      inScript = false;
+      out.push("");
+    } else {
+      out.push(line);
+    }
+  }
+  return out;
+}
 
 /**
  * 剥离单行中的字符串字面量与行注释（用于精确统计花括号深度和跳过字符串内误匹配）
@@ -230,10 +267,12 @@ export function indexFileContent(
     return { relPath, mtimeMs, size, symbols, imports, lines };
   }
 
-  // C-family / Brace-delimited languages: TS/JS/Go/Rust/Java
+  // C-family / Brace-delimited languages: TS/JS/Vue/Svelte/Go/Rust/Java
+  const isSfc = ext === ".vue" || ext === ".svelte";
+  const effectiveLines = isSfc ? maskSfcNonScriptLines(lines) : lines;
   const codeLines: string[] = [];
   let inBlock = false;
-  for (const line of lines) {
+  for (const line of effectiveLines) {
     const stripped = stripStringsAndComments(line, inBlock);
     codeLines.push(stripped.code);
     inBlock = stripped.inBlockComment;
@@ -242,7 +281,7 @@ export function indexFileContent(
   let braceDepth = 0;
   const classStack: Array<{ name: string; endLine: number; depth: number }> = [];
 
-  for (let i = 0; i < lines.length; i++) {
+  for (let i = 0; i < effectiveLines.length; i++) {
     const raw = lines[i]!;
     const trimmed = raw.trim();
     const code = codeLines[i]!;
@@ -472,6 +511,10 @@ function getOrIndexFile(absPath: string, rootCwd: string): FileIndexEntry | null
     const content = readFileSync(absPath, "utf-8");
     const relPath = relative(rootCwd, absPath).replace(/\\/g, "/");
     const entry = indexFileContent(relPath, content, st.mtimeMs, st.size);
+    if (fileIndexCache.size >= MAX_INDEX_CACHE_ENTRIES) {
+      const oldestKey = fileIndexCache.keys().next().value;
+      if (oldestKey !== undefined) fileIndexCache.delete(oldestKey);
+    }
     fileIndexCache.set(absPath, entry);
     return entry;
   } catch {

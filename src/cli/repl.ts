@@ -165,6 +165,7 @@ import type { ToolRegistry } from "../tools/types.ts";
 import { promptInteractiveChoice } from "./choice-picker.ts";
 import { createToolApprovalPrompter } from "./repl-approval.ts";
 import { handleReplGoalCommand } from "./repl-goal.ts";
+import { handleReplPatternCommand } from "./repl-pattern.ts";
 import {
   buildGrillMePrompt,
   resolvePlanSlashDirective,
@@ -878,77 +879,19 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         firstTok!.toLowerCase() === "/pattern" ||
         firstTok!.toLowerCase() === "/arch"
       ) {
-        const rawPatArg = trimmed.slice(firstTok!.length).trim();
-        if (!rawPatArg || rawPatArg.toLowerCase() === "list") {
-          const allPats = patternRegistry.list();
-          console.log(`\nAgent 执行范式 (当前: ${ANSI.cyan}${activePatternName}${ANSI.reset}):`);
-          for (const p of allPats) {
-            const mark = p.name === activePatternName ? `${ANSI.green}*${ANSI.reset}` : " ";
-            const srcTag = p.source === "plugin" ? " [plugin]" : "";
-            console.log(
-              `  ${mark} ${p.icon} ${ANSI.cyan}${p.name.padEnd(14)}${ANSI.reset} ${p.description}${ANSI.dim}${srcTag}${ANSI.reset}`,
-            );
-          }
-          const wfs = discoverWorkflows(config.cwd);
-          if (wfs.length > 0) {
-            console.log(`\n已发现确定性工作流 (用法: /pattern workflow <名称> [参数]):`);
-            for (const w of wfs) {
-              console.log(
-                `    ⛓ ${ANSI.cyan}${w.name.padEnd(14)}${ANSI.reset} ${w.description} ${ANSI.dim}(${w.steps.length} 节点 · ${w.source})${ANSI.reset}`,
-              );
-            }
-          }
-          console.log(
-            `\n${ANSI.dim}用法: /pattern <名称> 持久切换 · /pattern <名称> <任务> 单次运行${ANSI.reset}\n`,
-          );
-          continue;
+        const patRes = handleReplPatternCommand({
+          rawPatArg: trimmed.slice(firstTok!.length).trim(),
+          activePatternName,
+          patternRegistry,
+          cwd: config.cwd,
+        });
+        if (patRes.nextActivePatternName) {
+          activePatternName = patRes.nextActivePatternName;
         }
-
-        const spIdx = rawPatArg.indexOf(" ");
-        const targetPatName = (
-          spIdx === -1 ? rawPatArg : rawPatArg.slice(0, spIdx)
-        ).toLowerCase();
-        const trailingTask = spIdx === -1 ? "" : rawPatArg.slice(spIdx + 1).trim();
-        const foundPat = patternRegistry.get(targetPatName);
-        if (!foundPat) {
-          console.log(
-            `${ANSI.yellow}未找到执行范式 "${targetPatName}"，可用: ${patternRegistry
-              .list()
-              .map((p) => p.name)
-              .join(" | ")}${ANSI.reset}\n`,
-          );
-          continue;
-        }
-
-        if (!trailingTask) {
-          activePatternName = foundPat.name;
-          console.log(
-            `${ANSI.green}${foundPat.icon} 已切换执行范式为 [${foundPat.label}] (${foundPat.name})${ANSI.reset} ${ANSI.dim}— ${foundPat.description}（仅本会话生效）${ANSI.reset}\n`,
-          );
-          continue;
-        }
-
-        // 单次以指定范式执行任务（不改变会话默认范式）
-        oneShotPattern = foundPat;
-        if (foundPat.name === "workflow") {
-          oneShotPatternArgs = trailingTask;
-          userInputForTurn = trailingTask;
-        } else if (foundPat.name === "reflexion") {
-          const optMatch = trailingTask.match(
-            /^((?:--(?:max-iters|threshold)\s+\d+\s*)+)([\s\S]*)$/,
-          );
-          if (optMatch) {
-            oneShotPatternArgs = optMatch[1]!.trim();
-            userInputForTurn = optMatch[2]!.trim() || trailingTask;
-          } else {
-            userInputForTurn = trailingTask;
-          }
-        } else {
-          userInputForTurn = trailingTask;
-        }
-        console.log(
-          `${ANSI.dim}${foundPat.icon} [单次范式执行: ${foundPat.label}]${ANSI.reset}`,
-        );
+        if (patRes.done) continue;
+        oneShotPattern = patRes.oneShotPattern;
+        oneShotPatternArgs = patRes.oneShotPatternArgs;
+        userInputForTurn = patRes.userInputForTurn ?? trimmed;
       } else {
         const firstCmd = trimmed.split(/\s+/)[0]?.toLowerCase() ?? "";
         if (firstCmd.startsWith("/") && firstCmd !== "/exit" && firstCmd !== "/quit") {

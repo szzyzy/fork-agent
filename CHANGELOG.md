@@ -1,6 +1,9 @@
 # Changelog
 
 ## [2026-12-14]
+### 新增（Vue/Svelte 语义代码索引、索引缓存上限与 `repl-pattern` 抽离）
+- **语义代码索引扩展至 Vue/Svelte SFC 并防内存膨胀**（`src/tools/code-index.ts`）：`code_outline` / `find_symbol` / `find_references` 新增 `.vue` 与 `.svelte` 支持（精确剥离非 `<script>` 行并保留 1-based 原始行号），同时为 `fileIndexCache` 增加 2000 条容量上限淘汰机制
+- **抽离 `src/cli/repl-pattern.ts`**（`src/cli/{repl-pattern,repl}.ts`、`tests/wave6-optimizations.test.ts`）：将 `/pattern` / `/arch` 命令处理逻辑拆出 `repl.ts` 并补齐单测
 ### 新增（写后 YAML 语法诊断、生产安全护栏增强与 Web UI 一键导出 Markdown）
 - **写后 `<1ms` YAML 语法诊断**（`src/tools/diagnostics.ts`）：`runQuickSyntaxCheck` 扩展支持 `.yml` / `.yaml` 文件（检测 Tab 缩进与 YAML 解析错误），与 JSON/TS/JS 形成完整写后即时自纠闭环
 - **生产安全护栏与密钥脱敏增强**（`src/agent/builtin-hooks.ts`）：`bash-guard` 新增拦截 `git reset --hard`、`chmod -R 777 /` 及 `curl/wget | sh/bash` 远程盲执行；`secret-redactor` 新增脱敏 Google API Key（`AIza...`）、`Bearer <token>` 与 PEM 私钥块
