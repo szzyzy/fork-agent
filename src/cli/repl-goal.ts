@@ -7,6 +7,7 @@ import {
   runGoalEngine,
   type GoalEngineEvent,
 } from "../agent/goal-engine.ts";
+import { loadGoalSpecFile } from "../agent/goal-spec.ts";
 import {
   cleanAllGoals,
   DEFAULT_GOAL_DONE_RETENTION_HOURS,
@@ -257,9 +258,27 @@ export async function handleReplGoalCommand(
     return;
   }
 
-  if (!parsedGoal.goal) {
+  let specContract: ReturnType<typeof loadGoalSpecFile> | null = null;
+  if (parsedGoal.specFile) {
+    try {
+      specContract = loadGoalSpecFile(parsedGoal.specFile, config.cwd);
+    } catch (err) {
+      console.log(
+        `${ANSI.yellow}⚠ ${err instanceof Error ? err.message : String(err)}${ANSI.reset}\n`,
+      );
+      return;
+    }
+  }
+
+  const effectiveGoal = specContract
+    ? parsedGoal.goal
+      ? `${specContract.goal}\n\n补充说明：${parsedGoal.goal}`
+      : specContract.goal
+    : parsedGoal.goal;
+
+  if (!effectiveGoal) {
     console.log(
-      `${ANSI.yellow}用法: /goal [--verify "bun test"] [--max-rounds 10] <总目标>${ANSI.reset}\n`,
+      `${ANSI.yellow}用法: /goal [--spec <spec.md>] [--verify "bun test"] [--max-rounds 10] <总目标>${ANSI.reset}\n`,
     );
     return;
   }
@@ -274,13 +293,24 @@ export async function handleReplGoalCommand(
     ctx.unlockPlanMode();
   }
 
-  const verifyCmds = parsedGoal.verifyCmds ?? (parsedGoal.verifyCmd ? [parsedGoal.verifyCmd] : []);
+  const cliVerifyCmds =
+    parsedGoal.verifyCmds ?? (parsedGoal.verifyCmd ? [parsedGoal.verifyCmd] : []);
+  const verifyCmds =
+    cliVerifyCmds.length > 0 ? cliVerifyCmds : (specContract?.verifyCmds ?? []);
+  const hasExplicitMaxRounds =
+    rawGoalArg.includes("--max-rounds") ||
+    typeof specContract?.maxRounds === "number";
+  const maxRounds = rawGoalArg.includes("--max-rounds")
+    ? parsedGoal.maxRounds
+    : (specContract?.maxRounds ?? parsedGoal.maxRounds);
 
   const brief = await runGoalEngine({
-    goal: parsedGoal.goal,
+    goal: effectiveGoal,
     verifyCmds,
-    maxRounds: parsedGoal.maxRounds,
-    hasExplicitMaxRounds: rawGoalArg.includes("--max-rounds"),
+    doneCriteria: specContract?.doneCriteria,
+    forbiddenPaths: specContract?.forbiddenPaths,
+    maxRounds,
+    hasExplicitMaxRounds,
     cwd: config.cwd,
     goalsDir,
     tracesDir: ctx.tracesDir,

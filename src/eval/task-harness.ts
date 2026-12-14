@@ -333,6 +333,96 @@ export function summarizeEvalRun(outcomes: TaskEvalOutcome[]): EvalRunSummary {
   };
 }
 
+export interface EvalComparisonItem {
+  taskId: string;
+  baselinePassed: boolean;
+  candidatePassed: boolean;
+  status: "improved" | "regressed" | "unchanged";
+  roundsDelta: number;
+  durationMsDelta: number;
+}
+
+export interface EvalComparisonSummary {
+  baselinePassRatePct: number;
+  candidatePassRatePct: number;
+  passRateDeltaPct: number;
+  avgRoundsDelta: number;
+  avgDurationMsDelta: number;
+  totalCostDeltaUsd: number;
+  improved: EvalComparisonItem[];
+  regressed: EvalComparisonItem[];
+  unchanged: EvalComparisonItem[];
+}
+
+/**
+ * 对比两份端到端 Task Eval 报告（用于模型对比、架构消融与版本回归追踪）
+ */
+export function compareEvalSummaries(
+  baseline: EvalRunSummary,
+  candidate: EvalRunSummary,
+): EvalComparisonSummary {
+  const baseMap = new Map(baseline.outcomes.map((o) => [o.taskId, o]));
+  const improved: EvalComparisonItem[] = [];
+  const regressed: EvalComparisonItem[] = [];
+  const unchanged: EvalComparisonItem[] = [];
+
+  for (const cand of candidate.outcomes) {
+    const base = baseMap.get(cand.taskId);
+    if (!base) continue;
+    const item: EvalComparisonItem = {
+      taskId: cand.taskId,
+      baselinePassed: base.passed,
+      candidatePassed: cand.passed,
+      status:
+        !base.passed && cand.passed
+          ? "improved"
+          : base.passed && !cand.passed
+            ? "regressed"
+            : "unchanged",
+      roundsDelta: cand.rounds - base.rounds,
+      durationMsDelta: cand.durationMs - base.durationMs,
+    };
+    if (item.status === "improved") {
+      improved.push(item);
+      continue;
+    }
+    if (item.status === "regressed") {
+      regressed.push(item);
+      continue;
+    }
+    unchanged.push(item);
+  }
+
+  return {
+    baselinePassRatePct: baseline.passRatePct,
+    candidatePassRatePct: candidate.passRatePct,
+    passRateDeltaPct: Number((candidate.passRatePct - baseline.passRatePct).toFixed(1)),
+    avgRoundsDelta: Number((candidate.avgRounds - baseline.avgRounds).toFixed(2)),
+    avgDurationMsDelta: candidate.avgDurationMs - baseline.avgDurationMs,
+    totalCostDeltaUsd: candidate.totalCostUsd - baseline.totalCostUsd,
+    improved,
+    regressed,
+    unchanged,
+  };
+}
+
+export function formatEvalComparison(diff: EvalComparisonSummary): string {
+  const sign = (n: number) => (n > 0 ? `+${n}` : String(n));
+  const lines: string[] = [
+    "=== ForkAgent Task Eval 消融与回归对比报告 ===",
+    `通过率: ${diff.baselinePassRatePct}% -> ${diff.candidatePassRatePct}% (${sign(diff.passRateDeltaPct)}%)`,
+    `平均轮次变化: ${sign(diff.avgRoundsDelta)} | 平均耗时变化: ${sign(Math.round(diff.avgDurationMsDelta / 100) / 10)}s | 费用变化: ${diff.totalCostDeltaUsd >= 0 ? "+" : "-"}${formatUsd(Math.abs(diff.totalCostDeltaUsd))}`,
+    `逐题变化: 提升 ${diff.improved.length} | 回归 ${diff.regressed.length} | 持平 ${diff.unchanged.length}`,
+  ];
+  for (const r of diff.regressed) {
+    lines.push(`  [REGRESSED] ${r.taskId} (轮次 ${sign(r.roundsDelta)})`);
+  }
+  for (const im of diff.improved) {
+    lines.push(`  [IMPROVED]  ${im.taskId} (轮次 ${sign(im.roundsDelta)})`);
+  }
+  return lines.join("\n");
+}
+
 export function formatEvalSummaryTable(summary: EvalRunSummary, modeLabel: string): string {
   const lines: string[] = [
     `=== ForkAgent 端到端 Task Eval 基准报告 (${modeLabel}) ===`,

@@ -28,6 +28,7 @@ export interface ParsedGoalArgs {
   subcommand?: "list" | "clean" | "show";
   target?: string;
   goal: string;
+  specFile?: string;
   verifyCmd?: string;
   verifyCmds?: string[];
   maxRounds: number;
@@ -68,11 +69,24 @@ export function parseGoalArgs(raw: string): ParsedGoalArgs {
   }
 
   const verifyCmds: string[] = [];
+  let specFile: string | undefined;
   let maxRounds = DEFAULT_GOAL_MAX_ROUNDS;
   let rest = trimmed;
 
-  // 循环提取前缀选项（支持任意顺序与重复 --verify "..." 及 --max-rounds N）
+  // 循环提取前缀选项（支持任意顺序与重复 --verify "..."、--spec <file> 及 --max-rounds N）
   while (true) {
+    const specQuoted = rest.match(/^--spec\s+(?:"([^"]+)"|'([^']+)')\s*/);
+    if (specQuoted) {
+      specFile = (specQuoted[1] ?? specQuoted[2] ?? "").trim() || undefined;
+      rest = rest.slice(specQuoted[0].length);
+      continue;
+    }
+    const specSimple = rest.match(/^--spec\s+(\S+)\s*/);
+    if (specSimple) {
+      specFile = specSimple[1]!.trim();
+      rest = rest.slice(specSimple[0].length);
+      continue;
+    }
     const verifyQuoted = rest.match(/^--verify\s+(?:"([^"]+)"|'([^']+)')\s*/);
     if (verifyQuoted) {
       const cmd = (verifyQuoted[1] ?? verifyQuoted[2] ?? "").trim();
@@ -101,6 +115,7 @@ export function parseGoalArgs(raw: string): ParsedGoalArgs {
 
   return {
     goal: rest.trim(),
+    ...(specFile ? { specFile } : {}),
     verifyCmd: verifyCmds[0],
     ...(verifyCmds.length > 0 ? { verifyCmds } : {}),
     maxRounds,

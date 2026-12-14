@@ -1291,6 +1291,7 @@ const GENERAL_COMMANDS: CommandNode[] = [
       { name: "clean", desc: "一键清空所有历史目标记录" },
     ],
     options: [
+      { flag: "--spec", valueHint: "<文件>", desc: "加载 Spec-First 契约文件（含 verify / done_criteria / forbidden_paths）" },
       { flag: "--verify", valueHint: '"<命令>"', desc: "带硬性验收门禁的自治循环（验收不通过自动驳回继续修）" },
       { flag: "--max-rounds", valueHint: "<N>", desc: "指定最大自动接力轮次（默认 8 轮）" },
     ],

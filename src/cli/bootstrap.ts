@@ -334,7 +334,7 @@ const MODE_RUNNERS: Array<{
 }> = [
   { match: (a) => a.rpcMode, run: runRpcMode },
   { match: (a) => a.serveMode, run: runServeMode },
-  { match: (a) => a.goalPrompt !== null, run: runGoalMode },
+  { match: (a) => a.goalPrompt !== null || Boolean(a.goalSpecFile), run: runGoalMode },
   { match: (a) => a.printPrompt !== null, run: runPrintMode },
   { match: () => true, run: runReplMode },
 ];

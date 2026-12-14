@@ -9,6 +9,7 @@ export type HeadlessOutputFormat = "text" | "json" | "jsonl";
 export interface CliArgs {
   printPrompt: string | null;
   goalPrompt: string | null;
+  goalSpecFile?: string;
   verifyCmds: string[];
   maxRounds?: number;
   outputFormat: HeadlessOutputFormat;
@@ -180,6 +181,10 @@ const FLAG_SPECS: FlagSpec[] = [
     },
   },
   {
+    flags: ["--goal-file", "--spec"],
+    apply: setString("goalSpecFile"),
+  },
+  {
     flags: ["--verify"],
     apply: (res, argv, i) => {
       const next = argv[i + 1]?.trim();
@@ -327,6 +332,7 @@ export function printUsage(): void {
   bun run src/index.ts --completions zsh 输出 Zsh 补全脚本（支持 forkagent -s <Tab> 补全会话）
   bun run src/index.ts -p "你的任务"      单次执行模式（支持 stdin 管道输入，如 git diff | forkagent -p "审查"）
   bun run src/index.ts --goal "你的目标"  无头持久自治目标模式（支持多 --verify "<cmd>"、--max-rounds N、-o text|json|jsonl）
+  bun run src/index.ts --goal-file <spec> 从 Spec-First 契约文件启动无头自治目标（含 verify / done_criteria / forbidden_paths）
   bun run src/index.ts -o <text|json|jsonl> 指定 -p / --goal 无头输出格式（CI/脚本集成用，配合 --max-cost / --max-steps）
   bun run src/index.ts --var <k=v>       向确定性 YAML 工作流注入变量（可重复传入）
   bun run src/index.ts --prompt <name>   选择 Prompt 预设（如 coding / research / review 或 .md 路径）

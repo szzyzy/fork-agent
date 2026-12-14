@@ -6,6 +6,7 @@ import {
   type GoalDeliveryBrief,
   type GoalEngineEvent,
 } from "../agent/goal-engine.ts";
+import { loadGoalSpecFile } from "../agent/goal-spec.ts";
 import { DEFAULT_GOAL_MAX_ROUNDS } from "../agent/goal-runner.ts";
 import { runAgentLoop } from "../agent/loop.ts";
 import { createPermissionHook } from "../agent/permission.ts";
@@ -90,17 +91,37 @@ export async function runHeadlessGoalMode(
   options?: RunHeadlessGoalOptions,
 ): Promise<GoalDeliveryBrief | null> {
   const format: HeadlessOutputFormat = args.outputFormat ?? "text";
+  let specContract: ReturnType<typeof loadGoalSpecFile> | null = null;
+  if (args.goalSpecFile) {
+    try {
+      specContract = loadGoalSpecFile(args.goalSpecFile, rt.config.cwd);
+    } catch (err) {
+      emitHeadlessGoalError(
+        format,
+        err instanceof Error ? err.message : String(err),
+      );
+      process.exitCode = 1;
+      await rt.plugins.disposeAll();
+      return null;
+    }
+  }
+
   const rawGoal = (args.goalPrompt ?? "").trim();
   const stdinText =
     options?.stdinText !== undefined
       ? options.stdinText
       : await readPipedStdin();
-  const effectiveGoal = combinePromptWithStdin(rawGoal, stdinText);
+  const cliGoal = combinePromptWithStdin(rawGoal, stdinText);
+  const effectiveGoal = specContract
+    ? cliGoal
+      ? `${specContract.goal}\n\n补充说明：${cliGoal}`
+      : specContract.goal
+    : cliGoal;
 
   if (!effectiveGoal) {
     emitHeadlessGoalError(
       format,
-      "错误: --goal 需要提供目标描述或通过 stdin 管道传入。",
+      "错误: --goal 或 --goal-file 需要提供目标描述或契约文件。",
     );
     process.exitCode = 1;
     await rt.plugins.disposeAll();
@@ -157,11 +178,22 @@ export async function runHeadlessGoalMode(
   process.once("SIGTERM", onStop);
 
   try {
+    const effectiveVerifyCmds =
+      args.verifyCmds.length > 0
+        ? args.verifyCmds
+        : (specContract?.verifyCmds ?? []);
+    const effectiveMaxRounds =
+      args.maxRounds ?? specContract?.maxRounds ?? DEFAULT_GOAL_MAX_ROUNDS;
+
     const brief = await runGoalEngine({
       goal: effectiveGoal,
-      verifyCmds: args.verifyCmds,
-      maxRounds,
-      hasExplicitMaxRounds: typeof args.maxRounds === "number",
+      verifyCmds: effectiveVerifyCmds,
+      doneCriteria: specContract?.doneCriteria,
+      forbiddenPaths: specContract?.forbiddenPaths,
+      maxRounds: effectiveMaxRounds,
+      hasExplicitMaxRounds:
+        typeof args.maxRounds === "number" ||
+        typeof specContract?.maxRounds === "number",
       cwd: rt.config.cwd,
       goalsDir,
       tracesDir,

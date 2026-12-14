@@ -1,13 +1,16 @@
 #!/usr/bin/env bun
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  compareEvalSummaries,
   createLiveCliTaskRunner,
+  formatEvalComparison,
   formatEvalSummaryTable,
   goldPatchTaskRunner,
   loadEvalTasks,
   runEvalTask,
   summarizeEvalRun,
+  type EvalRunSummary,
   type TaskEvalOutcome,
 } from "../src/eval/task-harness.ts";
 
@@ -17,9 +20,14 @@ function parseEvalCliArgs(argv: string[]) {
   let filter: string | undefined;
   let model: string | undefined;
   let maxCostUsd: number | undefined;
+  let compareFiles: [string, string] | undefined;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
+    if (arg === "--compare" && argv[i + 1] && argv[i + 2]) {
+      compareFiles = [argv[++i]!, argv[++i]!];
+      continue;
+    }
     if (arg === "--gold") {
       goldMode = true;
       continue;
@@ -41,11 +49,19 @@ function parseEvalCliArgs(argv: string[]) {
       if (Number.isFinite(v) && v > 0) maxCostUsd = v;
     }
   }
-  return { goldMode, saveReport, filter, model, maxCostUsd };
+  return { goldMode, saveReport, filter, model, maxCostUsd, compareFiles };
 }
 
 async function main() {
   const opts = parseEvalCliArgs(process.argv.slice(2));
+  if (opts.compareFiles) {
+    const base = JSON.parse(readFileSync(opts.compareFiles[0], "utf-8")) as EvalRunSummary;
+    const cand = JSON.parse(readFileSync(opts.compareFiles[1], "utf-8")) as EvalRunSummary;
+    const diff = compareEvalSummaries(base, cand);
+    console.log(formatEvalComparison(diff));
+    if (diff.regressed.length > 0) process.exitCode = 1;
+    return;
+  }
   const repoRoot = join(import.meta.dir, "..");
   const tasksDir = join(repoRoot, "eval", "tasks");
   const tasks = loadEvalTasks(tasksDir, opts.filter);

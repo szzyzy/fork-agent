@@ -35,6 +35,7 @@ import {
   type VerifyCommandResult,
   type WorkspaceEvidence,
 } from "./goal-verifier.ts";
+import { findForbiddenPathViolations } from "./goal-spec.ts";
 import type { HookManager } from "./hooks.ts";
 import {
   appendTurnMessagesWithWindowTokens,
@@ -140,6 +141,10 @@ export type GoalEngineEvent =
 export interface GoalEngineOptions {
   goal: string;
   verifyCmds?: string[];
+  /** Spec-First 契约传入的完成判定清单（会与 Skill done_criteria 合并去重） */
+  doneCriteria?: string[];
+  /** Spec-First 契约声明的禁止修改路径（触碰即硬拦截驳回） */
+  forbiddenPaths?: string[];
   maxRounds: number;
   hasExplicitMaxRounds?: boolean;
   cwd: string;
@@ -285,7 +290,15 @@ export async function runGoalEngine(
   const effectiveMaxRounds = opts.hasExplicitMaxRounds
     ? opts.maxRounds
     : (primarySkill?.maxRounds ?? opts.maxRounds);
-  const effectiveDoneCriteria = primarySkill?.doneCriteria ?? [];
+  const effectiveDoneCriteria = Array.from(
+    new Set([
+      ...(opts.doneCriteria ?? []),
+      ...(primarySkill?.doneCriteria ?? []),
+    ]),
+  );
+  const forbiddenPaths = (opts.forbiddenPaths ?? [])
+    .map((p) => p.trim())
+    .filter(Boolean);
 
   const goalRec = createGoalRecord(opts.goalsDir, {
     sessionId: opts.session.sessionId,
@@ -551,13 +564,31 @@ export async function runGoalEngine(
           opts.onEvent?.({ type: "verify_pass", results: suiteRes.results });
         }
 
-        // 采集客观工作区证据与防作弊扫描
+        // 采集客观工作区证据、防作弊扫描与 Spec 禁改边界检查
         lastEvidence = captureWorkspaceEvidence(opts.cwd, baseline);
+        const forbiddenViolations = findForbiddenPathViolations(
+          lastEvidence.changedFiles,
+          forbiddenPaths,
+        );
+        if (forbiddenViolations.length > 0) {
+          lastEvidence.tamperWarnings.push(...forbiddenViolations);
+        }
         if (lastEvidence.tamperWarnings.length > 0) {
           opts.onEvent?.({
             type: "tamper_warning",
             warnings: lastEvidence.tamperWarnings,
           });
+        }
+        if (forbiddenViolations.length > 0) {
+          idleRounds = 0;
+          roundPrompt = buildGoalContinuePrompt({
+            round: round + 1,
+            maxRounds: effectiveMaxRounds,
+            goal: opts.goal,
+            criteriaMissing: forbiddenViolations,
+            repeatedFailureCount: 1,
+          });
+          continue;
         }
 
         if (effectiveDoneCriteria.length > 0) {

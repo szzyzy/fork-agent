@@ -2,6 +2,9 @@
 
 ## [2026-12-14]
 ### 新增（v0.2.0 核心闭环与体验升级）
+- **AI-Native Loop P3 升级：Spec-First 契约驱动（`--goal-file` / `--spec`）与 Eval 消融对比（`--compare`）**（`src/agent/{goal-spec,goal-engine,goal-runner}.ts`、`src/cli/{args,bootstrap,headless-goal,repl-goal,commands}.ts`、`src/eval/task-harness.ts`、`scripts/eval-tasks.ts`、`tests/goal-spec-and-compare.test.ts`）：
+  - **Spec-First 契约驱动与禁改边界守卫**：支持 Markdown + YAML Frontmatter 契约文件（声明 `title` / `verify` / `max_rounds` / `done_criteria` / `forbidden_paths` / `non_goals`），CLI 新增 `--goal-file <spec.md>`、REPL `/goal` 新增 `--spec <spec.md>`；若工作区变更越界触碰 `forbidden_paths`，`GoalEngine` 自动硬拦截并驳回本轮完工；
+  - **Task Eval 消融与回归对比**：`bun run eval:tasks --compare <base.json> <cand.json>` 一键对比两份基准报告的 Pass@1、轮次、耗时、费用变化与逐题 `IMPROVED` / `REGRESSED` 明细（存在回归时自动返回非零退出码，可直接接入 CI 门禁）。
 - **AI-Native Loop P2 升级：Bad-Case 一键脱敏沉淀 Eval (`/eval capture`)**（`src/eval/bad-case-capture.ts`、`src/cli/slash-handlers/{eval,index}.ts`、`src/cli/commands.ts`、`tests/bad-case-capture.test.ts`）：
   - 新增 `/eval [list | capture [--type task|routing] [--tier simple|complex] [--readonly] [--verify "<cmd>"] [--save-repo] [说明]]` 与全层级 Tab 补全；
   - 自动脱敏 API Key / Bearer Token / GitHub Token / AWS Key 与本机绝对路径，将真实失败或人工纠偏会话一键导出为隔离沙箱 `EvalTaskSpec` 或 `routing-cases` 回归样本，打通 Loop 3 → Loop 1 闭环。
