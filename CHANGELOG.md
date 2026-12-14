@@ -1,6 +1,10 @@
 # Changelog
 
 ## [2026-12-14]
+### 新增（内置 `web_search` 与主动行动原则）
+- **新增零依赖内置联网搜索工具 `web_search` 并补齐 Prompt 主动查证原则**（`src/tools/web-search.ts`、`src/tools/builtin.ts`、`prompts/{coding,research}.md`、`tests/architecture-core.test.ts`）：
+  - `web_search` 支持优先读取 `FORKAGENT_SEARCH_URL`（如自建 SearXNG JSON 接口），默认零配置走 Bing / DuckDuckGo 公开搜索页解析，返回标题、URL 与摘要
+  - 在 `prompts/coding.md` 与 `prompts/research.md` 补齐「主动行动、能查就不反问」原则，遇到天气、官方文档、报错方案等实时信息直接调工具查证，不再推回给用户
 ### 修复（回车首轮 2 秒卡顿与 Intent Gate 快路径）
 - 修复 **首轮回车后无反馈静默卡顿 ~2s 且误报 `需求明确 (0ms)`**（`src/agent/intent-gate.ts`、`src/cli/repl.ts`、`tests/intent-gate.test.ts`）：
   - **0ms 本地快路径**：新增 `isClearlyAnchoredQuery`（`auto` 模式），对明确带文件名的只读查看（如 `加载一下 index.ts 看看代码块颜色`）和简短直接问答跳过小脑远程 HTTP 往返，回车零延时直达主模型；高风险与重构类输入仍走完整门禁

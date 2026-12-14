@@ -12,6 +12,7 @@ import {
   createFindSymbolTool,
 } from "./code-index.ts";
 import { createWebFetchTool } from "./web-fetch.ts";
+import { createWebSearchTool } from "./web-search.ts";
 import {
   resolveToolPath,
   ToolRegistry,
@@ -538,5 +539,6 @@ export function createBuiltinRegistry(): ToolRegistry {
     .register(createCodeOutlineTool())
     .register(createFindSymbolTool())
     .register(createFindReferencesTool())
-    .register(createWebFetchTool());
+    .register(createWebFetchTool())
+    .register(createWebSearchTool());
 }

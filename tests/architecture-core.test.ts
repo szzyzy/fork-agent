@@ -15,6 +15,10 @@ import { RpcEngine } from "../src/rpc/engine.ts";
 import { SessionTree } from "../src/session/tree.ts";
 import { createBuiltinRegistry, editTool, writeTool } from "../src/tools/builtin.ts";
 import { runQuickSyntaxCheck } from "../src/tools/diagnostics.ts";
+import {
+  parseBingSearchHtml,
+  parseDuckDuckGoHtml,
+} from "../src/tools/web-search.ts";
 
 describe("架构核心：InteractionPort / ContextPipeline / TraceRecorder / AgentRuntime", () => {
   test("InteractionPort headless 适配器永不阻塞并按默认策略返回", async () => {
@@ -260,5 +264,38 @@ describe("架构核心：InteractionPort / ContextPipeline / TraceRecorder / Age
     // 最近 2 条原样保留
     expect(res.messages[4]!.content).toBe(bigBash);
     expect(res.messages[5]!.content).toBe(bigBash);
+  });
+
+  test("web_search 内置注册与 Bing / DuckDuckGo 公开结果解析", () => {
+    const reg = createBuiltinRegistry();
+    expect(reg.get("web_search")).toBeDefined();
+
+    const bingHtml = `
+      <ol id="b_results">
+        <li class="b_algo">
+          <h2><a href="https://bun.sh/docs">Bun Docs &amp; Guide</a></h2>
+          <div class="b_caption"><p class="b_lineclamp2">Fast all-in-one JavaScript runtime.</p></div>
+        </li>
+      </ol>
+    `;
+    expect(parseBingSearchHtml(bingHtml)).toEqual([
+      {
+        title: "Bun Docs & Guide",
+        url: "https://bun.sh/docs",
+        snippet: "Fast all-in-one JavaScript runtime.",
+      },
+    ]);
+
+    const ddgHtml = `
+      <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa">Example Title</a>
+      <a class="result__snippet">Example snippet text</a>
+    `;
+    expect(parseDuckDuckGoHtml(ddgHtml)).toEqual([
+      {
+        title: "Example Title",
+        url: "https://example.com/a",
+        snippet: "Example snippet text",
+      },
+    ]);
   });
 });
