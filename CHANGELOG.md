@@ -1,6 +1,11 @@
 # Changelog
 
 ## [2026-12-14]
+### 新增（可插拔记忆组件与用户画像系统）
+- **落地 `MemoryProvider` 可替换记忆组件抽象、`McpMemoryProvider` 与跨项目用户画像 `~/.forkagent/USER.md`**（`src/memory/{types,profile-store,sqlite-provider,mcp-provider}.ts`、`src/agent/{profile-distiller,prompt}.ts`、`src/plugin/{memory-plugin,mcp-plugin}.ts`、`src/config.ts`、`src/cli/bootstrap.ts`、`forkagent.yml`、`tests/memory-profile.test.ts`）：
+  - **可替换记忆后端**：抽出协议无关 `MemoryProvider` 接口，内置 `SqliteMemoryProvider`（默认零依赖）与 `McpMemoryProvider`（1:1 转发至外部 `shared-memory` 等 MCP Server 的 `memory_context` / `memory_search` / `memory_write` / `memory_forget` / `memory_maintain`），在 `forkagent.yml` 配置 `memory.provider: mcp` 即可一行切换
+  - **L1 用户画像 `~/.forkagent/USER.md`**：自动静态注入 System Prompt（`<user_profile>` 块，限长 <=1800 字符保 Prompt Cache），新增 `/profile [show|add|distill|clear]` 斜杠命令
+  - **L3 后台异步画像蒸馏**：`afterTurn` Hook 命中个人偏好/身份信号时异步调用小脑增量合并更新 `USER.md`（0ms 阻塞主对话），支持冲突覆盖与去重
 ### 新增（内置 `web_search` 与主动行动原则）
 - **新增零依赖内置联网搜索工具 `web_search` 并补齐 Prompt 主动查证原则**（`src/tools/web-search.ts`、`src/tools/builtin.ts`、`prompts/{coding,research}.md`、`tests/architecture-core.test.ts`）：
   - `web_search` 支持优先读取 `FORKAGENT_SEARCH_URL`（如自建 SearXNG JSON 接口），默认零配置走 Bing / DuckDuckGo 公开搜索页解析，返回标题、URL 与摘要

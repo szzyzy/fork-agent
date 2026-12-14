@@ -9,6 +9,8 @@ export interface SystemPromptContext {
   agentsMd?: string;
   skillsIndex?: string;
   extraInstructions?: string;
+  /** 可选：来自 ~/.forkagent/USER.md 的全局用户画像块（静态注入，保 Prompt Cache） */
+  userProfile?: string;
   /** 预设名称（如 "coding" / "research" / "review"）或自定义 .md 路径 */
   prompt?: string;
 }
@@ -138,11 +140,13 @@ export function buildSystemPrompt(ctx: SystemPromptContext): string {
     ? readFileSync(filePath, "utf-8")
     : FALLBACK_TEMPLATE;
 
-  return renderTemplate(template, {
+  const base = renderTemplate(template, {
     cwd: ctx.cwd,
     os: ctx.os ?? `${platform()} (${arch()})`,
     agents_md: ctx.agentsMd?.trim() || undefined,
     skills_index: ctx.skillsIndex?.trim() || undefined,
     extra_instructions: ctx.extraInstructions?.trim() || undefined,
   });
+  const profileBlock = ctx.userProfile?.trim();
+  return profileBlock ? `${base}\n\n${profileBlock}` : base;
 }

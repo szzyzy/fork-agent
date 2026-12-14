@@ -23,6 +23,12 @@ export interface McpService {
   mountServer(name: string): Promise<ConnectedMcpServerInfo>;
   unmountServer(name?: string): Promise<string[]>;
   resetToDefaults(): Promise<void>;
+  /** 供内部插件（如 McpMemoryProvider）直接调用指定 MCP Server 工具 */
+  callServerTool(
+    serverName: string,
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<{ output: string; isError?: boolean }>;
 }
 
 interface McpServerEntry {
@@ -382,11 +388,36 @@ export function createMcpPlugin(
         }
       }
 
+      const callServerTool = async (
+        serverName: string,
+        toolName: string,
+        args: Record<string, unknown>,
+      ): Promise<{ output: string; isError?: boolean }> => {
+        const entry = entries.get(serverName);
+        if (!entry) {
+          return {
+            output: `未配置 MCP Server "${serverName}"`,
+            isError: true,
+          };
+        }
+        if (!entry.client) {
+          await mountServer(serverName);
+        }
+        if (!entry.client) {
+          return {
+            output: `MCP Server "${serverName}" 连接失败: ${entry.info.error ?? "未知错误"}`,
+            isError: true,
+          };
+        }
+        return entry.client.callTool(toolName, args);
+      };
+
       const service: McpService = {
         listServers,
         mountServer,
         unmountServer,
         resetToDefaults,
+        callServerTool,
       };
       ctx.provide("mcp", service);
 

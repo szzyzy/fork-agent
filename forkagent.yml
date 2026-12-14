@@ -99,6 +99,15 @@ ui:
   # 也可在 ~/.forkagent/themes/ 或当前项目 themes/ 下放自定义 .yml 主题，修改保存自动热更新
   theme: tokyo-night
 
+# memory:
+#   # 可替换记忆后端：sqlite（默认内置零依赖）| mcp（对接外部 MCP 记忆服务，如 shared-memory）
+#   provider: sqlite
+#   mcp_server: shared-memory
+#   # 全局用户画像路径（默认 ~/.forkagent/USER.md，跨项目静态注入保 Prompt Cache）
+#   # profile_path: ~/.forkagent/USER.md
+#   auto_distill: true
+#   max_inject: 10
+
 # update:
 #   # 开源后配置 GitHub 仓库（如 owner/fork-agent），或直接把 git remote origin 指向 github.com 即可自动识别
 #   # 也可通过环境变量 FORKAGENT_GITHUB_REPO=owner/fork-agent 指定

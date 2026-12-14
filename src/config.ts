@@ -30,6 +30,8 @@ import { parseYaml, type YamlValue } from "./config/yaml.ts";
 import { MultiProviderLLMClient } from "./llm/multi-client.ts";
 import type { ProviderConfig } from "./llm/protocols/types.ts";
 import type { LLMClient } from "./llm/types.ts";
+import { UserProfileStore } from "./memory/profile-store.ts";
+import type { MemoryConfig, MemoryProviderKind } from "./memory/types.ts";
 import type { McpServerConfig } from "./mcp/types.ts";
 import type { SubagentConfigEntry } from "./subagent/types.ts";
 
@@ -95,6 +97,8 @@ export interface AppConfig {
   pluginConfigs: Record<string, Record<string, YamlValue>>;
   /** MCP stdio/HTTP Server 配置（来自 forkagent.yml 的 mcp.servers） */
   mcpServers: Record<string, McpServerConfig>;
+  /** 记忆与用户画像组件配置（支持 sqlite / mcp 切换、~/.forkagent/USER.md 与小脑自动蒸馏） */
+  memory: MemoryConfig;
   /** Subagent 自定义/覆盖配置（来自 forkagent.yml 的 subagents，支持 native 与外部 cli） */
   subagents: Record<string, SubagentConfigEntry>;
   /** 终端 UI 主题名（如 tokyo-night / catppuccin / dracula / minimal） */
@@ -209,6 +213,13 @@ interface YamlConfigShape {
   mcp?: {
     servers?: Record<string, McpServerConfig>;
   };
+  memory?: {
+    provider?: MemoryProviderKind;
+    mcp_server?: string;
+    profile_path?: string;
+    auto_distill?: boolean;
+    max_inject?: number;
+  };
   subagents?: Record<string, SubagentConfigEntry>;
   ui?: {
     theme?: string;
@@ -314,6 +325,7 @@ function readYamlFile(filePath: string): YamlConfigShape {
   const hooksObj = asObject(parsed.hooks);
   const pluginsObj = asObject(parsed.plugins);
   const mcpObj = asObject(parsed.mcp);
+  const memoryObj = asObject(parsed.memory);
   const subagentsObj = asObject(parsed.subagents);
   const uiObj = asObject(parsed.ui);
   const updateObj = asObject(parsed.update);
@@ -441,6 +453,19 @@ function readYamlFile(filePath: string): YamlConfigShape {
     mcp: {
       servers: mcpServers,
     },
+    memory: {
+      provider:
+        memoryObj.provider === "mcp" || memoryObj.provider === "sqlite"
+          ? memoryObj.provider
+          : undefined,
+      mcp_server: asString(memoryObj.mcp_server),
+      profile_path: asString(memoryObj.profile_path),
+      auto_distill:
+        typeof memoryObj.auto_distill === "boolean"
+          ? memoryObj.auto_distill
+          : undefined,
+      max_inject: asNumber(memoryObj.max_inject),
+    },
     subagents,
     ui: {
       theme: asString(uiObj.theme),
@@ -525,6 +550,13 @@ function mergeYamlConfigs(
         ...(base.mcp?.servers ?? {}),
         ...(override.mcp?.servers ?? {}),
       },
+    },
+    memory: {
+      provider: override.memory?.provider ?? base.memory?.provider,
+      mcp_server: override.memory?.mcp_server ?? base.memory?.mcp_server,
+      profile_path: override.memory?.profile_path ?? base.memory?.profile_path,
+      auto_distill: override.memory?.auto_distill ?? base.memory?.auto_distill,
+      max_inject: override.memory?.max_inject ?? base.memory?.max_inject,
     },
     subagents: (() => {
       const merged: Record<string, SubagentConfigEntry> = {
@@ -798,6 +830,14 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
   const disabledPlugins = yamlCfg.plugins?.disabled ?? [];
   const pluginConfigs = yamlCfg.plugins?.configs ?? {};
   const mcpServers = yamlCfg.mcp?.servers ?? {};
+  const memory: MemoryConfig = {
+    provider: yamlCfg.memory?.provider ?? "sqlite",
+    mcpServer: yamlCfg.memory?.mcp_server?.trim() || "shared-memory",
+    profilePath: yamlCfg.memory?.profile_path?.trim() || undefined,
+    autoDistill: yamlCfg.memory?.auto_distill ?? true,
+    maxInject: yamlCfg.memory?.max_inject ?? 10,
+  };
+  const userProfileBlock = new UserProfileStore(memory.profilePath).formatPromptBlock();
   const subagents = yamlCfg.subagents ?? {};
   const userPrefs = loadUserPreferences();
   const userName =
@@ -854,6 +894,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
       agentsMd: agentsMdContent,
       skillsIndex,
       extraInstructions,
+      userProfile: userProfileBlock,
     });
 
   return {
@@ -890,6 +931,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     disabledPlugins,
     pluginConfigs,
     mcpServers,
+    memory,
     subagents,
     themeName,
     themeFile,

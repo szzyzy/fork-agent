@@ -100,8 +100,14 @@ export async function bootstrapRuntime(
 
   const allPlugins = [
     createCoreGuardrailsPlugin(config.disabledHooks),
-    createMemoryPlugin(),
     createMcpPlugin(config.mcpServers),
+    createMemoryPlugin({
+      memoryConfig: config.memory,
+      client,
+      fastModel: config.fastModel,
+      userName: config.userName,
+      sessionsDir,
+    }),
     createSubagentPlugin({
       client,
       model: config.model,
