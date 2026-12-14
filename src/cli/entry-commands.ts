@@ -11,6 +11,7 @@ import { createLLMClientFromConfig, type AppConfig } from "../config.ts";
 import { SessionTree } from "../session/tree.ts";
 import type { CliArgs } from "./args.ts";
 import { startDocsServer } from "./doc-server.ts";
+import { formatDoctorReport, runDoctorChecks } from "./doctor.ts";
 import { runInitWizard } from "./init-wizard.ts";
 import {
   formatRelativeTime,
@@ -103,6 +104,16 @@ const EARLY_COMMANDS: EarlyCommandEntry[] = [
     match: (a) => a.initMode,
     run: async () => {
       await runInitWizard({ cwd: process.cwd() });
+    },
+  },
+  {
+    match: (a) => a.doctorMode,
+    run: async (_args, config) => {
+      const report = runDoctorChecks(config);
+      console.log(formatDoctorReport(report));
+      if (!report.ok) {
+        process.exitCode = 1;
+      }
     },
   },
   {

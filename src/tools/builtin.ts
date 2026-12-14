@@ -11,6 +11,8 @@ import {
   createFindReferencesTool,
   createFindSymbolTool,
 } from "./code-index.ts";
+import { createBatchReadTool } from "./batch-read.ts";
+import { createGitInfoTool } from "./git-info.ts";
 import { createWebFetchTool } from "./web-fetch.ts";
 import { createWebSearchTool } from "./web-search.ts";
 import {
@@ -526,16 +528,18 @@ export const grepTool: Tool = {
 };
 
 /**
- * 创建内置默认工具集（read / write / edit / bash / grep / glob / code_outline / find_symbol / find_references）
+ * 创建内置默认工具集（read / batch_read / write / edit / bash / grep / glob / git_info / code_outline / find_symbol / find_references / web_fetch / web_search）
  */
 export function createBuiltinRegistry(): ToolRegistry {
   return new ToolRegistry()
     .register(readTool)
+    .register(createBatchReadTool())
     .register(writeTool)
     .register(editTool)
     .register(bashTool)
     .register(grepTool)
     .register(globTool)
+    .register(createGitInfoTool())
     .register(createCodeOutlineTool())
     .register(createFindSymbolTool())
     .register(createFindReferencesTool())

@@ -499,6 +499,12 @@ const MODEL_COMMANDS: CommandNode[] = [
     group: "model",
   },
   {
+    name: "/doctor",
+    usage: "/doctor",
+    desc: "一键体检当前运行环境、模型配置、Git/快照、MCP 与子代理健康度",
+    group: "model",
+  },
+  {
     name: "/init",
     usage: "/init",
     desc: "交互式配置向导：一键配置服务商、API Key 与大小脑模型（全局或当前项目）",

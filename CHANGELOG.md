@@ -1,6 +1,15 @@
 # Changelog
 
 ## [2026-12-14]
+### 新增（只读高速工具 `git_info` / `batch_read`、`--doctor` 环境体检与 CI 门禁升级）
+- **新增内置只读高速工具**（`src/tools/{git-info,batch-read,builtin}.ts`）：
+  - 新增 `git_info`（`readOnly: true`）：支持 `status` / `diff` / `log` / `show` / `blame` / `branch` 六类只读 Git 查询，全程参数数组直传防注入并自动落盘防爆窗，让快车道、`/mode plan`、`/grill-me` 与只读子代理无需调 `bash` 即可安全洞察仓库变更
+  - 新增 `batch_read`（`readOnly: true`）：单次并发读取最多 10 个文件/行段，显著减少多文件调研时的 LLM 往返轮次
+- **新增 `--doctor` / `/doctor` 一键环境与配置体检**（`src/cli/{doctor,args,entry-commands,commands}.ts`、`src/cli/slash-handlers/config.ts`）：
+  - 零网络阻塞表驱动检查 Bun 运行时、大模型配置、多厂商 Provider、Git 与快照后端、记忆与 `USER.md` 画像、Skills/Workflows/`AGENTS.md`、MCP 与外部 CLI 子代理健康度，失败项返回非零退出码与修复建议
+- **CI 门禁升级与 `repl.ts` 持续拆解**（`.github/workflows/ci.yml`、`src/cli/{repl-plan,repl}.ts`、`tests/wave2-optimizations.test.ts`）：
+  - `.github/workflows/ci.yml` 新增 `bun run eval` 路由回归评测与 `bun run build` 单文件二进制编译验证
+  - 抽离 `/grill-me`、`/plan <任务>`、`/proceed` 至独立可测模块 `src/cli/repl-plan.ts`，补齐 5 项单测
 ### 新增（全链路 Prompt Caching、无头管道/CI 模式、Workflow 并发重试与 Web UI 用量面板）
 - **全链路 Prompt Caching（协议层 + 折扣计费 + Trace 命中率）**（`src/llm/{types,pricing,openai-client}.ts`、`src/llm/protocols/{anthropic,gemini}.ts`、`src/agent/trace.ts`、`src/cli/slash-handlers/session.ts`）：
   - `AnthropicNativeClient` 自动在 `system`、末条 `tool` 定义与多轮末条 `user` 消息注入 `cache_control: { type: "ephemeral" }` 断点，并解析 `cache_read_input_tokens` / `cache_creation_input_tokens`

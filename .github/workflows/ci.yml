@@ -20,3 +20,11 @@ jobs:
 
       - name: Run unit tests
         run: bun test
+
+      - name: Run routing eval benchmark
+        run: bun run eval
+
+      - name: Verify standalone binary build
+        run: |
+          bun run build
+          ./dist/forkagent --version

@@ -1,0 +1,175 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { discoverWorkflows } from "../agent/patterns/workflow.ts";
+import type { AppConfig } from "../config.ts";
+import { getForkAgentHome } from "../embedded-assets.ts";
+import { SnapshotManager } from "../snapshot/manager.ts";
+import { ANSI } from "./turn-runner.ts";
+
+export type DoctorStatus = "pass" | "warn" | "fail";
+
+export interface DoctorCheckItem {
+  id: string;
+  label: string;
+  status: DoctorStatus;
+  detail: string;
+  hint?: string;
+}
+
+export interface DoctorReport {
+  ok: boolean;
+  passed: number;
+  warnings: number;
+  failures: number;
+  items: DoctorCheckItem[];
+}
+
+function checkGitAvailable(cwd: string): DoctorCheckItem {
+  const gitBin = Bun.which("git");
+  if (!gitBin) {
+    return {
+      id: "git",
+      label: "Git 与快照后端",
+      status: "warn",
+      detail: "未找到 git 命令（工作区快照将降级为文件副本后端）",
+      hint: "安装 git 以启用零拷贝隐藏 ref 快照与 git_info 工具",
+    };
+  }
+  const snap = new SnapshotManager({ cwd });
+  return {
+    id: "git",
+    label: "Git 与快照后端",
+    status: "pass",
+    detail: `git 可用 · 快照后端: ${snap.backend}`,
+  };
+}
+
+function checkSubagentClis(): DoctorCheckItem {
+  const clis = ["claude", "codex", "gemini"];
+  const found = clis.filter((c) => Boolean(Bun.which(c)));
+  if (found.length === 0) {
+    return {
+      id: "subagents",
+      label: "外部 CLI 子代理",
+      status: "warn",
+      detail: "未检测到 claude / codex / gemini（内置原生子代理仍可正常使用）",
+    };
+  }
+  return {
+    id: "subagents",
+    label: "外部 CLI 子代理",
+    status: "pass",
+    detail: `已就绪: ${found.join(", ")}`,
+  };
+}
+
+/**
+ * 执行 ForkAgent 环境、配置、模型、存储与扩展健康体检（零网络阻塞，表驱动）
+ */
+export function runDoctorChecks(config: AppConfig): DoctorReport {
+  const homeDir = getForkAgentHome();
+  const providerFile = join(homeDir, "provider.yml");
+  const userProfileFile = join(homeDir, "USER.md");
+  const workflows = discoverWorkflows(config.cwd);
+
+  const checks: Array<() => DoctorCheckItem> = [
+    () => {
+      const [maj, min] = Bun.version.split(".").map(Number);
+      const ok = (maj ?? 0) > 1 || ((maj ?? 0) === 1 && (min ?? 0) >= 2);
+      return {
+        id: "runtime",
+        label: "Bun 运行时",
+        status: ok ? "pass" : "fail",
+        detail: `Bun ${Bun.version} (${process.platform}/${process.arch})`,
+        ...(ok ? {} : { hint: "需要 Bun >= 1.2，请升级 Bun" }),
+      };
+    },
+    () => ({
+      id: "llm",
+      label: "大模型配置",
+      status: config.llmConfigured ? "pass" : "fail",
+      detail: config.llmConfigured
+        ? `大脑=${config.model} · 小脑=${config.fastModel} · 路由=${config.routing.mode}`
+        : `未就绪 (${config.llmMissingReason ?? "缺少 API Key 或 Base URL"})`,
+      ...(config.llmConfigured
+        ? {}
+        : { hint: "运行 `forkagent --init` 或配置 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL" }),
+    }),
+    () => ({
+      id: "providers",
+      label: "多厂商 Provider",
+      status: existsSync(providerFile) || Object.keys(config.providers).length > 0 ? "pass" : "warn",
+      detail:
+        Object.keys(config.providers).length > 0
+          ? `${Object.keys(config.providers).length} 个提供商 (${Object.keys(config.providers).join(", ")})`
+          : `未配置 ${providerFile}（当前使用单源或环境变量）`,
+    }),
+    () => checkGitAvailable(config.cwd),
+    () => ({
+      id: "memory",
+      label: "记忆与用户画像",
+      status: "pass",
+      detail: `provider=${config.memory.provider} · USER.md=${existsSync(userProfileFile) ? "已配置" : "未创建(/profile)"}`,
+    }),
+    () => ({
+      id: "extensions",
+      label: "Skills / Workflows / AGENTS.md",
+      status: "pass",
+      detail: `Skills=${config.skills.length} · Workflows=${workflows.length} · AGENTS.md=${config.agentsMdFiles.length > 0 ? "已加载" : "无"}`,
+    }),
+    () => ({
+      id: "mcp",
+      label: "MCP 服务器",
+      status: "pass",
+      detail:
+        config.mcpServers.length > 0
+          ? `已配置 ${config.mcpServers.length} 个 (${config.mcpServers.map((s) => s.name).join(", ")})`
+          : "未配置（可在 forkagent.yml 的 mcp_servers 中接入）",
+    }),
+    () => checkSubagentClis(),
+  ];
+
+  const items = checks.map((fn) => fn());
+  const passed = items.filter((i) => i.status === "pass").length;
+  const warnings = items.filter((i) => i.status === "warn").length;
+  const failures = items.filter((i) => i.status === "fail").length;
+
+  return {
+    ok: failures === 0,
+    passed,
+    warnings,
+    failures,
+    items,
+  };
+}
+
+const STATUS_BADGE: Record<DoctorStatus, string> = {
+  pass: `${ANSI.green}✓${ANSI.reset}`,
+  warn: `${ANSI.yellow}⚠${ANSI.reset}`,
+  fail: `${ANSI.red}✗${ANSI.reset}`,
+};
+
+/** 格式化 Doctor 体检报告（供 --doctor 与 /doctor 共用） */
+export function formatDoctorReport(report: DoctorReport): string {
+  const lines: string[] = [
+    `${ANSI.cyan}🩺 ForkAgent 环境与配置体检 (/doctor)${ANSI.reset}`,
+  ];
+  for (const item of report.items) {
+    lines.push(
+      `  ${STATUS_BADGE[item.status]} ${item.label.padEnd(24)} ${item.detail}`,
+    );
+    if (item.hint) {
+      lines.push(`      ${ANSI.dim}建议: ${item.hint}${ANSI.reset}`);
+    }
+  }
+  const summaryColor =
+    report.failures > 0
+      ? ANSI.red
+      : report.warnings > 0
+        ? ANSI.yellow
+        : ANSI.green;
+  lines.push(
+    `\n${summaryColor}结论: 通过 ${report.passed} · 警告 ${report.warnings} · 失败 ${report.failures}${ANSI.reset}\n`,
+  );
+  return lines.join("\n");
+}

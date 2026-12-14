@@ -15,6 +15,7 @@ import {
   type ModelInfo,
   type ReasoningEffortSetting,
 } from "../../llm/types.ts";
+import { formatDoctorReport, runDoctorChecks } from "../doctor.ts";
 import {
   getGlobalProviderConfigPath,
   persistModelSelection,
@@ -379,6 +380,12 @@ export async function handleConfigSlashCommand(
       console.log(
         `${ANSI.dim}  管理命令: /provider add | /provider use <名> | /provider rm <名> | /provider protocols${ANSI.reset}\n`,
       );
+      return false;
+    }
+
+    case "/doctor": {
+      const report = runDoctorChecks(ctx.getConfig());
+      console.log(formatDoctorReport(report));
       return false;
     }
 

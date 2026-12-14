@@ -39,6 +39,7 @@ export interface CliArgs {
   noOpen: boolean;
   showVersion: boolean;
   initMode: boolean;
+  doctorMode: boolean;
   upgradeAction?: "check" | "apply" | "rollback";
   upgradeStash: boolean;
   help: boolean;
@@ -93,6 +94,7 @@ const FLAG_SPECS: FlagSpec[] = [
   { flags: ["-h", "--help"], apply: setBool("help") },
   { flags: ["-v", "--version"], apply: setBool("showVersion") },
   { flags: ["--init"], apply: setBool("initMode") },
+  { flags: ["--doctor"], apply: setBool("doctorMode") },
   { flags: ["--rpc"], apply: setBool("rpcMode") },
   { flags: ["--serve"], apply: setModeWithOptionalPort("serveMode", "servePort") },
   { flags: ["--doc", "--docs"], apply: setModeWithOptionalPort("docMode", "docPort") },
@@ -261,6 +263,7 @@ export function parseArgs(argv: string[]): CliArgs {
     noOpen: false,
     showVersion: false,
     initMode: false,
+    doctorMode: false,
     upgradeStash: false,
     help: false,
   };
@@ -299,6 +302,7 @@ export function printUsage(): void {
   bun run src/index.ts --rpc             启动无头 stdio JSON-RPC 2.0 服务（供 IDE / 桌面端 / 脚本接入）
   bun run src/index.ts --serve [port]    启动 HTTP/SSE + JSON-RPC + 内嵌 Web UI（默认 127.0.0.1:4321，可选 --token）
   bun run src/index.ts --init            运行交互式首次配置向导（选择服务商并生成 ~/.forkagent/config.yml）
+  bun run src/index.ts --doctor          运行环境与配置体检（Bun/模型/Provider/Git/快照/MCP/子代理）
   bun run src/index.ts --doc [port]      在浏览器打开本地文档中心（默认 127.0.0.1:4322，别名 --docs，可加 --no-open）
   bun run src/index.ts --upgrade [cmd]   检查或升级 ForkAgent（check / apply / rollback，脏工作区可加 --stash）
   bun run src/index.ts -v / --version    查看当前版本号、Git 提交与 Bun 运行时信息
