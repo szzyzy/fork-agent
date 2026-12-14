@@ -103,6 +103,7 @@ describe("单步上下文调试模式 (/debug)", () => {
       }),
     );
 
+    let toolStarted = false;
     for await (const ev of runAgentLoop({
       client: new TwoStepMockLLM(),
       model: "mock",
@@ -111,12 +112,16 @@ describe("单步上下文调试模式 (/debug)", () => {
       cwd: workDir,
       hooks: abortManager,
     })) {
+      if (ev.type === "tool_call_start") toolStarted = true;
       if (ev.type === "done") lastReason = ev.finishReason;
     }
 
+    expect(toolStarted).toBe(false);
     expect(lastReason).toBe("aborted_by_debugger");
-    // 只有 system + user + assistant(toolCalls)，没有 tool 结果
-    expect(messages).toHaveLength(3);
+    // system + user + assistant(toolCalls) + 合成中止占位 tool 结果（防止后续轮次因孤立 tool_call_id 报 400）
+    expect(messages).toHaveLength(4);
+    expect(messages[3]?.role).toBe("tool");
+    expect(messages[3]?.content).toContain("aborted_by_debugger");
   });
 
   test("formatMessagesSnapshot 高亮标出 [NEW] 新增消息与 Token 预算", () => {

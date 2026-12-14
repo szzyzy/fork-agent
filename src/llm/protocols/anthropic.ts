@@ -176,6 +176,7 @@ class AnthropicNativeClient implements LLMClient {
           "anthropic-version": ANTHROPIC_API_VERSION,
           ...(this.provider.headers ?? {}),
         },
+        signal: AbortSignal.timeout(15_000),
       });
       if (!res.ok) return [];
       const json = (await res.json()) as {
@@ -235,6 +236,13 @@ class AnthropicNativeClient implements LLMClient {
       }
 
       const type = String(ev.type ?? "");
+      if (type === "error") {
+        const errObj = ev.error as { type?: string; message?: string } | undefined;
+        const msg = errObj?.message || JSON.stringify(ev.error ?? ev);
+        throw new Error(
+          `Anthropic API 流式响应错误${errObj?.type ? ` (${errObj.type})` : ""}: ${String(msg).slice(0, 300)}`,
+        );
+      }
       if (type === "message_start") {
         const msg = ev.message as {
           usage?: {
@@ -256,7 +264,9 @@ class AnthropicNativeClient implements LLMClient {
               : 0;
           promptTokens = rawIn + cachedInputTokens + cacheCreationInputTokens;
         }
-      } else if (type === "content_block_start") {
+        continue;
+      }
+      if (type === "content_block_start") {
         const idx = Number(ev.index ?? 0);
         const block = ev.content_block as
           | { type?: string; id?: string; name?: string }
@@ -272,7 +282,9 @@ class AnthropicNativeClient implements LLMClient {
             argumentsDelta: "",
           };
         }
-      } else if (type === "content_block_delta") {
+        continue;
+      }
+      if (type === "content_block_delta") {
         const idx = Number(ev.index ?? 0);
         const delta = ev.delta as
           | {
@@ -284,9 +296,13 @@ class AnthropicNativeClient implements LLMClient {
           | undefined;
         if (delta?.type === "text_delta" && delta.text) {
           yield { type: "text_delta", text: delta.text };
-        } else if (delta?.type === "thinking_delta" && delta.thinking) {
+          continue;
+        }
+        if (delta?.type === "thinking_delta" && delta.thinking) {
           yield { type: "reasoning_delta", text: delta.thinking };
-        } else if (
+          continue;
+        }
+        if (
           delta?.type === "input_json_delta" &&
           delta.partial_json !== undefined
         ) {
@@ -297,7 +313,9 @@ class AnthropicNativeClient implements LLMClient {
             argumentsDelta: delta.partial_json,
           };
         }
-      } else if (type === "message_delta") {
+        continue;
+      }
+      if (type === "message_delta") {
         const delta = ev.delta as { stop_reason?: string } | undefined;
         if (delta?.stop_reason) finishReason = delta.stop_reason;
         const usage = ev.usage as { output_tokens?: number } | undefined;

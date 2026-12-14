@@ -253,6 +253,7 @@ export function createMcpPlugin(
               .map((r) => `${r.uri} (${r.name})`)
               .join(", ");
             const disposer = ctx.registerTool({
+              readOnly: true,
               definition: {
                 name: resToolName,
                 description: `[MCP:${serverName}] 读取外部 MCP 资源内容。可用 URI 示例: ${uriHint}`,

@@ -94,6 +94,15 @@ export async function runCliSubagent(
     };
   }
 
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      output: "",
+      error: `CLI 子代理 "${profile.name}" 已被用户中止`,
+      exitCode: -1,
+    };
+  }
+
   const rawArgs = profile.args ?? [];
   const hasPromptPlaceholder = rawArgs.some(
     (a) => a.includes("{{task}}") || a.includes("{{prompt}}"),
@@ -101,11 +110,12 @@ export async function runCliSubagent(
   const inputMode =
     profile.inputMode ?? (hasPromptPlaceholder ? "arg" : "stdin");
 
+  // 使用 replacer 回调防止 prompt/cwd 中的 $& / $$ 被 String.replace 误解析
   const resolvedArgs = rawArgs.map((arg) =>
     arg
-      .replace(/\{\{task\}\}/g, prompt)
-      .replace(/\{\{prompt\}\}/g, prompt)
-      .replace(/\{\{cwd\}\}/g, cwd),
+      .replace(/\{\{task\}\}/g, () => prompt)
+      .replace(/\{\{prompt\}\}/g, () => prompt)
+      .replace(/\{\{cwd\}\}/g, () => cwd),
   );
 
   const env: Record<string, string | undefined> = {

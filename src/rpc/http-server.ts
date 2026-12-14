@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { AgentEvent } from "../agent/loop.ts";
 import type { ImageAttachment } from "../llm/types.ts";
@@ -80,12 +80,12 @@ export function startHttpRpcServer(
         req.method === "GET" &&
         url.pathname.startsWith("/api/attachments/")
       ) {
-        if (options.token) {
+        if (requiredToken) {
           const queryToken = url.searchParams.get("token");
           const headerAuth = req.headers.get("authorization") ?? "";
           if (
-            queryToken !== options.token &&
-            headerAuth !== `Bearer ${options.token}`
+            queryToken !== requiredToken &&
+            headerAuth !== `Bearer ${requiredToken}`
           ) {
             return jsonResponse({ error: "Unauthorized: invalid token" }, 401);
           }
@@ -99,9 +99,12 @@ export function startHttpRpcServer(
           return jsonResponse({ error: "Invalid attachment path" }, 400);
         }
         const safeName = basename(rawName);
+        if (!safeName || safeName === "." || safeName === "..") {
+          return jsonResponse({ error: "Attachment not found" }, 404);
+        }
         const cwd = options.engine.getInfo().cwd;
         const filePath = join(cwd, ".forkagent", "attachments", safeName);
-        if (!safeName || !existsSync(filePath)) {
+        if (!existsSync(filePath) || !statSync(filePath).isFile()) {
           return jsonResponse({ error: "Attachment not found" }, 404);
         }
         return new Response(Bun.file(filePath), { headers: CORS_HEADERS });
@@ -163,11 +166,17 @@ export function startHttpRpcServer(
         }
 
         const encoder = new TextEncoder();
+        let streamClosed = false;
         const stream = new ReadableStream<Uint8Array>({
           async start(controller) {
             const sendEvent = (eventName: string, data: unknown) => {
+              if (streamClosed) return;
               const chunk = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
-              controller.enqueue(encoder.encode(chunk));
+              try {
+                controller.enqueue(encoder.encode(chunk));
+              } catch {
+                streamClosed = true;
+              }
             };
             try {
               const result = await options.engine.runPrompt(
@@ -188,10 +197,18 @@ export function startHttpRpcServer(
                 diagnosis,
               });
             } finally {
-              controller.close();
+              if (!streamClosed) {
+                streamClosed = true;
+                try {
+                  controller.close();
+                } catch {
+                  // 客户端已提前断开连接，忽略重复关闭
+                }
+              }
             }
           },
           cancel() {
+            streamClosed = true;
             options.engine.abort();
           },
         });

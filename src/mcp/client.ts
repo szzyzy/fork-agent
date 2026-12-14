@@ -73,12 +73,17 @@ export class StdioMcpClient implements McpClient {
     });
     this.proc = proc;
 
-    // 后台持续读取 stdout 的换行分隔 JSON-RPC 2.0 响应流
+    // 后台持续读取 stdout 的换行分隔 JSON-RPC 2.0 响应流；同步排空 stderr 防止管道缓冲写满死锁
     void this.readStdoutLoop(proc.stdout as ReadableStream<Uint8Array>);
+    if (proc.stderr && typeof proc.stderr !== "number") {
+      void new Response(proc.stderr).text().catch(() => {});
+    }
 
     // 子进程意外退出时立即拒绝全部 pending 请求，避免挂死
     void proc.exited.then((code) => {
-      this.proc = null;
+      if (this.proc === proc) {
+        this.proc = null;
+      }
       if (!this.closed) {
         this.rejectAllPending(
           new Error(`MCP Server "${this.serverName}" 意外退出 (exit_code=${code})`),
@@ -86,24 +91,31 @@ export class StdioMcpClient implements McpClient {
       }
     });
 
-    const initResult = (await this.request("initialize", {
-      protocolVersion: "2024-11-05",
-      capabilities: {},
-      clientInfo: { name: "ForkAgent", version: "0.5.0" },
-    })) as
-      | {
-          serverInfo?: { name?: string; version?: string };
-          capabilities?: { resources?: unknown };
-        }
-      | undefined;
+    try {
+      const initResult = (await this.request("initialize", {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "ForkAgent", version: "0.5.0" },
+      })) as
+        | {
+            serverInfo?: { name?: string; version?: string };
+            capabilities?: { resources?: unknown };
+          }
+        | undefined;
 
-    if (initResult?.serverInfo) {
-      this.serverInfo = initResult.serverInfo;
+      if (initResult?.serverInfo) {
+        this.serverInfo = initResult.serverInfo;
+      }
+      this.supportsResources = Boolean(initResult?.capabilities?.resources);
+
+      // 握手第二步：发送 notifications/initialized 单向通知（按 JSON-RPC 2.0 规范不带 id）
+      this.notify("notifications/initialized", {});
+    } catch (err) {
+      // 握手失败或超时：立即回收子进程防止僵尸进程与假连接状态
+      await this.close();
+      this.closed = false;
+      throw err;
     }
-    this.supportsResources = Boolean(initResult?.capabilities?.resources);
-
-    // 握手第二步：发送 notifications/initialized 单向通知（按 JSON-RPC 2.0 规范不带 id）
-    this.notify("notifications/initialized", {});
   }
 
   /**

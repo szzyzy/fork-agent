@@ -1,4 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { getForkAgentHome } from "../embedded-assets.ts";
 import {
@@ -111,7 +117,8 @@ export function saveUserPreferences(
   if (next.modelReasoning && Object.keys(next.modelReasoning).length > 0) {
     lines.push("model_reasoning:");
     for (const [mId, lvl] of Object.entries(next.modelReasoning)) {
-      lines.push(`  ${mId}: ${lvl}`);
+      const safeKey = /[:#\s"']/.test(mId) ? JSON.stringify(mId) : mId;
+      lines.push(`  ${safeKey}: ${lvl}`);
     }
   }
   if (next.recentCommands && next.recentCommands.length > 0) {
@@ -121,7 +128,9 @@ export function saveUserPreferences(
   }
 
   mkdirSync(dirname(filePath), { recursive: true });
-  writeFileSync(filePath, `${lines.join("\n")}\n`, "utf-8");
+  const tmpPath = `${filePath}.${process.pid}.${Date.now().toString(36)}.tmp`;
+  writeFileSync(tmpPath, `${lines.join("\n")}\n`, "utf-8");
+  renameSync(tmpPath, filePath);
   return next;
 }
 

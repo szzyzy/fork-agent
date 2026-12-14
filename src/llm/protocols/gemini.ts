@@ -18,7 +18,7 @@ const GEMINI_THINKING_BUDGETS: Record<string, number> = {
   max: 32768,
 };
 
-function toGeminiPayload(req: ChatRequest) {
+export function toGeminiPayload(req: ChatRequest) {
   const systemTexts: string[] = [];
   const contents: Array<{ role: "user" | "model"; parts: unknown[] }> = [];
 
@@ -63,17 +63,29 @@ function toGeminiPayload(req: ChatRequest) {
       continue;
     }
     if (m.role === "tool") {
-      contents.push({
-        role: "user",
-        parts: [
-          {
-            functionResponse: {
-              name: m.name,
-              response: { output: m.content },
-            },
-          },
-        ],
-      });
+      const fnRespPart = {
+        functionResponse: {
+          name: m.name,
+          response: { output: m.content },
+        },
+      };
+      // Gemini 要求并发工具调用的多个 functionResponse 合并在同一条 user 消息的 parts 数组中
+      const prev = contents[contents.length - 1];
+      if (
+        prev &&
+        prev.role === "user" &&
+        prev.parts.length > 0 &&
+        typeof prev.parts[0] === "object" &&
+        prev.parts[0] !== null &&
+        "functionResponse" in (prev.parts[0] as Record<string, unknown>)
+      ) {
+        prev.parts.push(fnRespPart);
+      } else {
+        contents.push({
+          role: "user",
+          parts: [fnRespPart],
+        });
+      }
     }
   }
 
@@ -119,7 +131,10 @@ class GeminiNativeClient implements LLMClient {
     const base = this.provider.baseUrl.replace(/\/+$/, "");
     const url = `${base}/models?key=${encodeURIComponent(this.provider.apiKey)}`;
     try {
-      const res = await fetch(url, { headers: this.provider.headers });
+      const res = await fetch(url, {
+        headers: this.provider.headers,
+        signal: AbortSignal.timeout(15_000),
+      });
       if (!res.ok) return [];
       const json = (await res.json()) as {
         models?: Array<{

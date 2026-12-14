@@ -325,7 +325,15 @@ export class SnapshotManager {
         // 物理清理失败不影响索引
       }
     }
+    const removedMap = new Map(removed.map((e) => [e.id, e]));
     this.entries = this.entries.filter((e) => !removeSet.has(e.id));
+    for (const entry of this.entries) {
+      let pid = entry.parentId;
+      while (pid && removeSet.has(pid)) {
+        pid = removedMap.get(pid)?.parentId ?? null;
+      }
+      entry.parentId = pid;
+    }
     if (this.headId && removeSet.has(this.headId)) {
       this.headId = this.entries.length > 0 ? this.entries[this.entries.length - 1]!.id : null;
     }
@@ -350,12 +358,15 @@ export class SnapshotManager {
         // 忽略
       }
     }
+    const expiredMap = new Map(expired.map((e) => [e.id, e]));
     this.entries = this.entries.filter((e) => !removeSet.has(e.id));
-    // 修复被清理节点的子节点 parentId（挂到更上层，避免链断裂）
+    // 修复被清理节点的子节点 parentId（沿链上溯至首个存活祖先或 null，避免连续多节点过期后指向已删除节点）
     for (const entry of this.entries) {
-      if (entry.parentId && removeSet.has(entry.parentId)) {
-        entry.parentId = expired.find((e) => e.id === entry.parentId)?.parentId ?? null;
+      let pid = entry.parentId;
+      while (pid && removeSet.has(pid)) {
+        pid = expiredMap.get(pid)?.parentId ?? null;
       }
+      entry.parentId = pid;
     }
     this.persist();
     return expired.length;

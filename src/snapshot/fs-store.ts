@@ -252,7 +252,11 @@ export class FsSnapshotStore implements SnapshotStore {
         prev && from?.dirPath
           ? join(filesDir(this.root, from.dirPath), rel)
           : null;
-      const readNew = next ? join(this.root, rel) : null;
+      const readNew = next
+        ? to?.dirPath
+          ? join(filesDir(this.root, to.dirPath), rel)
+          : join(this.root, rel)
+        : null;
       const oldBuf = readOld && existsSync(readOld) ? readFileSync(readOld) : null;
       const newBuf = readNew && existsSync(readNew) ? readFileSync(readNew) : null;
       if (

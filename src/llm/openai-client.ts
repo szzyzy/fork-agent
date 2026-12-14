@@ -23,10 +23,17 @@ interface OpenAIChatChunk {
       content?: string | null;
       /** DeepSeek-R1 / 部分推理模型返回的思考过程字段 */
       reasoning_content?: string | null;
+      /** OpenRouter 等兼容网关返回的思考过程字段 */
+      reasoning?: string | null;
       tool_calls?: OpenAIToolCallDelta[];
     };
     finish_reason?: string | null;
   }>;
+  error?: {
+    message?: string;
+    type?: string;
+    code?: string | number;
+  } | string;
   usage?: {
     prompt_tokens?: number;
     completion_tokens?: number;
@@ -161,7 +168,7 @@ export class OpenAICompatClient implements LLMClient {
 
   constructor(config: OpenAIClientConfig) {
     this.apiKey = config.apiKey;
-    this.baseUrl = config.baseUrl;
+    this.baseUrl = config.baseUrl.replace(/\/+$/, "");
     this.clientName = config.clientName ?? "ForkAgent";
     this.userAgent = config.userAgent ?? `${this.clientName}/0.3`;
     this.maxRetries = Math.max(0, config.maxRetries ?? 2);
@@ -181,7 +188,10 @@ export class OpenAICompatClient implements LLMClient {
       headers.Authorization = `Bearer ${this.apiKey}`;
     }
 
-    const response = await fetch(url, { headers });
+    const response = await fetch(url, {
+      headers,
+      signal: AbortSignal.timeout(15_000),
+    });
     if (!response.ok) {
       const errorText = await response.text().catch(() => "");
       throw new Error(
@@ -365,6 +375,14 @@ export class OpenAICompatClient implements LLMClient {
         continue;
       }
 
+      if (chunk.error) {
+        const errMsg =
+          typeof chunk.error === "string"
+            ? chunk.error
+            : chunk.error.message || JSON.stringify(chunk.error);
+        throw new Error(`LLM API 流式响应错误: ${errMsg.slice(0, 400)}`);
+      }
+
       if (chunk.usage) {
         const cachedInputTokens =
           chunk.usage.prompt_tokens_details?.cached_tokens ??
@@ -384,10 +402,12 @@ export class OpenAICompatClient implements LLMClient {
       const choice = chunk.choices?.[0];
       if (!choice) continue;
 
-      if (choice.delta?.reasoning_content) {
+      const reasoningText =
+        choice.delta?.reasoning_content ?? choice.delta?.reasoning;
+      if (reasoningText) {
         yield {
           type: "reasoning_delta",
-          text: choice.delta.reasoning_content,
+          text: reasoningText,
         };
       }
 

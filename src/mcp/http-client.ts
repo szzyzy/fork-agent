@@ -132,6 +132,7 @@ export class StreamableHttpMcpClient implements McpClient {
       await fetch(this.url, {
         method: "DELETE",
         headers: this.buildHeaders(),
+        signal: AbortSignal.timeout(5_000),
       }).catch(() => {});
     }
     this.sessionId = null;

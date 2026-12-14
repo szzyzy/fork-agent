@@ -207,7 +207,14 @@ export class SessionTree {
     let firstMeta: SessionMetaRecord | null = null;
     const records: SessionRecord[] = [];
     for (const line of lines) {
-      const rec = JSON.parse(line) as SessionRecord;
+      let rec: SessionRecord;
+      try {
+        rec = JSON.parse(line) as SessionRecord;
+      } catch {
+        // 崩溃容错：跳过异常中断导致的残缺 JSONL 行，确保其余对话历史可完整恢复
+        continue;
+      }
+      if (!rec || typeof rec !== "object") continue;
       records.push(rec);
       if (rec.type === "session_meta" && !firstMeta) {
         firstMeta = rec;

@@ -1,4 +1,4 @@
-import { mkdir } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { spillLargeToolOutput } from "./output-spill.ts";
 import {
@@ -56,11 +56,25 @@ export const readTool: Tool = {
     }
 
     const absPath = resolveToolPath(ctx.cwd, targetPath);
-    const file = Bun.file(absPath);
-    if (!(await file.exists())) {
+    try {
+      const st = await stat(absPath);
+      if (st.isDirectory()) {
+        return {
+          output: `Error: 目标是目录而非文件: ${absPath}（请使用 glob 查看目录文件）`,
+          isError: true,
+        };
+      }
+      if (st.size > 10_000_000) {
+        return {
+          output: `Error: 文件体积过大 (${(st.size / 1_000_000).toFixed(1)} MB > 10 MB 限制): ${absPath}`,
+          isError: true,
+        };
+      }
+    } catch {
       return { output: `Error: 文件不存在: ${absPath}`, isError: true };
     }
 
+    const file = Bun.file(absPath);
     const content = await file.text();
     const lines = content.split(/\r?\n/);
     const offset = Math.max(1, Number(args.offset) || 1);
@@ -249,9 +263,10 @@ export const editTool: Tool = {
           isError: true,
         };
       }
+      // 使用回调 () => item.newText 避免 String.replace 将 newText 中的 $& / $$ / $' 误解析为特殊替换模式
       content = item.replaceAll
-        ? content.replaceAll(item.oldText, item.newText)
-        : content.replace(item.oldText, item.newText);
+        ? content.replaceAll(item.oldText, () => item.newText)
+        : content.replace(item.oldText, () => item.newText);
       totalReplaced += item.replaceAll ? occurrences : 1;
     }
 
@@ -292,6 +307,9 @@ export const bashTool: Tool = {
     const command = String(args.command ?? "").trim();
     if (!command) {
       return { output: "Error: 缺少 command 参数", isError: true };
+    }
+    if (ctx.signal?.aborted) {
+      return { output: "[已中止] 命令已被用户中断", isError: true };
     }
 
     const timeoutMs = Math.min(
@@ -475,7 +493,7 @@ export const grepTool: Tool = {
     // 兼容 path 直接指向单个文件（避免传给 Bun.Glob.scan 报 ENOTDIR）
     let targetIsFile = false;
     try {
-      const st = await import("node:fs/promises").then((fs) => fs.stat(baseDir));
+      const st = await stat(baseDir);
       targetIsFile = st.isFile();
     } catch {
       return { output: `Error: 路径不存在: ${baseDir}`, isError: true };

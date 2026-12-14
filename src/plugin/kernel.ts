@@ -246,6 +246,10 @@ export class PluginKernel {
             this.deps.tools.unregister(toolName);
             this.toolOwners.delete(toolName);
           }
+          const ti = rec.tools.indexOf(toolName);
+          if (ti >= 0) rec.tools.splice(ti, 1);
+          const di = rec.disposers.indexOf(dispose);
+          if (di >= 0) rec.disposers.splice(di, 1);
         };
         rec.disposers.push(dispose);
         return dispose;

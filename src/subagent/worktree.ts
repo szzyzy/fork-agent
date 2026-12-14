@@ -8,12 +8,15 @@ export interface WorktreeHandle {
   branch: string;
   /** 所属主仓库根目录 */
   repoRoot: string;
+  /** 创建 worktree 时的基准 commit SHA（用于检测子代理是否在分支内提交了新 commit） */
+  baseCommit?: string;
 }
 
 export interface WorktreeChanges {
   dirty: boolean;
   statusShort: string;
   diffStat: string;
+  commitsAhead?: number;
 }
 
 export interface WorktreeListItem {
@@ -66,6 +69,9 @@ export async function createSubagentWorktree(
   mkdirSync(worktreesBase, { recursive: true });
   const worktreePath = join(worktreesBase, `${safeName}-${suffix}`);
 
+  const baseRes = await runGit(repoRoot, ["rev-parse", "HEAD"]);
+  const baseCommit = baseRes.exitCode === 0 ? baseRes.stdout : undefined;
+
   const res = await runGit(repoRoot, [
     "worktree",
     "add",
@@ -80,23 +86,43 @@ export async function createSubagentWorktree(
     );
   }
 
-  return { path: worktreePath, branch, repoRoot };
+  return { path: worktreePath, branch, repoRoot, baseCommit };
 }
 
 /**
- * 检查 worktree 内是否有未提交变更或新增文件
+ * 检查 worktree 内是否有未提交变更、新增文件或相对基准的新 commit
  */
 export async function inspectWorktreeChanges(
   worktreePath: string,
+  baseCommit?: string,
 ): Promise<WorktreeChanges> {
   const statusRes = await runGit(worktreePath, ["status", "--short"]);
   const diffRes = await runGit(worktreePath, ["diff", "--stat"]);
+  let commitsAhead = 0;
+  let commitLog = "";
+  if (baseCommit) {
+    const revRes = await runGit(worktreePath, [
+      "rev-list",
+      "--count",
+      `${baseCommit}..HEAD`,
+    ]);
+    commitsAhead = revRes.exitCode === 0 ? Number(revRes.stdout) || 0 : 0;
+    if (commitsAhead > 0) {
+      const logRes = await runGit(worktreePath, [
+        "log",
+        "--oneline",
+        `${baseCommit}..HEAD`,
+      ]);
+      commitLog = logRes.stdout ? `[新增 ${commitsAhead} 个提交]\n${logRes.stdout}` : "";
+    }
+  }
   const statusShort = statusRes.stdout;
-  const diffStat = diffRes.stdout;
+  const diffStat = [diffRes.stdout, commitLog].filter(Boolean).join("\n");
   return {
-    dirty: statusShort.length > 0,
+    dirty: statusShort.length > 0 || commitsAhead > 0,
     statusShort,
     diffStat,
+    commitsAhead,
   };
 }
 

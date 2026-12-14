@@ -1,6 +1,24 @@
 # Changelog
 
 ## [2026-12-14]
+### 修复与加固（10 轮底层子系统深度审计：协议流式容错、工具安全、MCP/Subagent 生命周期、快照与持久化闭环）
+- **LLM 协议层与流式容错**（`src/llm/openai-client.ts`、`src/llm/protocols/{anthropic,gemini}.ts`）：
+  - **修复 Gemini 并发工具调用 400**：`toGeminiPayload` 将连续 `role: "tool"` 合并至同一条 `user` 消息的 `parts` 数组，满足 Gemini `functionResponse` 数量对齐约束；
+  - **修复 SSE 流内错误静默吞掉**：OpenAI 兼容网关 `chunk.error` 与 Anthropic `type: "error"` 事件显式抛出异常而非静默返回 `done`；同步支持 OpenRouter `delta.reasoning` 别名、归一化 `baseUrl` 尾斜杠并为三端 `listModels()` 加上 15s 超时保护。
+- **内置工具安全与边界加固**（`src/tools/{builtin,web-fetch,web-search}.ts`）：
+  - **修复 `edit` 工具 `$` 替换模式静默损坏文件**：使用 `() => item.newText` 回调避免 `String.replace/replaceAll` 将 `$&`、`$$`、`$' ` 误解析为特殊替换模式；
+  - `read` 工具新增目录拦截与 10MB 体积保护，`bash` 工具前置检查已中止信号；
+  - `web_fetch` SSRF 拦截补齐 IPv4 映射 IPv6（`::ffff:`）与 `100.64.0.0/10`（CGNAT / 云元数据 `100.100.100.200`），并修复 `decodeHtmlEntities` 超范围码点导致 `String.fromCodePoint` 抛出 `RangeError`。
+- **MCP 与插件内核生命周期闭环**（`src/mcp/{client,http-client}.ts`、`src/plugin/{kernel,mcp-plugin}.ts`）：
+  - `StdioMcpClient.connect()` 握手失败/超时时立即回收子进程并排空 `stderr` 防管道死锁；`StreamableHttpMcpClient.close()` DELETE 请求增加 5s 超时防退出卡死；
+  - `PluginKernel` 手动 `disposer()` 同步清理 `rec.tools` / `rec.disposers` 防止重复 `/mcp use|off` 泄漏，并为 `mcp_<server>_read_resource` 补标 `readOnly: true`。
+- **Subagent 与 Worktree 隔离修复**（`src/subagent/{cli-backend,worktree,runner}.ts`）：
+  - **防止子代理 Worktree 新建 commit 被误删**：`inspectWorktreeChanges` 结合 `baseCommit` 检测 `rev-list --count`，分支存在新提交时保留 worktree 不被 `git branch -D` 误清理；
+  - 修复 `runCliSubagent` 模板替换 `$` 误解析、`SubagentManager.run/startBackground` 预中止信号透传及 `runNative` 中止后误报 `ok: true`。
+- **会话、快照、权限、HTTP SSE、配置与 CLI 闭环**（`src/session/tree.ts`、`src/snapshot/{fs-store,manager}.ts`、`src/agent/{permission,loop}.ts`、`src/rpc/http-server.ts`、`src/config/preferences.ts`、`src/cli/{doc-server,updater,repl-plan,entry-commands}.ts`、`tests/deep-audit-10rounds.test.ts`）：
+  - `SessionTree.load()` 跳过异常中断残缺 JSONL 行实现真正崩溃恢复；`FsSnapshotStore.diff(s1, s2)` 修复误读实时工作区 Bug；`SnapshotManager` 修复多级祖先过期/淘汰时的链式 `parentId` 重挂；
+  - `isReadOnlyBashCommand` 拦截换行多命令、后台 `&`、`find -delete/-exec` 与 `git branch -D`；`runAgentLoop` 在 Hook 中止时补全占位 `tool` 消息防止后续轮次孤立 `tool_call_id` 报 400；
+  - `startHttpRpcServer` 防护 SSE 客户端提前断开导致的 `Controller is already closed` 异常并统一 `requiredToken` 与附件目录校验；`saveUserPreferences` 对含冒号模型 ID 自动引号转义并原子写盘；`doc-server` 拦截 `javascript:` 链接 XSS；`updater` 增加 10s 超时；`/proceed` 阻断 `../` 路径穿越，`--models` 异常友好退出。
 ### 优化与修复（10 轮全域深度审计：RPC 超限自愈、只读工具补全、批量读容错、工作流可中断退避与附件鉴权闭环）
 - **核心内核与多端一致性升级**（`src/agent/runtime.ts`、`src/tools/{web-search,batch-read}.ts`、`src/plugin/memory-plugin.ts`、`src/agent/patterns/workflow.ts`、`src/rpc/{http-server,web-ui}.ts`、`src/cli/args.ts`、`tests/session-closure-audit.test.ts`）：
   - **RPC / Web UI 上下文超限自愈对齐**：`AgentRuntime.runTurn()` 补齐 `context_overflow` 单次自动压缩重试（失败时保留原错误不吞异常），与 REPL 保持三端一致；

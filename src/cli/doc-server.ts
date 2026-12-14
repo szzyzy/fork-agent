@@ -221,10 +221,14 @@ function renderInline(text) {
   });
   s = s.replace(/\\*\\*([^*]+)\\*\\*/g, "<strong>$1</strong>");
   s = s.replace(/\\[([^\\]]+)\\]\\(([^)]+)\\)/g, (_, label, href) => {
-    if (href.endsWith(".md") || href.includes(".md#")) {
-      return '<a href="#" data-md-link="' + href + '">' + label + "</a>";
+    const cleanHref = href.trim();
+    if (/^(javascript|vbscript|data):/i.test(cleanHref)) {
+      return label;
     }
-    return '<a href="' + href + '" target="_blank" rel="noopener">' + label + "</a>";
+    if (cleanHref.endsWith(".md") || cleanHref.includes(".md#")) {
+      return '<a href="#" data-md-link="' + cleanHref + '">' + label + "</a>";
+    }
+    return '<a href="' + cleanHref + '" target="_blank" rel="noopener">' + label + "</a>";
   });
   return s.replace(/\\x00CODE(\\d+)\\x00/g, (_, i) => codeSpans[Number(i)]);
 }

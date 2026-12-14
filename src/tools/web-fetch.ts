@@ -20,18 +20,19 @@ export function isBlockedSsrfHost(hostname: string): boolean {
     return true;
   }
 
-  // IPv6 回环与链路本地/唯一本地地址
+  // IPv6 回环、链路本地、唯一本地与 IPv4 映射地址（防止 ::ffff:127.0.0.1 / ::ffff:7f00:1 绕过）
   if (
     raw === "::1" ||
     raw === "::" ||
     raw.startsWith("fe80:") ||
     raw.startsWith("fc") ||
-    raw.startsWith("fd")
+    raw.startsWith("fd") ||
+    raw.startsWith("::ffff:")
   ) {
     return true;
   }
 
-  // IPv4 匹配（含 127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、169.254.0.0/16、0.0.0.0/8）
+  // IPv4 匹配（含 127/8、10/8、172.16/12、192.168/16、169.254/16、100.64/10 CGNAT/云元数据、0/8）
   const ipv4 = raw.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (ipv4) {
     const a = Number(ipv4[1]);
@@ -40,6 +41,7 @@ export function isBlockedSsrfHost(hostname: string): boolean {
     if (a === 169 && b === 254) return true;
     if (a === 192 && b === 168) return true;
     if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
   }
 
   return false;
@@ -55,11 +57,15 @@ function decodeHtmlEntities(text: string): string {
     .replace(/&#39;|&apos;/gi, "'")
     .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
       const code = Number.parseInt(hex, 16);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : "";
     })
     .replace(/&#(\d+);/g, (_, dec) => {
       const code = Number.parseInt(dec, 10);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : "";
     });
 }
 

@@ -448,6 +448,20 @@ export async function* runAgentLoop(
       return;
     }
 
+    // 补全未产出 tool 结果的 tool_call_id，防止 Hook 中止后历史消息残留孤立 tool_calls 导致后续 API 400
+    const backfillAbortedToolCalls = (answeredIds: Set<string>, reason?: string) => {
+      const note = `[已中止] ${reason || "由 Hook 中止，未执行"}`;
+      for (const tc of toolCalls) {
+        if (answeredIds.has(tc.id)) continue;
+        options.messages.push({
+          role: "tool",
+          toolCallId: tc.id,
+          name: tc.name,
+          content: note,
+        });
+      }
+    };
+
     // 3. 执行工具：若本步全部为只读工具且数量 >=2，自动并发执行（显著提速）；否则串行执行保证写安全
     const allReadOnly =
       toolCalls.length > 1 &&
@@ -465,11 +479,13 @@ export async function* runAgentLoop(
             cwd: options.cwd,
           });
           if (preTool.aborted) {
+            backfillAbortedToolCalls(new Set(), preTool.reason);
             yield {
               type: "done",
               steps: step,
               finishReason: preTool.reason || "aborted_by_hook",
               hitMaxSteps: false,
+              stopReason: "aborted",
             };
             return;
           }
@@ -533,6 +549,10 @@ export async function* runAgentLoop(
         };
 
         if (abortedAfterTool) {
+          backfillAbortedToolCalls(
+            new Set(stepOutcomes.map((o) => o.call.id)),
+            abortAfterReason,
+          );
           yield {
             type: "done",
             steps: step,
@@ -572,11 +592,16 @@ export async function* runAgentLoop(
           cwd: options.cwd,
         });
         if (preTool.aborted) {
+          backfillAbortedToolCalls(
+            new Set(stepOutcomes.map((o) => o.call.id)),
+            preTool.reason,
+          );
           yield {
             type: "done",
             steps: step,
             finishReason: preTool.reason || "aborted_by_hook",
             hitMaxSteps: false,
+            stopReason: "aborted",
           };
           return;
         }
@@ -626,6 +651,10 @@ export async function* runAgentLoop(
       yield { type: "tool_call_end", call, result, durationMs };
 
       if (abortedAfterTool) {
+        backfillAbortedToolCalls(
+          new Set(stepOutcomes.map((o) => o.call.id)),
+          abortAfterReason,
+        );
         yield {
           type: "done",
           steps: step,
@@ -680,6 +709,7 @@ export async function* runAgentLoop(
       model: options.model,
       messages: wrapUpMessages,
       tools: [],
+      ...(options.maxTokens ? { maxTokens: options.maxTokens } : {}),
       signal: options.signal,
     })) {
       switch (event.type) {

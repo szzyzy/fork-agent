@@ -289,7 +289,10 @@ export async function checkForUpdates(options?: {
       if (process.env.GITHUB_TOKEN) {
         headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
       }
-      const res = await fetch(releaseUrlTarget, { headers });
+      const res = await fetch(releaseUrlTarget, {
+        headers,
+        signal: AbortSignal.timeout(10_000),
+      });
       if (!res.ok) {
         return {
           mode: githubRepo ? "github" : "release",

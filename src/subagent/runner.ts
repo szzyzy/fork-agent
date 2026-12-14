@@ -432,7 +432,11 @@ export class SubagentManager {
     this.activeControllers.set(runId, controller);
 
     const onOuterAbort = () => controller.abort();
-    req.signal?.addEventListener("abort", onOuterAbort, { once: true });
+    if (req.signal?.aborted) {
+      controller.abort();
+    } else {
+      req.signal?.addEventListener("abort", onOuterAbort, { once: true });
+    }
 
     void this.executeInternal({ ...req, signal: controller.signal }, record)
       .finally(() => {
@@ -464,7 +468,11 @@ export class SubagentManager {
     const controller = new AbortController();
     this.activeControllers.set(runId, controller);
     const onOuterAbort = () => controller.abort();
-    req.signal?.addEventListener("abort", onOuterAbort, { once: true });
+    if (req.signal?.aborted) {
+      controller.abort();
+    } else {
+      req.signal?.addEventListener("abort", onOuterAbort, { once: true });
+    }
 
     try {
       return await this.executeInternal(
@@ -579,7 +587,10 @@ export class SubagentManager {
 
     if (worktreeHandle) {
       try {
-        const changes = await inspectWorktreeChanges(worktreeHandle.path);
+        const changes = await inspectWorktreeChanges(
+          worktreeHandle.path,
+          worktreeHandle.baseCommit,
+        );
         const keepDirty = req.keepDirtyWorktree !== false;
         if (changes.dirty && keepDirty) {
           result.worktreePath = worktreeHandle.path;
@@ -693,6 +704,18 @@ export class SubagentManager {
     const maxSteps = profile.maxSteps ?? DEFAULT_NATIVE_MAX_STEPS;
 
     const controller = new AbortController();
+    if (outerSignal?.aborted) {
+      return {
+        agent: profile.name,
+        backend: "native",
+        model,
+        ok: false,
+        output: "",
+        error: `内置子代理 "${profile.name}" 已被用户中止`,
+        durationMs: Date.now() - start,
+        steps: 0,
+      };
+    }
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
@@ -738,6 +761,19 @@ export class SubagentManager {
           ok: false,
           output: lastNonEmptyText,
           error: `内置子代理 "${profile.name}" 执行超时 (${timeoutMs}ms)`,
+          durationMs: Date.now() - start,
+          steps,
+        };
+      }
+
+      if (controller.signal.aborted) {
+        return {
+          agent: profile.name,
+          backend: "native",
+          model,
+          ok: false,
+          output: lastNonEmptyText,
+          error: `内置子代理 "${profile.name}" 已被用户中止`,
           durationMs: Date.now() - start,
           steps,
         };

@@ -244,13 +244,20 @@ const EARLY_COMMANDS: EarlyCommandEntry[] = [
   {
     match: (a) => a.listModels,
     run: async (_args, config) => {
-      const client = createLLMClientFromConfig(config);
-      const models = client.listModels ? await client.listModels() : [];
-      console.log(`Endpoint: ${config.baseUrl} (${models.length} 个模型)\n`);
-      for (const m of models) {
-        const mark = m.id === config.model ? "*" : " ";
-        const label = m.label ? ` — ${m.label}` : "";
-        console.log(` ${mark} ${m.id}${label}`);
+      try {
+        const client = createLLMClientFromConfig(config);
+        const models = client.listModels ? await client.listModels() : [];
+        console.log(`Endpoint: ${config.baseUrl} (${models.length} 个模型)\n`);
+        for (const m of models) {
+          const mark = m.id === config.model ? "*" : " ";
+          const label = m.label ? ` — ${m.label}` : "";
+          console.log(` ${mark} ${m.id}${label}`);
+        }
+      } catch (err) {
+        console.error(
+          `拉取模型列表失败: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        process.exitCode = 1;
       }
     },
   },
