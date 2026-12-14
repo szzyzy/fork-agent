@@ -37,6 +37,7 @@ import {
 import { buildSyntheticToolCall } from "../agent/permission.ts";
 import { resolveInlineAtReferences } from "./at-file-resolver.ts";
 import { invalidateWorkspacePathCache } from "./commands.ts";
+import { promptAtRefOverride } from "./repl-approval.ts";
 import { promptInteractiveChoice } from "./choice-picker.ts";
 import {
   extractImageAttachmentsFromText,
@@ -409,9 +410,9 @@ export async function executeReplUserTurn(
     }
   }
 
-  // 行内 `@文件` / `@目录/` 预装载闭环（强制经由 PermissionEngine 读权限校验）
+  // 行内 `@文件` / `@目录/` 预装载闭环（强制经由 PermissionEngine 读权限校验，拦截时弹出人工判定）
   if (!isDeterministicWorkflowTurn && trimmed.includes("@")) {
-    const atRes = resolveInlineAtReferences(effectivePrompt, {
+    let atRes = resolveInlineAtReferences(effectivePrompt, {
       cwd: state.config.cwd,
       excludeNames: enabledSubagentNames,
       checkReadPermission: (targetPath) => {
@@ -425,11 +426,36 @@ export async function executeReplUserTurn(
         };
       },
     });
-    for (const rej of atRes.rejected) {
-      const ruleTag = rej.matchedRule ? ` (${rej.matchedRule})` : "";
-      console.log(
-        `${ANSI.red}⛔ [REJECT] @${rej.displayPath} 命中权限拒绝规则${ruleTag}，已跳过自动装载${ANSI.reset}`,
-      );
+    if (atRes.rejected.length > 0) {
+      const overriddenPaths = new Set<string>();
+      for (const rej of atRes.rejected) {
+        const decision = await promptAtRefOverride(rej.displayPath, rej.matchedRule);
+        if (decision === "abort") {
+          return;
+        }
+        if (decision === "allow_once") {
+          overriddenPaths.add(rej.raw);
+        }
+      }
+      if (overriddenPaths.size > 0) {
+        atRes = resolveInlineAtReferences(effectivePrompt, {
+          cwd: state.config.cwd,
+          excludeNames: enabledSubagentNames,
+          checkReadPermission: (targetPath) => {
+            const verdict = state.permissionHook.check(
+              buildSyntheticToolCall("read", targetPath),
+            );
+            const isOverridden = [...overriddenPaths].some(
+              (r) => targetPath.endsWith(r.replace(/^\.\//, "")),
+            );
+            return {
+              allowed: isOverridden || verdict.action !== "deny",
+              reason: verdict.reason,
+              matchedRule: verdict.matchedRule,
+            };
+          },
+        });
+      }
     }
     if (atRes.attached.length > 0) {
       const brief = atRes.attached

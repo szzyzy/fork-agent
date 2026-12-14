@@ -63,7 +63,10 @@ import { BottomDock } from "./bottom-dock.ts";
 import { promptInteractiveChoice } from "./choice-picker.ts";
 import { loadInputHistory } from "./input-history.ts";
 import { CopyBuffer } from "./markdown.ts";
-import { createToolApprovalPrompter } from "./repl-approval.ts";
+import {
+  createDeniedOverridePrompter,
+  createToolApprovalPrompter,
+} from "./repl-approval.ts";
 import {
   readGitBranchFast,
   renderStatusBar,
@@ -205,18 +208,21 @@ export class ReplSessionState {
         ? opts.initialPattern
         : "react";
 
-    const askToolApproval = createToolApprovalPrompter({
+    const approvalCallbacks = {
       getActivity: () => this.currentAiActivity,
-      setActivity: (next) => {
+      setActivity: (next: AiActivityInfo | null) => {
         this.currentAiActivity = next;
       },
       getBottomDock: () => this.bottomDock,
       getCwd: () => this.config.cwd,
-    });
+    };
+    const askToolApproval = createToolApprovalPrompter(approvalCallbacks);
+    const askDeniedOverride = createDeniedOverridePrompter(approvalCallbacks);
     this.permissionHook = createPermissionHook({
       cwd: this.config.cwd,
       getMode: () => this.permissionMode,
       askApproval: askToolApproval,
+      onDenied: askDeniedOverride,
       getRules: () => this.config.permissions,
     });
     this.hookManager.use(this.permissionHook);

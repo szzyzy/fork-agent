@@ -350,7 +350,7 @@ export async function runAgentTurn(options: {
           if (event.result.isError) hadToolError = true;
           const isRejected =
             event.result.isError &&
-            /^\[(?:权限规则拒绝|Plan 只读模式|用户已拒绝|Ask 审批模式|安全护栏|高危命令拦截)\]/.test(
+            /^\[(?:权限规则拒绝|Plan 只读模式|用户已拒绝|用户选择跳过|用户已结束|Ask 审批模式|安全护栏|高危命令拦截)\]/.test(
               event.result.output.trim(),
             );
           if (isRejected) {

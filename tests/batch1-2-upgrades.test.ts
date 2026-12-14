@@ -422,6 +422,42 @@ describe("Batch 1-2: 声明式权限规则与 /permissions", () => {
     expect(report.acceptedCount).toBe(2); // docs/ 与 docs/guide.md
     expect(report.askedCount).toBe(2); // src/ 与 src/app.ts
   });
+
+  test("拦截后人工判定闭环：onDenied 支持 同意放行一次 / 跳过 / 结束本轮，ask 支持 abort", async () => {
+    let nextOverride: "allow_once" | "skip" | "abort" = "skip";
+    const hook = createPermissionHook({
+      getMode: () => "ask",
+      getRules: () => ({ allow: [], deny: ["write(.env*)"] }),
+      onDenied: async () => nextOverride,
+      askApproval: async () => "abort",
+    });
+
+    const denyCall = buildSyntheticToolCall("write", ".env.local");
+
+    // 1. 人工选跳过 -> block=true, abort!=true
+    nextOverride = "skip";
+    const skipRes = await hook.beforeTool!({ call: denyCall, step: 1, cwd: "/tmp" });
+    expect(skipRes?.block).toBe(true);
+    expect(skipRes?.abort).toBeUndefined();
+
+    // 2. 人工选同意放行一次 -> 放行（undefined）
+    nextOverride = "allow_once";
+    const allowRes = await hook.beforeTool!({ call: denyCall, step: 2, cwd: "/tmp" });
+    expect(allowRes).toBeUndefined();
+
+    // 3. 人工选结束本轮 -> abort=true 立即中止整轮
+    nextOverride = "abort";
+    const abortRes = await hook.beforeTool!({ call: denyCall, step: 3, cwd: "/tmp" });
+    expect(abortRes?.abort).toBe(true);
+
+    // 4. ask 审批处选结束本轮 -> abort=true
+    const askAbortRes = await hook.beforeTool!({
+      call: buildSyntheticToolCall("write", "src/normal.ts"),
+      step: 4,
+      cwd: "/tmp",
+    });
+    expect(askAbortRes?.abort).toBe(true);
+  });
 });
 
 describe("Batch 1-2: @file 补全、命令注册与跨平台桌面通知", () => {

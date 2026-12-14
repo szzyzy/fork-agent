@@ -27,7 +27,22 @@ export {
 
 export type PermissionMode = "auto" | "plan" | "ask";
 
-export type ApprovalDecision = "allow_once" | "allow_session" | "deny";
+export type ApprovalDecision =
+  | "allow_once"
+  | "allow_session"
+  | "skip"
+  | "deny"
+  | "abort";
+
+export type DeniedOverrideDecision = "allow_once" | "skip" | "abort";
+
+export interface ApprovalPromptContext {
+  kind: "ask" | "deny_rule";
+  reason: string;
+  matchedRule?: string;
+  pathRelation?: PathRelation;
+  normalizedTarget?: string;
+}
 
 export interface PermissionRulesConfig {
   /** 允许规则列表（ask 模式下免审批自动放行），支持 `tool` 或 `tool(glob*)` */
@@ -229,7 +244,21 @@ export function isReadOnlyBashCommand(command: string): boolean {
 export interface PermissionHookOptions {
   cwd?: string;
   getMode: () => PermissionMode;
-  askApproval?: (call: ToolCall) => Promise<ApprovalDecision>;
+  askApproval?: (
+    call: ToolCall,
+    context?: ApprovalPromptContext,
+  ) => Promise<ApprovalDecision>;
+  /**
+   * 当工具命中 deny 规则被拦截时的交互式人工判定回调（仅交互式 REPL 传入）：
+   * - allow_once：本次同意，覆盖拦截放行一次
+   * - skip：跳过此操作（拒绝该工具，让模型换路继续）
+   * - abort：立即结束本轮执行，交还控制权给用户
+   * 未提供时（如 Headless / 非 TTY）直接硬拦截。
+   */
+  onDenied?: (
+    call: ToolCall,
+    context: ApprovalPromptContext,
+  ) => Promise<DeniedOverrideDecision>;
   getRules?: () => PermissionRulesConfig | undefined;
 }
 
@@ -273,6 +302,26 @@ export function createPermissionHook(
       const verdict = engine.evaluate(call, { recordAudit: true });
       if (verdict.action === "allow") return;
       if (verdict.action === "deny") {
+        if (verdict.source === "deny_rule" && options.onDenied) {
+          const override = await options.onDenied(call, {
+            kind: "deny_rule",
+            reason: verdict.reason,
+            matchedRule: verdict.matchedRule,
+            pathRelation: verdict.pathRelation,
+            normalizedTarget: verdict.normalizedTarget,
+          });
+          if (override === "allow_once") return;
+          if (override === "abort") {
+            return {
+              abort: true,
+              reason: `[用户已结束] 工具 "${call.name}" 命中拦截规则 "${verdict.matchedRule ?? ""}"，用户选择结束本轮执行。`,
+            };
+          }
+          return {
+            block: true,
+            reason: `[用户选择跳过] ${verdict.reason}`,
+          };
+        }
         return { block: true, reason: verdict.reason };
       }
 
@@ -283,7 +332,12 @@ export function createPermissionHook(
         };
       }
 
-      const decision = await options.askApproval(call);
+      const decision = await options.askApproval(call, {
+        kind: "ask",
+        reason: verdict.reason,
+        pathRelation: verdict.pathRelation,
+        normalizedTarget: verdict.normalizedTarget,
+      });
       if (decision === "allow_session") {
         engine.allowForSession(call.name);
         return;
@@ -291,9 +345,15 @@ export function createPermissionHook(
       if (decision === "allow_once") {
         return;
       }
+      if (decision === "abort") {
+        return {
+          abort: true,
+          reason: `[用户已结束] 用户在工具 "${call.name}" 审批处选择结束本轮执行。`,
+        };
+      }
       return {
         block: true,
-        reason: `[用户已拒绝] 用户拒绝执行工具 "${call.name}"，请调整方案或向用户确认下一步。`,
+        reason: `[用户已拒绝] 用户跳过执行工具 "${call.name}"，请调整方案或向用户确认下一步。`,
       };
     },
   });
