@@ -154,6 +154,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
             getCurrentProvider: () => state.config.defaultProvider,
             getCurrentPattern: () => state.activePatternName,
             getCurrentMode: () => state.permissionMode,
+            getPermissionRules: () => state.permissionHook.getRules(),
             getCurrentReasoning: () => state.getCurrentReasoningEffort(),
             getModelReasoningLevels: () =>
               getModelSupportedReasoningLevels(

@@ -62,6 +62,7 @@ export interface CompletionContext {
   getCurrentProvider?: () => string;
   getCurrentPattern?: () => string;
   getCurrentMode?: () => string;
+  getPermissionRules?: () => { allow: string[]; deny: string[] };
   getCurrentReasoning?: () => string;
   getModelReasoningLevels?: () => string[];
   getCurrentGate?: () => string;
@@ -244,8 +245,8 @@ const SESSION_COMMANDS: CommandNode[] = [
     takesArgs: true,
     options: [
       {
-        name: "--force",
-        short: "-f",
+        flag: "--force",
+        aliases: ["-f"],
         desc: "强制丢弃未归档的手工修改并还原快照",
       },
     ],
@@ -861,15 +862,107 @@ const GENERAL_COMMANDS: CommandNode[] = [
   },
   {
     name: "/permissions",
-    usage: "/permissions [reset]",
-    desc: "查看当前权限模式、forkagent.yml 声明式 allow/deny 规则与本会话临时放行列表",
+    usage: "/permissions [list | allow <规则> [--save] | deny <规则> [--save] | remove <规则> [--save] | reset [--all]]",
+    desc: "查看、动态增删与持久化工具权限 allow/deny 规则，或重置本会话临时放行",
     group: "general",
+    takesArgs: true,
     subcommands: [
       {
+        name: "list",
+        usage: "/permissions list",
+        desc: "查看当前权限模式、生效 allow/deny 规则与本会话临时放行",
+        aliases: ["ls"],
+      },
+      {
+        name: "allow",
+        usage: "/permissions allow <规则> [--save]",
+        desc: "添加免审批放行规则（ask 模式下自动放行，加 --save 持久化到 forkagent.local.yml）",
+        aliases: ["add-allow"],
+        options: [
+          { flag: "--save", aliases: ["-s"], desc: "持久化写入工作区 forkagent.local.yml" },
+        ],
+        args: [
+          {
+            name: "规则",
+            desc: "工具名或 <工具名>(<通配模式>)",
+            required: true,
+            complete: () => [
+              { value: "bash(bun test*)", label: "bash(bun test*)", desc: "放行所有 bun test 命令" },
+              { value: "bash(git status*)", label: "bash(git status*)", desc: "放行 git status" },
+              { value: "bash(git commit*)", label: "bash(git commit*)", desc: "放行 git commit" },
+              { value: "write(docs/*)", label: "write(docs/*)", desc: "放行写入 docs/ 目录" },
+              { value: "edit(src/*)", label: "edit(src/*)", desc: "放行编辑 src/ 目录" },
+              { value: "write", label: "write", desc: "放行所有 write 工具调用" },
+              { value: "edit", label: "edit", desc: "放行所有 edit 工具调用" },
+            ],
+          },
+        ],
+      },
+      {
+        name: "deny",
+        usage: "/permissions deny <规则> [--save]",
+        desc: "添加硬拦截规则（最高优先级，auto 模式下也拦截，加 --save 持久化）",
+        aliases: ["add-deny"],
+        options: [
+          { flag: "--save", aliases: ["-s"], desc: "持久化写入工作区 forkagent.local.yml" },
+        ],
+        args: [
+          {
+            name: "规则",
+            desc: "工具名或 <工具名>(<通配模式>)",
+            required: true,
+            complete: () => [
+              { value: "write(.env*)", label: "write(.env*)", desc: "禁止写入任何 .env 文件" },
+              { value: "edit(.env*)", label: "edit(.env*)", desc: "禁止编辑任何 .env 文件" },
+              { value: "bash(rm -rf*)", label: "bash(rm -rf*)", desc: "禁止 rm -rf 命令" },
+              { value: "bash(git push --force*)", label: "bash(git push --force*)", desc: "禁止强制推送" },
+              { value: "bash(*curl*|*sh*)", label: "bash(*curl*|*sh*)", desc: "禁止远程脚本管道执行" },
+            ],
+          },
+        ],
+      },
+      {
+        name: "remove",
+        usage: "/permissions remove <规则> [--save]",
+        desc: "移除指定的 allow / deny 规则（加 --save 同步更新 forkagent.local.yml）",
+        aliases: ["rm", "del"],
+        options: [
+          { flag: "--save", aliases: ["-s"], desc: "同步更新工作区 forkagent.local.yml" },
+        ],
+        args: [
+          {
+            name: "规则",
+            desc: "要移除的已生效规则",
+            required: true,
+            complete: (ctx) => {
+              const rules = getHostCtx(ctx).getPermissionRules?.();
+              if (!rules) return [];
+              return [
+                ...rules.allow.map((r) => ({
+                  value: r,
+                  label: r,
+                  desc: "[allow] 当前放行规则",
+                  submitOnEnter: true,
+                })),
+                ...rules.deny.map((r) => ({
+                  value: r,
+                  label: r,
+                  desc: "[deny] 当前拦截规则",
+                  submitOnEnter: true,
+                })),
+              ];
+            },
+          },
+        ],
+      },
+      {
         name: "reset",
-        usage: "/permissions reset",
-        desc: "清空本会话临时放行的工具记录",
+        usage: "/permissions reset [--all]",
+        desc: "清空本会话临时放行记录（加 --all 同步重置动态增删的规则）",
         aliases: ["clear"],
+        options: [
+          { flag: "--all", desc: "同步撤销本会话通过 allow/deny/remove 动态修改的规则" },
+        ],
       },
     ],
   },

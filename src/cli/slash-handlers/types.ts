@@ -37,6 +37,9 @@ export interface SlashCommandContext {
     rules: PermissionRulesConfig;
     sessionAllowed: string[];
     resetSessionApprovals: () => void;
+    resetRuntimeRules: () => void;
+    addRule: (kind: "allow" | "deny", rule: string) => { added: boolean; rule: string };
+    removeRule: (rule: string) => { removedFrom: Array<"allow" | "deny"> };
   };
   getReasoningEffort: () => ReasoningEffortSetting;
   setReasoningEffort: (level: ReasoningEffortSetting, persist?: boolean) => void;

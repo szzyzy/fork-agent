@@ -1,7 +1,11 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { discoverWorkflows } from "../../agent/patterns/workflow.ts";
-import type { PermissionMode } from "../../agent/permission.ts";
+import {
+  savePermissionRulesToFile,
+  validatePermissionRule,
+  type PermissionMode,
+} from "../../agent/permission.ts";
 import { listPromptProfiles } from "../../agent/prompt.ts";
 import { shouldUseSkillRouter } from "../../agent/skill-router.ts";
 import {
@@ -650,32 +654,113 @@ export async function handleConfigSlashCommand(
     }
 
     case "/permissions": {
-      const sub = rest[0]?.toLowerCase();
+      const sub = (rest[0] ?? "list").toLowerCase();
       const summary = ctx.getPermissionSummary?.();
-      if (sub === "reset" || sub === "clear") {
-        summary?.resetSessionApprovals();
-        console.log(`${ANSI.green}已清空本会话临时放行的工具记录。${ANSI.reset}\n`);
+      const saveFlag = rest.includes("--save") || rest.includes("-s");
+      const allFlag = rest.includes("--all");
+      const ruleText = rest
+        .slice(1)
+        .filter((t) => t !== "--save" && t !== "-s" && t !== "--all")
+        .join(" ")
+        .trim();
+
+      const persistIfNeeded = (): void => {
+        if (!saveFlag || !summary) return;
+        const localCfgPath = join(ctx.getConfig().cwd, "forkagent.local.yml");
+        savePermissionRulesToFile(localCfgPath, summary.rules);
+        ctx.refreshFingerprint();
+        console.log(`${ANSI.dim}  已持久化至 ${localCfgPath}${ANSI.reset}`);
+      };
+
+      const printList = (): void => {
+        const mode = ctx.getPermissionMode();
+        const rules = summary?.rules ??
+          ctx.getConfig().permissions ?? { allow: [], deny: [] };
+        const sessionAllowed = summary?.sessionAllowed ?? [];
+        console.log(
+          `\n${ANSI.cyan}🛡 权限策略概览${ANSI.reset} ${ANSI.dim}(当前模式: ${mode})${ANSI.reset}`,
+        );
+        console.log(
+          `  ${ANSI.green}allow (${rules.allow.length})${ANSI.reset}: ${rules.allow.length > 0 ? rules.allow.join(", ") : `${ANSI.dim}(无)${ANSI.reset}`}`,
+        );
+        console.log(
+          `  ${ANSI.red}deny  (${rules.deny.length})${ANSI.reset}: ${rules.deny.length > 0 ? rules.deny.join(", ") : `${ANSI.dim}(无)${ANSI.reset}`}`,
+        );
+        console.log(
+          `  ${ANSI.yellow}本会话临时放行${ANSI.reset}: ${sessionAllowed.length > 0 ? sessionAllowed.join(", ") : `${ANSI.dim}(无)${ANSI.reset}`}`,
+        );
+        console.log(
+          `${ANSI.dim}子命令: /permissions allow <规则> [--save] | deny <规则> [--save] | remove <规则> [--save] | reset [--all]${ANSI.reset}\n`,
+        );
+      };
+
+      const addHandler = (kind: "allow" | "deny"): void => {
+        const check = validatePermissionRule(ruleText);
+        if (!check.ok) {
+          console.log(`${ANSI.yellow}${check.error}${ANSI.reset}\n`);
+          return;
+        }
+        if (!summary) {
+          console.log(`${ANSI.yellow}当前环境不支持动态修改权限规则。${ANSI.reset}\n`);
+          return;
+        }
+        const res = summary.addRule(kind, check.normalized);
+        const tag = kind === "allow" ? `${ANSI.green}allow` : `${ANSI.red}deny`;
+        console.log(
+          res.added
+            ? `${ANSI.green}✓ 已添加 ${tag}${ANSI.reset} 规则: ${res.rule}`
+            : `${ANSI.dim}规则 "${res.rule}" 已存在于 ${kind} 列表。${ANSI.reset}`,
+        );
+        persistIfNeeded();
+        console.log();
+      };
+
+      const handlers: Record<string, () => void> = {
+        list: printList,
+        ls: printList,
+        allow: () => addHandler("allow"),
+        "add-allow": () => addHandler("allow"),
+        deny: () => addHandler("deny"),
+        "add-deny": () => addHandler("deny"),
+        remove: () => {
+          if (!ruleText) {
+            console.log(`${ANSI.yellow}用法: /permissions remove <规则> [--save]${ANSI.reset}\n`);
+            return;
+          }
+          if (!summary) return;
+          const res = summary.removeRule(ruleText);
+          if (res.removedFrom.length === 0) {
+            console.log(`${ANSI.yellow}未在当前规则中找到 "${ruleText}"。${ANSI.reset}\n`);
+            return;
+          }
+          console.log(
+            `${ANSI.green}✓ 已从 [${res.removedFrom.join("/")}] 移除规则: ${ruleText}${ANSI.reset}`,
+          );
+          persistIfNeeded();
+          console.log();
+        },
+        reset: () => {
+          summary?.resetSessionApprovals();
+          if (allFlag) {
+            summary?.resetRuntimeRules();
+            console.log(`${ANSI.green}已清空本会话临时放行并恢复为配置文件规则基线。${ANSI.reset}\n`);
+            return;
+          }
+          console.log(`${ANSI.green}已清空本会话临时放行的工具记录（加 --all 可同步重置动态增删的规则）。${ANSI.reset}\n`);
+        },
+      };
+      handlers.rm = handlers.remove!;
+      handlers.del = handlers.remove!;
+      handlers.clear = handlers.reset!;
+
+      const run = handlers[sub];
+      if (!run) {
+        console.log(
+          `${ANSI.yellow}未知子命令 "${sub}"。可用: list | allow <规则> | deny <规则> | remove <规则> | reset${ANSI.reset}\n`,
+        );
         return false;
       }
-      const mode = ctx.getPermissionMode();
-      const rules = summary?.rules ??
-        ctx.getConfig().permissions ?? { allow: [], deny: [] };
-      const sessionAllowed = summary?.sessionAllowed ?? [];
-      console.log(
-        `\n${ANSI.cyan}🛡 权限策略概览${ANSI.reset} ${ANSI.dim}(当前模式: ${mode})${ANSI.reset}`,
-      );
-      console.log(
-        `  ${ANSI.green}allow (${rules.allow.length})${ANSI.reset}: ${rules.allow.length > 0 ? rules.allow.join(", ") : `${ANSI.dim}(无)${ANSI.reset}`}`,
-      );
-      console.log(
-        `  ${ANSI.red}deny  (${rules.deny.length})${ANSI.reset}: ${rules.deny.length > 0 ? rules.deny.join(", ") : `${ANSI.dim}(无)${ANSI.reset}`}`,
-      );
-      console.log(
-        `  ${ANSI.yellow}本会话临时放行${ANSI.reset}: ${sessionAllowed.length > 0 ? sessionAllowed.join(", ") : `${ANSI.dim}(无)${ANSI.reset}`}`,
-      );
-      console.log(
-        `${ANSI.dim}提示: 可在 forkagent.yml 中配置 permissions.allow / permissions.deny（如 bash(bun test*)、write(docs/*)），或 /permissions reset 清空临时放行。${ANSI.reset}\n`,
-      );
+      run();
       return false;
     }
 

@@ -1,3 +1,5 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import type { ToolCall } from "../llm/types.ts";
 import { defineHook, type ContextHook } from "./hooks.ts";
 
@@ -30,6 +32,81 @@ function globMatchSimple(pattern: string, text: string): boolean {
     .replace(/\*/g, ".*")
     .replace(/\?/g, ".");
   return new RegExp(`^${escaped}$`, "i").test(text);
+}
+
+/** 校验声明式权限规则格式（如 `write`、`bash(bun test*)`、`write(docs/*)`） */
+export function validatePermissionRule(
+  rule: string,
+): { ok: true; normalized: string } | { ok: false; error: string } {
+  const normalized = rule.trim();
+  if (!normalized) {
+    return { ok: false, error: "规则不能为空，示例: bash(bun test*) 或 write(.env*)" };
+  }
+  const m = normalized.match(/^(\*|[a-zA-Z0-9_.-]+)(?:\((.*)\))?$/);
+  if (!m) {
+    return {
+      ok: false,
+      error: `规则格式无效 "${normalized}"，应为 <工具名> 或 <工具名>(<通配模式>)，例如 bash(bun test*)`,
+    };
+  }
+  return { ok: true, normalized };
+}
+
+function formatYamlStringItem(val: string): string {
+  const escaped = val.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  return `"${escaped}"`;
+}
+
+/**
+ * 将当前权限规则原子写入本地配置文件（如 forkagent.local.yml），
+ * 仅替换/追加顶层 `permissions:` 块，保留文件中其余配置不变。
+ */
+export function savePermissionRulesToFile(
+  filePath: string,
+  rules: PermissionRulesConfig,
+): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const existing = existsSync(filePath) ? readFileSync(filePath, "utf-8") : "";
+
+  const blockLines: string[] = ["permissions:"];
+  if (rules.allow.length > 0) {
+    blockLines.push("  allow:");
+    for (const r of rules.allow) blockLines.push(`    - ${formatYamlStringItem(r)}`);
+  } else {
+    blockLines.push("  allow: []");
+  }
+  if (rules.deny.length > 0) {
+    blockLines.push("  deny:");
+    for (const r of rules.deny) blockLines.push(`    - ${formatYamlStringItem(r)}`);
+  } else {
+    blockLines.push("  deny: []");
+  }
+  const newBlock = blockLines.join("\n");
+
+  const lines = existing ? existing.split(/\r?\n/) : [];
+  const startIdx = lines.findIndex((l) => /^permissions\s*:/.test(l));
+  let nextText: string;
+  if (startIdx >= 0) {
+    let endIdx = startIdx + 1;
+    while (endIdx < lines.length) {
+      const line = lines[endIdx]!;
+      if (line.trim() === "" || /^\s+/.test(line) || /^\s*#/.test(line)) {
+        endIdx++;
+        continue;
+      }
+      break;
+    }
+    const before = lines.slice(0, startIdx);
+    const after = lines.slice(endIdx);
+    nextText = [...before, newBlock, ...after].join("\n").replace(/\n{3,}/g, "\n\n").trimEnd() + "\n";
+  } else {
+    const trimmed = existing.trimEnd();
+    nextText = trimmed ? `${trimmed}\n\n${newBlock}\n` : `${newBlock}\n`;
+  }
+
+  const tmp = `${filePath}.tmp`;
+  writeFileSync(tmp, nextText, "utf-8");
+  renameSync(tmp, filePath);
 }
 
 /**
@@ -128,15 +205,35 @@ export function createPermissionHook(
   options: PermissionHookOptions,
 ): ContextHook & {
   resetSessionApprovals: () => void;
+  resetRuntimeRules: () => void;
   getSessionApprovals: () => string[];
   getRules: () => PermissionRulesConfig;
+  addRule: (kind: "allow" | "deny", rule: string) => { added: boolean; rule: string };
+  removeRule: (rule: string) => { removedFrom: Array<"allow" | "deny"> };
 } {
   const sessionAllowed = new Set<string>();
+  const runtimeAllowAdd = new Set<string>();
+  const runtimeDenyAdd = new Set<string>();
+  const runtimeRemovedAllow = new Set<string>();
+  const runtimeRemovedDeny = new Set<string>();
+
   const readRules = (): PermissionRulesConfig => {
     const raw = options.getRules?.();
+    const allowSet = new Set<string>();
+    for (const r of raw?.allow ?? []) {
+      if (!runtimeRemovedAllow.has(r)) allowSet.add(r);
+    }
+    for (const r of runtimeAllowAdd) allowSet.add(r);
+
+    const denySet = new Set<string>();
+    for (const r of raw?.deny ?? []) {
+      if (!runtimeRemovedDeny.has(r)) denySet.add(r);
+    }
+    for (const r of runtimeDenyAdd) denySet.add(r);
+
     return {
-      allow: raw?.allow ?? [],
-      deny: raw?.deny ?? [],
+      allow: [...allowSet],
+      deny: [...denySet],
     };
   };
 
@@ -218,7 +315,43 @@ export function createPermissionHook(
   return {
     ...hook,
     resetSessionApprovals: () => sessionAllowed.clear(),
+    resetRuntimeRules: () => {
+      runtimeAllowAdd.clear();
+      runtimeDenyAdd.clear();
+      runtimeRemovedAllow.clear();
+      runtimeRemovedDeny.clear();
+    },
     getSessionApprovals: () => [...sessionAllowed],
     getRules: readRules,
+    addRule: (kind, rule) => {
+      const normalized = rule.trim();
+      const cur = readRules();
+      const targetList = kind === "allow" ? cur.allow : cur.deny;
+      const already = targetList.includes(normalized);
+      if (kind === "allow") {
+        runtimeRemovedAllow.delete(normalized);
+        runtimeAllowAdd.add(normalized);
+      } else {
+        runtimeRemovedDeny.delete(normalized);
+        runtimeDenyAdd.add(normalized);
+      }
+      return { added: !already, rule: normalized };
+    },
+    removeRule: (rule) => {
+      const normalized = rule.trim();
+      const cur = readRules();
+      const removedFrom: Array<"allow" | "deny"> = [];
+      if (cur.allow.includes(normalized)) {
+        runtimeAllowAdd.delete(normalized);
+        runtimeRemovedAllow.add(normalized);
+        removedFrom.push("allow");
+      }
+      if (cur.deny.includes(normalized)) {
+        runtimeDenyAdd.delete(normalized);
+        runtimeRemovedDeny.add(normalized);
+        removedFrom.push("deny");
+      }
+      return { removedFrom };
+    },
   };
 }

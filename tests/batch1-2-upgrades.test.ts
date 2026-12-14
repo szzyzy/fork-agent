@@ -5,6 +5,8 @@ import { join } from "node:path";
 import {
   createPermissionHook,
   matchPermissionRule,
+  savePermissionRulesToFile,
+  validatePermissionRule,
 } from "../src/agent/permission.ts";
 import { computeSlashCompletions, SLASH_COMMANDS } from "../src/cli/commands.ts";
 import { buildNotificationCommand } from "../src/cli/desktop-notify.ts";
@@ -249,6 +251,70 @@ describe("Batch 1-2: 声明式权限规则与 /permissions", () => {
     });
     expect(askCalled).toBe(1);
     expect(hook.getSessionApprovals()).toEqual(["edit"]);
+
+    // 动态增删规则 + 重置闭环
+    expect(validatePermissionRule("bash(bun test*)").ok).toBe(true);
+    expect(validatePermissionRule("bad rule!!!").ok).toBe(false);
+    expect(hook.addRule("deny", "bash(rm -rf*)").added).toBe(true);
+    expect(hook.getRules().deny).toContain("bash(rm -rf*)");
+    expect(hook.removeRule("bash(rm -rf*)").removedFrom).toEqual(["deny"]);
+    expect(hook.getRules().deny).not.toContain("bash(rm -rf*)");
+    hook.resetRuntimeRules();
+    expect(hook.getRules().allow).toEqual(["bash(bun test*)"]);
+
+    // 持久化到 forkagent.local.yml 保留其他配置段
+    const dir = makeTempDir("forkagent-perm-save-");
+    const localYml = join(dir, "forkagent.local.yml");
+    writeFileSync(localYml, "llm:\n  model: demo/test\n", "utf-8");
+    savePermissionRulesToFile(localYml, {
+      allow: ["bash(bun test*)"],
+      deny: ["write(.env*)"],
+    });
+    const saved = await Bun.file(localYml).text();
+    expect(saved).toContain("model: demo/test");
+    expect(saved).toContain('    - "bash(bun test*)"');
+    expect(saved).toContain('    - "write(.env*)"');
+
+    // /permissions 二级子命令、规则模板与动态 remove 补全
+    const subComp = computeSlashCompletions("/permissions ", {
+      getSkills: () => [],
+      getPromptProfiles: () => [],
+      getCachedModels: () => [],
+    });
+    const subValues = subComp.candidates.map((c) => c.value.trim());
+    expect(subValues).toContain("list");
+    expect(subValues).toContain("allow");
+    expect(subValues).toContain("deny");
+    expect(subValues).toContain("remove");
+    expect(subValues).toContain("reset");
+
+    const allowComp = computeSlashCompletions("/permissions allow ", {
+      getSkills: () => [],
+      getPromptProfiles: () => [],
+      getCachedModels: () => [],
+    });
+    expect(allowComp.candidates.map((c) => c.value.trim())).toContain("bash(bun test*)");
+
+    const denyComp = computeSlashCompletions("/permissions deny ", {
+      getSkills: () => [],
+      getPromptProfiles: () => [],
+      getCachedModels: () => [],
+    });
+    expect(denyComp.candidates.map((c) => c.value.trim())).toContain("write(.env*)");
+
+    const rmComp = computeSlashCompletions("/permissions remove ", {
+      getSkills: () => [],
+      getPromptProfiles: () => [],
+      getCachedModels: () => [],
+      getPermissionRules: () => ({
+        allow: ["bash(bun test*)"],
+        deny: ["write(.env*)"],
+      }),
+    });
+    expect(rmComp.candidates.map((c) => c.value.trim())).toEqual([
+      "bash(bun test*)",
+      "write(.env*)",
+    ]);
   });
 });
 
