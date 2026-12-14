@@ -107,6 +107,7 @@ const SIMPLE_READONLY_PATTERNS: RegExp[] = [
   /^(?:什么是|解释一下|解释下|介绍一下|简述|总结一下|翻译|帮我翻译|如何理解|区别是什么|怎么用|啥意思)/,
   /^(?:看看|查看|读一下|读取|打开|列出|找一下|搜一下|查一下|显示|展示).{0,60}$/,
   /^(?:what\s+is|explain|summarize|translate|show\s+me|list|read|find|check|describe)\b.{0,80}$/i,
+  /^(?:git\s+(?:status|diff|log|branch|show|blame))\b.{0,60}$/i,
   /^.{2,45}[?？]$/,
 ];
 

@@ -80,16 +80,71 @@ function formatMessagesForCompactor(messages: Message[]): string {
   return chunks.join("\n\n").slice(-16_000);
 }
 
-function buildFallbackSummary(messages: Message[]): string {
+export function buildFallbackSummary(messages: Message[]): string {
   const userPoints = messages
     .filter((m) => m.role === "user")
     .slice(-6)
-    .map((m) => `- 用户曾提出: ${m.content.replace(/\s+/g, " ").slice(0, 100)}`);
-  return [
+    .map((m) => `- 用户曾提出: ${m.content.replace(/\s+/g, " ").slice(0, 120)}`);
+
+  const touchedFiles = new Set<string>();
+  const modifiedFiles = new Set<string>();
+  const toolCounts = new Map<string, number>();
+
+  for (const m of messages) {
+    if (m.role !== "assistant" || !m.toolCalls) continue;
+    for (const tc of m.toolCalls) {
+      toolCounts.set(tc.name, (toolCounts.get(tc.name) ?? 0) + 1);
+      try {
+        const parsed = JSON.parse(tc.arguments || "{}") as {
+          path?: string;
+          files?: Array<{ path?: string }>;
+        };
+        if (typeof parsed.path === "string" && parsed.path.trim()) {
+          touchedFiles.add(parsed.path.trim());
+          if (tc.name === "write" || tc.name === "edit") {
+            modifiedFiles.add(parsed.path.trim());
+          }
+        }
+        if (Array.isArray(parsed.files)) {
+          for (const f of parsed.files) {
+            if (typeof f?.path === "string" && f.path.trim()) {
+              touchedFiles.add(f.path.trim());
+            }
+          }
+        }
+      } catch {
+        // 忽略非 JSON 参数
+      }
+    }
+  }
+
+  const lines: string[] = [
     "### 已压缩早期对话要点（离线降级摘要）",
     ...userPoints,
-    `- 共压缩 ${messages.length} 条历史消息。`,
-  ].join("\n");
+  ];
+  if (modifiedFiles.size > 0) {
+    lines.push(
+      `- 已修改文件: ${[...modifiedFiles].slice(0, 12).join(", ")}`,
+    );
+  }
+  if (touchedFiles.size > 0) {
+    const readOnlyFiles = [...touchedFiles].filter((f) => !modifiedFiles.has(f));
+    if (readOnlyFiles.length > 0) {
+      lines.push(
+        `- 已查阅文件: ${readOnlyFiles.slice(0, 12).join(", ")}`,
+      );
+    }
+  }
+  if (toolCounts.size > 0) {
+    const stats = [...toolCounts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 8)
+      .map(([name, cnt]) => `${name}×${cnt}`)
+      .join(", ");
+    lines.push(`- 历史工具调用: ${stats}`);
+  }
+  lines.push(`- 共压缩 ${messages.length} 条历史消息。`);
+  return lines.join("\n");
 }
 
 /**

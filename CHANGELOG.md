@@ -1,6 +1,11 @@
 # Changelog
 
 ## [2026-12-14]
+### 优化（小脑硬故障路由自动旁路、离线压缩文件锚点、Git 快道与 Web UI 侧边栏检索）
+- **小脑硬故障自动旁路保护双控路由**（`src/agent/routed-turn.ts`）：当 `FastModelHealthTracker` 检测到小脑处于确定硬故障（如 404/401/402）时，`prepareRoutedTurn` 自动跳过小脑分类并把快车道目标安全回退至主模型，避免每轮白撞墙浪费 TTFT；切换 `/fast-model` 或恢复后自动切回快慢双车道
+- **离线压缩降级摘要增强**（`src/agent/compactor.ts`）：升级 `buildFallbackSummary`，小脑离线/超时时零依赖提取已修改文件、已查阅文件与历史工具调用统计，保留上下文关键锚点
+- **只读 Git 查询 0ms 快车道**（`src/agent/model-router.ts`）：`git status/diff/log/branch/show/blame` 直入只读快车道（搭配 `git_info` 工具），写类 Git 命令仍严格拦截走慢车道
+- **Web UI 侧边栏实时跨会话检索**（`src/rpc/web-ui.ts`、`tests/wave4-optimizations.test.ts`）：侧边栏新增防抖搜索框直连 `session.search` RPC，补齐 4 项单测
 ### 新增（Subagent 语义/只读工具升级、跨会话全文检索、MCP 断线自愈与 Web UI 健康/诊断对齐）
 - **原生 Subagent 工具集升级**（`src/subagent/runner.ts`）：为内置 `researcher` / `reviewer` / `coder` 补齐 `batch_read`、`git_info`、`code_outline`、`find_symbol`、`find_references`，大幅提升多代理调研与代码审查精度并减少往返轮次
 - **跨历史会话全文检索**（`src/session/tree.ts`、`src/cli/slash-handlers/session.ts`、`src/cli/commands.ts`、`src/rpc/engine.ts`）：新增 `SessionTree.searchSessions`、`/sessions find <关键词>`（支持 Tab 补全与 `search`/`grep` 别名）及 `session.search` JSON-RPC 方法

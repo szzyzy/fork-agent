@@ -1,4 +1,5 @@
 import { FallbackLLMClient, type FallbackEventInfo } from "../llm/fallback-client.ts";
+import { getFastModelHealthTracker } from "../llm/health.ts";
 import type { ModelPricing } from "../llm/pricing.ts";
 import {
   getModelSupportedReasoningLevels,
@@ -63,18 +64,26 @@ export async function prepareRoutedTurn(
   options: PrepareRoutedTurnOptions,
 ): Promise<PreparedRoutedTurn> {
   const budgetOverride = options.budgetGuard?.toRouteOverride();
+  // 若小脑已确认硬故障（如 404/401/402），跳过小脑分类并把快车道安全回退到主模型，避免每轮白撞墙浪费 TTFT
+  const fastHealth = getFastModelHealthTracker(options.client)?.getSnapshot();
+  const fastModelBroken = Boolean(
+    fastHealth?.status === "error" && fastHealth.isFatal,
+  );
+  const effectiveFastModel = fastModelBroken
+    ? options.mainModel
+    : options.fastModel;
   const classification = await classifyRoute({
     userQuery: options.userQuery,
     routing: options.routing,
     client: options.client,
-    fastModel: options.fastModel,
+    fastModel: effectiveFastModel,
     hasImages: options.hasImages,
-    rulesOnly: options.rulesOnly,
+    rulesOnly: options.rulesOnly || fastModelBroken,
   });
   const decision = resolveRouteDecision({
     classification,
     mainModel: options.mainModel,
-    fastModel: options.fastModel,
+    fastModel: effectiveFastModel,
     routing: options.routing,
     budget: budgetOverride,
     reasoningOverride: options.reasoningEffort,

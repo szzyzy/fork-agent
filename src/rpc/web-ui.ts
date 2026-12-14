@@ -228,6 +228,9 @@ export const WEB_UI_HTML = `<!doctype html>
     <button class="btn-new" id="btn-new">+ 新建对话</button>
     <button class="btn-icon" id="btn-refresh" title="刷新会话列表">↻</button>
   </div>
+  <div style="padding:8px 12px;border-bottom:1px solid var(--border)">
+    <input id="session-search" class="tree-input" placeholder="🔍 搜索历史会话..." style="width:100%;font-size:12px" />
+  </div>
   <div class="session-list" id="session-list"></div>
 </aside>
 
@@ -337,6 +340,39 @@ const btnSend = document.getElementById("btn-send");
 const btnStop = document.getElementById("btn-stop");
 const btnNew = document.getElementById("btn-new");
 const btnRefresh = document.getElementById("btn-refresh");
+const sessionSearchInput = document.getElementById("session-search");
+let sessionSearchTimer = null;
+if (sessionSearchInput) {
+  sessionSearchInput.addEventListener("input", () => {
+    clearTimeout(sessionSearchTimer);
+    const q = sessionSearchInput.value.trim();
+    if (!q) {
+      refreshSessions();
+      return;
+    }
+    sessionSearchTimer = setTimeout(async () => {
+      try {
+        const res = await callRpc("session.search", { query: q, limit: 20 });
+        const hits = (res && res.hits) || [];
+        sessionListEl.innerHTML = "";
+        if (hits.length === 0) {
+          sessionListEl.innerHTML = '<div style="padding:16px;color:var(--muted);font-size:12px;text-align:center">未检索到匹配会话</div>';
+          return;
+        }
+        for (const h of hits) {
+          const s = h.summary;
+          const div = document.createElement("div");
+          div.className = "session-item" + (s.sessionId === currentSessionId ? " active" : "");
+          div.innerHTML =
+            '<div class="s-title">' + escapeHtml(s.title || s.sessionId) + '</div>' +
+            '<div class="s-meta"><span>命中 ' + h.matchCount + ' 处</span><span>' + escapeHtml(h.snippet || "") + '</span></div>';
+          div.onclick = () => switchSession(s.sessionId);
+          sessionListEl.appendChild(div);
+        }
+      } catch {}
+    }, 220);
+  });
+}
 const btnToggle = document.getElementById("btn-toggle");
 const lightbox = document.getElementById("lightbox");
 const lightboxImg = document.getElementById("lightbox-img");
