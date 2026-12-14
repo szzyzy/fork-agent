@@ -32,9 +32,12 @@ export interface ClassifyIntentOptions {
   timeoutMs?: number;
 }
 
-/** 判定为「琐碎明确」的输入：过短或明显命令式短句，直接放行不调小脑 */
+/** 判定为「琐碎明确」的输入：过短且不含无目标模糊表达的命令式短句，直接放行不调小脑 */
 export function isTrivialInput(userQuery: string): boolean {
   const t = userQuery.trim();
+  if (/(?:用什么|用哪个|用\s*skill|什么技能|搞一下|做一下|帮我做)/.test(t)) {
+    return false;
+  }
   if (t.length < 12) return true;
   if (/^(跑一下|运行|执行|继续|好的|重试|退出|看看|查看|列出)[\s\S]{0,10}$/.test(t)) {
     return true;

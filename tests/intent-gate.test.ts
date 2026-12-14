@@ -30,6 +30,8 @@ describe("Intent Gate（意图清晰度门禁）", () => {
     expect(isTrivialInput("继续")).toBe(true);
     expect(isTrivialInput("run tests")).toBe(true);
     expect(isTrivialInput("修一下 src/index.ts 里的 typo")).toBe(false);
+    expect(isTrivialInput("帮我看看用什么技能来做")).toBe(false);
+    expect(isTrivialInput("用skill来做")).toBe(false);
   });
 
   test("hasHighRiskSignals 识别高风险动作信号", () => {

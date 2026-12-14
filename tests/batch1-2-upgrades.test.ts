@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { classifyByRules } from "../src/agent/model-router.ts";
 import {
   analyzeProjectPath,
   buildScopedRuleFromInput,
@@ -601,5 +602,19 @@ describe("Batch 1-2: @file 补全、命令注册与跨平台桌面通知", () =>
     expect(linuxCmd).toEqual(["notify-send", "ForkAgent", "Done"]);
 
     expect(buildNotificationCommand("ForkAgent", "Done", "win32")).toBeNull();
+  });
+
+  test("口语化只读与技能咨询 0ms 命中快车道（不走慢车道大脑深度思考）", () => {
+    const r1 = classifyByRules("帮我看看用什么技能来做");
+    expect(r1?.tier).toBe("simple");
+    expect(r1?.readonly).toBe(true);
+
+    const r2 = classifyByRules("帮我看看 package.json 版本");
+    expect(r2?.tier).toBe("simple");
+    expect(r2?.readonly).toBe(true);
+
+    // 含排查/写信号的依然不误入快车道
+    const r3 = classifyByRules("这个接口有点慢，帮我看看怎么回事");
+    expect(r3?.tier).not.toBe("simple");
   });
 });
