@@ -1,9 +1,14 @@
 import type { PermissionMode } from "../agent/permission.ts";
+import {
+  parseReasoningEffortSetting,
+  type ReasoningEffortSetting,
+} from "../llm/types.ts";
 
 export interface CliArgs {
   printPrompt: string | null;
   model?: string;
   fastModel?: string;
+  reasoningEffort?: ReasoningEffortSetting;
   promptProfile?: string;
   theme?: string;
   pattern?: string;
@@ -147,6 +152,16 @@ const FLAG_SPECS: FlagSpec[] = [
   },
   { flags: ["-m", "--model"], apply: setString("model") },
   { flags: ["--fast-model"], apply: setString("fastModel") },
+  {
+    flags: ["--think", "--reasoning"],
+    apply: (res, argv, i) => {
+      const parsed = parseReasoningEffortSetting(argv[i + 1]);
+      if (parsed) {
+        res.reasoningEffort = parsed;
+      }
+      return i + 1;
+    },
+  },
   { flags: ["--prompt"], apply: setString("promptProfile") },
   { flags: ["--theme"], apply: setString("theme") },
   {
@@ -232,6 +247,7 @@ export function printUsage(): void {
   bun run src/index.ts -c <path>         指定自定义 YAML 配置文件路径
   bun run src/index.ts -m <model>        临时覆盖大脑模型（如 auto/glm-5.4）
   bun run src/index.ts --fast-model <m>  临时覆盖小脑模型（如 auto/deepseek-v4.1-flash）
+  bun run src/index.ts --think <level>   指定模型思考级别（auto / none / low / medium / high，别名 --reasoning）
   bun run src/index.ts --models          列出 Magpie / 网关当前可用模型
   bun run src/index.ts --help            显示帮助
 

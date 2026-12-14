@@ -2,11 +2,18 @@ import {
   appendFileSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import {
+  estimateTokenCostUsd,
+  type ModelPricing,
+} from "../llm/pricing.ts";
 import type { AgentStopReason } from "./loop.ts";
 import type { PatternEvent } from "./patterns/types.ts";
+
+export type RouteLane = "fast" | "slow";
 
 /**
  * 轻量级结构化事件 Trace 记录器（零依赖 append-only JSONL）：
@@ -21,6 +28,11 @@ export type TraceRecord =
       sessionId: string;
       model: string;
       pattern: string;
+      lane?: RouteLane;
+      readonly?: boolean;
+      routerFallback?: boolean;
+      degraded?: boolean;
+      toolCount?: number;
       foldedReadCount?: number;
       savedTokens?: number;
     }
@@ -38,6 +50,17 @@ export type TraceRecord =
       durationMs: number;
       isError: boolean;
       outputChars: number;
+      /** 是否属于本轮重复调用（重试损耗归因） */
+      isRetry?: boolean;
+    }
+  | {
+      type: "escalation";
+      ts: string;
+      sessionId: string;
+      level: number;
+      tool: string;
+      count: number;
+      fingerprint: string;
     }
   | {
       type: "usage";
@@ -51,22 +74,73 @@ export type TraceRecord =
       type: "turn_end";
       ts: string;
       sessionId: string;
+      model?: string;
+      lane?: RouteLane;
+      escalated?: boolean;
+      degraded?: boolean;
+      fallbackUsed?: boolean;
+      promptTokens?: number;
+      completionTokens?: number;
+      estimatedCostUsd?: number;
       steps: number;
       durationMs: number;
       ttftMs: number | null;
+      /** 耗时三段拆解：LLM 推理 / 工具执行 / 失败与重复重试损耗 */
+      llmDurationMs?: number;
+      toolDurationMs?: number;
+      retryWasteMs?: number;
+      escalations?: number;
       stopReason?: AgentStopReason;
       hitMaxSteps?: boolean;
       lastWindowTokens: number;
     };
 
+export type TraceBottleneckKind = "llm" | "tool" | "retry" | "balanced";
+
 export interface TraceSummary {
   turns: number;
+  fastTurns: number;
+  slowTurns: number;
+  escalatedTurns: number;
+  degradedTurns: number;
+  routerFallbackTurns: number;
+  fallbackUsedTurns: number;
   totalSteps: number;
   totalToolCalls: number;
   toolErrors: number;
+  escalationCount: number;
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  estimatedCostUsd: number;
   avgTtftMs: number;
+  p50TtftMs: number;
+  p95TtftMs: number;
   maxWindowTokens: number;
+  totalDurationMs: number;
+  llmDurationMs: number;
+  toolDurationMs: number;
+  retryWasteMs: number;
+  breakdown: {
+    llmPct: number;
+    toolPct: number;
+    retryWastePct: number;
+  };
+  bottleneck: TraceBottleneckKind;
   slowestTool?: { name: string; durationMs: number };
+}
+
+export interface DailyTraceSummary {
+  date: string;
+  turns: number;
+  fastTurns: number;
+  slowTurns: number;
+  escalatedTurns: number;
+  degradedTurns: number;
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  estimatedCostUsd: number;
+  p50TtftMs: number;
+  p95TtftMs: number;
 }
 
 export class TraceRecorder {
@@ -74,12 +148,27 @@ export class TraceRecorder {
   private turnStartMs = 0;
   private ttftMs: number | null = null;
   private lastWindowTokens = 0;
+  private turnToolDurationMs = 0;
+  private turnRetryWasteMs = 0;
+  private turnEscalations = 0;
+  private turnModel = "";
+  private turnLane?: RouteLane;
+  private turnEscalated = false;
+  private turnDegraded = false;
+  private turnFallbackUsed = false;
+  private turnPromptTokens = 0;
+  private turnCompletionTokens = 0;
+  private turnCostUsd = 0;
+  private readonly turnSeenCalls = new Set<string>();
+  private readonly pricingOverrides?: Record<string, ModelPricing>;
 
   constructor(
     private readonly sessionId: string,
     tracesDir: string,
+    pricingOverrides?: Record<string, ModelPricing>,
   ) {
     this.filePath = join(tracesDir, `${sessionId}.jsonl`);
+    this.pricingOverrides = pricingOverrides;
   }
 
   private write(record: TraceRecord): void {
@@ -94,24 +183,64 @@ export class TraceRecorder {
   startTurn(meta: {
     model: string;
     pattern: string;
+    lane?: RouteLane;
+    readonly?: boolean;
+    routerFallback?: boolean;
+    degraded?: boolean;
+    toolCount?: number;
     foldedReadCount?: number;
     savedTokens?: number;
   }): void {
     this.turnStartMs = performance.now();
     this.ttftMs = null;
     this.lastWindowTokens = 0;
+    this.turnToolDurationMs = 0;
+    this.turnRetryWasteMs = 0;
+    this.turnEscalations = 0;
+    this.turnModel = meta.model;
+    this.turnLane = meta.lane;
+    this.turnEscalated = false;
+    this.turnDegraded = Boolean(meta.degraded);
+    this.turnFallbackUsed = false;
+    this.turnPromptTokens = 0;
+    this.turnCompletionTokens = 0;
+    this.turnCostUsd = 0;
+    this.turnSeenCalls.clear();
     this.write({
       type: "turn_start",
       ts: new Date().toISOString(),
       sessionId: this.sessionId,
       model: meta.model,
       pattern: meta.pattern,
+      ...(meta.lane ? { lane: meta.lane } : {}),
+      ...(meta.readonly !== undefined ? { readonly: meta.readonly } : {}),
+      ...(meta.routerFallback ? { routerFallback: true } : {}),
+      ...(meta.degraded ? { degraded: true } : {}),
+      ...(typeof meta.toolCount === "number" ? { toolCount: meta.toolCount } : {}),
       ...(meta.foldedReadCount ? { foldedReadCount: meta.foldedReadCount } : {}),
       ...(meta.savedTokens ? { savedTokens: meta.savedTokens } : {}),
     });
   }
 
-  recordEvent(event: PatternEvent): void {
+  /** 在当前轮发生升档、容灾切换或降级时补充观测标记 */
+  annotateTurn(meta: {
+    model?: string;
+    lane?: RouteLane;
+    escalated?: boolean;
+    degraded?: boolean;
+    fallbackUsed?: boolean;
+  }): void {
+    if (meta.model) this.turnModel = meta.model;
+    if (meta.lane) this.turnLane = meta.lane;
+    if (meta.escalated) this.turnEscalated = true;
+    if (meta.degraded) this.turnDegraded = true;
+    if (meta.fallbackUsed) this.turnFallbackUsed = true;
+  }
+
+  recordEvent(
+    event: PatternEvent,
+    options?: { deferDone?: boolean },
+  ): void {
     const now = performance.now();
     switch (event.type) {
       case "step_start":
@@ -129,21 +258,52 @@ export class TraceRecorder {
           this.ttftMs = Math.round(now - this.turnStartMs);
         }
         break;
-      case "tool_call_end":
+      case "tool_call_end": {
+        const callSig = `${event.call.name}::${event.call.arguments.trim()}`;
+        const isRetry = this.turnSeenCalls.has(callSig);
+        this.turnSeenCalls.add(callSig);
+        const isError = Boolean(event.result.isError);
+        this.turnToolDurationMs += event.durationMs;
+        if (isError || isRetry) {
+          this.turnRetryWasteMs += event.durationMs;
+        }
         this.write({
           type: "tool_call",
           ts: new Date().toISOString(),
           sessionId: this.sessionId,
           tool: event.call.name,
           durationMs: event.durationMs,
-          isError: Boolean(event.result.isError),
+          isError,
           outputChars: event.result.output.length,
+          ...(isRetry ? { isRetry: true } : {}),
+        });
+        break;
+      }
+      case "escalation":
+        this.turnEscalations++;
+        this.write({
+          type: "escalation",
+          ts: new Date().toISOString(),
+          sessionId: this.sessionId,
+          level: event.level,
+          tool: event.tool,
+          count: event.count,
+          fingerprint: event.fingerprint,
         });
         break;
       case "usage": {
         const windowTokens =
           event.usage.promptTokens + event.usage.completionTokens;
         if (windowTokens > 0) this.lastWindowTokens = windowTokens;
+        this.turnPromptTokens += event.usage.promptTokens;
+        this.turnCompletionTokens += event.usage.completionTokens;
+        // 按当前生效模型实时累计费用，确保升档/容灾切换模型时前后两段分别按各自单价精确入账
+        this.turnCostUsd += estimateTokenCostUsd(
+          this.turnModel,
+          event.usage.promptTokens,
+          event.usage.completionTokens,
+          this.pricingOverrides,
+        );
         this.write({
           type: "usage",
           ts: new Date().toISOString(),
@@ -154,40 +314,129 @@ export class TraceRecorder {
         });
         break;
       }
-      case "done":
+      case "done": {
+        if (options?.deferDone) break;
+        const durationMs =
+          this.turnStartMs > 0 ? Math.round(now - this.turnStartMs) : 0;
+        const llmDurationMs = Math.max(0, durationMs - this.turnToolDurationMs);
+        const estimatedCostUsd =
+          Math.round(this.turnCostUsd * 1_000_000) / 1_000_000;
         this.write({
           type: "turn_end",
           ts: new Date().toISOString(),
           sessionId: this.sessionId,
+          ...(this.turnModel ? { model: this.turnModel } : {}),
+          ...(this.turnLane ? { lane: this.turnLane } : {}),
+          ...(this.turnEscalated ? { escalated: true } : {}),
+          ...(this.turnDegraded ? { degraded: true } : {}),
+          ...(this.turnFallbackUsed ? { fallbackUsed: true } : {}),
+          promptTokens: this.turnPromptTokens,
+          completionTokens: this.turnCompletionTokens,
+          estimatedCostUsd,
           steps: event.steps,
-          durationMs:
-            this.turnStartMs > 0 ? Math.round(now - this.turnStartMs) : 0,
+          durationMs,
           ttftMs: this.ttftMs,
+          llmDurationMs,
+          toolDurationMs: this.turnToolDurationMs,
+          retryWasteMs: this.turnRetryWasteMs,
+          ...(this.turnEscalations > 0
+            ? { escalations: this.turnEscalations }
+            : {}),
           stopReason: event.stopReason,
           hitMaxSteps: event.hitMaxSteps,
           lastWindowTokens: this.lastWindowTokens,
         });
         break;
+      }
     }
   }
 }
 
+function classifyBottleneck(breakdown: {
+  llmPct: number;
+  toolPct: number;
+  retryWastePct: number;
+}): TraceBottleneckKind {
+  if (breakdown.retryWastePct >= 25) return "retry";
+  if (breakdown.toolPct >= 50) return "tool";
+  if (breakdown.llmPct >= 65) return "llm";
+  return "balanced";
+}
+
+const BOTTLENECK_LABELS: Record<TraceBottleneckKind, string> = {
+  llm: "LLM 推理为主",
+  tool: "工具执行为主",
+  retry: "失败/重试损耗偏高",
+  balanced: "均衡分布",
+};
+
 /**
- * 汇总会话 Trace 统计（供性能剖析与自动化回归评测使用）
+ * 格式化 Trace 瓶颈剖析单行报告（供 /usage 与自动化评测展示）
  */
-export function summarizeTrace(filePath: string): TraceSummary {
+export function formatTraceBottleneckReport(summary: TraceSummary): string {
+  const { llmPct, toolPct, retryWastePct } = summary.breakdown;
+  const label = BOTTLENECK_LABELS[summary.bottleneck];
+  const slowest = summary.slowestTool
+    ? ` | 最慢工具: ${summary.slowestTool.name}(${summary.slowestTool.durationMs}ms)`
+    : "";
+  const esc =
+    summary.escalationCount > 0
+      ? ` | 同错升维: ${summary.escalationCount}次`
+      : "";
+  return `${label} (LLM ${llmPct}% · 工具 ${toolPct}% · 重试损耗 ${retryWastePct}%${slowest}${esc})`;
+}
+
+function percentile(values: number[], p: number): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(
+    sorted.length - 1,
+    Math.max(0, Math.ceil((p / 100) * sorted.length) - 1),
+  );
+  return Math.round(sorted[idx]!);
+}
+
+/**
+ * 汇总会话 Trace 统计（含耗时三段拆解、车道占比、成本与 P50/P95 TTFT，兼容旧版 JSONL）
+ */
+export function summarizeTrace(
+  filePath: string,
+  pricingOverrides?: Record<string, ModelPricing>,
+): TraceSummary {
   const summary: TraceSummary = {
     turns: 0,
+    fastTurns: 0,
+    slowTurns: 0,
+    escalatedTurns: 0,
+    degradedTurns: 0,
+    routerFallbackTurns: 0,
+    fallbackUsedTurns: 0,
     totalSteps: 0,
     totalToolCalls: 0,
     toolErrors: 0,
+    escalationCount: 0,
+    totalPromptTokens: 0,
+    totalCompletionTokens: 0,
+    estimatedCostUsd: 0,
     avgTtftMs: 0,
+    p50TtftMs: 0,
+    p95TtftMs: 0,
     maxWindowTokens: 0,
+    totalDurationMs: 0,
+    llmDurationMs: 0,
+    toolDurationMs: 0,
+    retryWasteMs: 0,
+    breakdown: { llmPct: 0, toolPct: 0, retryWastePct: 0 },
+    bottleneck: "balanced",
   };
   if (!existsSync(filePath)) return summary;
 
-  let ttftSum = 0;
-  let ttftCount = 0;
+  const ttftSamples: number[] = [];
+  let toolDurationFallbackMs = 0;
+  let retryWasteFallbackMs = 0;
+  let hasTurnEndBreakdown = false;
+  let hasTurnEndCost = false;
+  let currentModel = "";
   const lines = readFileSync(filePath, "utf-8")
     .split(/\r?\n/)
     .filter((l) => l.trim().length > 0);
@@ -198,10 +447,18 @@ export function summarizeTrace(filePath: string): TraceSummary {
       switch (rec.type) {
         case "turn_start":
           summary.turns++;
+          currentModel = rec.model;
+          if (rec.lane === "fast") summary.fastTurns++;
+          if (rec.lane === "slow") summary.slowTurns++;
+          if (rec.routerFallback) summary.routerFallbackTurns++;
           break;
         case "tool_call":
           summary.totalToolCalls++;
+          toolDurationFallbackMs += rec.durationMs;
           if (rec.isError) summary.toolErrors++;
+          if (rec.isError || rec.isRetry) {
+            retryWasteFallbackMs += rec.durationMs;
+          }
           if (
             !summary.slowestTool ||
             rec.durationMs > summary.slowestTool.durationMs
@@ -209,16 +466,37 @@ export function summarizeTrace(filePath: string): TraceSummary {
             summary.slowestTool = { name: rec.tool, durationMs: rec.durationMs };
           }
           break;
+        case "escalation":
+          summary.escalationCount++;
+          break;
         case "usage":
+          summary.totalPromptTokens += rec.promptTokens;
+          summary.totalCompletionTokens += rec.completionTokens;
           if (rec.windowTokens > summary.maxWindowTokens) {
             summary.maxWindowTokens = rec.windowTokens;
           }
           break;
         case "turn_end":
           summary.totalSteps += rec.steps;
+          summary.totalDurationMs += rec.durationMs;
+          if (rec.escalated) summary.escalatedTurns++;
+          if (rec.degraded) summary.degradedTurns++;
+          if (rec.fallbackUsed) summary.fallbackUsedTurns++;
+          if (typeof rec.estimatedCostUsd === "number") {
+            hasTurnEndCost = true;
+            summary.estimatedCostUsd += rec.estimatedCostUsd;
+          }
+          if (typeof rec.toolDurationMs === "number") {
+            hasTurnEndBreakdown = true;
+            summary.toolDurationMs += rec.toolDurationMs;
+            summary.llmDurationMs +=
+              typeof rec.llmDurationMs === "number"
+                ? rec.llmDurationMs
+                : Math.max(0, rec.durationMs - rec.toolDurationMs);
+            summary.retryWasteMs += rec.retryWasteMs ?? 0;
+          }
           if (typeof rec.ttftMs === "number") {
-            ttftSum += rec.ttftMs;
-            ttftCount++;
+            ttftSamples.push(rec.ttftMs);
           }
           if (rec.lastWindowTokens > summary.maxWindowTokens) {
             summary.maxWindowTokens = rec.lastWindowTokens;
@@ -230,6 +508,124 @@ export function summarizeTrace(filePath: string): TraceSummary {
     }
   }
 
-  summary.avgTtftMs = ttftCount > 0 ? Math.round(ttftSum / ttftCount) : 0;
+  if (!hasTurnEndCost && (summary.totalPromptTokens > 0 || summary.totalCompletionTokens > 0)) {
+    summary.estimatedCostUsd = estimateTokenCostUsd(
+      currentModel,
+      summary.totalPromptTokens,
+      summary.totalCompletionTokens,
+      pricingOverrides,
+    );
+  }
+  summary.estimatedCostUsd = Math.round(summary.estimatedCostUsd * 1_000_000) / 1_000_000;
+
+  if (!hasTurnEndBreakdown) {
+    summary.toolDurationMs = toolDurationFallbackMs;
+    summary.llmDurationMs = Math.max(
+      0,
+      summary.totalDurationMs - toolDurationFallbackMs,
+    );
+    summary.retryWasteMs = retryWasteFallbackMs;
+  }
+
+  const denom = Math.max(
+    1,
+    summary.totalDurationMs || summary.llmDurationMs + summary.toolDurationMs,
+  );
+  summary.breakdown = {
+    llmPct: Math.min(100, Math.round((summary.llmDurationMs / denom) * 100)),
+    toolPct: Math.min(100, Math.round((summary.toolDurationMs / denom) * 100)),
+    retryWastePct: Math.min(
+      100,
+      Math.round((summary.retryWasteMs / denom) * 100),
+    ),
+  };
+  summary.bottleneck = classifyBottleneck(summary.breakdown);
+  summary.avgTtftMs =
+    ttftSamples.length > 0
+      ? Math.round(ttftSamples.reduce((a, b) => a + b, 0) / ttftSamples.length)
+      : 0;
+  summary.p50TtftMs = percentile(ttftSamples, 50);
+  summary.p95TtftMs = percentile(ttftSamples, 95);
   return summary;
+}
+
+/**
+ * 扫描 .forkagent/traces/*.jsonl 聚合指定日期（默认今日 YYYY-MM-DD）的用量与成本。
+ * T5 预算熔断直接复用 T0 Trace 底座，不另建计量系统。
+ */
+export function summarizeDailyTraces(
+  tracesDir: string,
+  dateStr = new Date().toISOString().slice(0, 10),
+  pricingOverrides?: Record<string, ModelPricing>,
+): DailyTraceSummary {
+  const result: DailyTraceSummary = {
+    date: dateStr,
+    turns: 0,
+    fastTurns: 0,
+    slowTurns: 0,
+    escalatedTurns: 0,
+    degradedTurns: 0,
+    totalPromptTokens: 0,
+    totalCompletionTokens: 0,
+    estimatedCostUsd: 0,
+    p50TtftMs: 0,
+    p95TtftMs: 0,
+  };
+  if (!existsSync(tracesDir)) return result;
+
+  const ttftSamples: number[] = [];
+  let files: string[] = [];
+  try {
+    files = readdirSync(tracesDir).filter((f) => f.endsWith(".jsonl"));
+  } catch {
+    return result;
+  }
+
+  for (const file of files) {
+    let content = "";
+    try {
+      content = readFileSync(join(tracesDir, file), "utf-8");
+    } catch {
+      continue;
+    }
+    let lastModel = "";
+    for (const line of content.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        const rec = JSON.parse(line) as TraceRecord;
+        if (rec.type === "turn_start") {
+          lastModel = rec.model;
+          continue;
+        }
+        if (rec.type !== "turn_end") continue;
+        if (!rec.ts.startsWith(dateStr)) continue;
+
+        result.turns++;
+        if (rec.lane === "fast") result.fastTurns++;
+        if (rec.lane === "slow") result.slowTurns++;
+        if (rec.escalated) result.escalatedTurns++;
+        if (rec.degraded) result.degradedTurns++;
+        const inTok = rec.promptTokens ?? 0;
+        const outTok = rec.completionTokens ?? 0;
+        result.totalPromptTokens += inTok;
+        result.totalCompletionTokens += outTok;
+        const cost =
+          typeof rec.estimatedCostUsd === "number"
+            ? rec.estimatedCostUsd
+            : estimateTokenCostUsd(rec.model ?? lastModel, inTok, outTok, pricingOverrides);
+        result.estimatedCostUsd += cost;
+        if (typeof rec.ttftMs === "number") {
+          ttftSamples.push(rec.ttftMs);
+        }
+      } catch {
+        // 忽略损坏行
+      }
+    }
+  }
+
+  result.estimatedCostUsd =
+    Math.round(result.estimatedCostUsd * 1_000_000) / 1_000_000;
+  result.p50TtftMs = percentile(ttftSamples, 50);
+  result.p95TtftMs = percentile(ttftSamples, 95);
+  return result;
 }

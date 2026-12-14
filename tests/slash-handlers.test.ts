@@ -80,6 +80,9 @@ describe("slash-handlers 全域命令执行防漏导入回归测试", () => {
         setPermissionMode: (m) => {
           permissionMode = m;
         },
+        getReasoningEffort: () => "auto",
+        setReasoningEffort: () => {},
+        getModelReasoningLevels: () => ["none", "low", "high", "max"],
         getCurrentPlanFile: () => null,
         clearCurrentPlanFile: () => {},
         getActivePattern: () => "react",
@@ -120,6 +123,9 @@ describe("slash-handlers 全域命令执行防漏导入回归测试", () => {
         "/context",
         "/context detail",
         "/usage",
+        "/think",
+        "/think high",
+        "/think auto",
         "/mode",
         "/gate",
         "/debug",

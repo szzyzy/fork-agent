@@ -17,6 +17,15 @@ import {
 } from "./agent/skill-router.ts";
 import type { IntentGateMode } from "./agent/intent-gate.ts";
 import {
+  DEFAULT_BUDGET_CONFIG,
+  type BudgetConfig,
+} from "./agent/budget-guard.ts";
+import {
+  DEFAULT_ROUTING_CONFIG,
+  type RoutingConfig,
+  type RoutingMode,
+} from "./agent/model-router.ts";
+import {
   discoverSkills,
   formatSkillsIndex,
   type SkillMeta,
@@ -24,12 +33,19 @@ import {
 import { DEFAULT_THEME_NAME, loadTheme } from "./cli/theme.ts";
 import {
   DEFAULT_USER_NAME,
+  loadModelCapabilitiesCache,
   loadUserPreferences,
 } from "./config/preferences.ts";
 import { parseYaml, type YamlValue } from "./config/yaml.ts";
 import { MultiProviderLLMClient } from "./llm/multi-client.ts";
+import type { ModelPricing } from "./llm/pricing.ts";
 import type { ProviderConfig } from "./llm/protocols/types.ts";
-import type { LLMClient } from "./llm/types.ts";
+import {
+  parseReasoningEffortSetting,
+  type LLMClient,
+  type ReasoningEffort,
+  type ReasoningEffortSetting,
+} from "./llm/types.ts";
 import { UserProfileStore } from "./memory/profile-store.ts";
 import type { MemoryConfig, MemoryProviderKind } from "./memory/types.ts";
 import type { McpServerConfig } from "./mcp/types.ts";
@@ -73,6 +89,16 @@ export interface AppConfig {
   skillRouterMode: SkillRouterMode;
   /** 意图清晰度门禁模式（auto=智能分档 / off=关闭 / strict=严格对齐，默认 auto） */
   intentGateMode: IntentGateMode;
+  /** 用户可控思考级别档位（兜底/CLI 覆盖；优先按 modelReasoning[model] 生效） */
+  reasoningEffort: ReasoningEffortSetting;
+  /** 按模型 ID 固定的思考级别映射（如 { "auto/glm-5.4": "high", "auto/deepseek-v4-pro": "xhigh" }） */
+  modelReasoning: Record<string, ReasoningEffortSetting>;
+  /** 成本与延迟双控路由配置（快慢车道分流、推理档位、工具裁剪与容灾备胎链） */
+  routing: RoutingConfig;
+  /** 每日费用与单轮 Token 预算熔断配置（默认不限制，按需开启） */
+  budget: BudgetConfig;
+  /** 可选自定义模型单价覆盖表（USD / 1M tokens） */
+  pricing: Record<string, ModelPricing>;
   /** auto 模式下触发小脑路由的技能数阈值 */
   skillRouterThreshold: number;
   /** 每轮最多装配的技能数 */
@@ -118,6 +144,7 @@ export interface AppConfig {
 export interface LoadConfigOverrides {
   model?: string;
   fastModel?: string;
+  reasoningEffort?: ReasoningEffortSetting;
   prompt?: string;
   theme?: string;
   cwd?: string;
@@ -177,6 +204,8 @@ interface YamlConfigShape {
     client_name?: string;
     model?: string;
     fast_model?: string;
+    reasoning_effort?: ReasoningEffortSetting;
+    model_reasoning?: Record<string, ReasoningEffortSetting>;
     default_provider?: string;
     providers?: Record<string, YamlProviderEntry>;
   };
@@ -228,6 +257,25 @@ interface YamlConfigShape {
   update?: {
     github_repo?: string;
   };
+  routing?: {
+    mode?: RoutingMode;
+    fast_reasoning?: ReasoningEffort;
+    slow_reasoning?: ReasoningEffort;
+    fast_max_steps?: number;
+    slow_max_steps?: number;
+    fallback_models?: string[];
+    fast_fallback_models?: string[];
+    readonly_tool_trim?: boolean;
+    classifier_timeout_ms?: number;
+    confidence_threshold?: number;
+  };
+  budget?: {
+    daily_usd?: number;
+    warn_ratio?: number;
+    max_tokens_per_turn?: number;
+    cooldown_minutes?: number;
+  };
+  pricing?: Record<string, ModelPricing>;
 }
 
 function asObject(val: YamlValue | undefined): Record<string, YamlValue> {
@@ -329,6 +377,33 @@ function readYamlFile(filePath: string): YamlConfigShape {
   const subagentsObj = asObject(parsed.subagents);
   const uiObj = asObject(parsed.ui);
   const updateObj = asObject(parsed.update);
+  const routingObj = asObject(parsed.routing);
+  const budgetObj = asObject(parsed.budget);
+  const pricingObj = asObject(parsed.pricing);
+
+  const parseReasoning = (v: YamlValue | undefined): ReasoningEffort | undefined => {
+    const s = asString(v);
+    return parseReasoningEffortSetting(s);
+  };
+
+  const modelReasoningMap: Record<string, ReasoningEffortSetting> = {};
+  const rawModelReasoningObj = asObject(llmObj.model_reasoning);
+  for (const [mId, val] of Object.entries(rawModelReasoningObj)) {
+    const parsedLvl = parseReasoningEffortSetting(asString(val));
+    if (mId.trim() && parsedLvl) {
+      modelReasoningMap[mId.trim()] = parsedLvl;
+    }
+  }
+
+  const pricingMap: Record<string, ModelPricing> = {};
+  for (const [modelKey, val] of Object.entries(pricingObj)) {
+    const pObj = asObject(val);
+    const inputPer1M = asNumber(pObj.input_per_1m ?? pObj.inputPer1M);
+    const outputPer1M = asNumber(pObj.output_per_1m ?? pObj.outputPer1M);
+    if (inputPer1M !== undefined && outputPer1M !== undefined) {
+      pricingMap[modelKey] = { inputPer1M, outputPer1M };
+    }
+  }
 
   const pluginConfigs: Record<string, Record<string, YamlValue>> = {};
   for (const [k, v] of Object.entries(pluginsObj)) {
@@ -417,6 +492,13 @@ function readYamlFile(filePath: string): YamlConfigShape {
       client_name: asString(llmObj.client_name),
       model: asString(llmObj.model),
       fast_model: asString(llmObj.fast_model),
+      reasoning_effort: parseReasoningEffortSetting(
+        asString(llmObj.reasoning_effort),
+      ),
+      model_reasoning:
+        Object.keys(modelReasoningMap).length > 0
+          ? modelReasoningMap
+          : undefined,
       default_provider: asString(llmObj.default_provider)?.trim().toLowerCase(),
       providers:
         Object.keys(parsedProviders).length > 0 ? parsedProviders : undefined,
@@ -474,6 +556,31 @@ function readYamlFile(filePath: string): YamlConfigShape {
     update: {
       github_repo: asString(updateObj.github_repo),
     },
+    routing: {
+      mode:
+        routingObj.mode === "auto" || routingObj.mode === "off"
+          ? routingObj.mode
+          : undefined,
+      fast_reasoning: parseReasoning(routingObj.fast_reasoning),
+      slow_reasoning: parseReasoning(routingObj.slow_reasoning),
+      fast_max_steps: asNumber(routingObj.fast_max_steps),
+      slow_max_steps: asNumber(routingObj.slow_max_steps),
+      fallback_models: asStringArray(routingObj.fallback_models),
+      fast_fallback_models: asStringArray(routingObj.fast_fallback_models),
+      readonly_tool_trim:
+        typeof routingObj.readonly_tool_trim === "boolean"
+          ? routingObj.readonly_tool_trim
+          : undefined,
+      classifier_timeout_ms: asNumber(routingObj.classifier_timeout_ms),
+      confidence_threshold: asNumber(routingObj.confidence_threshold),
+    },
+    budget: {
+      daily_usd: asNumber(budgetObj.daily_usd),
+      warn_ratio: asNumber(budgetObj.warn_ratio),
+      max_tokens_per_turn: asNumber(budgetObj.max_tokens_per_turn),
+      cooldown_minutes: asNumber(budgetObj.cooldown_minutes),
+    },
+    pricing: Object.keys(pricingMap).length > 0 ? pricingMap : undefined,
   };
 }
 
@@ -502,6 +609,15 @@ function mergeYamlConfigs(
       client_name: override.llm?.client_name ?? base.llm?.client_name,
       model: override.llm?.model ?? base.llm?.model,
       fast_model: override.llm?.fast_model ?? base.llm?.fast_model,
+      reasoning_effort:
+        override.llm?.reasoning_effort ?? base.llm?.reasoning_effort,
+      model_reasoning:
+        base.llm?.model_reasoning || override.llm?.model_reasoning
+          ? {
+              ...(base.llm?.model_reasoning ?? {}),
+              ...(override.llm?.model_reasoning ?? {}),
+            }
+          : undefined,
       default_provider:
         override.llm?.default_provider ?? base.llm?.default_provider,
       providers:
@@ -573,6 +689,44 @@ function mergeYamlConfigs(
     },
     update: {
       github_repo: override.update?.github_repo ?? base.update?.github_repo,
+    },
+    routing: {
+      mode: override.routing?.mode ?? base.routing?.mode,
+      fast_reasoning:
+        override.routing?.fast_reasoning ?? base.routing?.fast_reasoning,
+      slow_reasoning:
+        override.routing?.slow_reasoning ?? base.routing?.slow_reasoning,
+      fast_max_steps:
+        override.routing?.fast_max_steps ?? base.routing?.fast_max_steps,
+      slow_max_steps:
+        override.routing?.slow_max_steps ?? base.routing?.slow_max_steps,
+      fallback_models:
+        override.routing?.fallback_models ?? base.routing?.fallback_models,
+      fast_fallback_models:
+        override.routing?.fast_fallback_models ??
+        base.routing?.fast_fallback_models,
+      readonly_tool_trim:
+        override.routing?.readonly_tool_trim ??
+        base.routing?.readonly_tool_trim,
+      classifier_timeout_ms:
+        override.routing?.classifier_timeout_ms ??
+        base.routing?.classifier_timeout_ms,
+      confidence_threshold:
+        override.routing?.confidence_threshold ??
+        base.routing?.confidence_threshold,
+    },
+    budget: {
+      daily_usd: override.budget?.daily_usd ?? base.budget?.daily_usd,
+      warn_ratio: override.budget?.warn_ratio ?? base.budget?.warn_ratio,
+      max_tokens_per_turn:
+        override.budget?.max_tokens_per_turn ??
+        base.budget?.max_tokens_per_turn,
+      cooldown_minutes:
+        override.budget?.cooldown_minutes ?? base.budget?.cooldown_minutes,
+    },
+    pricing: {
+      ...(base.pricing ?? {}),
+      ...(override.pricing ?? {}),
     },
   };
 }
@@ -876,6 +1030,58 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     yamlCfg.agent?.intent_gate === "strict"
       ? yamlCfg.agent.intent_gate
       : "auto";
+  const reasoningEffort: ReasoningEffortSetting =
+    overrides?.reasoningEffort ??
+    parseReasoningEffortSetting(process.env.LLM_REASONING_EFFORT) ??
+    yamlCfg.llm?.reasoning_effort ??
+    userPrefs.reasoningEffort ??
+    "auto";
+  const modelReasoning: Record<string, ReasoningEffortSetting> = {
+    ...(userPrefs.modelReasoning ?? {}),
+    ...(yamlCfg.llm?.model_reasoning ?? {}),
+    ...(overrides?.reasoningEffort ? { [model]: overrides.reasoningEffort } : {}),
+  };
+  const routing: RoutingConfig = {
+    mode: yamlCfg.routing?.mode ?? DEFAULT_ROUTING_CONFIG.mode,
+    fastReasoning:
+      yamlCfg.routing?.fast_reasoning ?? DEFAULT_ROUTING_CONFIG.fastReasoning,
+    slowReasoning:
+      yamlCfg.routing?.slow_reasoning ?? DEFAULT_ROUTING_CONFIG.slowReasoning,
+    fastMaxSteps:
+      yamlCfg.routing?.fast_max_steps ?? DEFAULT_ROUTING_CONFIG.fastMaxSteps,
+    slowMaxSteps: yamlCfg.routing?.slow_max_steps ?? maxSteps,
+    fallbackModels: yamlCfg.routing?.fallback_models ?? [],
+    fastFallbackModels: yamlCfg.routing?.fast_fallback_models ?? [],
+    readonlyToolTrim:
+      yamlCfg.routing?.readonly_tool_trim ??
+      DEFAULT_ROUTING_CONFIG.readonlyToolTrim,
+    classifierTimeoutMs:
+      yamlCfg.routing?.classifier_timeout_ms ??
+      DEFAULT_ROUTING_CONFIG.classifierTimeoutMs,
+    confidenceThreshold:
+      yamlCfg.routing?.confidence_threshold ??
+      DEFAULT_ROUTING_CONFIG.confidenceThreshold,
+  };
+  const budget: BudgetConfig = {
+    dailyUsd: yamlCfg.budget?.daily_usd ?? DEFAULT_BUDGET_CONFIG.dailyUsd,
+    warnRatio: yamlCfg.budget?.warn_ratio ?? DEFAULT_BUDGET_CONFIG.warnRatio,
+    maxTokensPerTurn:
+      yamlCfg.budget?.max_tokens_per_turn ??
+      DEFAULT_BUDGET_CONFIG.maxTokensPerTurn,
+    cooldownMs:
+      yamlCfg.budget?.cooldown_minutes !== undefined
+        ? Math.max(0, yamlCfg.budget.cooldown_minutes) * 60 * 1000
+        : DEFAULT_BUDGET_CONFIG.cooldownMs,
+  };
+  const cachedCaps = loadModelCapabilitiesCache();
+  const cachedPricing: Record<string, ModelPricing> = {};
+  for (const [mId, cap] of Object.entries(cachedCaps)) {
+    if (cap.pricing) cachedPricing[mId] = cap.pricing;
+  }
+  const pricing: Record<string, ModelPricing> = {
+    ...cachedPricing,
+    ...(yamlCfg.pricing ?? {}),
+  };
 
   // 当小脑路由激活时，不再往 System Prompt 塞全量技能清单，改由每轮小脑动态装配到尾部（省 Token + 保 Prompt Cache）
   const useRouter = shouldUseSkillRouter(
@@ -921,6 +1127,11 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     skillRouterThreshold,
     skillMaxSelected,
     intentGateMode,
+    reasoningEffort,
+    modelReasoning,
+    routing,
+    budget,
+    pricing,
     disabledSkills,
     sessionRetentionDays,
     planRetentionDays,

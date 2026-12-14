@@ -102,6 +102,7 @@ cli/ & rpc/  表现层（主题化 REPL、语法高亮、多模态输入预览�
 | `--patterns` | 列出全部执行范式与确定性 YAML 工作流 |
 | `--mode <mode>` | 指定启动权限模式（`auto` / `plan` / `ask`） |
 | `-m <model>` / `--fast-model <m>` | 临时覆盖大脑 / 小脑模型 |
+| `--think <level>` | 指定本次启动思考级别（`auto` / `none` / `low` / `medium` / `high` / `xhigh` / `max`，按当前模型真实能力校验） |
 | `--prompt <name>` / `--theme <name>` | 指定 Prompt 预设或终端主题 |
 | `-d` / `--debug` | 开启单步上下文调试模式 |
 | `--rpc` / `--serve [port]` | 启动 stdio JSON-RPC 2.0 或 HTTP/SSE + Web UI |

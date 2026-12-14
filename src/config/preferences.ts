@@ -1,6 +1,10 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getForkAgentHome } from "../embedded-assets.ts";
+import {
+  parseReasoningEffortSetting,
+  type ReasoningEffortSetting,
+} from "../llm/types.ts";
 import { parseYaml } from "./yaml.ts";
 
 export const DEFAULT_USER_NAME = "you";
@@ -8,6 +12,10 @@ export const DEFAULT_USER_NAME = "you";
 export interface UserPreferences {
   theme?: string;
   userName?: string;
+  /** 全局兜底思考级别（兼容旧版，优先使用按模型维度的 modelReasoning） */
+  reasoningEffort?: ReasoningEffortSetting;
+  /** 按模型 ID 固定的思考级别映射（如 { "auto/glm-5.4": "high", "auto/deepseek-v4-pro": "xhigh" }） */
+  modelReasoning?: Record<string, ReasoningEffortSetting>;
   /** 最近使用过的斜杠命令（MRU 倒序，最多保留 12 条，输入 `/` 时优先置顶） */
   recentCommands?: string[];
 }
@@ -24,6 +32,23 @@ export function loadUserPreferences(filePath = getDefaultPreferencesPath()): Use
   try {
     const parsed = parseYaml(readFileSync(filePath, "utf-8"));
     const rawUserName = parsed.user_name ?? parsed.userName;
+    const rawReasoning = parsed.reasoning_effort ?? parsed.reasoningEffort;
+    const rawModelReasoning = parsed.model_reasoning ?? parsed.modelReasoning;
+    const modelReasoning: Record<string, ReasoningEffortSetting> = {};
+    if (
+      rawModelReasoning &&
+      typeof rawModelReasoning === "object" &&
+      !Array.isArray(rawModelReasoning)
+    ) {
+      for (const [mId, lvl] of Object.entries(rawModelReasoning)) {
+        if (typeof lvl !== "string") continue;
+        const cleanKey = mId.trim().replace(/^["']|["']$/g, "");
+        const parsedLvl = parseReasoningEffortSetting(lvl);
+        if (cleanKey && parsedLvl) {
+          modelReasoning[cleanKey] = parsedLvl;
+        }
+      }
+    }
     const rawRecent = parsed.recent_commands ?? parsed.recentCommands;
     const recentCommands = Array.isArray(rawRecent)
       ? rawRecent
@@ -40,6 +65,12 @@ export function loadUserPreferences(filePath = getDefaultPreferencesPath()): Use
         typeof rawUserName === "string" && rawUserName.trim()
           ? rawUserName.trim()
           : undefined,
+      reasoningEffort:
+        typeof rawReasoning === "string"
+          ? parseReasoningEffortSetting(rawReasoning)
+          : undefined,
+      modelReasoning:
+        Object.keys(modelReasoning).length > 0 ? modelReasoning : undefined,
       recentCommands: recentCommands?.length ? recentCommands : undefined,
     };
   } catch {
@@ -55,16 +86,33 @@ export function saveUserPreferences(
   filePath = getDefaultPreferencesPath(),
 ): UserPreferences {
   const current = loadUserPreferences(filePath);
-  const next: UserPreferences = { ...current, ...patch };
+  const mergedModelReasoning =
+    patch.modelReasoning !== undefined
+      ? { ...(current.modelReasoning ?? {}), ...patch.modelReasoning }
+      : current.modelReasoning;
+  const next: UserPreferences = {
+    ...current,
+    ...patch,
+    ...(mergedModelReasoning ? { modelReasoning: mergedModelReasoning } : {}),
+  };
 
   const lines = [
-    "# ForkAgent 全局用户偏好（由 /theme、/name、--init 自动记忆，跨所有项目与会话生效）",
+    "# ForkAgent 全局用户偏好（由 /theme、/name、/think、--init 自动记忆，跨所有项目与会话生效）",
   ];
   if (next.theme) {
     lines.push(`theme: ${next.theme}`);
   }
   if (next.userName) {
     lines.push(`user_name: ${JSON.stringify(next.userName)}`);
+  }
+  if (next.reasoningEffort) {
+    lines.push(`reasoning_effort: ${next.reasoningEffort}`);
+  }
+  if (next.modelReasoning && Object.keys(next.modelReasoning).length > 0) {
+    lines.push("model_reasoning:");
+    for (const [mId, lvl] of Object.entries(next.modelReasoning)) {
+      lines.push(`  ${mId}: ${lvl}`);
+    }
   }
   if (next.recentCommands && next.recentCommands.length > 0) {
     lines.push(
@@ -100,6 +148,78 @@ export function recordRecentCommand(
 
 export function getDefaultModelContextCachePath(): string {
   return join(getForkAgentHome(), "model-context-cache.json");
+}
+
+export interface CachedModelCapabilities {
+  supportsReasoning?: boolean;
+  reasoningLevels?: string[];
+  pricing?: { inputPer1M: number; outputPer1M: number };
+}
+
+export function getDefaultModelCapabilitiesCachePath(): string {
+  return join(getForkAgentHome(), "model-capabilities-cache.json");
+}
+
+/** 读取本地缓存的真实模型能力（reasoningLevels / pricing，启动首帧 0ms 可用） */
+export function loadModelCapabilitiesCache(
+  filePath = getDefaultModelCapabilitiesCachePath(),
+): Record<string, CachedModelCapabilities> {
+  if (!existsSync(filePath)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf-8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    return parsed as Record<string, CachedModelCapabilities>;
+  } catch {
+    return {};
+  }
+}
+
+/** 增量持久化 /v1/models 返回的真实模型能力（reasoningLevels + pricing） */
+export function saveModelCapabilitiesCache(
+  models: Array<{
+    id: string;
+    supportsReasoning?: boolean;
+    reasoningLevels?: string[];
+    pricing?: { inputPer1M: number; outputPer1M: number };
+  }>,
+  filePath = getDefaultModelCapabilitiesCachePath(),
+): Record<string, CachedModelCapabilities> {
+  const current = loadModelCapabilitiesCache(filePath);
+  let changed = false;
+  for (const m of models) {
+    if (!m.id) continue;
+    if (
+      m.supportsReasoning === undefined &&
+      (!m.reasoningLevels || m.reasoningLevels.length === 0) &&
+      !m.pricing
+    ) {
+      continue;
+    }
+    const nextEntry: CachedModelCapabilities = {
+      ...(m.supportsReasoning !== undefined
+        ? { supportsReasoning: m.supportsReasoning }
+        : {}),
+      ...(m.reasoningLevels && m.reasoningLevels.length > 0
+        ? { reasoningLevels: m.reasoningLevels }
+        : {}),
+      ...(m.pricing ? { pricing: m.pricing } : {}),
+    };
+    if (JSON.stringify(current[m.id]) !== JSON.stringify(nextEntry)) {
+      current[m.id] = nextEntry;
+      changed = true;
+    }
+  }
+  if (changed) {
+    try {
+      mkdirSync(dirname(filePath), { recursive: true });
+      writeFileSync(filePath, `${JSON.stringify(current, null, 2)}\n`, "utf-8");
+    } catch {
+      // 忽略只读环境持久化失败
+    }
+  }
+  return current;
 }
 
 /**

@@ -115,14 +115,17 @@ export const secretRedactorHook: ContextHook = defineHook({
  */
 export const toolOutputSpillerHook: ContextHook = defineHook({
   name: "tool-output-spiller",
-  description: "统一截断超过 12000 字符的工具输出并把完整原文落盘到 .forkagent/tool-outputs/",
+  description: "入口噪声节流（去 ANSI/折叠重复行）并截断超过 12000 字符的工具输出落盘到 .forkagent/tool-outputs/",
   source: "builtin",
   afterTool({ call, result, cwd }) {
-    const { output, spilledPath } = spillLargeToolOutput(result.output, {
-      spillDir: join(cwd, ".forkagent", "tool-outputs"),
-      toolName: call.name,
-    });
-    if (!spilledPath) return;
+    const { output, spilledPath, savedChars } = spillLargeToolOutput(
+      result.output,
+      {
+        spillDir: join(cwd, ".forkagent", "tool-outputs"),
+        toolName: call.name,
+      },
+    );
+    if (!spilledPath && !savedChars) return;
     return {
       result: {
         ...result,

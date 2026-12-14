@@ -22,8 +22,19 @@ export interface SkillMeta {
   doneCriteria?: string[];
   /** 可选：该技能推荐的默认执行范式（如 "plan-execute" | "reflexion" | "workflow"） */
   pattern?: string;
+  /** 可选：仅允许用户显式调用（/skill、/技能名、$技能名），不进入默认索引与小脑自动路由 */
+  disableModelInvocation?: boolean;
+  /** 可选：是否经过验证准入（verified: true） */
+  verified?: boolean;
+  /** 可选：置信度评分（默认 1.0，范围 0.1~2.0；证伪衰减低于 0.35 时自动移出默认索引） */
+  confidence?: number;
+  /** 可选：正向命中次数 / 证伪次数 */
+  hits?: number;
+  fails?: number;
   source: "builtin" | "global" | "project";
 }
+
+export const MIN_SKILL_INDEX_CONFIDENCE = 0.35;
 
 function getBuiltinSkillsDir(): string {
   return join(getBuiltinAssetsRoot(), "skills");
@@ -47,6 +58,11 @@ export function parseSkillFrontmatter(raw: string): {
   maxRounds?: number;
   doneCriteria?: string[];
   pattern?: string;
+  disableModelInvocation?: boolean;
+  verified?: boolean;
+  confidence?: number;
+  hits?: number;
+  fails?: number;
   body: string;
 } {
   const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
@@ -94,6 +110,26 @@ export function parseSkillFrontmatter(raw: string): {
         ? meta.pattern.trim().toLowerCase()
         : undefined;
 
+    const rawDisableModel =
+      meta.disable_model_invocation ?? meta["disable-model-invocation"];
+    const disableModelInvocation =
+      typeof rawDisableModel === "boolean" ? rawDisableModel : undefined;
+
+    const verified =
+      typeof meta.verified === "boolean" ? meta.verified : undefined;
+    const confidence =
+      typeof meta.confidence === "number" && Number.isFinite(meta.confidence)
+        ? Number(Math.max(0.1, Math.min(2.0, meta.confidence)).toFixed(2))
+        : undefined;
+    const hits =
+      typeof meta.hits === "number" && Number.isFinite(meta.hits) && meta.hits >= 0
+        ? Math.floor(meta.hits)
+        : undefined;
+    const fails =
+      typeof meta.fails === "number" && Number.isFinite(meta.fails) && meta.fails >= 0
+        ? Math.floor(meta.fails)
+        : undefined;
+
     return {
       name,
       description,
@@ -104,6 +140,11 @@ export function parseSkillFrontmatter(raw: string): {
       doneCriteria:
         doneCriteria && doneCriteria.length > 0 ? doneCriteria : undefined,
       pattern,
+      disableModelInvocation,
+      verified,
+      confidence,
+      hits,
+      fails,
       body: (match[2] ?? "").trim(),
     };
   } catch {
@@ -227,6 +268,11 @@ export function discoverSkills(
           maxRounds: parsed.maxRounds,
           doneCriteria: parsed.doneCriteria,
           pattern: parsed.pattern,
+          disableModelInvocation: parsed.disableModelInvocation,
+          verified: parsed.verified,
+          confidence: parsed.confidence,
+          hits: parsed.hits,
+          fails: parsed.fails,
           source,
         });
       } catch {
@@ -257,14 +303,20 @@ export function discoverSkills(
  * 绝不把所有 SKILL.md 正文全塞进上下文；任务命中时模型按需用 read 读取对应 SKILL.md 再执行。
  */
 export function formatSkillsIndex(skills: SkillMeta[]): string | undefined {
-  if (skills.length === 0) return undefined;
+  const eligible = skills.filter(
+    (s) =>
+      !s.disableModelInvocation &&
+      (s.confidence ?? 1.0) >= MIN_SKILL_INDEX_CONFIDENCE,
+  );
+  if (eligible.length === 0) return undefined;
 
   const lines = [
     "以下技能采用**渐进式披露**：此处仅提供触发索引，**当用户任务明显匹配某项技能时，先用 `read` 工具读取其 `SKILL.md` 完整步骤再执行**。",
     "",
   ];
-  for (const s of skills) {
-    lines.push(`- **${s.name}**: ${s.description} (\`${s.filePath}\`)`);
+  for (const s of eligible) {
+    const verifiedMark = s.verified ? " ✓" : "";
+    lines.push(`- **${s.name}**${verifiedMark}: ${s.description} (\`${s.filePath}\`)`);
   }
   return lines.join("\n");
 }

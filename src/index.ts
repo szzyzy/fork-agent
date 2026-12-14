@@ -15,6 +15,7 @@ async function main(): Promise<void> {
   const config = loadConfig({
     model: args.model,
     fastModel: args.fastModel,
+    reasoningEffort: args.reasoningEffort,
     prompt: args.promptProfile,
     theme: args.theme,
     configPath: args.configPath,

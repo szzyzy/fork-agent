@@ -13,6 +13,10 @@ export interface MemoryItem {
   content: string;
   tags: string[];
   pinned: boolean;
+  confidence: number;
+  verified: boolean;
+  hitCount: number;
+  failCount: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -23,6 +27,8 @@ export interface WriteMemoryInput {
   content: string;
   tags?: string[];
   pinned?: boolean;
+  verified?: boolean;
+  confidence?: number;
 }
 
 interface RawRow {
@@ -31,8 +37,35 @@ interface RawRow {
   content: string;
   tags: string;
   pinned: number;
+  confidence?: number;
+  verified?: number;
+  hit_count?: number;
+  fail_count?: number;
   created_at: string;
   updated_at: string;
+}
+
+export const DEFAULT_MIN_INJECT_CONFIDENCE = 0.35;
+
+const MIGRATION_COLUMNS: Array<{ name: string; ddl: string }> = [
+  { name: "confidence", ddl: "REAL NOT NULL DEFAULT 1.0" },
+  { name: "verified", ddl: "INTEGER NOT NULL DEFAULT 0" },
+  { name: "hit_count", ddl: "INTEGER NOT NULL DEFAULT 0" },
+  { name: "fail_count", ddl: "INTEGER NOT NULL DEFAULT 0" },
+];
+
+function ensureQualityColumns(db: Database): void {
+  const existing = new Set(
+    db
+      .query<{ name: string }, []>("PRAGMA table_info(memories)")
+      .all()
+      .map((c) => c.name),
+  );
+  for (const col of MIGRATION_COLUMNS) {
+    if (!existing.has(col.name)) {
+      db.exec(`ALTER TABLE memories ADD COLUMN ${col.name} ${col.ddl}`);
+    }
+  }
 }
 
 function openMemoryDb(dbPath: string): Database {
@@ -45,12 +78,21 @@ function openMemoryDb(dbPath: string): Database {
       content TEXT NOT NULL,
       tags TEXT NOT NULL DEFAULT '[]',
       pinned INTEGER NOT NULL DEFAULT 0,
+      confidence REAL NOT NULL DEFAULT 1.0,
+      verified INTEGER NOT NULL DEFAULT 0,
+      hit_count INTEGER NOT NULL DEFAULT 0,
+      fail_count INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_memories_updated ON memories(pinned DESC, updated_at DESC);
   `);
+  ensureQualityColumns(db);
   return db;
+}
+
+function clampConfidence(val: number): number {
+  return Number(Math.max(0.1, Math.min(2.0, val)).toFixed(2));
 }
 
 function rowToItem(row: RawRow, scope: MemoryScope): MemoryItem {
@@ -73,6 +115,13 @@ function rowToItem(row: RawRow, scope: MemoryScope): MemoryItem {
     content: row.content,
     tags,
     pinned: row.pinned === 1,
+    confidence:
+      typeof row.confidence === "number" && Number.isFinite(row.confidence)
+        ? clampConfidence(row.confidence)
+        : 1.0,
+    verified: row.verified === 1,
+    hitCount: typeof row.hit_count === "number" ? row.hit_count : 0,
+    failCount: typeof row.fail_count === "number" ? row.fail_count : 0,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -122,14 +171,26 @@ export class MemoryStore {
     const now = new Date().toISOString();
     const tagsJson = JSON.stringify(input.tags ?? []);
     const pinnedInt = input.pinned ? 1 : 0;
+    const verifiedInt = input.verified ? 1 : 0;
+    const initConfidence = clampConfidence(
+      input.confidence ?? (input.verified ? 1.2 : 1.0),
+    );
 
     const existing = db
       .query<RawRow, [string]>("SELECT * FROM memories WHERE content = ? LIMIT 1")
       .get(content);
     if (existing) {
       db.query(
-        "UPDATE memories SET category = ?, tags = ?, pinned = MAX(pinned, ?), updated_at = ? WHERE id = ?",
-      ).run(category, tagsJson, pinnedInt, now, existing.id);
+        "UPDATE memories SET category = ?, tags = ?, pinned = MAX(pinned, ?), verified = MAX(verified, ?), confidence = MAX(confidence, ?), updated_at = ? WHERE id = ?",
+      ).run(
+        category,
+        tagsJson,
+        pinnedInt,
+        verifiedInt,
+        initConfidence,
+        now,
+        existing.id,
+      );
       const updated = db
         .query<RawRow, [number]>("SELECT * FROM memories WHERE id = ?")
         .get(existing.id)!;
@@ -138,9 +199,18 @@ export class MemoryStore {
 
     const res = db
       .query(
-        "INSERT INTO memories (category, content, tags, pinned, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO memories (category, content, tags, pinned, confidence, verified, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       )
-      .run(category, content, tagsJson, pinnedInt, now, now);
+      .run(
+        category,
+        content,
+        tagsJson,
+        pinnedInt,
+        initConfidence,
+        verifiedInt,
+        now,
+        now,
+      );
     const id = Number(res.lastInsertRowid);
     const created = db
       .query<RawRow, [number]>("SELECT * FROM memories WHERE id = ?")
@@ -190,9 +260,69 @@ export class MemoryStore {
 
     combined.sort((a, b) => {
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      const scoreA = a.confidence + (a.verified ? 0.2 : 0);
+      const scoreB = b.confidence + (b.verified ? 0.2 : 0);
+      if (Math.abs(scoreA - scoreB) > 0.001) return scoreB - scoreA;
       return b.updatedAt.localeCompare(a.updatedAt);
     });
     return combined.slice(0, limit);
+  }
+
+  /**
+   * 正负反馈闭环：
+   * - positive：提升置信度（+0.15，上限 2.0），累加 hitCount 并标记 verified=true
+   * - negative：触发证伪衰减（-0.30，下限 0.1），累加 failCount，低于阈值时自动移出默认上下文注入
+   */
+  recordFeedback(
+    id: number,
+    outcome: "positive" | "negative",
+    scope: MemoryScope = "project",
+  ): MemoryItem | null {
+    const db = this.getDb(scope);
+    const row = db
+      .query<RawRow, [number]>("SELECT * FROM memories WHERE id = ?")
+      .get(id);
+    if (!row) return null;
+    const item = rowToItem(row, scope);
+    const nextConfidence = clampConfidence(
+      outcome === "positive" ? item.confidence + 0.15 : item.confidence - 0.3,
+    );
+    const nextVerified = outcome === "positive" ? 1 : item.verified ? 1 : 0;
+    const nextHits = item.hitCount + (outcome === "positive" ? 1 : 0);
+    const nextFails = item.failCount + (outcome === "negative" ? 1 : 0);
+    const now = new Date().toISOString();
+    db.query(
+      "UPDATE memories SET confidence = ?, verified = ?, hit_count = ?, fail_count = ?, updated_at = ? WHERE id = ?",
+    ).run(nextConfidence, nextVerified, nextHits, nextFails, now, id);
+    const updated = db
+      .query<RawRow, [number]>("SELECT * FROM memories WHERE id = ?")
+      .get(id)!;
+    return rowToItem(updated, scope);
+  }
+
+  /**
+   * 清理反复被证伪且未置顶的低置信度脏记忆（掐断负向增强回路）
+   */
+  pruneLowConfidence(options?: {
+    minConfidence?: number;
+    minFails?: number;
+    scope?: MemoryScope | "all";
+  }): number {
+    const minConfidence = options?.minConfidence ?? DEFAULT_MIN_INJECT_CONFIDENCE;
+    const minFails = options?.minFails ?? 2;
+    const scope = options?.scope ?? "all";
+    let removed = 0;
+    const scopes: MemoryScope[] =
+      scope === "all" ? ["project", "global"] : [scope];
+    for (const s of scopes) {
+      const res = this.getDb(s)
+        .query(
+          "DELETE FROM memories WHERE pinned = 0 AND confidence < ? AND fail_count >= ?",
+        )
+        .run(minConfidence, minFails);
+      removed += res.changes;
+    }
+    return removed;
   }
 
   forget(id: number, scope: MemoryScope): boolean {
@@ -202,10 +332,16 @@ export class MemoryStore {
   }
 
   /**
-   * 格式化用于注入当前会话的轻量长期记忆块（置顶 + 最近条目）
+   * 格式化用于注入当前会话的轻量长期记忆块（置顶 + 高置信度条目，自动过滤已被证伪的低置信脏记忆）
    */
-  formatContextBlock(limit = 10): string | undefined {
-    const items = this.search("", { scope: "all", limit });
+  formatContextBlock(
+    limit = 10,
+    minConfidence: number = DEFAULT_MIN_INJECT_CONFIDENCE,
+  ): string | undefined {
+    const candidates = this.search("", { scope: "all", limit: Math.min(50, limit * 2) });
+    const items = candidates
+      .filter((m) => m.pinned || m.confidence >= minConfidence)
+      .slice(0, limit);
     if (items.length === 0) return undefined;
 
     const lines = [
@@ -214,7 +350,8 @@ export class MemoryStore {
     ];
     for (const m of items) {
       const pin = m.pinned ? "📌" : "";
-      lines.push(`- [${m.scope}/${m.category}#${m.id}]${pin} ${m.content}`);
+      const verifiedMark = m.verified ? "✓" : "";
+      lines.push(`- [${m.scope}/${m.category}#${m.id}]${pin}${verifiedMark} ${m.content}`);
     }
     lines.push("</long_term_memory>");
     return lines.join("\n");

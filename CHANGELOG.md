@@ -1,6 +1,25 @@
 # Changelog
 
 ## [2026-12-14]
+### 修复（非 TTY 管道输入卡死与文档同步）
+- 修复 **非 TTY 管道向 REPL 输入多行命令时首行后卡死超时**（`src/cli/prompt-input.ts`、`src/cli/repl.ts`、`README.md`、`docs/USER_GUIDE.md`）：将非交互模式由每次循环重复 `readline.createInterface` 改为复用单条流式行迭代器并在 REPL `finally` 统一 `closeInteractiveInput()` 释放 `stdin`，确保 `printf '/help\n.../exit\n' | bun run src/index.ts` 与脚本化调用秒级退出；同步补齐 `README.md` 与 `docs/USER_GUIDE.md` 中的 `/think` / `--think`、双控路由与 P0 内置工程技能文档
+### 新增（成本与延迟双控路由架构 T0–T6）
+- **以分层架构落地成本观测、快慢车道路由、推理档位适配、容灾切换、预算熔断与离线 Eval 闭环**（`src/llm/{types,pricing,fallback-client,openai-client}.ts`、`src/llm/protocols/{anthropic,gemini}.ts`、`src/tools/types.ts`、`src/agent/{trace,model-router,budget-guard,loop}.ts`、`src/config.ts`、`src/cli/{turn-runner,repl}.ts`、`src/cli/slash-handlers/session.ts`、`eval/routing-cases.json`、`scripts/eval-routing.ts`、`tests/cost-latency-routing.test.ts`）：
+  - **T0 成本估算与路由 Trace**：新增零依赖表驱动模型单价模块 `src/llm/pricing.ts`（支持 `forkagent.yml` 自定义 `pricing` 覆盖）；扩展 `TraceRecorder` 记录 `lane / readonly / escalated / degraded / fallbackUsed / estimatedCostUsd`，`summarizeTrace` 新增 P50/P95 TTFT，`summarizeDailyTraces` 支持跨会话按日聚合费用（`/usage` 直接呈现）
+  - **T1 + T3 快慢车道分流、推理档位与工具硬裁剪**：新增 `src/agent/model-router.ts` 与统一执行内核 `src/agent/routed-turn.ts`（REPL / `-p` / `AgentRuntime` / `--rpc` / `--serve` 全端共用同一调度内核）；`ReasoningEffort` 新增 `"none"` 并在 OpenAI（含 400 不支持自动剥离重试与缓存）/ Anthropic / Gemini 协议层统一透传；`ToolRegistry` 新增无副作用子集视图 `filter()` / `subset()`，快车道只读问答硬裁剪写工具并同步把技能 `allowed_tools` 升级为硬过滤；快车道异常或力所不及时自动单次升档慢车道且保证 Trace 只落盘 1 条 `turn_end`、两段 Token/费用全量入账
+  - **T4 + T5 模型容灾与预算熔断**：新增 `FallbackLLMClient` 装饰器（首包前透明切换备用旗舰、首包后绝不乱切）；`AgentLoop` 新增 `maxTurnTokens` 单轮预算硬顶并触发 `budget_exceeded` 优雅收尾；新增 `BudgetGuard` 直接复用 T0 JSONL 统计当日费用（80% 自动降级轻量、100% 拦截慢车道，含 5 分钟防抖冷却）
+  - **按模型固定的真实思考级别层次（`/think` / `--think` / `llm.model_reasoning` / `agent.setReasoning`）**：`OpenAICompatClient.listModels()` 直接解析网关 `/v1/models` 返回的真实 `reasoning_levels`（兼容 `supported_reasoning_levels[].effort`）与真实 `pricing`，并持久化至 `~/.forkagent/model-capabilities-cache.json`；配置与偏好改为按模型 ID 维度固定存储（`llm.model_reasoning` 与 `~/.forkagent/preferences.yml` 的 `model_reasoning`），切换模型自动同步其专属档位；`/think` 与 `agent.setReasoning` 严格按当前模型的真实合法列表（如 `glm-5.4` 的 `low/high/max`、`deepseek-v4-pro` 的 `high/xhigh`）展示并校验，拒绝非法值，不支持思考的模型不发送任何思考字段
+  - **T6 离线回归评测**：新增 60 条固定样本集 `eval/routing-cases.json`（含 8 条模糊边界样本）与 `bun run eval` 脚本，输出规则命中/兜底率、分级准确率、写操作零误判率与离线成本/延迟估算对比
+### 新增（P0 工程技能包与 `disable_model_invocation` 显式调用机制）
+- **借鉴 `mattpocock/skills` 集成 5 套 P0 内置工程技能，升级 `skill-creator` 并支持 `disable_model_invocation`**（`src/agent/{skills,skill-router}.ts`、`src/cli/slash-handlers/extensions.ts`、`src/embedded-assets.ts`、`skills/{diagnosing-bugs,tdd,codebase-design,grilling,handoff,skill-creator}/`、`tests/{skills,skill-router}.test.ts`）：
+  - **引擎新增 `disable_model_invocation`（兼容 `disable-model-invocation`）**：标记为 `true` 的技能自动移出默认渐进式披露索引与小脑自动路由（零上下文占用、零误触发），仅允许用户通过 `/skill`、`/技能名` 或 `$技能名` 显式激活，并在 `/skills` 中标注 `仅手动`
+  - **新增 5 套本土化内置技能并同步注册单文件内嵌资源**：`diagnosing-bugs`（6 阶段排障闭环 + 脱敏 + `scripts/hitl-loop.template.sh`）、`tdd`（垂直切片红绿循环 + `references/{tests,mocking}.md`）、`codebase-design`（深度模块词汇表 + `references/{deepening,design-it-twice}.md`）、`grilling`（设计树前沿分轮拷问，显式调用，与内置 `/grill-me` 互补不冲突）、`handoff`（跨会话脱敏交接文档，显式调用）
+  - **升级 `skill-creator`**：吸收 `writing-for-agents` 的上下文指针措辞、信息层级与渐进式披露写作规范
+### 新增（系统思维三大架构闭环：同错升维 / 瓶颈与节流 / 记忆与技能反馈）
+- **落地同错 2 次强制升维、Trace 瓶颈三段剖析 + 入口噪声节流、以及记忆与 Skill 验证准入/证伪衰减闭环**（`src/agent/{loop,goal-runner,trace,context-pipeline,skills,skill-learner}.ts`、`src/tools/output-spill.ts`、`src/memory/{types,store,sqlite-provider}.ts`、`src/cli/{turn-runner,repl}.ts`、`src/cli/slash-handlers/{session,extensions}.ts`、`tests/systems-thinking.test.ts`）：
+  - **同错升维与防死循环阶梯**：`AgentLoop` 新增归一化错误指纹 `extractErrorFingerprint` 与表驱动 `ESCALATION_LADDER`，同类报错连续 2 次注入 L1 根因诊断指令、第 3+ 次升至 L2 强制换路/回滚并实时发射 `escalation` 事件；`/goal` 同步追踪同类硬验收 / DoD 连续失败，连败 ≥2 次强制升维驳回
+  - **Trace 耗时瓶颈剖析与 Context 入口节流**：`TraceRecorder` / `summarizeTrace` 自动拆解 LLM 推理 / 工具执行 / 失败重试损耗三段占比并识别主瓶颈（`/usage` 直接呈现）；`output-spill` 与 `ContextPipeline` 新增 ANSI 剥离、连续重复行折叠（`×N`）、中段报错关键行提取以及 15% 上下文冗余缓冲（Slack）健康度评估（`/context` 可见）
+  - **记忆与 Skill 验证准入 + 证伪衰减闭环**：`MemoryStore` / `SqliteMemoryProvider` 向后兼容惰性迁移 `confidence / verified / hit_count / fail_count` 列，新增 `recordFeedback` 正负反馈与 `consolidate()` 自动清理反复证伪脏记忆，并过滤低置信条目出默认注入；`skill-learner` 新增 `evaluateLearnReadiness` 准入阀门（支持 `/learn --force` 显式覆盖）与 `recordSkillFeedback` 原地置信度更新，`formatSkillsIndex` 自动过滤严重证伪技能
 ### 新增（可插拔记忆组件与用户画像系统）
 - **落地 `MemoryProvider` 可替换记忆组件抽象、`McpMemoryProvider` 与跨项目用户画像 `~/.forkagent/USER.md`**（`src/memory/{types,profile-store,sqlite-provider,mcp-provider}.ts`、`src/agent/{profile-distiller,prompt}.ts`、`src/plugin/{memory-plugin,mcp-plugin}.ts`、`src/config.ts`、`src/cli/bootstrap.ts`、`forkagent.yml`、`tests/memory-profile.test.ts`）：
   - **可替换记忆后端**：抽出协议无关 `MemoryProvider` 接口，内置 `SqliteMemoryProvider`（默认零依赖）与 `McpMemoryProvider`（1:1 转发至外部 `shared-memory` 等 MCP Server 的 `memory_context` / `memory_search` / `memory_write` / `memory_forget` / `memory_maintain`），在 `forkagent.yml` 配置 `memory.provider: mcp` 即可一行切换

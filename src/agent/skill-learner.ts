@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { completeText } from "../llm/complete.ts";
 import type { LLMClient, Message } from "../llm/types.ts";
-import type { SkillMeta } from "./skills.ts";
+import { parseSkillFrontmatter, type SkillMeta } from "./skills.ts";
 
 export interface LearnSkillOptions {
   client: LLMClient;
@@ -17,7 +17,17 @@ export interface LearnSkillOptions {
   activeSkillNames?: string[];
   topic?: string;
   existingSkills?: SkillMeta[];
+  /** 是否强制跳过验证准入门禁（对应 /learn --force） */
+  force?: boolean;
+  /** 可选：显式覆盖验证准入状态 */
+  verified?: boolean;
   timeoutMs?: number;
+}
+
+export interface LearnReadinessResult {
+  ready: boolean;
+  verified: boolean;
+  reason?: string;
 }
 
 export interface LearnSkillResult {
@@ -25,6 +35,7 @@ export interface LearnSkillResult {
   description: string;
   filePath: string;
   updated: boolean;
+  verified: boolean;
   changeSummary?: string;
   durationMs: number;
 }
@@ -33,8 +44,93 @@ interface RawSkillDraft {
   name: string;
   description: string;
   allowed_tools?: string[];
+  verified?: boolean;
+  confidence?: number;
   body: string;
   change_summary?: string;
+}
+
+const TOOL_ERROR_PREFIX_RE =
+  /^(错误:|Error:|安全护栏|exit_code=[1-9]\d*|FAILED\b|✗)/i;
+
+/**
+ * 验证准入阀门（正向增强回路准入门禁）：
+ * 检查当前会话尾部工具执行状态——若末尾仍停留在未修复的工具报错上，阻止把未验证的“半成品补丁”沉淀为长期 Skill。
+ */
+export function evaluateLearnReadiness(
+  messages: Message[],
+  options?: { force?: boolean; hasTopic?: boolean },
+): LearnReadinessResult {
+  const toolMsgs = messages.filter((m) => m.role === "tool");
+  if (toolMsgs.length === 0) {
+    return { ready: true, verified: Boolean(options?.hasTopic) };
+  }
+  const lastTool = toolMsgs[toolMsgs.length - 1]!;
+  const endedWithError = TOOL_ERROR_PREFIX_RE.test(lastTool.content.trim());
+  if (!endedWithError) {
+    return { ready: true, verified: true };
+  }
+  if (options?.force) {
+    return {
+      ready: true,
+      verified: false,
+      reason: "末尾工具仍处于报错状态，已通过 --force 强制写入并标记 verified=false",
+    };
+  }
+  return {
+    ready: false,
+    verified: false,
+    reason:
+      "当前会话最近一次工具执行仍处于报错状态（未经过成功验证）。为防止将失效补丁沉淀为脏技能，请先验证通过后再执行 /learn，或显式传入 --force 强制保存。",
+  };
+}
+
+/**
+ * 技能正负反馈闭环：原地无损更新 SKILL.md Frontmatter 的 confidence / hits / fails / verified。
+ */
+export function recordSkillFeedback(
+  skillFilePath: string,
+  outcome: "positive" | "negative",
+): { confidence: number; verified: boolean; hits: number; fails: number } | null {
+  if (!existsSync(skillFilePath)) return null;
+  const raw = readFileSync(skillFilePath, "utf-8");
+  const parsed = parseSkillFrontmatter(raw);
+  const curConfidence = parsed.confidence ?? 1.0;
+  const nextConfidence = Number(
+    Math.max(
+      0.1,
+      Math.min(2.0, outcome === "positive" ? curConfidence + 0.15 : curConfidence - 0.3),
+    ).toFixed(2),
+  );
+  const nextVerified = outcome === "positive" ? true : Boolean(parsed.verified);
+  const nextHits = (parsed.hits ?? 0) + (outcome === "positive" ? 1 : 0);
+  const nextFails = (parsed.fails ?? 0) + (outcome === "negative" ? 1 : 0);
+
+  const fmMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+  const existingLines = fmMatch
+    ? fmMatch[1]!
+        .split(/\r?\n/)
+        .filter((l) => !/^(verified|confidence|hits|fails)\s*:/i.test(l.trim()))
+    : [`name: ${parsed.name ?? "unnamed-skill"}`, `description: ${parsed.description ?? "(无描述)"}`];
+  const body = fmMatch ? fmMatch[2]! : raw;
+
+  existingLines.push(
+    `verified: ${nextVerified}`,
+    `confidence: ${nextConfidence}`,
+    `hits: ${nextHits}`,
+    `fails: ${nextFails}`,
+  );
+  writeFileSync(
+    skillFilePath,
+    `---\n${existingLines.join("\n")}\n---\n\n${body.trim()}\n`,
+    "utf-8",
+  );
+  return {
+    confidence: nextConfidence,
+    verified: nextVerified,
+    hits: nextHits,
+    fails: nextFails,
+  };
 }
 
 /**
@@ -121,6 +217,12 @@ export function renderSkillMarkdown(draft: RawSkillDraft): string {
       `allowed_tools: [${draft.allowed_tools.join(", ")}]`,
     );
   }
+  if (typeof draft.verified === "boolean") {
+    frontmatterLines.push(`verified: ${draft.verified}`);
+  }
+  if (typeof draft.confidence === "number") {
+    frontmatterLines.push(`confidence: ${draft.confidence}`);
+  }
   frontmatterLines.push("---", "", draft.body.trim(), "");
   return frontmatterLines.join("\n");
 }
@@ -165,6 +267,16 @@ export async function learnSkillFromSession(
     throw new Error("当前分支还没有对话内容，请先完成一次任务后再执行 /learn。");
   }
 
+  const readiness = evaluateLearnReadiness(options.messages, {
+    force: options.force,
+    hasTopic: Boolean(options.topic?.trim()),
+  });
+  if (!readiness.ready) {
+    throw new Error(readiness.reason!);
+  }
+  const effectiveVerified = options.verified ?? readiness.verified;
+  const effectiveConfidence = effectiveVerified ? 1.1 : 0.8;
+
   const existingList = options.existingSkills ?? [];
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 25_000);
@@ -206,6 +318,8 @@ export async function learnSkillFromSession(
       const draft = {
         ...parseSkillDraftJson(merged.text),
         name: targetMeta.name,
+        verified: effectiveVerified,
+        confidence: Math.max(targetMeta.confidence ?? 1.0, effectiveConfidence),
       };
       const writePath = resolveWritePathForExisting(
         targetMeta,
@@ -220,6 +334,7 @@ export async function learnSkillFromSession(
         description: draft.description,
         filePath: writePath,
         updated: true,
+        verified: effectiveVerified,
         changeSummary: draft.change_summary,
         durationMs: Math.round(performance.now() - start),
       };
@@ -295,6 +410,11 @@ export async function learnSkillFromSession(
       };
     }
 
+    draft = {
+      ...draft,
+      verified: effectiveVerified,
+      confidence: Math.max(matchedExisting?.confidence ?? 0, effectiveConfidence),
+    };
     mkdirSync(dirname(targetFile), { recursive: true });
     writeFileSync(targetFile, renderSkillMarkdown(draft), "utf-8");
 
@@ -303,6 +423,7 @@ export async function learnSkillFromSession(
       description: draft.description,
       filePath: targetFile,
       updated,
+      verified: effectiveVerified,
       changeSummary: draft.change_summary,
       durationMs: Math.round(performance.now() - start),
     };

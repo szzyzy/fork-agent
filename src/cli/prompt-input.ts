@@ -516,6 +516,41 @@ export interface InteractivePromptOptions {
   resolveDroppedImage?: (rawText: string) => ImageAttachment | null;
 }
 
+let pipedReadline: readline.Interface | null = null;
+let pipedLineIterator: AsyncIterator<string> | null = null;
+
+/** 关闭非 TTY 管道模式复用中的 readline（REPL 退出时释放 stdin） */
+export function closeInteractiveInput(): void {
+  if (pipedReadline) {
+    pipedReadline.close();
+    pipedReadline = null;
+    pipedLineIterator = null;
+  }
+}
+
+async function readNonTtyLine(promptText: string): Promise<string | null> {
+  if (!pipedLineIterator) {
+    pipedReadline = readline.createInterface({
+      input,
+      crlfDelay: Infinity,
+      terminal: false,
+    });
+    pipedLineIterator = pipedReadline[Symbol.asyncIterator]();
+  }
+  output.write(promptText);
+  try {
+    const next = await pipedLineIterator.next();
+    if (next.done) {
+      closeInteractiveInput();
+      return null;
+    }
+    return next.value;
+  } catch {
+    closeInteractiveInput();
+    return null;
+  }
+}
+
 /**
  * 零依赖交互式多行终端输入器（返回展开后的完整文本 + 保留的图片附件列表）
  */
@@ -523,15 +558,9 @@ export async function readInteractiveInput(
   opts: InteractivePromptOptions,
 ): Promise<ResolvedInteractiveInput | null> {
   if (!input.isTTY || !output.isTTY) {
-    const rl = readline.createInterface({ input, output });
-    try {
-      const line = await rl.question(opts.prompt);
-      return { text: line, images: [] };
-    } catch {
-      return null;
-    } finally {
-      rl.close();
-    }
+    const line = await readNonTtyLine(opts.prompt);
+    if (line === null) return null;
+    return { text: line, images: [] };
   }
 
   return new Promise<ResolvedInteractiveInput | null>((resolve) => {

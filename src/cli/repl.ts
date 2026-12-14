@@ -19,6 +19,7 @@ import {
   buildGoalContinuePrompt,
   buildGoalInitialPrompt,
   cleanAllGoals,
+  computeVerifyFailureFingerprint,
   createGoalRecord,
   DEFAULT_GOAL_DONE_RETENTION_HOURS,
   evaluateGoalDoneCriteria,
@@ -90,7 +91,10 @@ import {
   openImageExternally,
   renderInlineImage,
 } from "./preview.ts";
-import { readInteractiveInput } from "./prompt-input.ts";
+import {
+  closeInteractiveInput,
+  readInteractiveInput,
+} from "./prompt-input.ts";
 import { formatRelativeTime } from "./session-picker.ts";
 import {
   applyUpgrade,
@@ -112,6 +116,11 @@ import {
 } from "../agent/prompt.ts";
 import { learnSkillFromSession } from "../agent/skill-learner.ts";
 import { classifyIntentClarity, isTrivialInput } from "../agent/intent-gate.ts";
+import { BudgetGuard } from "../agent/budget-guard.ts";
+import {
+  executeRoutedTurnStream,
+  prepareRoutedTurn,
+} from "../agent/routed-turn.ts";
 import {
   extractInlineSkillMentions,
   formatAssembledSkillsForTurn,
@@ -136,12 +145,19 @@ import {
 import {
   DEFAULT_USER_NAME,
   getDefaultPreferencesPath,
+  loadModelCapabilitiesCache,
   loadModelContextCache,
   loadUserPreferences,
   recordRecentCommand,
+  saveModelCapabilitiesCache,
   saveModelContextCache,
   saveUserPreferences,
+  type CachedModelCapabilities,
 } from "../config/preferences.ts";
+import {
+  getModelSupportedReasoningLevels,
+  type ReasoningEffortSetting,
+} from "../llm/types.ts";
 import { defaultProtocolRegistry } from "../llm/protocols/registry.ts";
 import type { ImageAttachment, LLMClient, Message, ModelInfo } from "../llm/types.ts";
 import { generateShortTitle } from "../session/namer.ts";
@@ -191,6 +207,13 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
   let hookManager = opts.hooks;
   let session = opts.session;
   let currentModel = config.model;
+  const modelReasoning: Record<string, ReasoningEffortSetting> = {
+    ...config.modelReasoning,
+  };
+  const getCurrentReasoningEffort = (): ReasoningEffortSetting =>
+    modelReasoning[currentModel] ?? config.reasoningEffort ?? "auto";
+  const tracesDir = join(config.cwd, ".forkagent", "traces");
+  const budgetGuard = new BudgetGuard(tracesDir, config.budget, config.pricing);
   let currentFastModel = config.fastModel;
   let debugMode = Boolean(opts.debugMode);
   let permissionMode: PermissionMode = opts.initialMode ?? "auto";
@@ -349,6 +372,43 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     return out;
   };
   let modelContextCache: Record<string, number> = loadModelContextCache();
+  let modelCapabilitiesCache: Record<string, CachedModelCapabilities> =
+    loadModelCapabilitiesCache();
+  const buildModelCapabilitiesMap = (): Record<
+    string,
+    CachedModelCapabilities
+  > => {
+    const merged: Record<string, CachedModelCapabilities> = {
+      ...modelCapabilitiesCache,
+    };
+    for (const m of cachedModels) {
+      if (
+        m.supportsReasoning !== undefined ||
+        (m.reasoningLevels && m.reasoningLevels.length > 0) ||
+        m.pricing
+      ) {
+        merged[m.id] = {
+          ...(merged[m.id] ?? {}),
+          ...(m.supportsReasoning !== undefined
+            ? { supportsReasoning: m.supportsReasoning }
+            : {}),
+          ...(m.reasoningLevels && m.reasoningLevels.length > 0
+            ? { reasoningLevels: m.reasoningLevels }
+            : {}),
+          ...(m.pricing ? { pricing: m.pricing } : {}),
+        };
+      }
+    }
+    return merged;
+  };
+  const syncModelPricingFromCapabilities = () => {
+    const caps = buildModelCapabilitiesMap();
+    for (const [mId, cap] of Object.entries(caps)) {
+      if (cap.pricing && !config.pricing[mId]) {
+        config.pricing[mId] = cap.pricing;
+      }
+    }
+  };
   const prefetchGatewayModels = () => {
     if (!config.llmConfigured || !client.listModels) return;
     void client
@@ -357,6 +417,8 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         if (list.length > 0) {
           cachedModels = list;
           modelContextCache = saveModelContextCache(list);
+          modelCapabilitiesCache = saveModelCapabilitiesCache(list);
+          syncModelPricingFromCapabilities();
         }
       })
       .catch(() => {});
@@ -592,6 +654,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         runningSubagents: cachedRunningSubagents,
         debugMode,
         permissionMode,
+        reasoningEffort: getCurrentReasoningEffort(),
         patternBadge:
           activePat && activePat.name !== "react"
             ? `${activePat.icon} ${activePat.label}`
@@ -980,6 +1043,10 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         let idleRounds = 0;
         let finalStatus: "done" | "stopped" | "failed" = "stopped";
         let completedRounds = 0;
+        let lastVerifyFailureFp = "";
+        let sameVerifyFailureCount = 0;
+        let lastCriteriaFailureFp = "";
+        let sameCriteriaFailureCount = 0;
 
         for (let round = 1; round <= effectiveMaxRounds; round++) {
           completedRounds = round;
@@ -1069,8 +1136,20 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
                   roundAbort.signal,
                 );
                 if (!verifyRes.ok) {
+                  const verifyFp = computeVerifyFailureFingerprint(
+                    verifyRes.output,
+                  );
+                  sameVerifyFailureCount =
+                    verifyFp && verifyFp === lastVerifyFailureFp
+                      ? sameVerifyFailureCount + 1
+                      : 1;
+                  lastVerifyFailureFp = verifyFp;
+                  const escalateTag =
+                    sameVerifyFailureCount >= 2
+                      ? ` · ⚡ 同错第 ${sameVerifyFailureCount} 次，强制升维换路`
+                      : "";
                   console.log(
-                    `${ANSI.red}✗ [硬验收未通过] exit_code=${verifyRes.exitCode}，自动驳回并进入下一轮修复...${ANSI.reset}\n`,
+                    `${ANSI.red}✗ [硬验收未通过] exit_code=${verifyRes.exitCode}${escalateTag}，自动驳回并进入下一轮修复...${ANSI.reset}\n`,
                   );
                   idleRounds = 0;
                   roundPrompt = buildGoalContinuePrompt({
@@ -1078,9 +1157,14 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
                     maxRounds: effectiveMaxRounds,
                     goal: parsedGoal.goal,
                     verifyFailure: verifyRes.output,
+                    repeatedFailureCount: sameVerifyFailureCount,
+                    rollbackHint:
+                      "可先用 git diff / 快照审视已改动文件，必要时撤销失效补丁后换方案",
                   });
                   continue;
                 }
+                lastVerifyFailureFp = "";
+                sameVerifyFailureCount = 0;
                 console.log(
                   `${ANSI.green}✓ [硬验收通过] exit_code=0${ANSI.reset}`,
                 );
@@ -1098,8 +1182,21 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
                   signal: roundAbort.signal,
                 });
                 if (!evalRes.passed) {
+                  const criteriaFp = evalRes.missing
+                    .map((s) => s.trim())
+                    .sort()
+                    .join("||");
+                  sameCriteriaFailureCount =
+                    criteriaFp && criteriaFp === lastCriteriaFailureFp
+                      ? sameCriteriaFailureCount + 1
+                      : 1;
+                  lastCriteriaFailureFp = criteriaFp;
+                  const escalateTag =
+                    sameCriteriaFailureCount >= 2
+                      ? ` · ⚡ 同项第 ${sameCriteriaFailureCount} 次缺失，强制升维`
+                      : "";
                   console.log(
-                    `${ANSI.red}✗ [DoD 审核未通过] 缺失项: ${evalRes.missing.join("；")}，自动驳回继续补齐...${ANSI.reset}\n`,
+                    `${ANSI.red}✗ [DoD 审核未通过] 缺失项: ${evalRes.missing.join("；")}${escalateTag}，自动驳回继续补齐...${ANSI.reset}\n`,
                   );
                   idleRounds = 0;
                   roundPrompt = buildGoalContinuePrompt({
@@ -1107,9 +1204,12 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
                     maxRounds: effectiveMaxRounds,
                     goal: parsedGoal.goal,
                     criteriaMissing: evalRes.missing,
+                    repeatedFailureCount: sameCriteriaFailureCount,
                   });
                   continue;
                 }
+                lastCriteriaFailureFp = "";
+                sameCriteriaFailureCount = 0;
                 console.log(
                   `${ANSI.green}✓ [DoD 软验收通过] 所有完成标准已核验达标${ANSI.reset}`,
                 );
@@ -1296,6 +1396,8 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
             cachedModels = list;
             if (list.length > 0) {
               modelContextCache = saveModelContextCache(list);
+          modelCapabilitiesCache = saveModelCapabilitiesCache(list);
+          syncModelPricingFromCapabilities();
             }
           },
           getDebugMode: () => debugMode,
@@ -1306,6 +1408,24 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           setPermissionMode: (m: PermissionMode) => {
             permissionMode = m;
             permissionHook.resetSessionApprovals();
+          },
+          getReasoningEffort: () => getCurrentReasoningEffort(),
+          setReasoningEffort: (level, persist = true) => {
+            modelReasoning[currentModel] = level;
+            if (persist) {
+              try {
+                saveUserPreferences({
+                  modelReasoning: { [currentModel]: level },
+                });
+              } catch {
+                // 忽略只读环境持久化失败
+              }
+            }
+          },
+          getModelReasoningLevels: (targetModel?: string) => {
+            const id = targetModel || currentModel;
+            const caps = buildModelCapabilitiesMap();
+            return getModelSupportedReasoningLevels(caps[id]);
           },
           getCurrentPlanFile: () => currentPlanFile,
           clearCurrentPlanFile: () => {
@@ -1735,26 +1855,100 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         : undefined) ??
       patternRegistry.get(activePatternName);
 
+    budgetGuard.updateConfig(config.budget);
+    const preparedRoute = await prepareRoutedTurn({
+      userQuery: trimmed,
+      hasImages: turnImages.length > 0,
+      // 若本轮已走过 intentGate 且仍在主交互流，避免重复串行阻塞第二次小脑 HTTP 往返
+      rulesOnly: config.intentGateMode !== "off" && !isTrivialInput(trimmed),
+      client,
+      mainModel: currentModel,
+      fastModel: currentFastModel,
+      routing: config.routing,
+      reasoningEffort: config.reasoningEffort,
+      modelReasoning,
+      modelCapabilities: buildModelCapabilitiesMap(),
+      budgetGuard,
+      tools: opts.tools,
+      skillAllowedTools: activeSkills.flatMap((s) => s.allowedTools ?? []),
+    });
+    const { decision: routeDecision, turnTools } = preparedRoute;
+
+    if (routeDecision.blocked) {
+      process.off("SIGINT", onTurnSigint);
+      console.log(
+        `${ANSI.yellow}⚠ [预算熔断] ${routeDecision.blockReason ?? "已达到每日费用上限"}${ANSI.reset}\n`,
+      );
+      continue;
+    }
+
+    if (routeDecision.degraded) {
+      console.log(
+        `${ANSI.yellow}⚡ [预算降级] ${routeDecision.reason}${ANSI.reset}`,
+      );
+    }
+
     const tracer = new TraceRecorder(
       session.sessionId,
-      join(config.cwd, ".forkagent", "traces"),
+      tracesDir,
+      config.pricing,
     );
     tracer.startTurn({
-      model: currentModel,
+      model: routeDecision.model,
       pattern: turnPattern?.name ?? "react",
+      lane: routeDecision.lane,
+      readonly: routeDecision.readonly,
+      routerFallback: routeDecision.routerFallback,
+      degraded: routeDecision.degraded,
+      toolCount: turnTools.list().length,
       foldedReadCount: pipelineRes.foldedReadCount,
       savedTokens: pipelineRes.savedTokens,
     });
 
     try {
+      const routedStream = executeRoutedTurnStream({
+        client,
+        prepared: preparedRoute,
+        mainModel: currentModel,
+        fastModel: currentFastModel,
+        routing: config.routing,
+        reasoningEffort: config.reasoningEffort,
+        modelReasoning,
+        modelCapabilities: buildModelCapabilitiesMap(),
+        messages: turnMessages,
+        fullTools: opts.tools,
+        cwd: config.cwd,
+        maxTurnTokens: config.budget.maxTokensPerTurn,
+        hooks: turnHooks,
+        signal: turnAbort.signal,
+        pattern: turnPattern,
+        patternArgs: oneShotPatternArgs,
+        trace: tracer,
+        pricingOverrides: config.pricing,
+        onFallback: (info) => {
+          console.log(
+            `${ANSI.yellow}↻ [模型容灾] ${info.fromModel} 失败，已自动切换至 ${info.toModel}${ANSI.reset}`,
+          );
+        },
+        onEscalate: (info) => {
+          const tag = info.reason === "error" ? "快车道容灾升档" : "快车道升档";
+          console.log(
+            `${ANSI.yellow}⬆ [${tag}] 已自动升档至慢车道 (${info.toModel})${ANSI.reset}`,
+          );
+        },
+      });
       const turnSummary = await runAgentTurn({
         client,
-        model: currentModel,
+        model: routeDecision.model,
         fastModel: currentFastModel,
         messages: turnMessages,
-        tools: opts.tools,
+        tools: turnTools,
         cwd: config.cwd,
-        maxSteps: config.maxSteps,
+        maxSteps: routeDecision.maxSteps,
+        maxTurnTokens: config.budget.maxTokensPerTurn,
+        reasoningEffort: routeDecision.reasoningEffort,
+        lane: routeDecision.lane,
+        pricingOverrides: config.pricing,
         copyBuffer,
         hooks: turnHooks,
         signal: turnAbort.signal,
@@ -1763,6 +1957,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         patternArgs: oneShotPatternArgs,
         onActivityChange: bindTurnActivity(),
         onUsageUpdate: bindTurnUsageUpdates(),
+        eventStream: routedStream,
         trace: tracer,
       });
       recordTurnUsage(turnSummary);
@@ -1868,6 +2063,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
     output.write("\n");
   }
   } finally {
+    closeInteractiveInput();
     bottomDock.detach();
   }
 }

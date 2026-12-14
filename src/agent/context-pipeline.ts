@@ -1,4 +1,5 @@
 import type { Message, ToolDefinition } from "../llm/types.ts";
+import { compressToolOutputNoise } from "../tools/output-spill.ts";
 import {
   analyzeContextBudget,
   estimateTokens,
@@ -19,10 +20,23 @@ export interface ContextPipelineOptions {
   foldDuplicateReads?: boolean;
   /** 是否对早期的陈旧大工具输出（bash / grep / glob 等）做时间衰减折叠（默认 true，保留最近 N 条原文） */
   decayStaleToolOutputs?: boolean;
+  /** 是否对保留原文的近期大工具输出做入口噪声节流（剥离 ANSI + 折叠连续重复行，默认 true） */
+  throttleNoisyToolOutputs?: boolean;
   /** 保留原文的最近工具输出条数（默认 6） */
   keepRecentToolMessages?: number;
+  /** 可选：上下文窗口上限，用于计算冗余缓冲（Slack）健康度 */
+  maxTokens?: number;
+  /** 冗余缓冲保留比例（默认 0.15，即 15% 思考缓冲带） */
+  slackRatio?: number;
   /** 可选：本轮动态注入的粘性技能指令块（后置到末尾 user 消息，严格保护 System Prompt Cache 前缀） */
   injectedSkillsText?: string;
+}
+
+export interface ContextSlackStatus {
+  maxTokens: number;
+  reservedSlackTokens: number;
+  remainingBeforeSlack: number;
+  slackHealthy: boolean;
 }
 
 export interface ContextPipelineResult {
@@ -34,8 +48,12 @@ export interface ContextPipelineResult {
   foldedReadCount: number;
   /** 被时间衰减折叠的早期大工具输出次数 */
   decayedToolCount: number;
-  /** 通过折叠重复 read 与衰减早期工具输出累计节省的估算 Token 数 */
+  /** 被入口噪声节流（去 ANSI/折叠重复行）的工具输出次数 */
+  throttledToolCount: number;
+  /** 通过折叠重复 read、衰减与入口节流累计节省的估算 Token 数 */
   savedTokens: number;
+  /** 可选：上下文冗余缓冲（Slack）状态（传入 maxTokens 时提供） */
+  slack?: ContextSlackStatus;
   /** 按文件归因的 read 占用排行（降序，供 /context detail 与 Web UI 观测） */
   topReadFiles: ContextFileAttribution[];
 }
@@ -87,6 +105,7 @@ export function runContextPipeline(
 ): ContextPipelineResult {
   const foldEnabled = options.foldDuplicateReads ?? true;
   const decayEnabled = options.decayStaleToolOutputs ?? true;
+  const throttleEnabled = options.throttleNoisyToolOutputs ?? true;
   const keepRecentTools = options.keepRecentToolMessages ?? 6;
 
   // 1. 建立 toolCallId -> read 参数映射，并定位需要保留原文的最近 N 条 tool 消息下标
@@ -124,9 +143,10 @@ export function runContextPipeline(
     }
   }
 
-  // 3. 构造输出消息数组：折叠陈旧重复 read + 衰减早期大工具输出，同时统计按文件归因
+  // 3. 构造输出消息数组：折叠陈旧重复 read + 衰减早期大工具输出 + 近期输出入口节流，同时统计按文件归因
   let foldedReadCount = 0;
   let decayedToolCount = 0;
+  let throttledToolCount = 0;
   let savedTokens = 0;
   const fileStats = new Map<string, ContextFileAttribution>();
 
@@ -147,6 +167,22 @@ export function runContextPipeline(
         decayedToolCount++;
         savedTokens += Math.max(0, origTokens - newTokens);
         return { ...m, content: placeholder };
+      }
+      // 保留原文的近期大工具输出：仅在显式开启或包含 ANSI 脏码时做二次噪声节流，尊重“最近 N 条干净原文保留”契约
+      const hasAnsiNoise = m.content.includes("\x1b[");
+      if (
+        (options.throttleNoisyToolOutputs === true ||
+          (throttleEnabled && hasAnsiNoise)) &&
+        m.content.length >= 400
+      ) {
+        const compressed = compressToolOutputNoise(m.content);
+        if (compressed.savedChars >= 80) {
+          const origTokens = estimateTokens(m.content);
+          const newTokens = estimateTokens(compressed.text);
+          throttledToolCount++;
+          savedTokens += Math.max(0, origTokens - newTokens);
+          return { ...m, content: compressed.text };
+        }
       }
       return m;
     }
@@ -201,13 +237,32 @@ export function runContextPipeline(
   const topReadFiles = [...fileStats.values()].sort(
     (a, b) => b.tokens - a.tokens,
   );
+  const slackRatio = Math.max(0.05, Math.min(0.4, options.slackRatio ?? 0.15));
+  const slack: ContextSlackStatus | undefined =
+    options.maxTokens && options.maxTokens > 0
+      ? (() => {
+          const reservedSlackTokens = Math.floor(
+            options.maxTokens * slackRatio,
+          );
+          const usableBudget = options.maxTokens - reservedSlackTokens;
+          const remainingBeforeSlack = usableBudget - budget.totalTokens;
+          return {
+            maxTokens: options.maxTokens,
+            reservedSlackTokens,
+            remainingBeforeSlack,
+            slackHealthy: remainingBeforeSlack >= 0,
+          };
+        })()
+      : undefined;
 
   return {
     messages: assembled,
     budget,
     foldedReadCount,
     decayedToolCount,
+    throttledToolCount,
     savedTokens,
+    ...(slack ? { slack } : {}),
     topReadFiles,
   };
 }

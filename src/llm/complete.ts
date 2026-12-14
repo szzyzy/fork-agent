@@ -1,4 +1,4 @@
-import type { LLMClient, Message, TokenUsage } from "./types.ts";
+import type { LLMClient, Message, ReasoningEffort, TokenUsage } from "./types.ts";
 
 export interface CompleteTextOptions {
   client: LLMClient;
@@ -6,6 +6,7 @@ export interface CompleteTextOptions {
   prompt: string;
   systemPrompt?: string;
   temperature?: number;
+  reasoningEffort?: ReasoningEffort;
   signal?: AbortSignal;
 }
 
@@ -28,6 +29,9 @@ export async function completeText(
     model: options.model,
     messages,
     temperature: options.temperature ?? 0.2,
+    ...(options.reasoningEffort
+      ? { reasoningEffort: options.reasoningEffort }
+      : {}),
     signal: options.signal,
   })) {
     if (event.type === "text_delta") {

@@ -10,6 +10,15 @@ import type { LLMProtocolAdapter, ProviderConfig } from "./types.ts";
 
 const ANTHROPIC_API_VERSION = "2023-06-01";
 
+const ANTHROPIC_THINKING_BUDGETS: Record<string, number> = {
+  minimal: 1024,
+  low: 2048,
+  medium: 8192,
+  high: 16384,
+  xhigh: 24576,
+  max: 32768,
+};
+
 function toAnthropicPayload(req: ChatRequest) {
   const systemParts: string[] = [];
   const messages: Array<{ role: "user" | "assistant"; content: unknown }> = [];
@@ -94,10 +103,24 @@ function toAnthropicPayload(req: ChatRequest) {
         }))
       : undefined;
 
+  const normalizedEffort = req.reasoningEffort?.trim().toLowerCase();
+  const thinkingBudget =
+    normalizedEffort && normalizedEffort !== "none"
+      ? (ANTHROPIC_THINKING_BUDGETS[normalizedEffort] ?? 8192)
+      : undefined;
+  const maxTokens = thinkingBudget
+    ? Math.max(req.maxTokens ?? 8192, thinkingBudget + 4096)
+    : (req.maxTokens ?? 8192);
+
   return {
     model: req.model,
-    max_tokens: req.maxTokens ?? 8192,
-    ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
+    max_tokens: maxTokens,
+    ...(!thinkingBudget && req.temperature !== undefined
+      ? { temperature: req.temperature }
+      : {}),
+    ...(thinkingBudget
+      ? { thinking: { type: "enabled", budget_tokens: thinkingBudget } }
+      : {}),
     ...(systemParts.length > 0 ? { system: systemParts.join("\n\n") } : {}),
     messages,
     ...(tools ? { tools } : {}),

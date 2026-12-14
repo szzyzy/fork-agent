@@ -53,14 +53,98 @@ export type StreamEvent =
   | { type: "usage"; usage: TokenUsage }
   | { type: "done"; finishReason: string | null };
 
+/**
+ * 模型思考级别真实值（如 none / minimal / low / medium / high / xhigh / max 等，
+ * 具体合法值以各模型 /v1/models 返回的 reasoning_levels 或配置为准）。
+ */
+export type ReasoningEffort = string;
+
+/** 用户可控思考级别档位：auto=按车道自动取当前模型合法档位 | 具体档位名=为当前模型显式锁定 */
+export type ReasoningEffortSetting = "auto" | ReasoningEffort;
+
+/** 兜底默认思考级别列表（仅当网关 /v1/models 未返回 reasoning_levels 时使用） */
+export const DEFAULT_REASONING_LEVELS: readonly string[] = [
+  "none",
+  "low",
+  "medium",
+  "high",
+];
+
+/** 归一化解析思考级别字符串（支持 off→none 别名），空串返回 undefined */
+export function parseReasoningEffortSetting(
+  raw: string | undefined,
+): ReasoningEffortSetting | undefined {
+  if (!raw) return undefined;
+  const v = raw.trim().toLowerCase();
+  if (!v) return undefined;
+  if (v === "off") return "none";
+  if (!/^[a-z0-9_-]{1,24}$/.test(v)) return undefined;
+  return v;
+}
+
+/**
+ * 结合模型真实能力（ModelInfo）解析当前模型实际支持的固定思考级别列表：
+ * - 若模型明确不支持思考（supportsReasoning === false）返回 []；
+ * - 若网关返回了真实 reasoningLevels 则原样返回（去重保序）；
+ * - 否则回退到 DEFAULT_REASONING_LEVELS。
+ */
+export function getModelSupportedReasoningLevels(
+  modelInfo?: Pick<ModelInfo, "supportsReasoning" | "reasoningLevels">,
+): string[] {
+  if (modelInfo?.supportsReasoning === false) return [];
+  if (modelInfo?.reasoningLevels && modelInfo.reasoningLevels.length > 0) {
+    return [...new Set(modelInfo.reasoningLevels.map((l) => l.trim().toLowerCase()).filter(Boolean))];
+  }
+  return [...DEFAULT_REASONING_LEVELS];
+}
+
+/**
+ * 为指定模型从其真实支持的固定列表中挑选合法思考级别：
+ * - 显式指定且在合法列表内：原样返回（如 "max" / "xhigh"）；
+ * - auto 模式：快车道取该模型合法列表最低档，慢车道优先 "high" 否则取最高档；
+ * - 显式指定但不在该模型合法列表内：返回 undefined（调用方拒绝或提示）。
+ */
+export function resolveEffortForModel(options: {
+  setting: ReasoningEffortSetting;
+  lane: "fast" | "slow";
+  supportedLevels: string[];
+  fallbackFast?: string;
+  fallbackSlow?: string;
+}): string | undefined {
+  const { setting, lane, supportedLevels } = options;
+  if (supportedLevels.length === 0) return undefined;
+
+  const normalized = parseReasoningEffortSetting(setting) ?? "auto";
+  if (normalized !== "auto") {
+    return supportedLevels.includes(normalized) ? normalized : undefined;
+  }
+
+  if (lane === "fast") {
+    if (options.fallbackFast && supportedLevels.includes(options.fallbackFast)) {
+      return options.fallbackFast;
+    }
+    return supportedLevels[0];
+  }
+
+  if (options.fallbackSlow && supportedLevels.includes(options.fallbackSlow)) {
+    return options.fallbackSlow;
+  }
+  if (supportedLevels.includes("high")) return "high";
+  return supportedLevels[supportedLevels.length - 1];
+}
+
 export interface StreamChatOptions {
   model: string;
   messages: Message[];
   tools?: ToolDefinition[];
   temperature?: number;
-  reasoningEffort?: "low" | "medium" | "high";
+  maxTokens?: number;
+  reasoningEffort?: ReasoningEffort;
   signal?: AbortSignal;
 }
+
+/** 协议适配层统一请求别名（与 StreamChatOptions 保持同一契约） */
+export type ChatRequest = StreamChatOptions;
 
 export interface ModelInfo {
   id: string;
@@ -70,6 +154,13 @@ export interface ModelInfo {
   contextWindow?: number;
   supportsTools?: boolean;
   supportsReasoning?: boolean;
+  /** 网关 /v1/models 返回的真实固定思考级别列表（如 ["low","high","max"] 或 ["high","xhigh"]） */
+  reasoningLevels?: string[];
+  /** 网关 /v1/models 返回的真实单价（USD / 1M tokens） */
+  pricing?: {
+    inputPer1M: number;
+    outputPer1M: number;
+  };
 }
 
 /** LLM 客户端最小接口，方便 AgentLoop 解耦具体实现及编写 Mock 测试 */

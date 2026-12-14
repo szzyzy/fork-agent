@@ -123,6 +123,44 @@ describe("Skill Router (本地粗筛 + 小脑精准装配)", () => {
     expect(hit.map((s) => s.name)).toEqual(["git-commit-review"]);
   });
 
+  test("disableModelInvocation 技能不参与自动路由，但允许 $skill 显式点名", async () => {
+    const skills: SkillMeta[] = [
+      {
+        name: "handoff",
+        description: "生成跨会话交接文档",
+        filePath: "/tmp/handoff/SKILL.md",
+        dirPath: "/tmp/handoff",
+        resources: [],
+        disableModelInvocation: true,
+        source: "builtin",
+      },
+      {
+        name: "tdd",
+        description: "测试驱动开发",
+        filePath: "/tmp/tdd/SKILL.md",
+        dirPath: "/tmp/tdd",
+        resources: [],
+        source: "builtin",
+      },
+    ];
+
+    expect(prefilterSkills(skills, "生成交接文档 handoff", 10).map((s) => s.name)).toEqual([
+      "tdd",
+    ]);
+
+    const routed = await routeSkillsWithFastModel({
+      client: new MockRouterLLM('["handoff", "tdd"]'),
+      fastModel: "mock-fast",
+      skills,
+      userQuery: "帮我生成 handoff 文档",
+    });
+    expect(routed.selected.map((s) => s.name)).toEqual(["tdd"]);
+
+    // 显式 $handoff 依然允许触发
+    const mentioned = extractInlineSkillMentions("请帮我执行 $handoff", skills);
+    expect(mentioned.map((s) => s.name)).toEqual(["handoff"]);
+  });
+
   test("formatAssembledSkillsForTurn 注入 skill_dir、附带资源、allowed_tools 并截断超长正文", async () => {
     const dir = await mkdtemp(join(tmpdir(), "forkagent-assemble-"));
     try {

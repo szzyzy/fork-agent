@@ -20,11 +20,13 @@ import {
   saveUserPreferences,
 } from "../config/preferences.ts";
 import { EMBEDDED_VERSION } from "../embedded-assets.ts";
-import type {
-  ImageAttachment,
-  LLMClient,
-  Message,
-  ModelInfo,
+import {
+  parseReasoningEffortSetting,
+  type ImageAttachment,
+  type LLMClient,
+  type Message,
+  type ModelInfo,
+  type ReasoningEffortSetting,
 } from "../llm/types.ts";
 import type { PluginKernel } from "../plugin/kernel.ts";
 import { SessionTree } from "../session/tree.ts";
@@ -75,6 +77,7 @@ export interface RpcPromptParams {
   sessionId?: string;
   model?: string;
   pattern?: string;
+  reasoningEffort?: ReasoningEffortSetting;
   maxSteps?: number;
 }
 
@@ -138,6 +141,11 @@ export class RpcEngine {
       contextCompactThreshold: opts.config.contextCompactThreshold,
       contextKeepRecent: opts.config.contextKeepRecent,
       patternName: this.currentPatternName,
+      routing: opts.config.routing,
+      reasoningEffort: opts.config.reasoningEffort,
+      modelReasoning: opts.config.modelReasoning,
+      budget: opts.config.budget,
+      pricing: opts.config.pricing,
     });
   }
 
@@ -197,6 +205,9 @@ export class RpcEngine {
       cwd: this.opts.config.cwd,
       model: this.currentModel,
       fastModel: this.opts.config.fastModel,
+      reasoningEffort: this.runtime.getEffectiveReasoningSetting(this.currentModel),
+      reasoningLevels: this.runtime.getModelReasoningLevels(this.currentModel),
+      modelReasoning: { ...this.runtime.modelReasoning },
       promptProfile: this.currentPromptName,
       pattern: this.currentPatternName,
       userName: this.currentUserName,
@@ -275,6 +286,7 @@ export class RpcEngine {
           },
           model: params.model,
           pattern: params.pattern,
+          reasoningEffort: params.reasoningEffort,
           maxSteps: params.maxSteps,
           signal: controller.signal,
         },
@@ -353,6 +365,29 @@ export class RpcEngine {
           if (!model) throw new Error("agent.setModel 必须提供 model 参数");
           this.currentModel = model;
           this.runtime.model = model;
+          return { jsonrpc: "2.0", id, result: this.getInfo() };
+        }
+
+        case "agent.setReasoning": {
+          const targetModel =
+            typeof params.model === "string" && params.model.trim()
+              ? params.model.trim()
+              : this.currentModel;
+          const raw =
+            typeof params.level === "string"
+              ? params.level
+              : typeof params.reasoningEffort === "string"
+                ? params.reasoningEffort
+                : "";
+          const parsed = parseReasoningEffortSetting(raw);
+          const supported = this.runtime.getModelReasoningLevels(targetModel);
+          const allowed = ["auto", ...supported];
+          if (!parsed || !allowed.includes(parsed)) {
+            throw new Error(
+              `模型 ${targetModel} 仅支持以下思考级别: ${allowed.join(" | ")}`,
+            );
+          }
+          this.runtime.modelReasoning[targetModel] = parsed;
           return { jsonrpc: "2.0", id, result: this.getInfo() };
         }
 
@@ -451,6 +486,10 @@ export class RpcEngine {
                 typeof params.model === "string" ? params.model : undefined,
               pattern:
                 typeof params.pattern === "string" ? params.pattern : undefined,
+              reasoningEffort:
+                typeof params.reasoningEffort === "string"
+                  ? parseReasoningEffortSetting(params.reasoningEffort)
+                  : undefined,
               maxSteps:
                 typeof params.maxSteps === "number"
                   ? params.maxSteps

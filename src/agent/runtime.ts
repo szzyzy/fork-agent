@@ -1,16 +1,27 @@
 import { join } from "node:path";
 import {
+  loadModelCapabilitiesCache,
   loadModelContextCache,
+  saveModelCapabilitiesCache,
   saveModelContextCache,
+  type CachedModelCapabilities,
 } from "../config/preferences.ts";
-import type {
-  ImageAttachment,
-  LLMClient,
-  Message,
-  ModelInfo,
+import type { ModelPricing } from "../llm/pricing.ts";
+import {
+  getModelSupportedReasoningLevels,
+  type ImageAttachment,
+  type LLMClient,
+  type Message,
+  type ModelInfo,
+  type ReasoningEffortSetting,
 } from "../llm/types.ts";
 import type { SessionTree } from "../session/tree.ts";
 import type { ToolRegistry } from "../tools/types.ts";
+import {
+  BudgetGuard,
+  DEFAULT_BUDGET_CONFIG,
+  type BudgetConfig,
+} from "./budget-guard.ts";
 import {
   runContextPipeline,
   type ContextFileAttribution,
@@ -21,12 +32,19 @@ import {
   createHeadlessInteractionPort,
   type InteractionPort,
 } from "./interaction.ts";
-import { runAgentLoop } from "./loop.ts";
+import {
+  DEFAULT_ROUTING_CONFIG,
+  type RoutingConfig,
+} from "./model-router.ts";
 import {
   createDefaultPatternRegistry,
   type PatternRegistry,
 } from "./patterns/registry.ts";
 import type { PatternEvent } from "./patterns/types.ts";
+import {
+  executeRoutedTurnStream,
+  prepareRoutedTurn,
+} from "./routed-turn.ts";
 import {
   appendTurnMessagesWithWindowTokens,
   maybeAutoCompact,
@@ -54,6 +72,16 @@ export interface AgentRuntimeOptions {
   tracesDir?: string;
   /** 是否启用重复 read 折叠（默认 true） */
   foldDuplicateReads?: boolean;
+  /** 可选：双控路由配置（未传时默认关闭以保持极简内核直通） */
+  routing?: RoutingConfig;
+  /** 可选：兜底思考级别（auto | 具体档位） */
+  reasoningEffort?: ReasoningEffortSetting;
+  /** 可选：按模型 ID 固定的思考级别映射 */
+  modelReasoning?: Record<string, ReasoningEffortSetting>;
+  /** 可选：每日费用与单轮 Token 预算配置 */
+  budget?: BudgetConfig;
+  /** 可选：模型单价覆盖表 */
+  pricing?: Record<string, ModelPricing>;
 }
 
 export interface RuntimeContextSnapshot {
@@ -74,6 +102,8 @@ export interface RuntimeTurnParams {
   persistedUserMessage?: Message;
   model?: string;
   pattern?: string;
+  /** 可选：单轮思考级别覆盖（auto | none | low | medium | high） */
+  reasoningEffort?: ReasoningEffortSetting;
   maxSteps?: number;
   signal?: AbortSignal;
   injectedSkillsText?: string;
@@ -107,6 +137,8 @@ export class AgentRuntime {
   public session: SessionTree;
   public model: string;
   public fastModel: string;
+  public reasoningEffort: ReasoningEffortSetting;
+  public modelReasoning: Record<string, ReasoningEffortSetting>;
   public systemPrompt: string;
   public patternName: string;
   public readonly patterns: PatternRegistry;
@@ -114,14 +146,23 @@ export class AgentRuntime {
 
   private cachedModels: ModelInfo[] = [];
   private modelContextCache: Record<string, number> = loadModelContextCache();
+  private modelCapabilitiesCache: Record<string, CachedModelCapabilities> =
+    loadModelCapabilitiesCache();
   private lastReportedWindowTokens: number;
   private readonly tracesDir: string;
   private readonly foldDuplicateReads: boolean;
+  private readonly routing: RoutingConfig;
+  private readonly budget: BudgetConfig;
+  private readonly pricing?: Record<string, ModelPricing>;
+  /** 持久化单例预算守卫（保留 5 分钟防抖锁，跨轮生效） */
+  public readonly budgetGuard: BudgetGuard;
 
   constructor(private readonly opts: AgentRuntimeOptions) {
     this.session = opts.session;
     this.model = opts.model;
     this.fastModel = opts.fastModel;
+    this.reasoningEffort = opts.reasoningEffort ?? "auto";
+    this.modelReasoning = { ...(opts.modelReasoning ?? {}) };
     this.systemPrompt = opts.systemPrompt;
     this.patterns = opts.patterns ?? createDefaultPatternRegistry();
     this.patternName =
@@ -132,6 +173,14 @@ export class AgentRuntime {
     this.lastReportedWindowTokens = this.session.getHeadWindowTokens();
     this.tracesDir = opts.tracesDir ?? join(opts.cwd, ".forkagent", "traces");
     this.foldDuplicateReads = opts.foldDuplicateReads ?? true;
+    this.routing = opts.routing ?? { ...DEFAULT_ROUTING_CONFIG, mode: "off" };
+    this.budget = opts.budget ?? DEFAULT_BUDGET_CONFIG;
+    this.pricing = opts.pricing;
+    this.budgetGuard = new BudgetGuard(
+      this.tracesDir,
+      this.budget,
+      this.pricing,
+    );
   }
 
   setSession(next: SessionTree): void {
@@ -147,7 +196,43 @@ export class AgentRuntime {
     if (models.length > 0) {
       this.cachedModels = models;
       this.modelContextCache = saveModelContextCache(models);
+      this.modelCapabilitiesCache = saveModelCapabilitiesCache(models);
     }
+  }
+
+  getModelCapabilitiesMap(): Record<string, CachedModelCapabilities> {
+    const merged: Record<string, CachedModelCapabilities> = {
+      ...this.modelCapabilitiesCache,
+    };
+    for (const m of this.cachedModels) {
+      if (
+        m.supportsReasoning !== undefined ||
+        (m.reasoningLevels && m.reasoningLevels.length > 0) ||
+        m.pricing
+      ) {
+        merged[m.id] = {
+          ...(merged[m.id] ?? {}),
+          ...(m.supportsReasoning !== undefined
+            ? { supportsReasoning: m.supportsReasoning }
+            : {}),
+          ...(m.reasoningLevels && m.reasoningLevels.length > 0
+            ? { reasoningLevels: m.reasoningLevels }
+            : {}),
+          ...(m.pricing ? { pricing: m.pricing } : {}),
+        };
+      }
+    }
+    return merged;
+  }
+
+  getModelReasoningLevels(modelOverride?: string): string[] {
+    const id = modelOverride || this.model;
+    return getModelSupportedReasoningLevels(this.getModelCapabilitiesMap()[id]);
+  }
+
+  getEffectiveReasoningSetting(modelOverride?: string): ReasoningEffortSetting {
+    const id = modelOverride || this.model;
+    return this.modelReasoning[id] ?? this.reasoningEffort ?? "auto";
   }
 
   getCachedModels(): ModelInfo[] {
@@ -240,10 +325,59 @@ export class AgentRuntime {
 
     const targetPatternName = params.pattern?.trim() || this.patternName;
     const selectedPattern = this.patterns.get(targetPatternName);
-    const tracer = new TraceRecorder(this.session.sessionId, this.tracesDir);
+    const effectiveRouting: RoutingConfig = {
+      ...this.routing,
+      slowMaxSteps: maxSteps,
+    };
+    const effectiveModelReasoning: Record<string, ReasoningEffortSetting> = {
+      ...this.modelReasoning,
+      ...(params.reasoningEffort ? { [model]: params.reasoningEffort } : {}),
+    };
+    const modelCapabilities = this.getModelCapabilitiesMap();
+    const prepared = await prepareRoutedTurn({
+      userQuery: params.prompt,
+      hasImages: Boolean(params.images && params.images.length > 0),
+      client: this.opts.client,
+      mainModel: model,
+      fastModel: this.fastModel,
+      routing: effectiveRouting,
+      reasoningEffort: params.reasoningEffort ?? this.reasoningEffort,
+      modelReasoning: effectiveModelReasoning,
+      modelCapabilities,
+      budgetGuard: this.budgetGuard,
+      tools: this.opts.tools,
+    });
+
+    if (prepared.decision.blocked) {
+      const reason =
+        prepared.decision.blockReason ?? "已达到每日费用预算上限（100%）。";
+      return {
+        sessionId: this.session.sessionId,
+        headId: this.session.headId,
+        steps: 0,
+        text: `[预算熔断] ${reason}`,
+        finishReason: "budget_exceeded",
+        hitMaxSteps: false,
+        compacted: compactRes.compacted,
+        foldedReadCount: pipe.foldedReadCount,
+        savedTokens: pipe.savedTokens,
+        lastWindowTokens: this.lastReportedWindowTokens,
+      };
+    }
+
+    const tracer = new TraceRecorder(
+      this.session.sessionId,
+      this.tracesDir,
+      this.pricing,
+    );
     tracer.startTurn({
-      model,
+      model: prepared.decision.model,
       pattern: selectedPattern?.name ?? "react",
+      lane: prepared.decision.lane,
+      readonly: prepared.decision.readonly,
+      routerFallback: prepared.decision.routerFallback,
+      degraded: prepared.decision.degraded,
+      toolCount: prepared.turnTools.list().length,
       foldedReadCount: pipe.foldedReadCount,
       savedTokens: pipe.savedTokens,
     });
@@ -259,25 +393,29 @@ export class AgentRuntime {
     let lastWindowTokens = 0;
     let hasUsage = false;
 
-    const runCtx = {
+    const stream = executeRoutedTurnStream({
       client: this.opts.client,
-      model,
+      prepared,
+      mainModel: model,
       fastModel: this.fastModel,
+      routing: effectiveRouting,
+      reasoningEffort: params.reasoningEffort ?? this.reasoningEffort,
+      modelReasoning: effectiveModelReasoning,
+      modelCapabilities,
       messages: activeMessages,
-      tools: this.opts.tools,
-      hooks: this.opts.hooks,
+      fullTools: this.opts.tools,
       cwd: this.opts.cwd,
-      maxSteps,
+      maxTurnTokens: this.budget.maxTokensPerTurn,
+      hooks: this.opts.hooks,
       signal: params.signal,
+      pattern: selectedPattern,
       patternArgs:
         selectedPattern?.name === "workflow" ? params.prompt : undefined,
-    };
-    const stream = selectedPattern
-      ? selectedPattern.run(runCtx)
-      : runAgentLoop(runCtx);
+      trace: tracer,
+      pricingOverrides: this.pricing,
+    });
 
     for await (const event of stream) {
-      tracer.recordEvent(event);
       onEvent?.(event);
 
       switch (event.type) {

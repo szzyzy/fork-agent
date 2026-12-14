@@ -18,9 +18,19 @@ import codingPrompt from "../prompts/coding.md" with { type: "text" };
 import researchPrompt from "../prompts/research.md" with { type: "text" };
 import reviewPrompt from "../prompts/review.md" with { type: "text" };
 
+import codebaseDesignDeepeningRef from "../skills/codebase-design/references/deepening.md" with { type: "text" };
+import codebaseDesignTwiceRef from "../skills/codebase-design/references/design-it-twice.md" with { type: "text" };
+import codebaseDesignSkill from "../skills/codebase-design/SKILL.md" with { type: "text" };
+import diagnosingBugsHitlScript from "../skills/diagnosing-bugs/scripts/hitl-loop.template.sh" with { type: "text" };
+import diagnosingBugsSkill from "../skills/diagnosing-bugs/SKILL.md" with { type: "text" };
 import featureDeliverySkill from "../skills/feature-delivery/SKILL.md" with { type: "text" };
 import gitCommitReviewSkill from "../skills/git-commit-review/SKILL.md" with { type: "text" };
+import grillingSkill from "../skills/grilling/SKILL.md" with { type: "text" };
+import handoffSkill from "../skills/handoff/SKILL.md" with { type: "text" };
 import skillCreatorSkill from "../skills/skill-creator/SKILL.md" with { type: "text" };
+import tddMockingRef from "../skills/tdd/references/mocking.md" with { type: "text" };
+import tddTestsRef from "../skills/tdd/references/tests.md" with { type: "text" };
+import tddSkill from "../skills/tdd/SKILL.md" with { type: "text" };
 
 import catppuccinTheme from "../themes/catppuccin.yml" with { type: "text" };
 import draculaTheme from "../themes/dracula.yml" with { type: "text" };
@@ -54,9 +64,19 @@ export const EMBEDDED_FILES: Record<string, string> = {
   "prompts/coding.md": codingPrompt,
   "prompts/research.md": researchPrompt,
   "prompts/review.md": reviewPrompt,
+  "skills/codebase-design/SKILL.md": codebaseDesignSkill,
+  "skills/codebase-design/references/deepening.md": codebaseDesignDeepeningRef,
+  "skills/codebase-design/references/design-it-twice.md": codebaseDesignTwiceRef,
+  "skills/diagnosing-bugs/SKILL.md": diagnosingBugsSkill,
+  "skills/diagnosing-bugs/scripts/hitl-loop.template.sh": diagnosingBugsHitlScript,
   "skills/feature-delivery/SKILL.md": featureDeliverySkill,
   "skills/git-commit-review/SKILL.md": gitCommitReviewSkill,
+  "skills/grilling/SKILL.md": grillingSkill,
+  "skills/handoff/SKILL.md": handoffSkill,
   "skills/skill-creator/SKILL.md": skillCreatorSkill,
+  "skills/tdd/SKILL.md": tddSkill,
+  "skills/tdd/references/mocking.md": tddMockingRef,
+  "skills/tdd/references/tests.md": tddTestsRef,
   "themes/tokyo-night.yml": tokyoNightTheme,
   "themes/catppuccin.yml": catppuccinTheme,
   "themes/dracula.yml": draculaTheme,

@@ -95,12 +95,13 @@ export function prefilterSkills(
   query: string,
   maxCandidates = 15,
 ): SkillMeta[] {
-  if (skills.length <= maxCandidates) return [...skills];
+  const autoRoutable = skills.filter((s) => !s.disableModelInvocation);
+  if (autoRoutable.length <= maxCandidates) return [...autoRoutable];
 
   const lowerQuery = query.toLowerCase();
   const queryTokens = tokenize(query);
 
-  const scored = skills.map((skill) => {
+  const scored = autoRoutable.map((skill) => {
     const nameLower = skill.name.toLowerCase();
     const descLower = skill.description.toLowerCase();
     let score = 0;

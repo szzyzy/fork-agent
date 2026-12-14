@@ -10,13 +10,19 @@ description: 当用户要求“创建一个新 skill”、“更新/修订某个
    - 项目专属技能写入 `skills/<kebab-case-name>/SKILL.md`；
    - 跨项目通用技能写入 `~/.forkagent/skills/<kebab-case-name>/SKILL.md`。
    - 技能名统一使用简短英文 `kebab-case`（如 `docker-deploy`、`api-debug`）。
-2. **编写规范 YAML Frontmatter**：
-   - 必填 `name` 与 `description`（`description` 必须写清**什么时候触发**，方便小脑路由器与渐进式披露精准命中）；
-   - 如该技能只应使用特定工具，可声明可选字段 `allowed_tools: [read, bash]`。
-3. **组织高密度 SOP 正文**：
-   - 按编号步骤写清前置检查、核心命令/操作、验证方式与常见避坑点；
-   - **去敏与泛化**：不要写死一次性临时路径、明文密码或私有 Token；
-   - 若包含可复用脚本或长参考文档，放入同目录的 `scripts/` 或 `references/`，ForkAgent 会在装配时自动把目录和资源清单注入上下文。
+2. **编写精准的 YAML Frontmatter（上下文指针原则）**：
+   - 必填 `name` 与 `description`；`description` 是常驻上下文的**触发指针（Context Pointer）**，每轮都消耗注意力，必须遵守三条纪律：
+     - **关键词前置**：开篇直说“做什么 + 何时触发”；
+     - **一分支一触发**：每个独立触发场景写清一次，去掉同义词堆砌；
+     - **不重复正文废话**：只留路由所需的最小辨识信息。
+   - **区分自动路由与仅手动调用**：
+     - 通用方法论/高频规则（如 `tdd`、`diagnosing-bugs`）保持默认，允许渐进式披露与小脑自动路由；
+     - 仅应由用户显式发起的流程（如 `handoff`、`grilling`）设置 `disable_model_invocation: true`，不占默认索引也不参与自动路由，仅通过 `/skill`、`/技能名` 或 `$技能名` 触发。
+   - 可选治理字段：`allowed_tools: [read, bash]`、`verify: "bun test"`、`max_rounds: 10`、`done_criteria: [...]`、`pattern: "plan-execute"`。
+3. **组织信息层级与渐进式披露（Progressive Disclosure）**：
+   - **主文件 `SKILL.md`**：只放所有分支都必须遵守的有序步骤与核心约束，同类规则就近聚合（Co-location），避免冗长摊大饼导致注意力稀释。
+   - **下沉按需参考**：只有部分分支才需要查阅的示例、清单、脚本统一放入同目录的 `references/`、`scripts/` 或 `assets/`，在主文件用简短指针说明「何时用 `read` 读取」；ForkAgent 会在装配时自动扫描并注入附带资源清单。
+   - **去敏与泛化**：不要写死一次性临时路径、明文密码或私有 Token。
 
 ## 二、更新旧 Skill（增量修订原则）
 当用户要求“更新某个旧 skill”或发现现有技能步骤过时/有坑时：

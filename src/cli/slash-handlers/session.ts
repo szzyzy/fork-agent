@@ -9,6 +9,13 @@ import {
 } from "../../agent/context.ts";
 import { runContextPipeline } from "../../agent/context-pipeline.ts";
 import { parseSkillFrontmatter } from "../../agent/skills.ts";
+import {
+  formatTraceBottleneckReport,
+  summarizeDailyTraces,
+  summarizeTrace,
+} from "../../agent/trace.ts";
+import { BudgetGuard } from "../../agent/budget-guard.ts";
+import { formatUsd } from "../../llm/pricing.ts";
 import type { McpService } from "../../plugin/mcp-plugin.ts";
 import { SessionTree } from "../../session/tree.ts";
 import { runCommandSelector } from "../selector-engine.ts";
@@ -286,20 +293,45 @@ export async function handleSessionSlashCommand(
       const effMax = ctx.getEffectiveContextMaxTokens();
       const winPrefix = win.source === "api" ? "" : "~";
       const winTag = win.source === "api" ? "API 实测" : "本地估算";
-      console.log(
-        [
-          `${ANSI.cyan}当前会话累计用量 (/usage)${ANSI.reset} ${ANSI.dim}(Session: ${session.sessionId})${ANSI.reset}`,
-          `  大脑模型:       ${ctx.getModel()} (小脑: ${ctx.getFastModel()})`,
-          `  累计对话轮次:   ${u.turns} 轮 | 推理步数: ${u.steps} 步 | 工具调用: ${u.toolCalls} 次`,
-          `  累计输入 Token: ${u.promptTokens.toLocaleString()}`,
-          `  累计输出 Token: ${u.completionTokens.toLocaleString()}`,
-          `  累计总计 Token: ${totalTok.toLocaleString()}`,
-          `  累计活跃耗时:   ${totalSec}s`,
-          `  当前窗口占用:   ${winPrefix}${win.tokens.toLocaleString()} / ${effMax.toLocaleString()} tokens (${Math.round((win.tokens / Math.max(1, effMax)) * 100)}% · ${winTag})`,
-          `${ANSI.dim}  提示: 输入 /usage reset 可清零计数器${ANSI.reset}`,
-          "",
-        ].join("\n"),
+      const cfg = ctx.getConfig();
+      const tracesDir = join(cfg.cwd, ".forkagent", "traces");
+      const traceSummary = summarizeTrace(
+        join(tracesDir, `${session.sessionId}.jsonl`),
+        cfg.pricing,
       );
+      const dailySummary = summarizeDailyTraces(tracesDir, undefined, cfg.pricing);
+      const budgetSnap = new BudgetGuard(tracesDir, cfg.budget, cfg.pricing).evaluate();
+      const usageLines = [
+        `${ANSI.cyan}当前会话累计用量 (/usage)${ANSI.reset} ${ANSI.dim}(Session: ${session.sessionId})${ANSI.reset}`,
+        `  大脑模型:       ${ctx.getModel()} (小脑: ${ctx.getFastModel()} · 路由: ${cfg.routing.mode} · 思考: ${ctx.getReasoningEffort()})`,
+        `  累计对话轮次:   ${u.turns} 轮 | 推理步数: ${u.steps} 步 | 工具调用: ${u.toolCalls} 次`,
+        `  累计输入 Token: ${u.promptTokens.toLocaleString()}`,
+        `  累计输出 Token: ${u.completionTokens.toLocaleString()}`,
+        `  累计总计 Token: ${totalTok.toLocaleString()}`,
+        `  累计活跃耗时:   ${totalSec}s`,
+        `  当前窗口占用:   ${winPrefix}${win.tokens.toLocaleString()} / ${effMax.toLocaleString()} tokens (${Math.round((win.tokens / Math.max(1, effMax)) * 100)}% · ${winTag})`,
+      ];
+      if (traceSummary.turns > 0) {
+        usageLines.push(
+          `  本会话估算费用: ${formatUsd(traceSummary.estimatedCostUsd)} | 车道: fast=${traceSummary.fastTurns} slow=${traceSummary.slowTurns} (升档=${traceSummary.escalatedTurns} 降级=${traceSummary.degradedTurns})`,
+          `  TTFT 延迟分布:  avg=${traceSummary.avgTtftMs}ms | P50=${traceSummary.p50TtftMs}ms | P95=${traceSummary.p95TtftMs}ms`,
+          `  耗时瓶颈剖析:   ${formatTraceBottleneckReport(traceSummary)}`,
+        );
+      }
+      if (dailySummary.turns > 0 || cfg.budget.dailyUsd > 0) {
+        const budgetInfo =
+          cfg.budget.dailyUsd > 0
+            ? ` / 限额 ${formatUsd(cfg.budget.dailyUsd)} (${Math.round(budgetSnap.usageRatio * 100)}% · ${budgetSnap.status})`
+            : "";
+        usageLines.push(
+          `  今日累计 (${dailySummary.date}): ${dailySummary.turns} 轮 | ${formatUsd(dailySummary.estimatedCostUsd)}${budgetInfo}`,
+        );
+      }
+      usageLines.push(
+        `${ANSI.dim}  提示: 输入 /usage reset 可清零计数器${ANSI.reset}`,
+        "",
+      );
+      console.log(usageLines.join("\n"));
       return false;
     }
 
@@ -314,13 +346,14 @@ export async function handleSessionSlashCommand(
       const msgs = session.getActiveMessages(cfg.systemPrompt);
       const toolDefs = ctx.tools.list().map((t) => t.definition);
       const toolBreakdown = estimateToolsSchemaTokens(toolDefs);
+      const effMax = ctx.getEffectiveContextMaxTokens();
       const pipe = runContextPipeline({
         messages: msgs,
         toolDefinitions: toolDefs,
         foldDuplicateReads: true,
+        maxTokens: effMax,
       });
       const b = pipe.budget;
-      const effMax = ctx.getEffectiveContextMaxTokens();
 
       // 估算当前会话已挂载粘性技能的正文开销（下一轮发送时随用户消息注入）
       const activeSkillsList = ctx.getActiveSkills();
@@ -379,7 +412,11 @@ export async function handleSessionSlashCommand(
           `  已挂载 Skills:   ~${mountedSkillsTokens} tokens ${ANSI.dim}(下轮随请求注入，保 System Prompt Cache)${ANSI.reset}`,
         );
       }
-      if (pipe.foldedReadCount > 0 || pipe.decayedToolCount > 0) {
+      if (
+        pipe.foldedReadCount > 0 ||
+        pipe.decayedToolCount > 0 ||
+        pipe.throttledToolCount > 0
+      ) {
         const parts: string[] = [];
         if (pipe.foldedReadCount > 0) {
           parts.push(`重复 read ×${pipe.foldedReadCount}`);
@@ -387,8 +424,19 @@ export async function handleSessionSlashCommand(
         if (pipe.decayedToolCount > 0) {
           parts.push(`早期工具衰减 ×${pipe.decayedToolCount}`);
         }
+        if (pipe.throttledToolCount > 0) {
+          parts.push(`入口噪声节流 ×${pipe.throttledToolCount}`);
+        }
         lines.push(
           `  上下文智能瘦身:  ${parts.join(" · ")} ${ANSI.dim}(下轮发请求约省 ~${pipe.savedTokens} tokens，磁盘历史完整保留)${ANSI.reset}`,
+        );
+      }
+      if (pipe.slack) {
+        const slackStatus = pipe.slack.slackHealthy
+          ? `${ANSI.green}充裕${ANSI.reset}`
+          : `${ANSI.yellow}已触及预留缓冲带，建议 /compact${ANSI.reset}`;
+        lines.push(
+          `  冗余缓冲 Slack:  ${slackStatus} ${ANSI.dim}(预留 15% ≈ ${pipe.slack.reservedSlackTokens.toLocaleString()} tokens)${ANSI.reset}`,
         );
       }
       if (detail && pipe.topReadFiles.length > 0) {

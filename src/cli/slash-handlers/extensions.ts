@@ -36,6 +36,7 @@ export async function handleExtensionsSlashCommand(
     case "/learn": {
       const cfg = ctx.getConfig();
       let isGlobal = false;
+      let isForce = false;
       let targetSkill: string | undefined;
       const topicParts: string[] = [];
 
@@ -43,12 +44,18 @@ export async function handleExtensionsSlashCommand(
         const tok = rest[i]!;
         if (tok === "--global" || tok === "-g") {
           isGlobal = true;
-        } else if (tok === "--update" || tok === "-u") {
+          continue;
+        }
+        if (tok === "--force" || tok === "-f") {
+          isForce = true;
+          continue;
+        }
+        if (tok === "--update" || tok === "-u") {
           targetSkill = rest[i + 1];
           i++;
-        } else {
-          topicParts.push(tok);
+          continue;
         }
+        topicParts.push(tok);
       }
       const topic = topicParts.join(" ").trim();
       const activeNames = ctx.getActiveSkills().map((s) => s.name);
@@ -69,11 +76,15 @@ export async function handleExtensionsSlashCommand(
           activeSkillNames: activeNames,
           topic: topic || undefined,
           existingSkills: cfg.skills,
+          force: isForce,
         });
         ctx.refreshConfigNow();
         const verb = res.updated ? "已增量更新旧技能" : "已学会新技能";
+        const verifiedBadge = res.verified
+          ? `${ANSI.green}[已验证]${ANSI.reset}`
+          : `${ANSI.yellow}[未验证]${ANSI.reset}`;
         console.log(
-          `${ANSI.green}${verb} [${res.name}]${ANSI.reset} ${ANSI.dim}(${res.durationMs}ms)${ANSI.reset}`,
+          `${ANSI.green}${verb} [${res.name}]${ANSI.reset} ${verifiedBadge} ${ANSI.dim}(${res.durationMs}ms)${ANSI.reset}`,
         );
         console.log(`  描述: ${res.description}`);
         if (res.changeSummary) {
@@ -136,8 +147,18 @@ export async function handleExtensionsSlashCommand(
         `${ANSI.dim}已发现 Skills (${cfg.skills.length}，渐进式披露——任务命中时模型按需 read 正文):${ANSI.reset}`,
       );
       for (const s of cfg.skills) {
+        const qualityParts: string[] = [];
+        if (s.disableModelInvocation) qualityParts.push("仅手动");
+        if (s.verified) qualityParts.push("✓已验证");
+        if (typeof s.confidence === "number") {
+          qualityParts.push(`置信:${s.confidence.toFixed(2)}`);
+        }
+        const qualityTag =
+          qualityParts.length > 0
+            ? ` ${ANSI.dim}(${qualityParts.join(" · ")})${ANSI.reset}`
+            : "";
         console.log(
-          `  - ${ANSI.cyan}${s.name}${ANSI.reset} ${ANSI.dim}[${s.source}]${ANSI.reset}: ${s.description}`,
+          `  - ${ANSI.cyan}${s.name}${ANSI.reset} ${ANSI.dim}[${s.source}]${ANSI.reset}${qualityTag}: ${s.description}`,
         );
       }
       console.log();

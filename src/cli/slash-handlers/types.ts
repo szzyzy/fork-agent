@@ -2,7 +2,12 @@ import type { HookManager } from "../../agent/hooks.ts";
 import type { PermissionMode } from "../../agent/permission.ts";
 import type { SkillMeta } from "../../agent/skills.ts";
 import type { AppConfig } from "../../config.ts";
-import type { ImageAttachment, LLMClient, ModelInfo } from "../../llm/types.ts";
+import type {
+  ImageAttachment,
+  LLMClient,
+  ModelInfo,
+  ReasoningEffortSetting,
+} from "../../llm/types.ts";
 import type { PluginKernel } from "../../plugin/kernel.ts";
 import type { SessionTree } from "../../session/tree.ts";
 import type { SnapshotManager } from "../../snapshot/manager.ts";
@@ -28,6 +33,10 @@ export interface SlashCommandContext {
   setDebugMode: (v: boolean) => void;
   getPermissionMode: () => PermissionMode;
   setPermissionMode: (m: PermissionMode) => void;
+  getReasoningEffort: () => ReasoningEffortSetting;
+  setReasoningEffort: (level: ReasoningEffortSetting, persist?: boolean) => void;
+  /** 读取指定模型（默认当前大脑模型）从 /v1/models 或缓存获取的真实固定思考级别列表 */
+  getModelReasoningLevels: (model?: string) => string[];
   getCurrentPlanFile: () => string | null;
   clearCurrentPlanFile: () => void;
   getActivePattern: () => string;

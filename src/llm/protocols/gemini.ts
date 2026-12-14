@@ -1,6 +1,22 @@
 import { parseSSEStream } from "../sse.ts";
-import type { ChatRequest, LLMClient, ModelInfo, StreamEvent } from "../types.ts";
+import type {
+  ChatRequest,
+  LLMClient,
+  ModelInfo,
+  ReasoningEffort,
+  StreamEvent,
+} from "../types.ts";
 import type { LLMProtocolAdapter, ProviderConfig } from "./types.ts";
+
+const GEMINI_THINKING_BUDGETS: Record<string, number> = {
+  none: 0,
+  minimal: 1024,
+  low: 2048,
+  medium: 8192,
+  high: 24576,
+  xhigh: 24576,
+  max: 32768,
+};
 
 function toGeminiPayload(req: ChatRequest) {
   const systemTexts: string[] = [];
@@ -83,6 +99,15 @@ function toGeminiPayload(req: ChatRequest) {
     generationConfig: {
       ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
       ...(req.maxTokens !== undefined ? { maxOutputTokens: req.maxTokens } : {}),
+      ...(req.reasoningEffort !== undefined
+        ? {
+            thinkingConfig: {
+              thinkingBudget:
+                GEMINI_THINKING_BUDGETS[req.reasoningEffort.trim().toLowerCase()] ??
+                8192,
+            },
+          }
+        : {}),
     },
   };
 }

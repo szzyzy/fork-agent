@@ -78,4 +78,40 @@ SECRET_LONG_BODY_ONLY_ON_DEMAND`,
     // 渐进式披露验证：索引里绝不包含正文，节省上下文 token
     expect(index).not.toContain("SECRET_LONG_BODY_ONLY_ON_DEMAND");
   });
+
+  test("disable_model_invocation 支持 snake_case / kebab-case 且自动移出默认索引", async () => {
+    const parsedSnake = parseSkillFrontmatter(
+      `---\nname: manual-a\ndescription: 手动 A\ndisable_model_invocation: true\n---\nbody`,
+    );
+    const parsedKebab = parseSkillFrontmatter(
+      `---\nname: manual-b\ndescription: 手动 B\ndisable-model-invocation: true\n---\nbody`,
+    );
+    expect(parsedSnake.disableModelInvocation).toBe(true);
+    expect(parsedKebab.disableModelInvocation).toBe(true);
+
+    const skills = discoverSkills(workDir, {
+      includeGlobal: false,
+      includeBuiltin: true,
+    });
+    // 验证新内置 P0 技能与附带资源均被发现
+    const names = skills.map((s) => s.name);
+    expect(names).toContain("diagnosing-bugs");
+    expect(names).toContain("tdd");
+    expect(names).toContain("codebase-design");
+    expect(names).toContain("grilling");
+    expect(names).toContain("handoff");
+
+    const tdd = skills.find((s) => s.name === "tdd")!;
+    expect(tdd.resources).toContain("references/tests.md");
+    expect(tdd.resources).toContain("references/mocking.md");
+    const handoff = skills.find((s) => s.name === "handoff")!;
+    expect(handoff.disableModelInvocation).toBe(true);
+
+    // 仅手动技能不出现在默认渐进式披露索引中
+    const index = formatSkillsIndex(skills)!;
+    expect(index).toContain("diagnosing-bugs");
+    expect(index).toContain("tdd");
+    expect(index).not.toContain("**handoff**");
+    expect(index).not.toContain("**grilling**");
+  });
 });

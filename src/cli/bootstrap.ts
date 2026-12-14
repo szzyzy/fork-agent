@@ -7,7 +7,14 @@ import {
   createDefaultPatternRegistry,
   type PatternRegistry,
 } from "../agent/patterns/registry.ts";
+import { BudgetGuard } from "../agent/budget-guard.ts";
+import { loadModelCapabilitiesCache } from "../config/preferences.ts";
 import { createPermissionHook } from "../agent/permission.ts";
+import {
+  executeRoutedTurnStream,
+  prepareRoutedTurn,
+} from "../agent/routed-turn.ts";
+import { TraceRecorder } from "../agent/trace.ts";
 import {
   extractInlineSkillMentions,
   formatAssembledSkillsForTurn,
@@ -276,20 +283,88 @@ async function runPrintMode(
   }
 
   try {
-    await runAgentTurn({
+    const tracesDir = join(rt.config.cwd, ".forkagent", "traces");
+    const budgetGuard = new BudgetGuard(
+      tracesDir,
+      rt.config.budget,
+      rt.config.pricing,
+    );
+    const modelCapabilities = loadModelCapabilitiesCache();
+    const preparedRoute = await prepareRoutedTurn({
+      userQuery: prompt,
       client: rt.client,
-      model: rt.config.model,
+      mainModel: rt.config.model,
       fastModel: rt.config.fastModel,
-      messages: [
-        { role: "system", content: rt.config.systemPrompt },
-        { role: "user", content: userContent },
-      ],
+      routing: rt.config.routing,
+      reasoningEffort: rt.config.reasoningEffort,
+      modelReasoning: rt.config.modelReasoning,
+      modelCapabilities,
+      budgetGuard,
       tools: rt.tools,
-      hooks: rt.hooks,
+    });
+    if (preparedRoute.decision.blocked) {
+      console.error(
+        `[预算熔断] ${preparedRoute.decision.blockReason ?? "已达到每日费用预算上限"}`,
+      );
+      process.exitCode = 1;
+      return;
+    }
+
+    const messages: Array<{ role: "system" | "user"; content: string }> = [
+      { role: "system", content: rt.config.systemPrompt },
+      { role: "user", content: userContent },
+    ];
+    const tracer = new TraceRecorder(
+      `oneshot-${Date.now()}`,
+      tracesDir,
+      rt.config.pricing,
+    );
+    tracer.startTurn({
+      model: preparedRoute.decision.model,
+      pattern: selectedPattern?.name ?? "react",
+      lane: preparedRoute.decision.lane,
+      readonly: preparedRoute.decision.readonly,
+      routerFallback: preparedRoute.decision.routerFallback,
+      degraded: preparedRoute.decision.degraded,
+      toolCount: preparedRoute.turnTools.list().length,
+    });
+    const routedStream = executeRoutedTurnStream({
+      client: rt.client,
+      prepared: preparedRoute,
+      mainModel: rt.config.model,
+      fastModel: rt.config.fastModel,
+      routing: rt.config.routing,
+      reasoningEffort: rt.config.reasoningEffort,
+      modelReasoning: rt.config.modelReasoning,
+      modelCapabilities,
+      messages,
+      fullTools: rt.tools,
       cwd: rt.config.cwd,
-      maxSteps: rt.config.maxSteps,
+      maxTurnTokens: rt.config.budget.maxTokensPerTurn,
+      hooks: rt.hooks,
       pattern: selectedPattern,
       patternArgs: selectedPattern?.name === "workflow" ? prompt : undefined,
+      trace: tracer,
+      pricingOverrides: rt.config.pricing,
+    });
+
+    await runAgentTurn({
+      client: rt.client,
+      model: preparedRoute.decision.model,
+      fastModel: rt.config.fastModel,
+      messages,
+      tools: preparedRoute.turnTools,
+      hooks: rt.hooks,
+      cwd: rt.config.cwd,
+      maxSteps: preparedRoute.decision.maxSteps,
+      maxTurnTokens: rt.config.budget.maxTokensPerTurn,
+      reasoningEffort: preparedRoute.decision.reasoningEffort,
+      lane: preparedRoute.decision.lane,
+      pricingOverrides: rt.config.pricing,
+      pattern: selectedPattern,
+      patternArgs: selectedPattern?.name === "workflow" ? prompt : undefined,
+      eventStream: routedStream,
+      trace: tracer,
     });
   } finally {
     await rt.plugins.disposeAll();

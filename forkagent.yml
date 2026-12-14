@@ -112,3 +112,29 @@ ui:
 #   # 开源后配置 GitHub 仓库（如 owner/fork-agent），或直接把 git remote origin 指向 github.com 即可自动识别
 #   # 也可通过环境变量 FORKAGENT_GITHUB_REPO=owner/fork-agent 指定
 #   github_repo: owner/fork-agent
+
+# routing:
+#   # 成本与延迟双控路由：auto=规则快路径+小脑分级分流快慢车道 | off=全量走大脑慢车道
+#   mode: auto
+#   fast_reasoning: none        # 快车道关闭深度思考（thinking=off）
+#   slow_reasoning: high        # 慢车道高推理预算
+#   # 注：也可在 llm.reasoning_effort 或运行时用 /think <auto|none|low|medium|high> 或 --think 显式锁定思考级别
+#   fast_max_steps: 10
+#   readonly_tool_trim: true    # 快车道只读问答自动硬裁剪为只读工具子集
+#   # 慢车道旗舰备用模型链（旗舰故障时只切备用旗舰，不静默降级到轻量模型）
+#   # fallback_models: [anthropic/claude-sonnet-4-20250514]
+#   # fast_fallback_models: []
+
+# budget:
+#   # 每日费用预算（USD，0 表示不限制）；达 80% 慢车道自动降级轻量，达 100% 拦截慢车道（含 5 分钟防抖）
+#   daily_usd: 0
+#   warn_ratio: 0.8
+#   # 单轮累计 Token 硬顶（0 表示不限制；超限时优雅收尾并输出中间结果）
+#   max_tokens_per_turn: 0
+#   cooldown_minutes: 5
+
+# pricing:
+#   # 可选：覆盖或补充私有/网关模型单价（USD / 1M tokens）
+#   # my-custom-model:
+#   #   input_per_1m: 0.5
+#   #   output_per_1m: 2.0

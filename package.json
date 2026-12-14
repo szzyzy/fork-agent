@@ -11,6 +11,7 @@
     "start": "bun run src/index.ts",
     "dev": "bun --watch src/index.ts",
     "test": "bun test",
+    "eval": "bun run scripts/eval-routing.ts",
     "build": "bun build src/index.ts --compile --outfile dist/forkagent"
   }
 }

@@ -10,7 +10,11 @@ import {
 } from "../../config.ts";
 import { getDefaultPreferencesPath } from "../../config/preferences.ts";
 import { defaultProtocolRegistry } from "../../llm/protocols/registry.ts";
-import type { ModelInfo } from "../../llm/types.ts";
+import {
+  parseReasoningEffortSetting,
+  type ModelInfo,
+  type ReasoningEffortSetting,
+} from "../../llm/types.ts";
 import {
   getGlobalProviderConfigPath,
   persistModelSelection,
@@ -425,6 +429,8 @@ export async function handleConfigSlashCommand(
           `  Endpoint:   ${cfg.baseUrl}`,
           `  大脑模型:   ${ctx.getModel()}`,
           `  小脑模型:   ${ctx.getFastModel()}`,
+          `  思考级别:   ${ctx.getReasoningEffort()} (当前模型支持: ${ctx.getModelReasoningLevels().join(" | ") || "不支持"}，用 /think 切换)`,
+          `  双控路由:   ${cfg.routing.mode} (fast=${cfg.routing.fastReasoning}, slow=${cfg.routing.slowReasoning})`,
           `  最大步数:   ${cfg.maxSteps}`,
           `  工作目录:   ${cfg.cwd}`,
           `  会话文件:   ${session.filePath}`,
@@ -532,6 +538,73 @@ export async function handleConfigSlashCommand(
       console.log(
         `${ANSI.yellow}未知参数 "${arg}"，可选：status | on | off | strict${ANSI.reset}\n`,
       );
+      return false;
+    }
+
+    case "/think":
+    case "/reasoning": {
+      const curModel = ctx.getModel();
+      const cur = ctx.getReasoningEffort();
+      const supportedLevels = ctx.getModelReasoningLevels(curModel);
+      if (supportedLevels.length === 0) {
+        console.log(
+          `${ANSI.yellow}当前模型 ${curModel} 不支持思考级别调节。${ANSI.reset}\n`,
+        );
+        return false;
+      }
+
+      const levelDescs: Record<string, string> = {
+        none: "关闭思考（thinking=off，最低延迟与成本）",
+        minimal: "极简思考（最小推理预算）",
+        low: "轻度思考（轻量推理预算，兼顾速度）",
+        medium: "中度思考（均衡推理深度与延迟）",
+        high: "深度思考（高推理预算，适合复杂任务）",
+        xhigh: "超深度思考（极高推理预算，适合难题攻坚）",
+        max: "极限思考（最高推理预算上限）",
+      };
+
+      const tokens = rest.filter((t) => t.trim() !== "");
+      const sessionOnly = tokens.includes("-s") || tokens.includes("--session");
+      const rawLevel = tokens.find((t) => !t.startsWith("-"));
+      const normalizedArg = rawLevel
+        ? (parseReasoningEffortSetting(rawLevel) ?? rawLevel.trim().toLowerCase())
+        : "";
+      const allowedAll = ["auto", ...supportedLevels];
+
+      if (normalizedArg && !allowedAll.includes(normalizedArg)) {
+        console.log(
+          `${ANSI.yellow}模型 ${curModel} 不支持思考级别 "${rawLevel}"。当前模型固定支持: ${allowedAll.join(" | ")}${ANSI.reset}\n`,
+        );
+        return false;
+      }
+
+      await runCommandSelector({
+        title: `选择模型思考级别 [${curModel}]（当前: ${cur}）`,
+        arg: normalizedArg,
+        usageHint: `/think [-s] <${allowedAll.join("|")}>`,
+        items: [
+          {
+            id: "auto",
+            isCurrent: cur === "auto",
+            description: `自动模式（按当前模型合法档位自适应：快道 ${supportedLevels[0]} / 慢道 ${supportedLevels.includes("high") ? "high" : supportedLevels[supportedLevels.length - 1]}）`,
+          },
+          ...supportedLevels.map((lvl) => ({
+            id: lvl,
+            isCurrent: cur === lvl,
+            description: levelDescs[lvl] ?? `模型固定思考档位: ${lvl}`,
+          })),
+        ],
+        onSelect: ({ id, item }) => {
+          const level = id as ReasoningEffortSetting;
+          ctx.setReasoningEffort(level, !sessionOnly);
+          const scopeTag = sessionOnly
+            ? `仅本会话对 ${curModel} 生效`
+            : `已按模型 ${curModel} 全局固定记住`;
+          console.log(
+            `${ANSI.green}已设置 [${curModel}] 思考级别为 [${level}]${ANSI.reset} ${ANSI.dim}(${scopeTag}) — ${item?.description ?? ""}${ANSI.reset}\n`,
+          );
+        },
+      });
       return false;
     }
 

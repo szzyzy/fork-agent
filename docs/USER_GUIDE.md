@@ -153,8 +153,9 @@ ForkAgent 内置 3 个只读并发语义工具（支持 TS/JS/Python/Go/Rust/Jav
 | `/sessions [rm <id>]` | 列出历史会话或删除废弃会话（禁止误删当前会话） |
 | `/resume [id]`（`/s`） | 切换到指定历史会话并自动回放对话（退出后也可用 `bun start -- -s [id]` 恢复） |
 | `/export [路径.md]` | 将当前活跃分支导出为干净的 Markdown 文档 |
-| `/context [detail]` | 查看当前会话上下文窗口占用（优先显示 API 实测值 + 本地明细估算）、已挂载 Skill / MCP / 工具 Schema 占用 |
-| `/usage [reset]` | 查看当前会话累计 Token 消耗、步数、工具调用次数与当前窗口占用（`reset` 仅清零累计计数器，不破坏窗口占用） |
+| `/context [detail]` | 查看当前会话上下文窗口占用（优先显示 API 实测值 + 本地明细估算）、15% Slack 健康度与已挂载 Skill / MCP / 工具 Schema 占用 |
+| `/usage [reset]` | 查看当前会话累计 Token 消耗、TTFT/耗时瓶颈三段剖析、今日费用聚合与当前窗口占用（`reset` 仅清零累计计数器，不破坏窗口占用） |
+| `/think [-s] [level]` | 查看或切换当前模型的思考级别层次（按模型 ID 维度全局记忆，`-s` 仅本会话生效；别名 `/reasoning`） |
 | `/compact [保留重点]` | 由小脑无损浓缩早期对话并保留最近几轮（原完整历史保留在 `/tree`，随时可 `/checkout` 回溯） |
 | `/mcp [use <名>\|off [名]]` | 查看 MCP 状态，或按会话按需挂载/卸载指定 MCP Server（支持配置 `lazy: true`） |
 
@@ -213,8 +214,9 @@ $ bun start -- -s        # 下次启动上下键选择历史会话恢复，直�
   1. 行内点名：对话中直接写 `$feature-delivery` 或 `/git-commit-review`；
   2. 粘性挂载：`/skill <名>` 多轮保持，`/skill off` 卸载；
   3. 自动路由：技能数超过 `skills.router_threshold` 自动启用「本地粗筛 + 小脑精准装配」。
-- **从实战学习**：完成复杂排查后输入 `/learn [主题]` 提炼新技能，或 `/learn -u <旧技能名>` 增量修订旧技能（加 `-g` 写入全局目录）。
-- **`SKILL.md` Frontmatter 扩展字段**：支持 `allowed_tools`、`verify`、`max_rounds`、`done_criteria`、`pattern`。
+- **从实战学习**：完成复杂排查后输入 `/learn [主题]` 提炼新技能，或 `/learn -u <旧技能名>` 增量修订旧技能（加 `-g` 写入全局目录，默认经准入阀门校验，可加 `--force` 强制写入）。
+- **内置 P0 工程技能**：默认附带 `diagnosing-bugs`（系统排障）、`tdd`（垂直切片红绿循环）、`codebase-design`（深度模块设计）、`grilling`（设计树分轮拷问，仅手动触发）、`handoff`（脱敏跨会话交接，仅手动触发）、`feature-delivery`、`git-commit-review`、`skill-creator`。
+- **`SKILL.md` Frontmatter 扩展字段**：支持 `allowed_tools`、`verify`、`max_rounds`、`done_criteria`、`pattern`、`disable_model_invocation`（设为 `true` 时仅允许用户显式调用，零上下文占用）。
 
 ---
 
@@ -222,8 +224,9 @@ $ bun start -- -s        # 下次启动上下键选择历史会话恢复，直�
 
 - `/debug [on|off]`：单步上下文调试模式，每次调用 LLM 与执行工具前暂停，按 `Enter` 下一步、`m` 展开完整消息、`c` 放行本轮、`q` 中止。
 - `/config`：查看生效配置文件、权限模式、执行范式、模型、Skills、工作流与会话路径。
-- **双层防死循环护栏（Loop Guard）与步数硬顶**：
-  - 内置三项自动熔断保护（触发即追加一次无工具收尾总结并明确提示原因）：**重复调用熔断**（相同 `tool + args` 近窗重复 ≥ 3 次）、**连续报错熔断**（连续 5 步工具全部报错）、**无进展空转熔断**（基于信息增益判定：连续 6 步既无成功写入、又无任何新的非空工具输出时自动收尾，正常多步只读调研/验证绝不误杀）；
+- **双层防死循环护栏（Loop Guard）、同错升维与成本路由**：
+  - 内置三项自动熔断保护（触发即追加一次无工具收尾总结并明确提示原因）：**重复调用熔断**（相同 `tool + args` 近窗重复 ≥ 3 次）、**连续报错熔断**（连续 5 步工具全部报错）、**无进展空转熔断**（基于信息增益判定：连续 6 步既无成功写入、又无任何新的非空工具输出时自动收尾，正常多步只读调研/验证绝不误杀）；同类报错连续 2 次触发 L1 根因诊断指令，第 3 次升至 L2 强制换路/回滚；
+  - 支持快慢车道双控路由（`routing`）、备用模型容灾（`fallback`）与日预算熔断（`budget`），可通过 `bun run eval` 离线回归评测路由准确率与成本/延迟收益；
   - `forkagent.yml` 的 `agent.max_steps`（默认 `50`）作为单轮绝对步数硬顶兜底，避免正常多步开发被误杀，同时保持 `researcher`（10）/ `reviewer`（8）/ `coder`（30）等子代理步数语义精确不变。
 - `/model` / `/fast-model` / `/prompt` / `/plugin` / `/hooks` / `/tools`：运行时查看与热切换。
 - 修改保存 `forkagent.yml`、`AGENTS.md`、`prompts/*.md`、`themes/*.yml` 后**无需重启，下一轮自动热更新**。

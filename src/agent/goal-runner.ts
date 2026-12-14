@@ -140,7 +140,20 @@ export function buildGoalInitialPrompt(
 }
 
 /**
- * 构造下一轮自动接力续跑指令（或硬验收 / 小脑软验收打回指令）
+ * 提取验收失败输出的稳定指纹，用于识别连续两轮命中“同类验收失败”并触发升维换路
+ */
+export function computeVerifyFailureFingerprint(output: string): string {
+  return output
+    .replace(/\x1b\[[0-9;]*m/g, "")
+    .replace(/\b\d+(?:\.\d+)?\s*(?:ms|s)\b/gi, "<dur>")
+    .replace(/:\d+(?::\d+)?/g, ":<line>")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 220);
+}
+
+/**
+ * 构造下一轮自动接力续跑指令（或硬验收 / 小脑软验收打回指令，支持同错 2+ 次强制升维换路）
  */
 export function buildGoalContinuePrompt(params: {
   round: number;
@@ -148,19 +161,40 @@ export function buildGoalContinuePrompt(params: {
   goal: string;
   verifyFailure?: string;
   criteriaMissing?: string[];
+  /** 同类验收/DoD 失败连续出现次数（>=2 时触发四层干预升维） */
+  repeatedFailureCount?: number;
+  /** 可选：工作区快照回滚建议（如提示核对 diff 或切换方案） */
+  rollbackHint?: string;
 }): string {
+  const repeated = params.repeatedFailureCount ?? 1;
+  const escalationBlock =
+    repeated >= 2
+      ? `\n⚠️ **同错升维要求（第 ${repeated} 次命中同类失败）**：\n` +
+        `- 禁止继续在表层微调或重复旧补丁（避免“失效修补”循环）；\n` +
+        `- 请先重新检查前置假设、核心依赖与完整报错上下文，必要时彻底切换实现方案${params.rollbackHint ? `（${params.rollbackHint}）` : ""}。\n`
+      : "";
+
   if (params.verifyFailure) {
+    const title =
+      repeated >= 2
+        ? `[Goal 第 ${params.round}/${params.maxRounds} 轮 · 同类硬验收第 ${repeated} 次失败，强制升维换路]`
+        : `[Goal 第 ${params.round}/${params.maxRounds} 轮 · 硬验收未通过，驳回完工]`;
     return (
-      `[Goal 第 ${params.round}/${params.maxRounds} 轮 · 硬验收未通过，驳回完工]\n` +
+      `${title}\n` +
       `系统执行验收命令失败，输出如下：\n\`\`\`\n${params.verifyFailure}\n\`\`\`\n` +
+      `${escalationBlock}` +
       `请定位根因并彻底修复，全部通过后再次在回复末尾输出 \`<GOAL_DONE>\`。`
     );
   }
   if (params.criteriaMissing && params.criteriaMissing.length > 0) {
     const list = params.criteriaMissing.map((m, i) => `${i + 1}. ${m}`).join("\n");
+    const title =
+      repeated >= 2
+        ? `[Goal 第 ${params.round}/${params.maxRounds} 轮 · 同类 DoD 缺失第 ${repeated} 次未通过，强制升维补齐]`
+        : `[Goal 第 ${params.round}/${params.maxRounds} 轮 · 完成标准 (DoD) 审核未通过，驳回完工]`;
     return (
-      `[Goal 第 ${params.round}/${params.maxRounds} 轮 · 完成标准 (DoD) 审核未通过，驳回完工]\n` +
-      `以下完成标准尚未满足，请继续补齐后再输出 \`<GOAL_DONE>\`：\n${list}`
+      `${title}\n` +
+      `以下完成标准尚未满足，请继续补齐后再输出 \`<GOAL_DONE>\`：\n${list}${escalationBlock}`
     );
   }
   return (

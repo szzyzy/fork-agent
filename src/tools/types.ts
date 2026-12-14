@@ -70,6 +70,26 @@ export class ToolRegistry {
     return this.list().map((t) => t.definition);
   }
 
+  /**
+   * 派生一个只包含满足条件工具的只读视图（不修改原注册表）。
+   * 供快车道只读裁剪（t.readOnly）或技能 allowed_tools 硬约束使用。
+   */
+  filter(predicate: (tool: Tool) => boolean): ToolRegistry {
+    const view = new ToolRegistry();
+    for (const tool of this.tools.values()) {
+      if (predicate(tool)) {
+        view.register(tool);
+      }
+    }
+    return view;
+  }
+
+  /** 按允许的工具名白名单派生工具子集视图（大小写精确匹配） */
+  subset(allowedNames: Iterable<string>): ToolRegistry {
+    const allowed = new Set(allowedNames);
+    return this.filter((t) => allowed.has(t.definition.name));
+  }
+
   async execute(
     name: string,
     rawArguments: string,

@@ -1,6 +1,8 @@
 import { MemoryStore, type MemoryItem } from "./store.ts";
 import type {
+  ConsolidationReport,
   MemoryEntry,
+  MemoryFeedbackOutcome,
   MemoryProvider,
   MemoryQuery,
   MemoryScope,
@@ -15,6 +17,10 @@ function toMemoryEntry(item: MemoryItem): MemoryEntry {
     content: item.content,
     tags: item.tags,
     pinned: item.pinned,
+    confidence: item.confidence,
+    verified: item.verified,
+    hitCount: item.hitCount,
+    failCount: item.failCount,
     createdAt: item.createdAt,
     updatedAt: item.updatedAt,
   };
@@ -52,8 +58,31 @@ export class SqliteMemoryProvider implements MemoryProvider {
       category: input.category,
       tags: input.tags,
       pinned: input.pinned,
+      verified: input.verified,
+      confidence: input.confidence,
     });
     return { entry: toMemoryEntry(res.item), deduped: res.deduped };
+  }
+
+  async recordFeedback(
+    id: string,
+    outcome: MemoryFeedbackOutcome,
+    scope: MemoryScope = "project",
+  ): Promise<MemoryEntry | null> {
+    const numId = Number.parseInt(id, 10);
+    if (!Number.isFinite(numId) || numId <= 0) return null;
+    const updated = this.store.recordFeedback(numId, outcome, scope);
+    return updated ? toMemoryEntry(updated) : null;
+  }
+
+  async consolidate(): Promise<ConsolidationReport> {
+    const pruned = this.store.pruneLowConfidence();
+    return {
+      summary:
+        pruned > 0
+          ? `已清理 ${pruned} 条被反复证伪的低置信度记忆`
+          : "本地 SQLite 记忆库健康，无需清理低置信度条目",
+    };
   }
 
   async forget(id: string, scope: MemoryScope = "project"): Promise<boolean> {

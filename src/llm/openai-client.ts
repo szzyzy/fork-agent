@@ -44,6 +44,12 @@ interface OpenAIModelsResponse {
     context_length?: number;
     tool_call?: boolean;
     reasoning?: boolean;
+    reasoning_levels?: string[];
+    supported_reasoning_levels?: Array<{ effort?: string }>;
+    pricing?: {
+      prompt?: string | number;
+      completion?: string | number;
+    };
   }>;
 }
 
@@ -145,6 +151,8 @@ export class OpenAICompatClient implements LLMClient {
   private readonly clientName: string;
   private readonly maxRetries: number;
   private readonly baseRetryDelayMs: number;
+  /** 记录明确不支持 reasoning_effort 参数的模型，避免重复触发 HTTP 400 */
+  private readonly unsupportedReasoningModels = new Set<string>();
 
   constructor(config: OpenAIClientConfig) {
     this.apiKey = config.apiKey;
@@ -177,15 +185,45 @@ export class OpenAICompatClient implements LLMClient {
     }
 
     const json = (await response.json()) as OpenAIModelsResponse;
-    return (json.data ?? []).map((m) => ({
-      id: m.id,
-      displayName: m.display_name,
-      label: m.magpie_label,
-      ownedBy: m.owned_by,
-      contextWindow: m.context_window ?? m.context_length,
-      supportsTools: m.tool_call,
-      supportsReasoning: m.reasoning,
-    }));
+    return (json.data ?? []).map((m) => {
+      const levelsRaw =
+        Array.isArray(m.reasoning_levels) && m.reasoning_levels.length > 0
+          ? m.reasoning_levels
+          : Array.isArray(m.supported_reasoning_levels)
+            ? m.supported_reasoning_levels
+                .map((x) => x?.effort)
+                .filter((x): x is string => typeof x === "string" && x.trim() !== "")
+            : undefined;
+      const reasoningLevels = levelsRaw
+        ? [...new Set(levelsRaw.map((l) => l.trim().toLowerCase()).filter(Boolean))]
+        : undefined;
+
+      const promptPerTok = Number(m.pricing?.prompt);
+      const completionPerTok = Number(m.pricing?.completion);
+      const pricing =
+        Number.isFinite(promptPerTok) &&
+        Number.isFinite(completionPerTok) &&
+        (promptPerTok > 0 || completionPerTok > 0)
+          ? {
+              inputPer1M: Math.round(promptPerTok * 1_000_000 * 1000) / 1000,
+              outputPer1M: Math.round(completionPerTok * 1_000_000 * 1000) / 1000,
+            }
+          : undefined;
+
+      return {
+        id: m.id,
+        displayName: m.display_name,
+        label: m.magpie_label,
+        ownedBy: m.owned_by,
+        contextWindow: m.context_window ?? m.context_length,
+        supportsTools: m.tool_call,
+        supportsReasoning: m.reasoning,
+        ...(reasoningLevels && reasoningLevels.length > 0
+          ? { reasoningLevels }
+          : {}),
+        ...(pricing ? { pricing } : {}),
+      };
+    });
   }
 
   async *streamChat(options: StreamChatOptions): AsyncGenerator<StreamEvent> {
@@ -207,7 +245,13 @@ export class OpenAICompatClient implements LLMClient {
     if (options.temperature !== undefined) {
       body.temperature = options.temperature;
     }
-    if (options.reasoningEffort) {
+    if (options.maxTokens !== undefined && options.maxTokens > 0) {
+      body.max_tokens = options.maxTokens;
+    }
+    if (
+      options.reasoningEffort &&
+      !this.unsupportedReasoningModels.has(options.model)
+    ) {
       body.reasoning_effort = options.reasoningEffort;
     }
 
@@ -222,7 +266,8 @@ export class OpenAICompatClient implements LLMClient {
       }));
     }
 
-    const requestBody = JSON.stringify(body);
+    let requestBody = JSON.stringify(body);
+    let strippedReasoningOnce = false;
     let response: Response | null = null;
     let lastError: Error | null = null;
 
@@ -246,6 +291,23 @@ export class OpenAICompatClient implements LLMClient {
         }
 
         const errorText = await res.text().catch(() => "");
+        // 兼容不支持 reasoning_effort 的 OpenAI 兼容网关/模型：遇到 400/422 时自动剥离该字段原地重试 1 次并缓存
+        if (
+          !strippedReasoningOnce &&
+          body.reasoning_effort !== undefined &&
+          (res.status === 400 || res.status === 422) &&
+          /reasoning|effort|unknown|unrecognized|unsupported|invalid|extra/i.test(
+            errorText,
+          )
+        ) {
+          strippedReasoningOnce = true;
+          this.unsupportedReasoningModels.add(options.model);
+          delete body.reasoning_effort;
+          requestBody = JSON.stringify(body);
+          attempt--;
+          continue;
+        }
+
         lastError = new Error(
           `LLM API 请求失败 (${res.status} ${res.statusText}): ${errorText.slice(0, 400)}`,
         );

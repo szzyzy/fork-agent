@@ -1,18 +1,20 @@
 import type {
   LLMClient,
   Message,
+  ReasoningEffort,
   TokenUsage,
   ToolCall,
 } from "../llm/types.ts";
 import type { ToolRegistry, ToolResult } from "../tools/types.ts";
 import type { HookManager } from "./hooks.ts";
 
-/** AgentLoop 结束原因：正常完成 / 重复调用死循环 / 连续报错 / 连续无新信息进展空转 / 绝对步数硬顶 / 中止 */
+/** AgentLoop 结束原因：正常完成 / 重复调用死循环 / 连续报错 / 连续无新信息进展空转 / Token 预算熔断 / 绝对步数硬顶 / 中止 */
 export type AgentStopReason =
   | "completed"
   | "doom_loop"
   | "error_streak"
   | "no_progress"
+  | "budget_exceeded"
   | "max_steps"
   | "aborted";
 
@@ -24,13 +26,86 @@ export interface LoopGuardOptions {
   maxErrorStreak?: number;
   /** 连续 N 步既无成功写操作、又无任何新的非空工具输出（如重复空匹配/原地兜圈）即熔断（默认 6） */
   maxNoProgressSteps?: number;
+  /** 同一错误指纹连续出现达到此次数时，自动注入「同错升维」反思指令（默认 2，0 表示关闭） */
+  sameErrorEscalateThreshold?: number;
 }
 
 const DEFAULT_MAX_STEPS = 50;
 const DEFAULT_DOOM_LOOP_THRESHOLD = 3;
 const DEFAULT_MAX_ERROR_STREAK = 5;
 const DEFAULT_MAX_NO_PROGRESS_STEPS = 6;
+const DEFAULT_SAME_ERROR_ESCALATE_THRESHOLD = 2;
 const DOOM_LOOP_WINDOW = 12;
+
+/**
+ * 归一化工具报错输出，提取稳定的「同类错误指纹」：
+ * 去除时间戳、绝对路径前缀、行列号微调和多余空白，识别“换汤不换药”的重复根因报错。
+ */
+export function extractErrorFingerprint(
+  toolName: string,
+  output: string,
+): string {
+  const normalized = output
+    .replace(/\x1b\[[0-9;]*m/g, "")
+    .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, "<ts>")
+    .replace(/(?:\/[^\s:'"]+)+\/([^\s:'"/]+)/g, "$1")
+    .replace(/:\d+(?::\d+)?/g, ":<line>")
+    .replace(/\bline\s+\d+\b/gi, "line <n>")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 180);
+  return `${toolName}::${normalized || "(empty_error)"}`;
+}
+
+interface EscalationTier {
+  level: number;
+  minCount: number;
+  buildHint: (tool: string, count: number) => string;
+}
+
+/** 四层干预阶梯（表驱动）：同错第 2 次强制查根因，第 3+ 次强制换方案/回滚 */
+const ESCALATION_LADDER: EscalationTier[] = [
+  {
+    level: 2,
+    minCount: 3,
+    buildHint: (tool, count) =>
+      `[系统升维干预 L2 · 切换方案] 工具 \`${tool}\` 已连续 ${count} 次命中同类报错，局部修补已进入“失效修补”死循环。禁止继续在当前假设下微调参数或重试，请立即：1) 审视是否需要回退本次错误改动并切换实现路径；2) 若存在外部环境/权限/依赖阻塞，直接向用户清晰汇报根因与备选方案。`,
+  },
+  {
+    level: 1,
+    minCount: 2,
+    buildHint: (tool, count) =>
+      `[系统升维干预 L1 · 根因诊断] 工具 \`${tool}\` 已连续 ${count} 次触发同类报错（冰山原则：同错出现两次必查前置根因）。请停止表层打补丁，先读取完整上下文/关联定义/测试逻辑并核对前置假设，定位真正根因后再做一次性修复。`,
+  },
+];
+
+function resolveEscalationTier(
+  count: number,
+  threshold: number,
+): EscalationTier | null {
+  if (threshold <= 0 || count < threshold) return null;
+  const offset = count - threshold;
+  const effectiveCount = 2 + offset;
+  return (
+    ESCALATION_LADDER.find((tier) => effectiveCount >= tier.minCount) ?? null
+  );
+}
+
+const STOP_REASON_WRAPUP_HINTS: Record<
+  Exclude<AgentStopReason, "completed" | "aborted">,
+  (detail: string, maxSteps: number) => string
+> = {
+  doom_loop: (detail) =>
+    `[系统提示] 检测到重复调用未产生新进展（${detail}），请立即停止重试，直接基于已有信息总结当前阻塞点与下一步建议。`,
+  error_streak: (detail) =>
+    `[系统提示] 检测到连续多步工具执行报错（${detail}），请立即停止继续尝试，直接向用户汇报已排查出的问题与解决建议。`,
+  no_progress: (detail) =>
+    `[系统提示] ${detail}，请立即停止无效试探，直接基于上述已获取的信息输出完整、清晰的最终总结或实施计划。`,
+  budget_exceeded: (detail) =>
+    `[系统提示] ${detail}，已触发单轮 Token 预算熔断。请立即停止后续工具调用，用清晰易懂的语言总结当前已完成的中间结果、尚未完成的部分与下一步建议。`,
+  max_steps: (_detail, maxSteps) =>
+    `[系统提示] 已达到本轮工具调用步数上限 (${maxSteps})，请立即停止调研，直接基于上述已获取的信息输出完整、清晰的最终总结或实施计划。`,
+};
 
 /** 判定工具输出是否实质为空或零匹配（避免回显查询词的“未找到匹配”被误判为新信息） */
 function isEmptyOrNoMatchOutput(trimmed: string): boolean {
@@ -61,6 +136,14 @@ export type AgentEvent =
       result: ToolResult;
       durationMs: number;
     }
+  | {
+      type: "escalation";
+      level: number;
+      tool: string;
+      count: number;
+      fingerprint: string;
+      message: string;
+    }
   | { type: "usage"; usage: TokenUsage }
   | {
       type: "done";
@@ -79,6 +162,12 @@ export interface AgentLoopOptions {
   cwd: string;
   /** 单轮绝对步数硬顶（默认 50，兜底防止无限推进烧 token） */
   maxSteps?: number;
+  /** 单轮累计 Token 预算硬顶（0 或未设置表示不限制；超限时优雅收尾输出中间结果） */
+  maxTurnTokens?: number;
+  /** 推理深度档位（快车道 none，慢车道 high；透传至底层协议适配器） */
+  reasoningEffort?: ReasoningEffort;
+  /** 可选单次响应最大输出 Token 上限 */
+  maxTokens?: number;
   /** 防死循环/空转护栏配置（默认开启 doom_loop=3 / error_streak=5 / no_progress=6） */
   guard?: LoopGuardOptions;
   signal?: AbortSignal;
@@ -109,12 +198,21 @@ export async function* runAgentLoop(
     options.guard?.maxErrorStreak ?? DEFAULT_MAX_ERROR_STREAK;
   const maxNoProgressSteps =
     options.guard?.maxNoProgressSteps ?? DEFAULT_MAX_NO_PROGRESS_STEPS;
+  const sameErrorEscalateThreshold =
+    options.guard?.sameErrorEscalateThreshold ??
+    DEFAULT_SAME_ERROR_ESCALATE_THRESHOLD;
+  const maxTurnTokens =
+    options.maxTurnTokens && options.maxTurnTokens > 0
+      ? options.maxTurnTokens
+      : 0;
   const toolDefinitions = options.tools.definitions();
   let lastFinishReason: string | null = null;
+  let turnTotalTokens = 0;
 
-  // 双层护栏状态：近期调用签名窗（doom_loop）、连续全报错计数（error_streak）、信息增益指纹集（no_progress）
+  // 双层护栏状态：近期调用签名窗（doom_loop）、连续全报错计数（error_streak）、信息增益指纹集（no_progress）、同类错误升维计数
   const recentCallSigs: string[] = [];
   const seenOutputFingerprints = new Set<string>();
+  const sameErrorCounts = new Map<string, number>();
   let errorStreak = 0;
   let noProgressSteps = 0;
   let earlyStop: {
@@ -122,6 +220,48 @@ export async function* runAgentLoop(
     detail: string;
     steps: number;
   } | null = null;
+
+  const collectStepEscalations = (
+    stepOutcomes: Array<{ call: ToolCall; result: ToolResult }>,
+  ): Array<{
+    level: number;
+    tool: string;
+    count: number;
+    fingerprint: string;
+    message: string;
+  }> => {
+    const triggered: Array<{
+      level: number;
+      tool: string;
+      count: number;
+      fingerprint: string;
+      message: string;
+    }> = [];
+    for (const { call, result } of stepOutcomes) {
+      if (!result.isError) {
+        // 工具成功执行时，清理该工具此前累计的错误指纹计数
+        const prefix = `${call.name}::`;
+        for (const key of sameErrorCounts.keys()) {
+          if (key.startsWith(prefix)) sameErrorCounts.delete(key);
+        }
+        continue;
+      }
+      const fp = extractErrorFingerprint(call.name, result.output);
+      const nextCount = (sameErrorCounts.get(fp) ?? 0) + 1;
+      sameErrorCounts.set(fp, nextCount);
+      const tier = resolveEscalationTier(nextCount, sameErrorEscalateThreshold);
+      if (tier) {
+        triggered.push({
+          level: tier.level,
+          tool: call.name,
+          count: nextCount,
+          fingerprint: fp,
+          message: tier.buildHint(call.name, nextCount),
+        });
+      }
+    }
+    return triggered;
+  };
 
   const evaluateStepGuard = (
     step: number,
@@ -240,6 +380,10 @@ export async function* runAgentLoop(
       model: options.model,
       messages: options.messages,
       tools: toolDefinitions,
+      ...(options.reasoningEffort
+        ? { reasoningEffort: options.reasoningEffort }
+        : {}),
+      ...(options.maxTokens ? { maxTokens: options.maxTokens } : {}),
       signal: options.signal,
     })) {
       switch (event.type) {
@@ -269,6 +413,8 @@ export async function* runAgentLoop(
         }
 
         case "usage":
+          turnTotalTokens +=
+            event.usage.promptTokens + event.usage.completionTokens;
           yield event;
           break;
 
@@ -397,8 +543,22 @@ export async function* runAgentLoop(
           return;
         }
       }
-      earlyStop = evaluateStepGuard(step, stepOutcomes);
+      if (maxTurnTokens > 0 && turnTotalTokens >= maxTurnTokens) {
+      earlyStop = {
+        reason: "budget_exceeded",
+        detail: `本轮累计消耗 ${turnTotalTokens.toLocaleString()} tokens，已达单轮预算上限 (${maxTurnTokens.toLocaleString()})`,
+        steps: step,
+      };
+      break;
+    }
+
+    earlyStop = evaluateStepGuard(step, stepOutcomes);
       if (earlyStop) break;
+      const escalations = collectStepEscalations(stepOutcomes);
+      for (const esc of escalations) {
+        options.messages.push({ role: "user", content: esc.message });
+        yield { type: "escalation", ...esc };
+      }
       continue;
     }
 
@@ -477,8 +637,22 @@ export async function* runAgentLoop(
       }
     }
 
+    if (maxTurnTokens > 0 && turnTotalTokens >= maxTurnTokens) {
+      earlyStop = {
+        reason: "budget_exceeded",
+        detail: `本轮累计消耗 ${turnTotalTokens.toLocaleString()} tokens，已达单轮预算上限 (${maxTurnTokens.toLocaleString()})`,
+        steps: step,
+      };
+      break;
+    }
+
     earlyStop = evaluateStepGuard(step, stepOutcomes);
     if (earlyStop) break;
+    const escalations = collectStepEscalations(stepOutcomes);
+    for (const esc of escalations) {
+      options.messages.push({ role: "user", content: esc.message });
+      yield { type: "escalation", ...esc };
+    }
   }
 
   const finalStop = earlyStop ?? {
@@ -491,14 +665,10 @@ export async function* runAgentLoop(
   if (!options.signal?.aborted) {
     yield { type: "step_start", step: finalStop.steps + 1 };
     let finalText = "";
-    const wrapUpHint =
-      finalStop.reason === "doom_loop"
-        ? `[系统提示] 检测到重复调用未产生新进展（${finalStop.detail}），请立即停止重试，直接基于已有信息总结当前阻塞点与下一步建议。`
-        : finalStop.reason === "error_streak"
-          ? `[系统提示] 检测到连续多步工具执行报错（${finalStop.detail}），请立即停止继续尝试，直接向用户汇报已排查出的问题与解决建议。`
-          : finalStop.reason === "no_progress"
-            ? `[系统提示] ${finalStop.detail}，请立即停止无效试探，直接基于上述已获取的信息输出完整、清晰的最终总结或实施计划。`
-            : `[系统提示] 已达到本轮工具调用步数上限 (${maxSteps})，请立即停止调研，直接基于上述已获取的信息输出完整、清晰的最终总结或实施计划。`;
+    const wrapUpHint = STOP_REASON_WRAPUP_HINTS[finalStop.reason](
+      finalStop.detail,
+      maxSteps,
+    );
     const wrapUpMessages: Message[] = [
       ...options.messages,
       {

@@ -646,6 +646,21 @@ const GENERAL_COMMANDS: CommandNode[] = [
     ],
   },
   {
+    name: "/think",
+    usage: "/think [-s] [auto|none|low|medium|high]",
+    desc: "指定模型思考级别层次：auto（按车道自动）/ none（关闭）/ low / medium / high（别名 /reasoning）",
+    aliases: ["/reasoning"],
+    group: "general",
+    takesArgs: true,
+    subcommands: [
+      { name: "auto", desc: "按双控路由自动选择（快车道 none / 慢车道 high）" },
+      { name: "none", desc: "关闭深度思考（thinking=off，极速低成本）" },
+      { name: "low", desc: "轻度思考（轻量推理预算）" },
+      { name: "medium", desc: "中度思考（均衡推理与延迟）" },
+      { name: "high", desc: "深度思考（最高推理预算）" },
+    ],
+  },
+  {
     name: "/mode",
     usage: "/mode [auto|plan|ask]",
     desc: "切换权限模式：auto（默认自动）/ plan（只读规划）/ ask（写操作弹窗审批）",

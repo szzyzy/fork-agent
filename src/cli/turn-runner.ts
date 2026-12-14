@@ -1,10 +1,15 @@
 import { stdout as output } from "node:process";
 import type { HookManager } from "../agent/hooks.ts";
-import { runAgentLoop } from "../agent/loop.ts";
-import type { AgentPattern } from "../agent/patterns/types.ts";
-import type { TraceRecorder } from "../agent/trace.ts";
+import { type AgentStopReason, runAgentLoop } from "../agent/loop.ts";
+import type { AgentPattern, PatternEvent } from "../agent/patterns/types.ts";
+import type { RouteLane, TraceRecorder } from "../agent/trace.ts";
 import { DEFAULT_USER_NAME } from "../config/preferences.ts";
-import type { LLMClient, Message } from "../llm/types.ts";
+import {
+  estimateTokenCostUsd,
+  formatUsd,
+  type ModelPricing,
+} from "../llm/pricing.ts";
+import type { LLMClient, Message, ReasoningEffort } from "../llm/types.ts";
 import type { ToolRegistry } from "../tools/types.ts";
 import {
   type CopyBuffer,
@@ -118,6 +123,14 @@ export async function runAgentTurn(options: {
   tools: ToolRegistry;
   cwd: string;
   maxSteps: number;
+  /** 单轮累计 Token 预算硬顶（0 表示不限） */
+  maxTurnTokens?: number;
+  /** 推理深度档位（快车道 none，慢车道 high） */
+  reasoningEffort?: ReasoningEffort;
+  /** 当前轮路由车道标记（仅用于元数据展示） */
+  lane?: RouteLane;
+  /** 自定义模型单价表（用于元数据费用估算） */
+  pricingOverrides?: Record<string, ModelPricing>;
   copyBuffer?: CopyBuffer;
   hooks?: HookManager;
   signal?: AbortSignal;
@@ -133,6 +146,8 @@ export async function runAgentTurn(options: {
    * 每步的 prompt_tokens 本身已包含 system+全部历史+工具 schema，跨步累加会虚高数倍。
    */
   onUsageUpdate?: (windowTokens: number) => void;
+  /** 可选：外部已封装好的事件流（如 executeRoutedTurnStream，传入时由上游负责 trace 记账） */
+  eventStream?: AsyncGenerator<PatternEvent>;
   /** 可选：旁路结构化事件 Trace 记录器（写入 .forkagent/traces/<session>.jsonl） */
   trace?: TraceRecorder;
 }): Promise<{
@@ -144,6 +159,10 @@ export async function runAgentTurn(options: {
   lastWindowTokens: number;
   durationMs: number;
   hadToolError: boolean;
+  /** 本轮最后一段模型文本（供快车道升档判定） */
+  assistantText: string;
+  /** 本轮估算费用（USD） */
+  estimatedCostUsd: number;
 }> {
   let inReasoning = false;
   let wroteTextInStep = false;
@@ -154,6 +173,7 @@ export async function runAgentTurn(options: {
   let steps = 0;
   let toolCalls = 0;
   let hadToolError = false;
+  let assistantText = "";
   let mdRenderer: StreamingMarkdownRenderer | null = null;
 
   const turnStart = performance.now();
@@ -214,11 +234,14 @@ export async function runAgentTurn(options: {
 
   try {
     emitActivity("思考中");
-    const eventStream = options.pattern
-      ? options.pattern.run(options)
-      : runAgentLoop(options);
+    const externalStream = Boolean(options.eventStream);
+    const eventStream =
+      options.eventStream ??
+      (options.pattern ? options.pattern.run(options) : runAgentLoop(options));
     for await (const event of eventStream) {
-      options.trace?.recordEvent(event);
+      if (!externalStream) {
+        options.trace?.recordEvent(event);
+      }
       switch (event.type) {
         case "pattern_phase": {
           stopSpinner();
@@ -261,6 +284,7 @@ export async function runAgentTurn(options: {
           stopSpinner();
           emitActivity("生成回复中");
           markFirstByte();
+          assistantText += event.text;
           if (inReasoning) {
             inReasoning = false;
             output.write(`${ANSI.reset}\n\n`);
@@ -308,6 +332,15 @@ export async function runAgentTurn(options: {
           break;
         }
 
+        case "escalation": {
+          stopSpinner();
+          emitActivity(`升维反思 L${event.level}`);
+          output.write(
+            `${ANSI.yellow}⚡ [同错升维 L${event.level}] 工具 ${event.tool} 连续 ${event.count} 次同类报错，已注入根因诊断/换路指令${ANSI.reset}\n`,
+          );
+          break;
+        }
+
         case "usage":
           hasUsage = true;
           totalPrompt += event.usage.promptTokens;
@@ -329,27 +362,42 @@ export async function runAgentTurn(options: {
             flushMarkdownIfOpen();
           }
           if (event.hitMaxSteps) {
-            const reasonHint =
-              event.stopReason === "doom_loop"
-                ? `检测到重复调用死循环（${event.stopDetail ?? "相同工具重复触发"}），本轮提前收尾。`
-                : event.stopReason === "error_streak"
-                  ? `检测到连续工具报错（${event.stopDetail ?? "连续报错达到阈值"}），本轮提前收尾。`
-                  : event.stopReason === "no_progress"
-                    ? `检测到连续无进展空转（${event.stopDetail ?? "未产生新信息或写入"}），本轮提前收尾。`
-                    : `已达到单轮最大步数硬顶 (${options.maxSteps})，本轮提前结束。`;
+            const stopHintTable: Record<
+              Exclude<AgentStopReason, "completed" | "aborted">,
+              string
+            > = {
+              doom_loop: `检测到重复调用死循环（${event.stopDetail ?? "相同工具重复触发"}），本轮提前收尾。`,
+              error_streak: `检测到连续工具报错（${event.stopDetail ?? "连续报错达到阈值"}），本轮提前收尾。`,
+              no_progress: `检测到连续无进展空转（${event.stopDetail ?? "未产生新信息或写入"}），本轮提前收尾。`,
+              budget_exceeded: `${event.stopDetail ?? "已达单轮 Token 预算上限"}，已输出阶段性结果并收尾。`,
+              max_steps: `已达到单轮最大步数硬顶 (${options.maxSteps})，本轮提前结束。`,
+            };
+            const stopKey =
+              event.stopReason && event.stopReason in stopHintTable
+                ? (event.stopReason as keyof typeof stopHintTable)
+                : "max_steps";
             output.write(
-              `${ANSI.yellow}[提示] ${reasonHint}${ANSI.reset}\n`,
+              `${ANSI.yellow}[提示] ${stopHintTable[stopKey]}${ANSI.reset}\n`,
             );
           }
           if (options.showMeta) {
             const totalSec = ((performance.now() - turnStart) / 1000).toFixed(1);
+            const laneInfo = options.lane ? `lane=${options.lane} | ` : "";
             const ttftInfo =
               ttftMs !== null ? ` | ttft=${(ttftMs / 1000).toFixed(1)}s` : "";
+            const costUsd = hasUsage
+              ? estimateTokenCostUsd(
+                  options.model,
+                  totalPrompt,
+                  totalCompletion,
+                  options.pricingOverrides,
+                )
+              : 0;
             const tokenInfo = hasUsage
-              ? ` | tokens: in=${totalPrompt} out=${totalCompletion}`
+              ? ` | tokens: in=${totalPrompt} out=${totalCompletion} | cost=${formatUsd(costUsd)}`
               : "";
             output.write(
-              `${ANSI.dim}[steps=${event.steps}${ttftInfo} | total=${totalSec}s${tokenInfo}]${ANSI.reset}\n`,
+              `${ANSI.dim}[${laneInfo}steps=${event.steps}${ttftInfo} | total=${totalSec}s${tokenInfo}]${ANSI.reset}\n`,
             );
           }
           break;
@@ -360,6 +408,13 @@ export async function runAgentTurn(options: {
     options.onActivityChange?.(null);
   }
 
+  const estimatedCostUsd = estimateTokenCostUsd(
+    options.model,
+    totalPrompt,
+    totalCompletion,
+    options.pricingOverrides,
+  );
+
   return {
     steps,
     toolCalls,
@@ -368,5 +423,7 @@ export async function runAgentTurn(options: {
     lastWindowTokens,
     durationMs: Math.round(performance.now() - turnStart),
     hadToolError,
+    assistantText,
+    estimatedCostUsd,
   };
 }
