@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BudgetGuard, DEFAULT_BUDGET_CONFIG } from "../src/agent/budget-guard.ts";
@@ -10,12 +10,15 @@ import { summarizeTrace } from "../src/agent/trace.ts";
 import { evaluateGoalDoneCriteria } from "../src/agent/goal-runner.ts";
 import { distillProfileWithFastModel } from "../src/agent/profile-distiller.ts";
 import { computeSlashCompletions } from "../src/cli/commands.ts";
+import { runDoctorChecks } from "../src/cli/doctor.ts";
 import { runHeadlessPrintMode } from "../src/cli/headless.ts";
 import { CopyBuffer } from "../src/cli/markdown.ts";
 import { handleReplGoalCommand } from "../src/cli/repl-goal.ts";
 import { buildSlashCommandContext } from "../src/cli/repl-slash-bridge.ts";
 import { ReplSessionState } from "../src/cli/repl-state.ts";
+import { executeReplUserTurn } from "../src/cli/repl-turn-pipeline.ts";
 import type { AppConfig } from "../src/config.ts";
+import { EMBEDDED_FILES } from "../src/embedded-assets.ts";
 import {
   FastModelHealthTracker,
   HealthObservingLLMClient,
@@ -664,5 +667,114 @@ describe("本地改动核查与三端闭环验证", () => {
     expect(capturedSystem[0]).toContain("<user_profile>");
     expect(capturedSystem[0]).toContain("Web端偏好精简表格输出");
     await plugins.disposeAll();
+  });
+
+  test("12. /doctor 正确识别 Record 形态 mcpServers、自定义 profilePath 与会话级活跃模型", () => {
+    const dir = makeTmpDir();
+    const customProfile = join(dir, "custom-user.md");
+    writeFileSync(customProfile, "# 用户画像\n- 测试", "utf-8");
+    const cfg = createMockConfig(dir, {
+      mcpServers: {
+        "shared-memory": { command: "bun", args: ["run", "server.ts"] },
+        context7: { url: "http://127.0.0.1:8080/mcp" },
+      },
+      memory: {
+        provider: "sqlite",
+        mcpServer: "shared-memory",
+        profilePath: customProfile,
+        autoDistill: false,
+        maxInject: 5,
+      },
+    });
+    const report = runDoctorChecks(cfg, {
+      activeModel: "session-brain-x",
+      activeFastModel: "session-fast-y",
+    });
+    const mcpItem = report.items.find((i) => i.id === "mcp");
+    const memItem = report.items.find((i) => i.id === "memory");
+    const llmItem = report.items.find((i) => i.id === "llm");
+    expect(mcpItem?.detail).toContain("已配置 2 个");
+    expect(mcpItem?.detail).toContain("shared-memory");
+    expect(memItem?.detail).toContain("USER.md=已配置");
+    expect(llmItem?.detail).toContain("大脑=session-brain-x");
+    expect(llmItem?.detail).toContain("小脑=session-fast-y");
+  });
+
+  test("13. 上下文超限 (context_overflow) 自动触发一次无损压缩并重试成功", async () => {
+    const dir = makeTmpDir();
+    const sessionsDir = join(dir, "sessions");
+    const session = SessionTree.create(sessionsDir, dir);
+    session.appendMessage({ role: "user", content: "历史问题 1" });
+    session.appendMessage({ role: "assistant", content: "历史回答 1" });
+    session.appendMessage({ role: "user", content: "历史问题 2" });
+    session.appendMessage({ role: "assistant", content: "历史回答 2" });
+    session.appendMessage({ role: "user", content: "历史问题 3" });
+    session.appendMessage({ role: "assistant", content: "历史回答 3" });
+
+    let mainCalls = 0;
+    const client: LLMClient = {
+      async *streamChat(req: ChatRequest): AsyncGenerator<StreamChunk> {
+        if (req.model === "base-fast") {
+          yield { type: "text_delta", text: "### 压缩摘要\n- 已完成历史 1~2" };
+          yield { type: "done", finishReason: "stop" };
+          return;
+        }
+        mainCalls++;
+        if (mainCalls === 1) {
+          throw new Error("HTTP 400: maximum context length exceeded");
+        }
+        yield { type: "text_delta", text: "自愈重试成功" };
+        yield {
+          type: "usage",
+          usage: { promptTokens: 50, completionTokens: 20, totalTokens: 70 },
+        };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const tools = new ToolRegistry();
+    const hooks = new HookManager();
+    const plugins = new PluginKernel({ cwd: dir, tools, hooks });
+    const state = new ReplSessionState({
+      client,
+      config: createMockConfig(dir, { intentGateMode: "off" }),
+      tools,
+      hooks,
+      plugins,
+      session,
+      sessionsDir,
+      snapshots: new SnapshotManager({ cwd: dir }),
+    });
+
+    const origLog = console.log;
+    const origErr = console.error;
+    console.log = () => {};
+    console.error = () => {};
+    try {
+      await executeReplUserTurn(
+        { trimmed: "继续修复", userInput: "继续修复", pendingImages: [] },
+        state,
+      );
+    } finally {
+      console.log = origLog;
+      console.error = origErr;
+    }
+
+    expect(mainCalls).toBe(2);
+    const msgs = session.getActiveMessages("SYS");
+    expect(msgs.some((m) => m.content.includes("压缩摘要"))).toBe(true);
+    expect(msgs.some((m) => m.content.includes("自愈重试成功"))).toBe(true);
+    state.dispose();
+  });
+
+  test("14. 单文件二进制内嵌资源门禁：prompts/themes/workflows/docs 全量覆盖无遗漏", () => {
+    const repoRoot = process.cwd();
+    const dirs = ["prompts", "themes", "workflows", "docs"];
+    for (const d of dirs) {
+      for (const file of readdirSync(join(repoRoot, d))) {
+        const rel = `${d}/${file}`;
+        expect(EMBEDDED_FILES[rel]).toBeDefined();
+      }
+    }
   });
 });

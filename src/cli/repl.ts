@@ -4,6 +4,7 @@ import { discoverWorkflows } from "../agent/patterns/workflow.ts";
 import { listPlans } from "../agent/plan-store.ts";
 import { listPromptProfiles } from "../agent/prompt.ts";
 import { DEFAULT_USER_NAME } from "../config/preferences.ts";
+import { EMBEDDED_VERSION } from "../embedded-assets.ts";
 import { getModelSupportedReasoningLevels } from "../llm/types.ts";
 import { SessionTree } from "../session/tree.ts";
 import type { SubagentManager } from "../subagent/runner.ts";
@@ -28,7 +29,7 @@ function printStartupBanner(state: ReplSessionState): void {
     ? `Brain: ${state.currentModel} | Fast: ${state.currentFastModel}`
     : `${bc.warning}⚠ 尚未配置模型（${state.config.llmMissingReason ?? "请运行 /init"}）${bc.reset}`;
   console.log(
-    `${bc.primary}╭─ ${bc.bold}${bi.assistant} ForkAgent v0.3${bc.reset} ${bc.muted}· Theme: ${activeThemeName} · Prompt: ${state.config.promptName}${bc.reset}`,
+    `${bc.primary}╭─ ${bc.bold}${bi.assistant} ForkAgent v${EMBEDDED_VERSION}${bc.reset} ${bc.muted}· Theme: ${activeThemeName} · Prompt: ${state.config.promptName}${bc.reset}`,
   );
   console.log(`${bc.primary}│${bc.reset} ${bc.muted}${modelStatusLine}${bc.reset}`);
   console.log(

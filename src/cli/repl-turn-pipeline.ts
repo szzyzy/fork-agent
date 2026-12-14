@@ -1,6 +1,8 @@
 import { basename, join } from "node:path";
 import process, { stdin as input, stdout as output } from "node:process";
+import { compactHistoryWithFastModel } from "../agent/compactor.ts";
 import { runContextPipeline } from "../agent/context-pipeline.ts";
+import { classifyErrorByRules } from "../agent/error-analyzer.ts";
 import { classifyIntentClarity, isTrivialInput } from "../agent/intent-gate.ts";
 import type { AgentPattern } from "../agent/patterns/types.ts";
 import {
@@ -292,6 +294,7 @@ function collectAndPreviewImages(
 export async function executeReplUserTurn(
   turnInput: ReplTurnInput,
   state: ReplSessionState,
+  retriedAfterOverflow = false,
 ): Promise<void> {
   const { trimmed, pendingImages, oneShotPattern, oneShotPatternArgs } =
     turnInput;
@@ -584,17 +587,60 @@ export async function executeReplUserTurn(
       });
     }
   } catch (err) {
+    if (turnAbort.signal.aborted) {
+      if (state.executingPlanFile) {
+        updatePlanStatus(state.executingPlanFile, "pending");
+        state.executingPlanFile = null;
+      }
+      console.log(
+        `\n${ANSI.yellow}[已中断当前生成] 输入继续对话，或再按 Ctrl+C 退出并保存 sessionId。${ANSI.reset}`,
+      );
+      return;
+    }
+
+    const canAutoCompactRetry =
+      !retriedAfterOverflow &&
+      classifyErrorByRules(err).diagnosis.category === "context_overflow" &&
+      historyOnly.length > 2;
+    if (canAutoCompactRetry) {
+      const keepRecent = Math.max(
+        2,
+        Math.min(state.config.contextKeepRecent, Math.floor(historyOnly.length / 2)),
+      );
+      console.log(
+        `\n${ANSI.yellow}🗜️ [上下文超限自动自愈] 检测到窗口溢出，正在自动压缩早期历史并重试本轮...${ANSI.reset}`,
+      );
+      try {
+        const compacted = await compactHistoryWithFastModel({
+          client: state.client,
+          fastModel: state.currentFastModel,
+          historyMessages: historyOnly,
+          keepRecentMessages: keepRecent,
+        });
+        state.session.appendCompaction({
+          summary: compacted.summary,
+          compactedCount: compacted.compactedCount,
+          keptMessages: compacted.keptMessages,
+        });
+        state.syncWindowTokensFromSession();
+        console.log(
+          `${ANSI.green}✓ 自动压缩完成${ANSI.reset} ${ANSI.dim}(浓缩 ${compacted.compactedCount} 条，~${compacted.tokensBefore} -> ~${compacted.tokensAfter} tokens)，正在重发本轮请求...${ANSI.reset}\n`,
+        );
+        process.off("SIGINT", onTurnSigint);
+        state.currentAiActivity = null;
+        state.bottomDock.stopAutoRefresh(true);
+        await executeReplUserTurn(turnInput, state, true);
+        return;
+      } catch {
+        // 自动压缩失败则回落标准错误诊断与 Plan 状态回滚
+      }
+    }
+
     if (state.executingPlanFile) {
       updatePlanStatus(state.executingPlanFile, "pending");
       state.executingPlanFile = null;
     }
-    if (turnAbort.signal.aborted) {
-      console.log(
-        `\n${ANSI.yellow}[已中断当前生成] 输入继续对话，或再按 Ctrl+C 退出并保存 sessionId。${ANSI.reset}`,
-      );
-    } else {
-      await state.reportRuntimeError(err, "turn", trimmed.slice(0, 120));
-    }
+    await state.reportRuntimeError(err, "turn", trimmed.slice(0, 120));
   } finally {
     process.off("SIGINT", onTurnSigint);
     state.currentAiActivity = null;

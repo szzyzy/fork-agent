@@ -69,12 +69,19 @@ function checkSubagentClis(): DoctorCheckItem {
  */
 export function runDoctorChecks(
   config: AppConfig,
-  runtime?: { fastModelHealth?: FastModelHealthSnapshot },
+  runtime?: {
+    fastModelHealth?: FastModelHealthSnapshot;
+    activeModel?: string;
+    activeFastModel?: string;
+  },
 ): DoctorReport {
   const homeDir = getForkAgentHome();
   const providerFile = join(homeDir, "provider.yml");
-  const userProfileFile = join(homeDir, "USER.md");
+  const userProfileFile = config.memory.profilePath || join(homeDir, "USER.md");
   const workflows = discoverWorkflows(config.cwd);
+  const effModel = runtime?.activeModel || config.model;
+  const effFastModel = runtime?.activeFastModel || config.fastModel;
+  const mcpNames = Object.keys(config.mcpServers ?? {});
 
   const checks: Array<() => DoctorCheckItem> = [
     () => {
@@ -95,7 +102,7 @@ export function runDoctorChecks(
           id: "llm",
           label: "大模型配置",
           status: fh.isFatal ? "fail" : "warn",
-          detail: `大脑=${config.model} · 小脑=${config.fastModel} [⚠ 异常: ${fh.shortReason ?? "调用失败"}×${fh.consecutiveFailures}]`,
+          detail: `大脑=${effModel} · 小脑=${effFastModel} [⚠ 异常: ${fh.shortReason ?? "调用失败"}×${fh.consecutiveFailures}]`,
           hint: `最近报错: ${fh.lastError ?? "未知"}；可用 /fast-model 切换小脑模型`,
         };
       }
@@ -104,7 +111,7 @@ export function runDoctorChecks(
         label: "大模型配置",
         status: config.llmConfigured ? "pass" : "fail",
         detail: config.llmConfigured
-          ? `大脑=${config.model} · 小脑=${config.fastModel} · 路由=${config.routing.mode}`
+          ? `大脑=${effModel} · 小脑=${effFastModel} · 路由=${config.routing.mode}`
           : `未就绪 (${config.llmMissingReason ?? "缺少 API Key 或 Base URL"})`,
         ...(config.llmConfigured
           ? {}
@@ -138,9 +145,9 @@ export function runDoctorChecks(
       label: "MCP 服务器",
       status: "pass",
       detail:
-        config.mcpServers.length > 0
-          ? `已配置 ${config.mcpServers.length} 个 (${config.mcpServers.map((s) => s.name).join(", ")})`
-          : "未配置（可在 forkagent.yml 的 mcp_servers 中接入）",
+        mcpNames.length > 0
+          ? `已配置 ${mcpNames.length} 个 (${mcpNames.join(", ")})`
+          : "未配置（可在 forkagent.yml 的 mcp.servers 中接入）",
     }),
     () => checkSubagentClis(),
   ];

@@ -1,6 +1,12 @@
 # Changelog
 
 ## [2026-12-14]
+### 新增与修复（上下文超限自动压缩自愈、`/doctor` MCP 识别修复、版本号统一与内嵌资源门禁）
+- **新增上下文超限自动自愈重试闭环**（`src/cli/repl-turn-pipeline.ts`）：当单轮对话触发 `context_overflow`（`maximum context length exceeded` 等）且会话存在可压缩历史时，自动执行一次无损压缩（小脑故障时 0ms 降级离线摘要）并原地重发本轮请求，同时保留 `executingPlanFile` 状态不丢失，告别手动 `/compact` 重贴提示词。
+- **修复 `/doctor` 与启动横幅 3 项细节缺陷**（`src/cli/{doctor,repl}.ts`、`src/cli/slash-handlers/config.ts`、`tests/session-closure-audit.test.ts`）：
+  - 修复 `doctor.ts` 将 `Record` 类型的 `config.mcpServers` 误当数组读取 `.length` 导致永远误报“未配置 MCP”的 Bug，并修正提示为 `mcp.servers`；
+  - `/doctor` 优先读取 `config.memory.profilePath` 并透传当前会话活跃大小脑模型（反映 `/model -s` / `/fast-model -s` 覆盖）；
+  - REPL 启动横幅版本号统一读取 `EMBEDDED_VERSION`（消除硬编码 `v0.3` 漂移），并新增 `prompts/themes/workflows/docs` 内嵌资源完整性门禁单测。
 ### 修复（RpcEngine & Headless 小脑健康追踪动态绑定与 Web UI 用户画像热刷新）
 - **修复 `RpcEngine` / `Headless` 切换小脑后 `FastModelHealthTracker` 仍按启动旧模型匹配的 Bug**（`src/llm/health.ts`、`src/rpc/engine.ts`、`src/cli/headless.ts`、`tests/session-closure-audit.test.ts`）：
   - `FastModelHealthTracker` 新增 `setFastModelGetter()`，在 `RpcEngine` 构造期绑定 `() => this.currentFastModel`，在 `headless.ts` 绑定 `() => effectiveFastModel`，确保 `agent.setFastModel` 与会话 `fastModelOverride` 切换后健康追踪精准跟随新小脑；

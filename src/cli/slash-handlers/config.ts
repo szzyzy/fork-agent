@@ -403,7 +403,11 @@ export async function handleConfigSlashCommand(
 
     case "/doctor": {
       const fastHealth = getFastModelHealthTracker(ctx.getClient())?.getSnapshot();
-      const report = runDoctorChecks(ctx.getConfig(), { fastModelHealth: fastHealth });
+      const report = runDoctorChecks(ctx.getConfig(), {
+        fastModelHealth: fastHealth,
+        activeModel: ctx.getModel(),
+        activeFastModel: ctx.getFastModel(),
+      });
       console.log(formatDoctorReport(report));
       return false;
     }
