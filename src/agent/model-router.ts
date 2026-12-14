@@ -7,11 +7,12 @@ import {
   type ReasoningEffort,
   type ReasoningEffortSetting,
 } from "../llm/types.ts";
+import type { AdaptiveLearner } from "./adaptive-learner.ts";
 import type { RouteLane } from "./trace.ts";
 
 export type RoutingMode = "auto" | "off";
 export type TaskTier = "simple" | "complex";
-export type ToolFilterMode = "readonly" | "all";
+export type ToolFilterMode = "readonly" | "all" | "none";
 
 export interface RoutingConfig {
   /** 双控路由开关：auto=智能分流快慢车道 / off=关闭（全部走默认大脑慢车道） */
@@ -52,6 +53,8 @@ export const DEFAULT_ROUTING_CONFIG: RoutingConfig = {
 export interface RouteClassification {
   tier: TaskTier;
   readonly: boolean;
+  /** true 表示纯概念问答/翻译/元咨询，快车道下直接传空工具集（消灭无意义工具惯性） */
+  noTools?: boolean;
   confidence: number;
   source: "rule" | "classifier" | "fallback" | "off";
   reason: string;
@@ -101,6 +104,17 @@ const COMPLEX_WRITE_PATTERNS: RegExp[] = [
 const COMPLEX_READONLY_PATTERNS: RegExp[] = [
   /(?:全面审查|架构评估|深度排查|根因分析|对比分析|安全审计|性能剖析|review\s+pr|audit|architecture)/i,
 ];
+
+/** 纯问答/翻译/元咨询信号（不含本地文件锚点）：快车道直接传空工具集，0 工具惯性秒答 */
+const CHAT_ONLY_PATTERNS: RegExp[] = [
+  /^(?:请|帮我|帮忙|给我|麻烦)?(?:什么是|解释一下|解释下|介绍一下|简述|翻译|如何理解|区别是什么|啥意思)/,
+  /^(?:what\s+is|explain|translate|define)\b.{0,80}$/i,
+  /^(?:你好|您好|hi|hello|hey|在吗|谢谢|感谢|辛苦了)[!！。.？?\s]*$/i,
+  /(?:有哪些|有什么|用什么|推荐什么|用哪个)(?:技能|skill|命令|模式)/i,
+];
+
+const HAS_FILE_OR_CODE_ANCHOR =
+  /(?:@[^\s]+|\b[\w./-]+\.(?:ts|tsx|js|jsx|json|yml|yaml|md|py|go|rs|css|html|sh)\b|git\s+|目录|文件|仓库|代码里|项目里)/i;
 
 /** 明显单步只读查询/概念问答/单文件查看：0ms 命中快车道（readonly=true） */
 const SIMPLE_READONLY_PATTERNS: RegExp[] = [
@@ -162,12 +176,18 @@ export function classifyByRules(userQuery: string): RouteClassification | null {
   }
   for (const rule of ROUTING_RULES) {
     if (rule.match(trimmed)) {
+      const noTools =
+        rule.tier === "simple" &&
+        rule.readonly &&
+        !HAS_FILE_OR_CODE_ANCHOR.test(trimmed) &&
+        CHAT_ONLY_PATTERNS.some((re) => re.test(trimmed));
       return {
         tier: rule.tier,
         readonly: rule.readonly,
+        ...(noTools ? { noTools: true } : {}),
         confidence: 1,
         source: "rule",
-        reason: rule.reason,
+        reason: noTools ? `${rule.reason}（纯问答无工具极速档）` : rule.reason,
         durationMs: 0,
       };
     }
@@ -215,6 +235,8 @@ export interface ClassifyRouteOptions {
   hasImages?: boolean;
   /** 若调用方强制只用规则不调小脑（如离线 Eval 基准），置 true */
   rulesOnly?: boolean;
+  /** 可选：持久化自适应学习器，用于规则未命中时的历史快慢车道偏置 */
+  adaptiveLearner?: AdaptiveLearner;
 }
 
 /**
@@ -249,6 +271,28 @@ export async function classifyRoute(
 
   const ruleHit = classifyByRules(options.userQuery);
   if (ruleHit) return ruleHit;
+
+  const learnedBias = options.adaptiveLearner?.getRouteBias(options.userQuery);
+  if (learnedBias === "fast") {
+    return {
+      tier: "simple",
+      readonly: true,
+      confidence: 0.82,
+      source: "rule",
+      reason: "命中历史自适应快车道偏置（同类查询多次 0 工具短答）",
+      durationMs: 0,
+    };
+  }
+  if (learnedBias === "slow") {
+    return {
+      tier: "complex",
+      readonly: false,
+      confidence: 0.85,
+      source: "rule",
+      reason: "命中历史自适应慢车道偏置（同类查询曾在快车道欠拟合）",
+      durationMs: 0,
+    };
+  }
 
   if (options.rulesOnly || !options.client || !options.fastModel) {
     return {
@@ -454,8 +498,11 @@ export function resolveRouteDecision(options: ResolveRouteOptions): RouteDecisio
       model: effectiveFastModel,
       reasoningEffort: pickEffortForModel(effectiveFastModel, "fast"),
       maxSteps: routing.fastMaxSteps,
-      toolFilter:
-        routing.readonlyToolTrim && classification.readonly ? "readonly" : "all",
+      toolFilter: classification.noTools
+        ? "none"
+        : routing.readonlyToolTrim && classification.readonly
+          ? "readonly"
+          : "all",
       fallbackModels: fastFallbacks,
       routerFallback,
       degraded: false,

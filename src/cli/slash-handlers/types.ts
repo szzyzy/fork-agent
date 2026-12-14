@@ -1,3 +1,4 @@
+import type { AdaptiveLearnerSummary } from "../../agent/adaptive-learner.ts";
 import type { HookManager } from "../../agent/hooks.ts";
 import type {
   PermissionCheckResult,
@@ -86,6 +87,8 @@ export interface SlashCommandContext {
   getActiveSkillSources: () => Map<string, "manual" | "inline" | "router" | "slash">;
   activateSkill: (name: string) => SkillMeta;
   deactivateSkill: (name?: string) => number;
+  getAdaptiveLearnerSummary?: () => AdaptiveLearnerSummary;
+  resetAdaptiveLearner?: () => void;
   refreshConfigNow: () => void;
   switchTheme: (spec: string) => Theme;
   switchUserName: (spec: string) => string;

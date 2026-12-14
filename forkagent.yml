@@ -133,6 +133,12 @@ ui:
 #   max_tokens_per_turn: 0
 #   cooldown_minutes: 5
 
+# skills:
+#   # 额外外部技能扫描目录（支持 ~ 与软链，复用全局已有技能库）
+#   extra_dirs:
+#     - "~/.agents/skills/tools"
+#     - "~/.agents/skills/projects"
+
 # permissions:
 #   # 声明式权限引擎规则（支持工具名或 <工具名>(<glob模式>)；目录末尾 / 自动按目录前缀匹配）
 #   # deny 优先级最高（auto 模式下也拦截，交互式 REPL 会弹出人工判定：同意/改范围放行/跳过/结束）

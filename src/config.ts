@@ -108,6 +108,8 @@ export interface AppConfig {
   skillMaxSelected: number;
   /** 被禁用的技能名列表 */
   disabledSkills: string[];
+  /** 额外外部技能扫描目录（来自 forkagent.yml 的 skills.extra_dirs，支持 ~ 与软链） */
+  skillExtraDirs: string[];
   /** 历史会话保留天数（默认 3 天） */
   sessionRetentionDays: number;
   /** Plan 方案文件保留天数（未理睬/已拒绝方案超时自动清理，默认 3 天） */
@@ -227,6 +229,7 @@ interface YamlConfigShape {
     router_threshold?: number;
     max_selected?: number;
     disabled?: string[];
+    extra_dirs?: string[];
   };
   session?: {
     retention_days?: number;
@@ -979,6 +982,9 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
   const agentsMdContent = formatAgentsMdBlock(discoveredAgents);
 
   const disabledSkills = yamlCfg.skills?.disabled ?? [];
+  const skillExtraDirs = Array.isArray(yamlCfg.skills?.extra_dirs)
+    ? yamlCfg.skills.extra_dirs.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+    : [];
   const sessionRetentionDays =
     yamlCfg.session?.retention_days ?? DEFAULT_SESSION_RETENTION_DAYS;
   const planRetentionDays =
@@ -1028,7 +1034,10 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
   } catch {
     // 主题不存在时回退默认名，启动阶段再按需提示
   }
-  const skills = discoverSkills(cwd, { disabled: disabledSkills });
+  const skills = discoverSkills(cwd, {
+    disabled: disabledSkills,
+    extraDirs: skillExtraDirs,
+  });
   const skillRouterMode = yamlCfg.skills?.router ?? DEFAULT_SKILL_ROUTER_MODE;
   const skillRouterThreshold =
     yamlCfg.skills?.router_threshold ?? DEFAULT_SKILL_ROUTER_THRESHOLD;
@@ -1143,6 +1152,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     budget,
     pricing,
     disabledSkills,
+    skillExtraDirs,
     sessionRetentionDays,
     planRetentionDays,
     contextMaxTokens,

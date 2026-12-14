@@ -2,6 +2,11 @@
 
 ## [2026-12-14]
 ### 新增（v0.2.0 核心闭环与体验升级）
+- **4 层自适应感知管线与持久化自学成长引擎**（`src/agent/{adaptive-learner,meta-intent,model-router,routed-turn,intent-gate,skill-router,skills}.ts`、`src/cli/{commands,repl,repl-state,repl-turn-pipeline,repl-slash-bridge}.ts`、`src/cli/slash-handlers/extensions.ts`）：
+  - **L0 0ms 本地元意图直答**：首轮空问「帮我看看用什么技能来做」「有哪些技能」时 0 token 直接弹出按历史热度排序的交互式技能选择卡片，不再空转大脑深度思考；
+  - **L1 轻上下文 Intent Gate + L2 无工具极速档 (`toolFilter: "none"`)**：澄清选项直接感知当前可用技能，纯概念问答/翻译/元咨询直传空工具集消灭“机械调工具惯性”；
+  - **L3 全局技能发现 `skills.extra_dirs` + `$` / `@` / `/` 三轨触发**：支持接入外部技能目录（含 `~` 与软链），`@` 补全与行内点名同步兼容 `@技能名` 与 `@skill:`；
+  - **持久化自适应学习（`AdaptiveLearner`）**：原子落盘 `~/.forkagent/adaptive-routing.json`，自动沉淀技能热度/成功率/关键词共现权重与快慢车道纠偏信号；新增 `/learn stats` 与 `/learn reset`。
 - **会话↔快照对齐回溯 `/rewind`**（`src/snapshot/manager.ts`、`src/session/tree.ts`、`src/cli/{repl-state,commands}.ts`、`src/cli/slash-handlers/session.ts`）：
   - `SnapshotManager` 绑定当前会话 `headId` 回调，每次文件快照自动关联对话节点；新增 `findForNodeChain`、`findEarliestForSession` 与 `hasUncommittedDrift`；
   - 新增 `/rewind <id|label|root> [--force]` 命令，实现对话树节点与工作区文件快照同步回溯，并自动检测未归档手改防误覆盖。

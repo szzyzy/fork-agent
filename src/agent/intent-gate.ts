@@ -28,6 +28,8 @@ export interface ClassifyIntentOptions {
   userQuery: string;
   /** 最近对话摘要，帮助小脑判断是否为宽泛新需求 */
   recentContext?: string;
+  /** 可选：当前可用技能名称摘要，帮助小脑生成直接绑定技能的澄清选项 */
+  availableSkills?: string[];
   mode?: IntentGateMode;
   timeoutMs?: number;
 }
@@ -136,7 +138,12 @@ export async function classifyIntentClarity(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 2500);
 
+  const skillHint =
+    opts.availableSkills && opts.availableSkills.length > 0
+      ? `当前可用技能（澄清选项可直接引用相关技能名）：${opts.availableSkills.slice(0, 16).join(", ")}\n`
+      : "";
   const promptParts = [
+    skillHint,
     opts.recentContext
       ? `最近对话摘要：\n${opts.recentContext.slice(0, 400)}\n`
       : "",

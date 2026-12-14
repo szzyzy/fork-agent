@@ -54,6 +54,8 @@ export type CompletionCandidate = CommandCompletionCandidate;
 export interface CompletionContext {
   getPromptProfiles: () => PromptProfileInfo[];
   getSkills: () => SkillMeta[];
+  /** 可选：按自适应学习热度排序技能列表 */
+  rankSkills?: (skills: SkillMeta[], query?: string) => SkillMeta[];
   getCachedModels: () => ModelInfo[];
   getCurrentModel?: () => string;
   getCurrentFastModel?: () => string;
@@ -418,10 +420,24 @@ const SKILL_COMMANDS: CommandNode[] = [
   },
   {
     name: "/learn",
-    usage: "/learn [-g] [-u <名>] [主题]",
-    desc: "由小脑从当前对话提炼新 Skill，或 -u 定向增量更新旧 Skill",
+    usage: "/learn [stats | reset | [-g] [-u <名>] [主题]]",
+    desc: "由小脑从当前对话提炼新 Skill、更新旧 Skill，或查看/重置自适应学习账本",
     group: "skill",
     takesArgs: true,
+    subcommands: [
+      {
+        name: "stats",
+        usage: "/learn stats",
+        desc: "查看持久化自适应学习账本（高频技能命中率与快慢车道纠偏统计）",
+        aliases: ["status"],
+      },
+      {
+        name: "reset",
+        usage: "/learn reset",
+        desc: "清空自适应学习账本（恢复初始排序与路由偏置）",
+        aliases: ["clear"],
+      },
+    ],
     options: [
       {
         flag: "-u",
@@ -1421,15 +1437,18 @@ export function computeSlashCompletions(
   line: string,
   ctx: CompletionContext,
 ): CompletionResult {
-  // 1. 行内 `$skill-name` 技能补全
+  // 1. 行内 `$skill-name` 技能补全（按自适应学习热度置顶常用技能）
   const dollarMatch = line.match(/(?:^|\s)(\$[a-zA-Z0-9_-]*)$/);
   if (dollarMatch) {
     const token = dollarMatch[1]!;
     const prefix = token.slice(1).toLowerCase();
-    const matchedSkills = ctx
-      .getSkills()
-      .filter((s) => s.name.toLowerCase().startsWith(prefix));
-    const candidates: CompletionCandidate[] = matchedSkills.map((s) => ({
+    const orderedSkills = ctx.rankSkills
+      ? ctx.rankSkills(ctx.getSkills(), prefix)
+      : ctx.getSkills();
+    const matchedSkills = orderedSkills.filter((s) =>
+      s.name.toLowerCase().includes(prefix),
+    );
+    const candidates: CompletionCandidate[] = matchedSkills.slice(0, 20).map((s) => ({
       value: `$${s.name} `,
       label: `$${s.name}`,
       desc: s.description,
@@ -1487,6 +1506,35 @@ export function computeSlashCompletions(
           desc: `[${s.profile.backend} ${mark}] ${s.profile.description}`,
           submitOnEnter: false,
         });
+      }
+    }
+
+    // 1b-2b: 兼容 `@skill:<名>` 或行内 `@<技能名>`（肌肉记忆兜底，选中转为 `$技能名 `）
+    const isExplicitSkillPrefix = prefix.startsWith("skill:");
+    if (isExplicitSkillPrefix || (!prefix.includes("/") && !prefix.startsWith("."))) {
+      const skillQuery = isExplicitSkillPrefix ? prefix.slice("skill:".length) : prefix;
+      const orderedSkills = ctx.rankSkills
+        ? ctx.rankSkills(ctx.getSkills(), skillQuery)
+        : ctx.getSkills();
+      const matchedSkills = orderedSkills.filter((s) =>
+        isExplicitSkillPrefix
+          ? s.name.toLowerCase().includes(skillQuery)
+          : skillQuery.length >= 2 && s.name.toLowerCase().startsWith(skillQuery),
+      );
+      for (const s of matchedSkills.slice(0, isExplicitSkillPrefix ? 15 : 5)) {
+        candidates.push({
+          value: `$${s.name} `,
+          label: `@${s.name}`,
+          desc: `[skill] ${s.description}`,
+          submitOnEnter: false,
+        });
+      }
+      if (isExplicitSkillPrefix && candidates.length > 0) {
+        return {
+          completions: candidates.map((c) => c.value),
+          substring: token,
+          candidates,
+        };
       }
     }
 

@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { stdin as input, stdout as output } from "node:process";
+import { AdaptiveLearner } from "../agent/adaptive-learner.ts";
 import { BudgetGuard } from "../agent/budget-guard.ts";
 import {
   buildSystemPrompt,
@@ -116,6 +117,7 @@ export class ReplSessionState {
   public modelReasoning: Record<string, ReasoningEffortSetting>;
   public readonly tracesDir: string;
   public readonly budgetGuard: BudgetGuard;
+  public readonly adaptiveLearner: AdaptiveLearner;
   public debugMode: boolean;
   public permissionMode: PermissionMode;
   public readonly permissionHook: ReturnType<typeof createPermissionHook>;
@@ -196,6 +198,7 @@ export class ReplSessionState {
       this.config.budget,
       this.config.pricing,
     );
+    this.adaptiveLearner = new AdaptiveLearner();
     this.debugMode = Boolean(opts.debugMode);
     this.permissionMode = opts.initialMode ?? "auto";
     this.patternRegistry = opts.patterns ?? createDefaultPatternRegistry();

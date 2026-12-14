@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { completeText } from "../llm/complete.ts";
+import type { AdaptiveLearner } from "./adaptive-learner.ts";
 import { isFastModelFatallyUnhealthy } from "../llm/health.ts";
 import type { LLMClient } from "../llm/types.ts";
 import { parseSkillFrontmatter, type SkillMeta } from "./skills.ts";
@@ -16,6 +17,8 @@ export interface RouteSkillsOptions {
   maxCandidates?: number;
   maxSelected?: number;
   timeoutMs?: number;
+  /** 可选：持久化自适应学习器，用于历史技能偏好加权 */
+  adaptiveLearner?: AdaptiveLearner;
 }
 
 export interface RouteSkillsResult {
@@ -42,26 +45,33 @@ export function shouldUseSkillRouter(
 }
 
 /**
- * 行内快捷点名（$skill-name）：
- * 识别用户输入中的 `$技能名`（如 "$git-commit-review 帮我查一下"），0ms 精准匹配跳过小脑。
+ * 行内快捷点名（$skill-name / @skill-name / @skill:skill-name）：
+ * 识别用户输入中的显式技能点名，0ms 精准匹配跳过小脑。
  */
 export function extractInlineSkillMentions(
   userMessage: string,
   skills: SkillMeta[],
 ): SkillMeta[] {
-  if (skills.length === 0 || !userMessage.includes("$")) return [];
+  if (skills.length === 0) return [];
+  if (!userMessage.includes("$") && !userMessage.includes("@")) return [];
 
   const byLower = new Map(skills.map((s) => [s.name.toLowerCase(), s]));
   const matched: SkillMeta[] = [];
   const seen = new Set<string>();
 
-  for (const m of userMessage.matchAll(/\$([a-zA-Z0-9][a-zA-Z0-9_-]*)/g)) {
-    const token = m[1]!.toLowerCase();
-    const hit = byLower.get(token);
+  const pushIfHit = (rawName: string) => {
+    const hit = byLower.get(rawName.toLowerCase());
     if (hit && !seen.has(hit.name)) {
       seen.add(hit.name);
       matched.push(hit);
     }
+  };
+
+  for (const m of userMessage.matchAll(/\$([a-zA-Z0-9][a-zA-Z0-9_-]*)/g)) {
+    pushIfHit(m[1]!);
+  }
+  for (const m of userMessage.matchAll(/(?:^|\s)@(?:skill:)?([a-zA-Z0-9][a-zA-Z0-9_-]*)(?=\s|$|[，。！？,.;:])/gi)) {
+    pushIfHit(m[1]!);
   }
 
   return matched;
@@ -95,9 +105,14 @@ export function prefilterSkills(
   skills: SkillMeta[],
   query: string,
   maxCandidates = 15,
+  adaptiveLearner?: AdaptiveLearner,
 ): SkillMeta[] {
   const autoRoutable = skills.filter((s) => !s.disableModelInvocation);
-  if (autoRoutable.length <= maxCandidates) return [...autoRoutable];
+  if (autoRoutable.length <= maxCandidates) {
+    return adaptiveLearner
+      ? adaptiveLearner.rankSkills(autoRoutable, query)
+      : [...autoRoutable];
+  }
 
   const lowerQuery = query.toLowerCase();
   const queryTokens = tokenize(query);
@@ -105,7 +120,7 @@ export function prefilterSkills(
   const scored = autoRoutable.map((skill) => {
     const nameLower = skill.name.toLowerCase();
     const descLower = skill.description.toLowerCase();
-    let score = 0;
+    let score = adaptiveLearner ? adaptiveLearner.scoreSkill(skill, query) * 0.25 : 0;
 
     if (lowerQuery.includes(nameLower)) {
       score += 100;
@@ -159,6 +174,7 @@ export async function routeSkillsWithFastModel(
     options.skills,
     searchBasis,
     options.maxCandidates ?? 15,
+    options.adaptiveLearner,
   );
 
   if (candidates.length === 0 || isFastModelFatallyUnhealthy(options.client)) {

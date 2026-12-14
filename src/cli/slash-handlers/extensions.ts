@@ -34,6 +34,39 @@ export async function handleExtensionsSlashCommand(
 
   switch (cmd) {
     case "/learn": {
+      const subCmd = rest[0]?.toLowerCase();
+      if (subCmd === "stats" || subCmd === "status") {
+        const sum = ctx.getAdaptiveLearnerSummary?.();
+        if (!sum) {
+          console.log(`${ANSI.dim}当前环境未启用自适应学习账本。${ANSI.reset}\n`);
+          return false;
+        }
+        console.log(
+          `\n${ANSI.cyan}🧠 自适应学习账本${ANSI.reset} ${ANSI.dim}(${sum.filePath})${ANSI.reset}`,
+        );
+        console.log(
+          `  已追踪技能: ${sum.trackedSkills} 个 · 路由纠偏特征: ${sum.trackedRouteSignatures} 条 ` +
+            `${ANSI.dim}(快车道偏置 ${sum.fastBiasCount} / 慢车道偏置 ${sum.slowBiasCount})${ANSI.reset}`,
+        );
+        if (sum.topSkills.length > 0) {
+          console.log(`  ${ANSI.green}高频常用技能:${ANSI.reset}`);
+          for (const s of sum.topSkills) {
+            console.log(
+              `    $${s.name} ${ANSI.dim}(使用 ${s.hits} 次 · 成功率 ${Math.round(s.successRate * 100)}%)${ANSI.reset}`,
+            );
+          }
+        }
+        console.log(
+          `${ANSI.dim}提示: 输入 /learn reset 可重置账本；/learn [主题] 从当前对话提炼新 Skill。${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      if (subCmd === "reset" || subCmd === "clear") {
+        ctx.resetAdaptiveLearner?.();
+        console.log(`${ANSI.green}✓ 已清空自适应学习账本，恢复初始排序与路由偏置。${ANSI.reset}\n`);
+        return false;
+      }
+
       const cfg = ctx.getConfig();
       let isGlobal = false;
       let isForce = false;

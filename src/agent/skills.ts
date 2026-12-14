@@ -205,6 +205,8 @@ export function discoverSkills(
     includeGlobal?: boolean;
     includeBuiltin?: boolean;
     disabled?: string[];
+    /** 额外外部技能根目录（支持 ~ 展开与软链，如 ~/.agents/skills/tools） */
+    extraDirs?: string[];
   },
 ): SkillMeta[] {
   const map = new Map<string, SkillMeta>();
@@ -284,6 +286,17 @@ export function discoverSkills(
   const builtinDir = getBuiltinSkillsDir();
   if (options?.includeBuiltin !== false) {
     scanRoot(builtinDir, "builtin");
+  }
+  for (const rawDir of options?.extraDirs ?? []) {
+    const trimmed = rawDir.trim();
+    if (!trimmed) continue;
+    const expanded =
+      trimmed === "~"
+        ? homedir()
+        : trimmed.startsWith("~/")
+          ? join(homedir(), trimmed.slice(2))
+          : resolve(cwd, trimmed);
+    scanRoot(expanded, "global");
   }
   if (options?.includeGlobal !== false) {
     scanRoot(join(homedir(), ".forkagent", "skills"), "global");

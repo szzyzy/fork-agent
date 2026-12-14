@@ -11,6 +11,7 @@ import {
   type ReasoningEffortSetting,
 } from "../llm/types.ts";
 import type { ToolRegistry } from "../tools/types.ts";
+import type { AdaptiveLearner } from "./adaptive-learner.ts";
 import type { BudgetGuard } from "./budget-guard.ts";
 import type { HookManager } from "./hooks.ts";
 import { runAgentLoop } from "./loop.ts";
@@ -46,6 +47,8 @@ export interface PrepareRoutedTurnOptions {
   tools: ToolRegistry;
   /** 可选：激活技能声明的 allowed_tools 白名单（硬裁剪） */
   skillAllowedTools?: string[];
+  /** 可选：自适应学习器（用于快慢车道历史偏置） */
+  adaptiveLearner?: AdaptiveLearner;
 }
 
 export interface PreparedRoutedTurn {
@@ -76,6 +79,7 @@ export async function prepareRoutedTurn(
     fastModel: effectiveFastModel,
     hasImages: options.hasImages,
     rulesOnly: options.rulesOnly || fastModelBroken,
+    adaptiveLearner: options.adaptiveLearner,
   });
   const decision = resolveRouteDecision({
     classification,
@@ -93,7 +97,9 @@ export async function prepareRoutedTurn(
     const subset = turnTools.subset(options.skillAllowedTools);
     if (subset.list().length > 0) turnTools = subset;
   }
-  if (decision.toolFilter === "readonly") {
+  if (decision.toolFilter === "none") {
+    turnTools = turnTools.filter(() => false);
+  } else if (decision.toolFilter === "readonly") {
     const ro = turnTools.filter((t) => Boolean(t.readOnly));
     if (ro.list().length > 0) turnTools = ro;
   }

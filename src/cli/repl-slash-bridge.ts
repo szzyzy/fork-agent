@@ -179,6 +179,8 @@ export function buildSlashCommandContext(
       return before - state.activeSkills.length;
     },
     refreshConfigNow: () => state.applyFreshConfig(),
+    getAdaptiveLearnerSummary: () => state.adaptiveLearner.getSummary(),
+    resetAdaptiveLearner: () => state.adaptiveLearner.reset(),
     switchTheme: (spec: string) => {
       const nextTheme = loadTheme(state.config.cwd, spec);
       setActiveTheme(nextTheme);

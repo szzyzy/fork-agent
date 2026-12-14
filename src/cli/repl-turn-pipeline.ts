@@ -4,6 +4,7 @@ import { compactHistoryWithFastModel } from "../agent/compactor.ts";
 import { runContextPipeline } from "../agent/context-pipeline.ts";
 import { classifyErrorByRules } from "../agent/error-analyzer.ts";
 import { classifyIntentClarity, isTrivialInput } from "../agent/intent-gate.ts";
+import { detectMetaIntent } from "../agent/meta-intent.ts";
 import type { AgentPattern } from "../agent/patterns/types.ts";
 import {
   DEFAULT_DONE_PLAN_RETENTION_HOURS,
@@ -119,6 +120,7 @@ async function assembleSkillsForTurn(
       state.activeSkills.push(s);
       state.activeSkillSources.set(s.name, "inline");
     }
+    state.adaptiveLearner.recordSkillUse(s.name, trimmed, "selected");
   }
   if (inlineMentions.length > 0) {
     console.log(
@@ -147,6 +149,7 @@ async function assembleSkillsForTurn(
     userQuery: effectivePrompt,
     recentContext: recentContext || undefined,
     maxSelected: state.config.skillMaxSelected,
+    adaptiveLearner: state.adaptiveLearner,
   });
   const newlyAdded: SkillMeta[] = [];
   for (const s of routed.selected) {
@@ -186,6 +189,10 @@ async function runIntentGateIfNeeded(
     client: state.client,
     fastModel: state.currentFastModel,
     userQuery: effectivePrompt,
+    availableSkills: state.adaptiveLearner
+      .rankSkills(state.config.skills, effectivePrompt)
+      .slice(0, 16)
+      .map((s) => s.name),
     mode: state.config.intentGateMode,
   });
   gateActivity?.(null);
@@ -310,6 +317,58 @@ export async function executeReplUserTurn(
   let effectivePrompt = turnInput.userInput;
   const isDeterministicWorkflowTurn =
     (oneShotPattern?.name ?? state.activePatternName) === "workflow";
+
+  // L0: 0ms 本地元意图直答（如首轮空问“帮我看看用什么技能来做” -> 直接弹交互式技能卡片，0 token 不调大脑）
+  if (!isDeterministicWorkflowTurn && !retriedAfterOverflow) {
+    const curHistoryLen = state.session
+      .getActiveMessages(state.config.systemPrompt)
+      .filter((m) => m.role !== "system").length;
+    const metaHit = detectMetaIntent(trimmed, curHistoryLen);
+    if (metaHit?.kind === "skill_picker") {
+      const ranked = state.adaptiveLearner.rankSkills(state.config.skills);
+      if (ranked.length === 0) {
+        console.log(
+          `${ANSI.dim}当前未发现可用 Skill（可在 skills/、~/.forkagent/skills/ 或 forkagent.yml 的 skills.extra_dirs 中添加）。${ANSI.reset}\n`,
+        );
+        return;
+      }
+      if (!input.isTTY || !output.isTTY) {
+        console.log(`\n${ANSI.cyan}可用技能 (${ranked.length})${ANSI.reset}:`);
+        for (const s of ranked.slice(0, 12)) {
+          console.log(`  $${s.name} ${ANSI.dim}— ${s.description}${ANSI.reset}`);
+        }
+        console.log(`${ANSI.dim}提示: 对话中用 $技能名 或 @技能名 即可直接启用。${ANSI.reset}\n`);
+        return;
+      }
+      const pick = await promptInteractiveChoice({
+        question: metaHit.title,
+        options: ranked.slice(0, 10).map((s) => ({
+          label: `$${s.name} — ${s.description.slice(0, 56)}`,
+        })),
+        allowCustom: true,
+      });
+      if (pick.cancelled || !pick.answer.trim()) {
+        console.log(`${ANSI.dim}已取消技能选择。${ANSI.reset}\n`);
+        return;
+      }
+      const chosenMatch = pick.answer.match(/^\$([a-zA-Z0-9_-]+)/);
+      const chosenSkill = chosenMatch
+        ? ranked.find((s) => s.name === chosenMatch[1])
+        : undefined;
+      if (chosenSkill) {
+        if (!state.activeSkills.some((x) => x.name === chosenSkill.name)) {
+          state.activeSkills.push(chosenSkill);
+          state.activeSkillSources.set(chosenSkill.name, "manual");
+        }
+        state.adaptiveLearner.recordSkillUse(chosenSkill.name, trimmed, "selected");
+        console.log(
+          `${ANSI.green}✓ 已挂载技能 [$${chosenSkill.name}]${ANSI.reset} ${ANSI.dim}— 请直接输入你要执行的任务（或 /skill off 卸载）${ANSI.reset}\n`,
+        );
+        return;
+      }
+      effectivePrompt = pick.answer.trim();
+    }
+  }
 
   if (!(await ensureLlmReadyForTurn(state, isDeterministicWorkflowTurn))) {
     return;
@@ -533,6 +592,7 @@ export async function executeReplUserTurn(
     budgetGuard: state.budgetGuard,
     tools: state.opts.tools,
     skillAllowedTools: state.activeSkills.flatMap((s) => s.allowedTools ?? []),
+    adaptiveLearner: state.adaptiveLearner,
   });
   const { decision: routeDecision, turnTools } = preparedRoute;
 
@@ -647,6 +707,34 @@ export async function executeReplUserTurn(
     });
     if (turnSummary.toolCalls > 0) {
       invalidateWorkspacePathCache();
+    }
+
+    // 自适应学习闭环：记录技能成功/失败偏好、快慢车道纠偏信号与多步沉淀提示
+    const lastReplyMsg = [...newMessages]
+      .reverse()
+      .find((m) => m.role === "assistant" && m.content.trim().length > 0);
+    const turnSucceeded =
+      !turnSummary.hadToolError && turnSummary.stopReason === "completed";
+    for (const activeSkill of state.activeSkills) {
+      state.adaptiveLearner.recordSkillUse(
+        activeSkill.name,
+        trimmed,
+        turnSucceeded ? "success" : "failure",
+      );
+    }
+    state.adaptiveLearner.recordRouteOutcome(trimmed, routeDecision.lane, {
+      toolCalls: turnSummary.toolCalls,
+      hadToolError: turnSummary.hadToolError,
+      outputChars: lastReplyMsg?.content.length ?? 0,
+    });
+    if (
+      state.activeSkills.length === 0 &&
+      turnSucceeded &&
+      turnSummary.toolCalls >= 4
+    ) {
+      console.log(
+        `${ANSI.dim}💡 本轮完成了 ${turnSummary.toolCalls} 步工具操作，输入 /learn 可一键沉淀为可复用 Skill。${ANSI.reset}`,
+      );
     }
 
     if (turnSummary.durationMs >= LONG_TURN_NOTIFY_THRESHOLD_MS) {

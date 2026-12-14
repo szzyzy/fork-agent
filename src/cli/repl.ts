@@ -146,6 +146,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
           completionCtx: {
             getPromptProfiles: () => listPromptProfiles(state.config.cwd),
             getSkills: () => state.config.skills,
+            rankSkills: (skills, q) => state.adaptiveLearner.rankSkills(skills, q),
             getCachedModels: () => state.getEffectiveModelsList(),
             getCurrentModel: () => state.currentModel,
             getCurrentFastModel: () => state.currentFastModel,
