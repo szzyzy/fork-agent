@@ -34,6 +34,9 @@ import {
   formatSubagentDirectiveForTurn,
   type SubagentManager,
 } from "../subagent/runner.ts";
+import { buildSyntheticToolCall } from "../agent/permission.ts";
+import { resolveInlineAtReferences } from "./at-file-resolver.ts";
+import { invalidateWorkspacePathCache } from "./commands.ts";
 import { promptInteractiveChoice } from "./choice-picker.ts";
 import {
   extractImageAttachmentsFromText,
@@ -384,11 +387,13 @@ export async function executeReplUserTurn(
 
   // 行内 `@subagent` 点名路由
   const subagentMgr = state.opts.plugins.getService<SubagentManager>("subagent");
+  const enabledSubagentNames = new Set<string>();
   if (subagentMgr) {
     const enabledNames = subagentMgr
       .listStatuses()
       .filter((s) => !s.profile.disabled)
       .map((s) => s.profile.name);
+    for (const n of enabledNames) enabledSubagentNames.add(n);
     const mentionedAgents = extractInlineSubagentMentions(
       effectivePrompt,
       enabledNames,
@@ -401,6 +406,39 @@ export async function executeReplUserTurn(
         mentionedAgents,
         llmUserContent,
       );
+    }
+  }
+
+  // 行内 `@文件` / `@目录/` 预装载闭环（强制经由 PermissionEngine 读权限校验）
+  if (!isDeterministicWorkflowTurn && trimmed.includes("@")) {
+    const atRes = resolveInlineAtReferences(effectivePrompt, {
+      cwd: state.config.cwd,
+      excludeNames: enabledSubagentNames,
+      checkReadPermission: (targetPath) => {
+        const verdict = state.permissionHook.check(
+          buildSyntheticToolCall("read", targetPath),
+        );
+        return {
+          allowed: verdict.action !== "deny",
+          reason: verdict.reason,
+          matchedRule: verdict.matchedRule,
+        };
+      },
+    });
+    for (const rej of atRes.rejected) {
+      const ruleTag = rej.matchedRule ? ` (${rej.matchedRule})` : "";
+      console.log(
+        `${ANSI.red}⛔ [REJECT] @${rej.displayPath} 命中权限拒绝规则${ruleTag}，已跳过自动装载${ANSI.reset}`,
+      );
+    }
+    if (atRes.attached.length > 0) {
+      const brief = atRes.attached
+        .map((a) => `${a.displayPath} (${a.detail})`)
+        .join(", ");
+      console.log(`${ANSI.dim}📎 已自动装载引用: ${brief}${ANSI.reset}`);
+    }
+    if (atRes.injectedBlock) {
+      llmUserContent = `${atRes.injectedBlock}\n\n${llmUserContent}`;
     }
   }
 
@@ -573,6 +611,9 @@ export async function executeReplUserTurn(
       newMessages,
       cwd: state.config.cwd,
     });
+    if (turnSummary.toolCalls > 0) {
+      invalidateWorkspacePathCache();
+    }
 
     if (turnSummary.durationMs >= LONG_TURN_NOTIFY_THRESHOLD_MS) {
       const sec = (turnSummary.durationMs / 1000).toFixed(1);

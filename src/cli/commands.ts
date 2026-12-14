@@ -1442,13 +1442,40 @@ export function computeSlashCompletions(
     };
   }
 
-  // 1b. 行内 `@subagent` / `@file` 引用补全（子代理优先，其次匹配工作区相对路径文件）
-  const atMatch = line.match(/(?:^|\s)(@[a-zA-Z0-9_./-]*)$/);
+  // 1b. 行内 `@subagent` / `@file` / `@dir/` 引用补全（支持逐层目录钻取、隐藏项、../ 与 ~/）
+  const atMatch = line.match(/(?:^|\s)(@[^\s]*)$/);
   if (atMatch) {
     const token = atMatch[1]!;
-    const prefix = token.slice(1).toLowerCase();
+    const rawQuery = token.slice(1);
+    const prefix = rawQuery.toLowerCase();
     const candidates: CompletionCandidate[] = [];
-    if (ctx.getSubagents && !prefix.includes("/")) {
+
+    // 1b-1: 显式相对/家目录/绝对路径（@../、@~/、@./、@/）走实时文件系统补全
+    if (
+      ctx.getCwd &&
+      /^(?:~\/|\.\.?\/|\/)/.test(rawQuery)
+    ) {
+      const fsComp = computePathCompletions(rawQuery, ctx.getCwd());
+      for (const c of fsComp.candidates) {
+        const isDir = c.value.endsWith("/");
+        candidates.push({
+          value: isDir ? `@${c.value}` : `@${c.value} `,
+          label: `@${c.label}`,
+          desc: c.desc,
+          submitOnEnter: false,
+        });
+      }
+      if (candidates.length > 0) {
+        return {
+          completions: candidates.map((c) => c.value),
+          substring: token,
+          candidates,
+        };
+      }
+    }
+
+    // 1b-2: `@subagent` 子代理点名（仅在不包含路径斜杠和点号时参与）
+    if (ctx.getSubagents && !prefix.includes("/") && !prefix.startsWith(".")) {
       const matchedAgents = ctx
         .getSubagents()
         .filter((s) => !s.profile.disabled && s.profile.name.toLowerCase().startsWith(prefix));
@@ -1462,16 +1489,19 @@ export function computeSlashCompletions(
         });
       }
     }
+
+    // 1b-3: 工作区文件/目录智能补全（选目录不加空格以支持连续钻取；选文件加空格结束引用）
     if (ctx.getCwd) {
-      const pathCandidates = buildWorkspacePathCandidates(ctx.getCwd(), prefix, {
+      const pathCandidates = buildWorkspacePathCandidates(ctx.getCwd(), rawQuery, {
         prefix: "@",
         limit: 15,
       });
       for (const item of pathCandidates) {
+        const isDir = item.value.endsWith("/");
         candidates.push({
-          value: `${item.value} `,
+          value: isDir ? item.value : `${item.value} `,
           label: item.label,
-          desc: item.desc,
+          desc: isDir ? "📁 目录（Enter/Tab 继续进入）" : item.desc,
           submitOnEnter: false,
         });
       }
@@ -1596,6 +1626,11 @@ let workspacePathCache: {
   entries: WorkspacePathEntry[];
 } | null = null;
 
+/** 主动失效工作区路径扫描缓存（工具改写文件后调用，确保新建文件立即可被 @ 补全） */
+export function invalidateWorkspacePathCache(): void {
+  workspacePathCache = null;
+}
+
 /** 扫描当前工作区目录与文件列表（带 5s TTL 缓存与上限保护） */
 export function getCachedWorkspacePaths(cwd: string): WorkspacePathEntry[] {
   const now = Date.now();
@@ -1642,7 +1677,28 @@ export function getCachedWorkspaceFiles(cwd: string): string[] {
     .map((e) => e.rel);
 }
 
-/** 根据输入片段从工作区目录与文件中生成模糊匹配补全候选 */
+function isSubsequenceMatch(needle: string, haystack: string): boolean {
+  let ni = 0;
+  for (let hi = 0; hi < haystack.length && ni < needle.length; hi++) {
+    if (haystack[hi] === needle[ni]) ni++;
+  }
+  return ni === needle.length;
+}
+
+function scorePathMatch(relLower: string, queryLower: string): number {
+  if (!queryLower) return 10;
+  const trimmed = relLower.endsWith("/") ? relLower.slice(0, -1) : relLower;
+  const base = trimmed.slice(trimmed.lastIndexOf("/") + 1);
+  if (base.startsWith(queryLower)) return 40;
+  if (relLower.startsWith(queryLower)) return 30;
+  if (base.includes(queryLower)) return 25;
+  if (relLower.includes(queryLower)) return 20;
+  if (isSubsequenceMatch(queryLower, base)) return 15;
+  if (isSubsequenceMatch(queryLower, relLower)) return 10;
+  return 0;
+}
+
+/** 根据输入片段从工作区目录与文件中生成智能排序补全候选（支持隐藏项与跳字模糊） */
 function buildWorkspacePathCandidates(
   cwd: string,
   query: string,
@@ -1654,24 +1710,44 @@ function buildWorkspacePathCandidates(
   },
 ): CommandCompletionCandidate[] {
   const normalizedQuery = query.trim().replace(/^\.\//, "").toLowerCase();
+  const wantsHidden =
+    normalizedQuery.startsWith(".") || normalizedQuery.includes("/.");
   const prefix = opts?.prefix ?? "";
   const suffix = opts?.suffix ?? "";
   const dirSuffix = opts?.dirSuffix ?? suffix;
   const limit = opts?.limit ?? 15;
 
   const entries = getCachedWorkspacePaths(cwd);
-  const starts: WorkspacePathEntry[] = [];
-  const contains: WorkspacePathEntry[] = [];
+  const scored: Array<{ entry: WorkspacePathEntry; score: number }> = [];
   for (const e of entries) {
+    const isHidden = e.rel.startsWith(".") || e.rel.includes("/.");
+    if (isHidden && !wantsHidden) continue;
     const lower = e.rel.toLowerCase();
-    if (!normalizedQuery || lower.startsWith(normalizedQuery)) {
-      starts.push(e);
-    } else if (lower.includes(normalizedQuery)) {
-      contains.push(e);
+    // 当用户输入以 `/` 结尾（如 `src/`）时，优先展示该目录的直接子项，避免深层文件淹没当前层
+    if (normalizedQuery.endsWith("/")) {
+      if (!lower.startsWith(normalizedQuery) || lower === normalizedQuery) {
+        continue;
+      }
+      const restPath = lower.slice(normalizedQuery.length);
+      const isDirectChild = !restPath.replace(/\/$/, "").includes("/");
+      scored.push({ entry: e, score: isDirectChild ? 50 : 20 });
+      continue;
+    }
+    const score = scorePathMatch(lower, normalizedQuery);
+    if (score > 0) {
+      scored.push({ entry: e, score });
     }
   }
 
-  return [...starts, ...contains].slice(0, limit).map((e) => {
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (a.entry.rel.length !== b.entry.rel.length) {
+      return a.entry.rel.length - b.entry.rel.length;
+    }
+    return a.entry.rel.localeCompare(b.entry.rel);
+  });
+
+  return scored.slice(0, limit).map(({ entry: e }) => {
     const end = e.isDir ? dirSuffix : suffix;
     const val = `${prefix}${e.rel}${end}`;
     return {

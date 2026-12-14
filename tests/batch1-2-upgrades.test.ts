@@ -11,7 +11,12 @@ import {
   savePermissionRulesToFile,
   validatePermissionRule,
 } from "../src/agent/permission.ts";
-import { computeSlashCompletions, SLASH_COMMANDS } from "../src/cli/commands.ts";
+import { resolveInlineAtReferences } from "../src/cli/at-file-resolver.ts";
+import {
+  computeSlashCompletions,
+  invalidateWorkspacePathCache,
+  SLASH_COMMANDS,
+} from "../src/cli/commands.ts";
 import { buildNotificationCommand } from "../src/cli/desktop-notify.ts";
 import { computeLineDiff, renderToolDiffPreview } from "../src/cli/diff-render.ts";
 import { buildFts5Query, MemoryStore } from "../src/memory/store.ts";
@@ -432,9 +437,52 @@ describe("Batch 1-2: @file 补全、命令注册与跨平台桌面通知", () =>
       getSkills: () => [],
       getCwd: () => dir,
     });
-    expect(res.candidates.some((c) => c.label === "@src/")).toBe(true);
-    expect(res.candidates.some((c) => c.label === "@src/index.ts")).toBe(true);
+    const dirCand = res.candidates.find((c) => c.label === "@src/");
+    const fileCand = res.candidates.find((c) => c.label === "@src/index.ts");
+    expect(dirCand).toBeDefined();
+    // 选目录不加尾随空格以支持逐层钻取；选文件加空格结束本次引用
+    expect(dirCand!.value).toBe("@src/");
+    expect(fileCand?.value).toBe("@src/index.ts ");
     expect(res.candidates.some((c) => c.label.includes("node_modules"))).toBe(false);
+
+    // 隐藏文件仅在输入 @. 时展示（主动失效缓存确保新建文件立即可见）
+    writeFileSync(join(dir, ".env.example"), "A=1\n", "utf-8");
+    invalidateWorkspacePathCache();
+    const noHidden = computeSlashCompletions("看看 @", {
+      getSkills: () => [],
+      getCwd: () => dir,
+    });
+    expect(noHidden.candidates.some((c) => c.label.includes(".env.example"))).toBe(false);
+    const withHidden = computeSlashCompletions("看看 @.", {
+      getSkills: () => [],
+      getCwd: () => dir,
+    });
+    expect(withHidden.candidates.some((c) => c.label === "@.env.example")).toBe(true);
+
+    // 发送前 @file / @dir 预装载闭环 + PermissionEngine 读拦截联动
+    const permEngine = new PermissionEngine({
+      cwd: dir,
+      getMode: () => "auto",
+      getRules: () => ({ allow: [], deny: ["read(.env*)"] }),
+    });
+    const resolved = resolveInlineAtReferences(
+      "请看 @src/index.ts 和 @src/ 以及 @.env.example ，忽略 foo@bar.com 和 @coder",
+      {
+        cwd: dir,
+        excludeNames: new Set(["coder"]),
+        checkReadPermission: (p) => {
+          const v = permEngine.evaluate(buildSyntheticToolCall("read", p));
+          return { allowed: v.action !== "deny", reason: v.reason, matchedRule: v.matchedRule };
+        },
+      },
+    );
+    expect(resolved.attached.some((a) => a.displayPath === "src/index.ts" && a.kind === "file")).toBe(true);
+    expect(resolved.attached.some((a) => a.displayPath === "src/" && a.kind === "dir")).toBe(true);
+    expect(resolved.rejected).toHaveLength(1);
+    expect(resolved.rejected[0]?.displayPath).toBe(".env.example");
+    expect(resolved.injectedBlock).toContain("<referenced_workspace_paths>");
+    expect(resolved.injectedBlock).toContain("src/index.ts");
+    expect(resolved.injectedBlock).not.toContain("A=1");
 
     // /permissions check write <路径> 与 /permissions deny write(<路径> 自动识别补全目录与文件
     const checkPathComp = computeSlashCompletions("/permissions check write src", {

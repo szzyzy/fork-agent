@@ -69,6 +69,7 @@ export function shouldAutoOpenMenuOnInsert(
   if (inserted === " " && lineBeforeCursor.startsWith("/")) return true;
   if (inserted === "$" && /(?:^|\s)\$$/.test(lineBeforeCursor)) return true;
   if (inserted === "@" && /(?:^|\s)@$/.test(lineBeforeCursor)) return true;
+  if (inserted === "/" && /(?:^|\s)@[^\s]*\/$/.test(lineBeforeCursor)) return true;
   return false;
 }
 
