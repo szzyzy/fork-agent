@@ -51,6 +51,7 @@ import type {
   ReasoningEffortSetting,
 } from "../llm/types.ts";
 import type { PluginKernel } from "../plugin/kernel.ts";
+import type { MemoryService } from "../plugin/memory-plugin.ts";
 import type { SessionTree } from "../session/tree.ts";
 import { SnapshotManager } from "../snapshot/manager.ts";
 import type { SubagentManager } from "../subagent/runner.ts";
@@ -152,6 +153,7 @@ export class ReplSessionState {
   };
 
   private readonly unsubFastHealth: () => void;
+  private readonly unsubProfileChange?: () => void;
 
   constructor(public readonly opts: StartReplOptions) {
     this.config = opts.config;
@@ -234,6 +236,10 @@ export class ReplSessionState {
     });
     this.unsubFastHealth = this.fastModelHealth.subscribe(() => {
       this.bottomDock.refresh();
+    });
+    const memSvc = this.opts.plugins.getService<MemoryService>("memory");
+    this.unsubProfileChange = memSvc?.onProfileChange?.(() => {
+      this.refreshUserProfileInSystemPrompt();
     });
   }
 
@@ -376,12 +382,38 @@ export class ReplSessionState {
       .catch(() => {});
   }
 
+  refreshUserProfileInSystemPrompt(): void {
+    const memSvc = this.opts.plugins.getService<MemoryService>("memory");
+    const nextProfileBlock =
+      memSvc?.profileStore.formatPromptBlock() || undefined;
+    if (nextProfileBlock === this.config.userProfileBlock) return;
+    const nextSystemPrompt = buildSystemPrompt({
+      cwd: this.config.cwd,
+      prompt: this.config.promptTemplateFile || this.config.promptName,
+      agentsMd: this.config.agentsMdContent,
+      skillsIndex: this.config.skillsIndex,
+      extraInstructions: this.config.extraInstructions,
+      userProfile: nextProfileBlock,
+    });
+    this.config = {
+      ...this.config,
+      userProfileBlock: nextProfileBlock,
+      systemPrompt: nextSystemPrompt,
+    };
+  }
+
   syncSubagentRuntime(): void {
     const mgr = this.opts.plugins.getService<SubagentManager>("subagent");
     mgr?.updateRuntimeLLM({
       client: this.client,
       model: this.currentModel,
       fastModel: this.currentFastModel,
+    });
+    const memSvc = this.opts.plugins.getService<MemoryService>("memory");
+    memSvc?.updateRuntime?.({
+      client: this.client,
+      fastModel: this.currentFastModel,
+      userName: this.config.userName,
     });
   }
 
@@ -702,6 +734,7 @@ export class ReplSessionState {
 
   dispose(): void {
     this.unsubFastHealth();
+    this.unsubProfileChange?.();
     this.bottomDock.detach();
   }
 }

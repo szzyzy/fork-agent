@@ -7,6 +7,7 @@ import { HookManager } from "../src/agent/hooks.ts";
 import { createDefaultPatternRegistry } from "../src/agent/patterns/registry.ts";
 import { DEFAULT_ROUTING_CONFIG } from "../src/agent/model-router.ts";
 import { summarizeTrace } from "../src/agent/trace.ts";
+import { distillProfileWithFastModel } from "../src/agent/profile-distiller.ts";
 import { computeSlashCompletions } from "../src/cli/commands.ts";
 import { runHeadlessPrintMode } from "../src/cli/headless.ts";
 import { CopyBuffer } from "../src/cli/markdown.ts";
@@ -14,8 +15,13 @@ import { handleReplGoalCommand } from "../src/cli/repl-goal.ts";
 import { buildSlashCommandContext } from "../src/cli/repl-slash-bridge.ts";
 import { ReplSessionState } from "../src/cli/repl-state.ts";
 import type { AppConfig } from "../src/config.ts";
+import {
+  FastModelHealthTracker,
+  HealthObservingLLMClient,
+} from "../src/llm/health.ts";
 import type { ChatRequest, LLMClient, StreamChunk } from "../src/llm/types.ts";
 import { PluginKernel } from "../src/plugin/kernel.ts";
+import { createMemoryPlugin } from "../src/plugin/memory-plugin.ts";
 import { RpcEngine } from "../src/rpc/engine.ts";
 import { WEB_UI_HTML } from "../src/rpc/web-ui.ts";
 import { SessionTree } from "../src/session/tree.ts";
@@ -445,5 +451,89 @@ describe("本地改动核查与三端闭环验证", () => {
     expect(WEB_UI_HTML).toContain('id="sel-reasoning"');
     expect(WEB_UI_HTML).toContain("info.reasoningLevels");
     expect(WEB_UI_HTML).toContain('callRpc("agent.setReasoning", { level: selReasoning.value, scope: "session" })');
+  });
+
+  test("9. /profile add 与 clear 即时热刷新当前会话 System Prompt，且小脑硬故障时画像蒸馏 0ms 熔断", async () => {
+    const dir = makeTmpDir();
+    const sessionsDir = join(dir, "sessions");
+    const profilePath = join(dir, "USER.md");
+    const session = SessionTree.create(sessionsDir, dir);
+    const tools = new ToolRegistry();
+    const hooks = new HookManager();
+    const plugins = new PluginKernel({ cwd: dir, tools, hooks });
+
+    await plugins.register(
+      createMemoryPlugin({
+        projectDbPath: join(dir, "proj.db"),
+        globalDbPath: join(dir, "global.db"),
+        memoryConfig: { provider: "sqlite", profilePath, autoDistill: false, maxInject: 5 },
+        client: createFakeClient(),
+        fastModel: "init-fast",
+        userName: "you",
+        sessionsDir,
+      }),
+    );
+
+    const state = new ReplSessionState({
+      client: createFakeClient(),
+      config: createMockConfig(dir, {
+        userProfileBlock: undefined,
+        systemPrompt: "INITIAL_SYSTEM",
+      }),
+      tools,
+      hooks,
+      plugins,
+      session,
+      sessionsDir,
+      snapshots: new SnapshotManager({ cwd: dir }),
+    });
+
+    const profileCmd = plugins.getCommand("/profile");
+    expect(profileCmd).toBeDefined();
+
+    const origLog = console.log;
+    console.log = () => {};
+    try {
+      await profileCmd!.execute("add 我在深圳，偏好结论先行");
+    } finally {
+      console.log = origLog;
+    }
+
+    // 无需重启：当前会话 systemPrompt 与 userProfileBlock 已即时注入新画像
+    expect(state.config.userProfileBlock).toContain("我在深圳，偏好结论先行");
+    expect(state.config.systemPrompt).toContain("<user_profile>");
+    expect(state.config.systemPrompt).toContain("我在深圳，偏好结论先行");
+
+    // 清空画像后也立即从当前会话 systemPrompt 移除
+    console.log = () => {};
+    try {
+      await profileCmd!.execute("clear");
+    } finally {
+      console.log = origLog;
+    }
+    expect(state.config.userProfileBlock).toBeUndefined();
+    expect(state.config.systemPrompt).not.toContain("我在深圳，偏好结论先行");
+
+    // 小脑硬故障时 distillProfileWithFastModel 0ms 熔断（0 次网络请求）
+    let calls = 0;
+    const tracker = new FastModelHealthTracker({ getFastModel: () => "dead-fast" });
+    const observed = new HealthObservingLLMClient(
+      createFakeClient(() => {
+        calls++;
+      }),
+      tracker,
+    );
+    tracker.recordFailure(new Error("HTTP 401 unauthorized"));
+    const distilled = await distillProfileWithFastModel({
+      client: observed,
+      fastModel: "dead-fast",
+      existingProfile: "",
+      conversationText: "我叫阿强，我在杭州，喜欢 TypeScript",
+    });
+    expect(distilled).toBeNull();
+    expect(calls).toBe(0);
+
+    state.dispose();
+    await plugins.disposeAll();
   });
 });

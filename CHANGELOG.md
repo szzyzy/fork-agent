@@ -1,6 +1,11 @@
 # Changelog
 
 ## [2026-12-14]
+### 修复与闭环（`/profile` 实时热刷新 System Prompt、`memory-store` 运行态同步与 Subagent/画像蒸馏小脑熔断）
+- **补齐用户画像与记忆插件的运行态热同步闭环**（`src/plugin/memory-plugin.ts`、`src/cli/{repl-state,repl-slash-bridge}.ts`、`src/agent/profile-distiller.ts`、`src/subagent/runner.ts`、`tests/session-closure-audit.test.ts`）：
+  - **修复 `/profile add|distill|clear` 修改 `USER.md` 后当前会话不生效**：`MemoryService` 新增 `onProfileChange` 事件订阅，画像变更后 `ReplSessionState.refreshUserProfileInSystemPrompt()` 即时重建当前会话 `userProfileBlock` 与 `systemPrompt`，无需重启；
+  - **修复 `memory-store` 持有启动期陈旧 `client` / `fastModel` / `userName`**：`MemoryService` 新增 `updateRuntime()`，在启动恢复、`/fast-model`、`/name`、`/resume` 与配置热更新时实时同步；
+  - **补齐最后两处小脑硬故障熔断盲区**：`distillProfileWithFastModel` 接入 `isFastModelFatallyUnhealthy` 0ms 熔断，`SubagentManager.resolveModel("fast")` 接入 `resolveHealthyFastModel` 安全回退主大脑模型。
 ### 优化（全链路小脑硬故障 0ms 统一熔断保护）
 - **统一沉淀小脑硬故障熔断原语并全链路接入 9 大消费者**（`src/llm/health.ts`、`src/agent/{routed-turn,intent-gate,skill-router,compactor,error-analyzer}.ts`、`src/session/namer.ts`、`src/agent/patterns/{plan-execute,reflexion,workflow}.ts`、`tests/fast-model-health.test.ts`）：
   - 在 `src/llm/health.ts` 新增 `isFastModelFatallyUnhealthy()` 与 `resolveHealthyFastModel()`；

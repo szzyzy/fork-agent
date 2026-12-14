@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { completeText } from "../llm/complete.ts";
+import { isFastModelFatallyUnhealthy } from "../llm/health.ts";
 import type { LLMClient } from "../llm/types.ts";
 import { MAX_USER_PROFILE_CHARS } from "../memory/profile-store.ts";
 
@@ -77,7 +78,7 @@ export async function distillProfileWithFastModel(options: {
   timeoutMs?: number;
 }): Promise<string | null> {
   const snippet = options.conversationText.trim();
-  if (!snippet) return null;
+  if (!snippet || isFastModelFatallyUnhealthy(options.client)) return null;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 12_000);

@@ -1,4 +1,5 @@
 import { runAgentLoop } from "../agent/loop.ts";
+import { resolveHealthyFastModel } from "../llm/health.ts";
 import { buildSystemPrompt } from "../agent/prompt.ts";
 import type { HookManager } from "../agent/hooks.ts";
 import type { LLMClient, Message } from "../llm/types.ts";
@@ -639,7 +640,13 @@ export class SubagentManager {
 
   private resolveModel(spec?: string): string {
     if (!spec || spec === "main") return this.options.model;
-    if (spec === "fast") return this.options.fastModel;
+    if (spec === "fast") {
+      return resolveHealthyFastModel(
+        this.options.client,
+        this.options.fastModel,
+        this.options.model,
+      );
+    }
     return spec;
   }
 

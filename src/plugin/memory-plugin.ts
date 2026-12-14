@@ -19,6 +19,14 @@ import type { McpService } from "./mcp-plugin.ts";
 export interface MemoryService {
   readonly provider: MemoryProvider;
   readonly profileStore: UserProfileStore;
+  /** 运行期同步最新 LLM 客户端、小脑模型与用户称呼（/fast-model /name /resume /热重载即时生效） */
+  updateRuntime: (patch: {
+    client?: LLMClient;
+    fastModel?: string;
+    userName?: string;
+  }) => void;
+  /** 订阅 USER.md 画像变更（/profile add|distill|clear 与后台自动蒸馏触发后即时刷新当前会话 System Prompt） */
+  onProfileChange: (listener: () => void) => () => void;
 }
 
 export interface CreateMemoryPluginOptions {
@@ -83,11 +91,35 @@ export function createMemoryPlugin(
 
       const provider = resolveProvider();
       const profileStore = new UserProfileStore(cfg?.profilePath);
+      let runtimeClient = options?.client;
+      let runtimeFastModel = options?.fastModel;
+      let runtimeUserName = options?.userName;
+      const profileListeners = new Set<() => void>();
+      const notifyProfileChanged = () => {
+        for (const fn of profileListeners) {
+          try {
+            fn();
+          } catch {
+            // 隔离订阅方异常
+          }
+        }
+      };
 
       // 1. 注册统一 memory 服务（附带向后兼容 MemoryStore 快捷方法供已有插件/测试使用）
       const memoryService: MemoryService = {
         provider,
         profileStore,
+        updateRuntime(patch) {
+          if (patch.client) runtimeClient = patch.client;
+          if (patch.fastModel) runtimeFastModel = patch.fastModel;
+          if (patch.userName) runtimeUserName = patch.userName;
+        },
+        onProfileChange(listener) {
+          profileListeners.add(listener);
+          return () => {
+            profileListeners.delete(listener);
+          };
+        },
       };
       ctx.provide("memory", memoryService);
 
@@ -261,15 +293,14 @@ export function createMemoryPlugin(
       });
 
       // 4. afterTurn Hook：后台异步小脑画像蒸馏（0ms 阻塞主对话）
-      if (autoDistill && options?.client && options?.fastModel) {
-        const distillClient = options.client;
-        const distillFastModel = options.fastModel;
+      if (autoDistill) {
         ctx.registerHook({
           name: "profile-auto-distiller",
           description:
             "检测到个人偏好/身份/纠错信号时，后台异步用小脑增量更新 ~/.forkagent/USER.md 画像",
           source: "builtin",
           afterTurn({ newMessages }) {
+            if (!runtimeClient || !runtimeFastModel) return;
             const userMsgs = newMessages
               .filter((m) => m.role === "user" && m.content.trim().length > 0)
               .map((m) => m.content.trim());
@@ -277,14 +308,17 @@ export function createMemoryPlugin(
             if (!hasProfileSignal(combined)) return;
 
             void distillProfileWithFastModel({
-              client: distillClient,
-              fastModel: distillFastModel,
+              client: runtimeClient,
+              fastModel: runtimeFastModel,
               existingProfile: profileStore.readRaw(),
               conversationText: combined,
-              userName: options.userName,
+              userName: runtimeUserName,
             })
               .then((updated) => {
-                if (updated) profileStore.writeRaw(updated);
+                if (updated) {
+                  profileStore.writeRaw(updated);
+                  notifyProfileChanged();
+                }
               })
               .catch(() => {});
           },
@@ -489,6 +523,7 @@ export function createMemoryPlugin(
               return;
             }
             profileStore.appendNote(note);
+            notifyProfileChanged();
             console.log(
               `✓ 已写入用户画像 (${profileStore.filePath})，下一轮起自动注入上下文。\n`,
             );
@@ -496,11 +531,11 @@ export function createMemoryPlugin(
           }
 
           if (sub === "distill") {
-            if (!options?.client || !options?.fastModel) {
+            if (!runtimeClient || !runtimeFastModel) {
               console.log("当前环境未绑定小脑模型，无法自动蒸馏画像。\n");
               return;
             }
-            const dir = options.sessionsDir;
+            const dir = options?.sessionsDir;
             const sessionSnippet = dir ? collectRecentSessionSnippets(dir, 5) : "";
             const memoryBlock = await provider
               .formatContextBlock({ limit: 20 })
@@ -517,11 +552,11 @@ export function createMemoryPlugin(
             }
             console.log(`🧠 正在由小脑结合 ${provider.name} 与近期会话提炼你的个人画像...`);
             const updated = await distillProfileWithFastModel({
-              client: options.client,
-              fastModel: options.fastModel,
+              client: runtimeClient,
+              fastModel: runtimeFastModel,
               existingProfile: profileStore.readRaw(),
               conversationText: combined.slice(0, 3500),
-              userName: options.userName,
+              userName: runtimeUserName,
               timeoutMs: 30_000,
             });
             if (!updated) {
@@ -529,12 +564,14 @@ export function createMemoryPlugin(
               return;
             }
             profileStore.writeRaw(updated);
+            notifyProfileChanged();
             console.log(`✓ 画像已更新并保存至 ${profileStore.filePath}：\n\n${updated}\n`);
             return;
           }
 
           if (sub === "clear") {
             const removed = profileStore.clear();
+            if (removed) notifyProfileChanged();
             console.log(
               removed
                 ? `✓ 已清空用户画像 (${profileStore.filePath})。\n`

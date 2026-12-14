@@ -199,6 +199,7 @@ export function buildSlashCommandContext(
           : cleaned.slice(0, 24) || DEFAULT_USER_NAME;
       saveUserPreferences({ userName: nextName });
       state.config = { ...state.config, userName: nextName };
+      state.syncSubagentRuntime();
       return nextName;
     },
     switchPrompt: (spec: string) => {
