@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { SnapshotManager } from "../src/snapshot/manager.ts";
 import {
   formatGoalDeliveryBriefMarkdown,
   formatGoalDeliveryBriefText,
@@ -239,5 +240,86 @@ describe("P0 证据驱动验收器与 GoalEngine 内核", () => {
     const saved = readFileSync(brief.recordFilePath, "utf-8");
     expect(saved).toContain("status: done");
     expect(saved).toContain("## 交付摘要 (Delivery Brief)");
+  });
+
+  test("同错升维真 Checkpoint 回滚：连续 2 次同类硬验收失败自动还原工作区至干净快照", async () => {
+    const targetFile = join(workDir, "app.ts");
+    writeFileSync(targetFile, "export const v = 'clean';\n", "utf-8");
+
+    const snapshots = new SnapshotManager({ cwd: workDir });
+    const sessionsDir = join(workDir, "sessions");
+    const goalsDir = join(workDir, "goals");
+    const tracesDir = join(workDir, "traces");
+    const session = SessionTree.create(sessionsDir, workDir);
+    const tools = new ToolRegistry();
+    const hooks = new HookManager();
+
+    const mockClient: LLMClient = {
+      async *streamChat(): AsyncGenerator<StreamEvent> {
+        yield { type: "text_delta", text: '{"passed": true, "missing": []}' };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const events: GoalEngineEvent["type"][] = [];
+    let observedBeforeRound3 = "";
+
+    const brief = await runGoalEngine({
+      goal: "修复 app.ts 并通过测试",
+      verifyCmds: ["bun test"],
+      maxRounds: 4,
+      cwd: workDir,
+      goalsDir,
+      tracesDir,
+      skills: [],
+      client: mockClient,
+      model: "claude-sonnet-4",
+      fastModel: "gpt-4o-mini",
+      llmConfigured: true,
+      systemPrompt: "test",
+      session,
+      tools,
+      hooks,
+      snapshots,
+      contextCompactThreshold: 0.85,
+      contextKeepRecent: 4,
+      getLastReportedWindowTokens: () => null,
+      getEffectiveContextMaxTokens: () => 128_000,
+      onEvent: (ev) => events.push(ev.type),
+      verifyRunner: async () => {
+        const cur = readFileSync(targetFile, "utf-8");
+        if (cur.includes("fixed")) {
+          return { ok: true, exitCode: 0, output: "1 pass\n0 fail" };
+        }
+        return { ok: false, exitCode: 1, output: "AssertionError: expected fixed" };
+      },
+      executeRound: async ({ round }) => {
+        if (round === 1) {
+          writeFileSync(targetFile, "export const v = 'bad-patch-1';\n", "utf-8");
+        } else if (round === 2) {
+          writeFileSync(targetFile, "export const v = 'bad-patch-2';\n", "utf-8");
+        } else if (round === 3) {
+          // 第 2 轮同错触发自动回滚后，第 3 轮开始前文件应已回到 'clean'
+          observedBeforeRound3 = readFileSync(targetFile, "utf-8");
+          writeFileSync(targetFile, "export const v = 'fixed';\n", "utf-8");
+        }
+        return {
+          steps: 1,
+          hadToolError: false,
+          addedMessages: [
+            { role: "assistant", content: `第 ${round} 轮尝试完成。<GOAL_DONE>` },
+          ],
+        };
+      },
+    });
+
+    expect(brief.status).toBe("done");
+    expect(brief.rounds).toBe(3);
+    expect(brief.rollbacks).toHaveLength(1);
+    expect(brief.rollbacks[0]?.round).toBe(2);
+    expect(events).toContain("checkpoint_rollback");
+    expect(observedBeforeRound3).toContain("'clean'");
+    expect(readFileSync(targetFile, "utf-8")).toContain("'fixed'");
+    expect(formatGoalDeliveryBriefText(brief)).toContain("同错自动回滚");
   });
 });

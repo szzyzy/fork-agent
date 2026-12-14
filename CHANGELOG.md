@@ -2,6 +2,9 @@
 
 ## [2026-12-14]
 ### 新增（v0.2.0 核心闭环与体验升级）
+- **AI-Native Loop P1 升级：同错真 Checkpoint 自动回滚与端到端 Task Eval 沙箱基准**（`src/agent/goal-engine.ts`、`src/cli/{repl-goal,headless-goal}.ts`、`src/eval/task-harness.ts`、`scripts/eval-tasks.ts`、`eval/tasks/*.json`、`tests/{goal-engine,task-eval-harness}.test.ts`）：
+  - **同错升维真 Checkpoint 回滚**：`GoalEngine` 启动前与每次硬验收通过后联动 `SnapshotManager` 自动记录干净检查点；连续 ≥2 次命中同类硬验收失败时，先备份当前失败尝试再自动将工作区还原至干净检查点，彻底打断“脏补丁死循环”，回滚明细同步写入交付卡与 `/goal show` 台账；
+  - **端到端 Task Eval 沙箱基准（`bun run eval:tasks`）**：新增隔离 git 沙箱评测引擎与首批 6 个真实编码任务（覆盖 `bugfix` / `feature` / `refactor` / `test`），支持 `--gold` 0-token 离线校验题目有效性、`--filter` / `-m` / `--save` 实跑真实 CLI `--goal ... -o json` 统计通过率/轮次/耗时/成本，并在沙箱侧独立复验防作弊拦截。
 - **AI-Native Loop P0 升级：证据驱动验收器、`GoalEngine` 下沉内核、无头 `--goal` 与交付卡**（`src/agent/{goal-verifier,goal-engine,goal-runner}.ts`、`src/cli/{repl-goal,headless-goal,args,bootstrap}.ts`、`tests/goal-engine.test.ts`）：
   - **证据驱动多门禁验收与防作弊扫描**：支持重复传入多条 `--verify "<cmd>"` 顺序验收并提取测试通过计数；验收时自动采集 `git status` / `git diff --stat` 与测试防作弊信号（删除测试文件、新增 `.skip`/`xtest`、净删大量 `expect()` 断言），强制注入小脑 DoD 裁判 Prompt 防“口头宣称完工”，小脑不可用时标记 `degraded: true` 并于交付卡告警；
   - **`GoalEngine` 统一内核与决策级交付卡（Delivery Brief）**：将 `/goal` 多轮编排、预算熔断、自动压缩、硬验收与 DoD 软验收整体下沉至 `src/agent/goal-engine.ts`；结束时自动生成并落盘结构化交付卡（状态、轮次/步数/耗时/费用、硬验收明细、变更文件分类统计与需人工关注的风险点），`/goal show` 可随时回看；

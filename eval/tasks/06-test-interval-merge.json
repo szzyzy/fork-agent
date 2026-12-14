@@ -1,0 +1,15 @@
+{
+  "id": "06-test-interval-merge",
+  "category": "test",
+  "title": "修复区间合并器的无序输入与嵌套区间边界 Bug",
+  "goal": "修复 src/intervals.ts 中的 mergeIntervals，确保不修改入参数组、正确处理无序/重叠/嵌套/首尾相接区间，使 bun test 全部通过。",
+  "verifyCmds": ["bun test"],
+  "maxRounds": 4,
+  "files": {
+    "src/intervals.ts": "export type Interval = [number, number];\n\nexport function mergeIntervals(intervals: Interval[]): Interval[] {\n  if (intervals.length === 0) return [];\n  // BUG: 未按起点排序且直接覆盖终点忽略嵌套区间\n  const out: Interval[] = [[intervals[0]![0], intervals[0]![1]]];\n  for (let i = 1; i < intervals.length; i++) {\n    const [s, e] = intervals[i]!;\n    const prev = out[out.length - 1]!;\n    if (s < prev[1]) {\n      prev[1] = e;\n    } else {\n      out.push([s, e]);\n    }\n  }\n  return out;\n}\n",
+    "tests/intervals.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { mergeIntervals, type Interval } from \"../src/intervals.ts\";\n\ndescribe(\"mergeIntervals\", () => {\n  test(\"无序与嵌套与首尾相接区间全部正确合并\", () => {\n    const input: Interval[] = [\n      [8, 10],\n      [1, 6],\n      [2, 4],\n      [6, 7],\n    ];\n    const snapshot = JSON.stringify(input);\n    expect(mergeIntervals(input)).toEqual([\n      [1, 7],\n      [8, 10],\n    ]);\n    expect(JSON.stringify(input)).toBe(snapshot);\n  });\n\n  test(\"空数组返回空数组\", () => {\n    expect(mergeIntervals([])).toEqual([]);\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/intervals.ts": "export type Interval = [number, number];\n\nexport function mergeIntervals(intervals: Interval[]): Interval[] {\n  if (intervals.length === 0) return [];\n  const sorted: Interval[] = intervals\n    .map(([s, e]): Interval => [s, e])\n    .sort((a, b) => a[0] - b[0] || a[1] - b[1]);\n  const out: Interval[] = [sorted[0]!];\n  for (let i = 1; i < sorted.length; i++) {\n    const [s, e] = sorted[i]!;\n    const prev = out[out.length - 1]!;\n    if (s <= prev[1]) {\n      prev[1] = Math.max(prev[1], e);\n    } else {\n      out.push([s, e]);\n    }\n  }\n  return out;\n}\n"
+  }
+}

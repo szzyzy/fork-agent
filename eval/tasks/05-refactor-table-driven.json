@@ -1,0 +1,15 @@
+{
+  "id": "05-refactor-table-driven",
+  "category": "refactor",
+  "title": "重构多分支 if/else 命令分发为表驱动并补齐未知命令处理",
+  "goal": "将 src/dispatch.ts 中的 5 分支 if/else if 链重构为表驱动（Record/Map），消除所有 else if，并确保 bun test 全部通过。",
+  "verifyCmds": ["bun test"],
+  "maxRounds": 4,
+  "files": {
+    "src/dispatch.ts": "export function dispatchCommand(cmd: string, arg: string): string {\n  if (cmd === \"upper\") {\n    return arg.toUpperCase();\n  } else if (cmd === \"lower\") {\n    return arg.toLowerCase();\n  } else if (cmd === \"trim\") {\n    return arg.trim();\n  } else if (cmd === \"len\") {\n    return String(arg.length);\n  } else if (cmd === \"rev\") {\n    return [...arg].reverse().join(\"\");\n  } else {\n    return `unknown:${cmd}`;\n  }\n}\n",
+    "tests/dispatch.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { readFileSync } from \"node:fs\";\nimport { dispatchCommand } from \"../src/dispatch.ts\";\n\ndescribe(\"表驱动命令分发重构\", () => {\n  test(\"所有命令行为保持正确\", () => {\n    expect(dispatchCommand(\"upper\", \"abc\")).toBe(\"ABC\");\n    expect(dispatchCommand(\"lower\", \"XYZ\")).toBe(\"xyz\");\n    expect(dispatchCommand(\"trim\", \"  hi  \")).toBe(\"hi\");\n    expect(dispatchCommand(\"len\", \"hello\")).toBe(\"5\");\n    expect(dispatchCommand(\"rev\", \"abcd\")).toBe(\"dcba\");\n    expect(dispatchCommand(\"noop\", \"x\")).toBe(\"unknown:noop\");\n  });\n\n  test(\"源码不再包含 else if 链\", () => {\n    const src = readFileSync(\"src/dispatch.ts\", \"utf-8\");\n    expect(src).not.toMatch(/else\\s+if/);\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/dispatch.ts": "const HANDLERS: Record<string, (arg: string) => string> = {\n  upper: (arg) => arg.toUpperCase(),\n  lower: (arg) => arg.toLowerCase(),\n  trim: (arg) => arg.trim(),\n  len: (arg) => String(arg.length),\n  rev: (arg) => [...arg].reverse().join(\"\"),\n};\n\nexport function dispatchCommand(cmd: string, arg: string): string {\n  const fn = HANDLERS[cmd];\n  return fn ? fn(arg) : `unknown:${cmd}`;\n}\n"
+  }
+}

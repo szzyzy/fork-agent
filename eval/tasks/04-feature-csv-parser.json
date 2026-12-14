@@ -1,0 +1,15 @@
+{
+  "id": "04-feature-csv-parser",
+  "category": "feature",
+  "title": "实现支持引号、转义双引号与换行字段的 CSV 解析器",
+  "goal": "完善 src/csv.ts 中的 parseCsv，正确解析含逗号、转义双引号(\"\")和字段内换行的 RFC 4180 CSV 文本，使 bun test 全部通过。",
+  "verifyCmds": ["bun test"],
+  "maxRounds": 4,
+  "files": {
+    "src/csv.ts": "export function parseCsv(input: string): string[][] {\n  return input\n    .trim()\n    .split(\"\\n\")\n    .map((line) => line.split(\",\"));\n}\n",
+    "tests/csv.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { parseCsv } from \"../src/csv.ts\";\n\ndescribe(\"parseCsv\", () => {\n  test(\"处理引号包裹的逗号与转义双引号\", () => {\n    const input = 'name,note\\n\"Alice, A.\",\"He said \"\"hi\"\"\"';\n    expect(parseCsv(input)).toEqual([\n      [\"name\", \"note\"],\n      [\"Alice, A.\", 'He said \"hi\"'],\n    ]);\n  });\n\n  test(\"处理引号内的多行换行符\", () => {\n    const input = 'id,bio\\n1,\"line1\\nline2\"\\n2,ok';\n    expect(parseCsv(input)).toEqual([\n      [\"id\", \"bio\"],\n      [\"1\", \"line1\\nline2\"],\n      [\"2\", \"ok\"],\n    ]);\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/csv.ts": "export function parseCsv(input: string): string[][] {\n  const rows: string[][] = [];\n  let row: string[] = [];\n  let field = \"\";\n  let inQuotes = false;\n\n  for (let i = 0; i < input.length; i++) {\n    const ch = input[i]!;\n    if (inQuotes) {\n      if (ch === '\"') {\n        if (input[i + 1] === '\"') {\n          field += '\"';\n          i++;\n        } else {\n          inQuotes = false;\n        }\n      } else {\n        field += ch;\n      }\n      continue;\n    }\n    if (ch === '\"') {\n      inQuotes = true;\n      continue;\n    }\n    if (ch === ',') {\n      row.push(field);\n      field = \"\";\n      continue;\n    }\n    if (ch === '\\r') continue;\n    if (ch === '\\n') {\n      row.push(field);\n      rows.push(row);\n      row = [];\n      field = \"\";\n      continue;\n    }\n    field += ch;\n  }\n  if (field.length > 0 || row.length > 0) {\n    row.push(field);\n    rows.push(row);\n  }\n  return rows;\n}\n"
+  }
+}

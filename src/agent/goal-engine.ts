@@ -4,6 +4,10 @@ import type { PricingTable } from "../llm/pricing.ts";
 import { estimateTokenCostUsd, formatUsd } from "../llm/pricing.ts";
 import type { LLMClient, Message, TokenUsage } from "../llm/types.ts";
 import type { SessionTree } from "../session/tree.ts";
+import {
+  getActiveSnapshotManager,
+  type SnapshotManager,
+} from "../snapshot/manager.ts";
 import type { ToolRegistry } from "../tools/types.ts";
 import type { BudgetGuard } from "./budget-guard.ts";
 import { runContextPipeline } from "./context-pipeline.ts";
@@ -56,6 +60,14 @@ export interface GoalRoundExecutionResult {
   addedMessages: Message[];
 }
 
+export interface GoalRollbackRecord {
+  round: number;
+  targetSnapshotId: string;
+  savedFailedSnapshotId: string | null;
+  restoredCount: number;
+  reason: string;
+}
+
 export interface GoalDeliveryBrief {
   goal: string;
   skillName?: string;
@@ -83,6 +95,7 @@ export interface GoalDeliveryBrief {
   };
   changedFiles: ChangedFileEntry[];
   tamperWarnings: string[];
+  rollbacks: GoalRollbackRecord[];
   risks: string[];
   finalSummary: string;
   recordFilePath: string;
@@ -109,6 +122,13 @@ export type GoalEngineEvent =
       repeatedCount: number;
     }
   | { type: "tamper_warning"; warnings: string[] }
+  | {
+      type: "checkpoint_rollback";
+      round: number;
+      targetSnapshotId: string;
+      savedFailedSnapshotId: string | null;
+      restoredCount: number;
+    }
   | { type: "dod_start"; count: number; fastModel: string }
   | { type: "dod_pass"; degraded?: boolean; warning?: string }
   | { type: "dod_fail"; missing: string[]; repeatedCount: number }
@@ -156,6 +176,10 @@ export interface GoalEngineOptions {
   }) => Promise<GoalRoundExecutionResult>;
   /** 可选自定义硬验收命令执行器（便于测试注入） */
   verifyRunner?: typeof runGoalVerifyCommand;
+  /** 可选快照管理器（默认取全局活跃 SnapshotManager，用于同错 ≥2 次自动回滚至干净检查点） */
+  snapshots?: SnapshotManager | null;
+  /** 同类硬验收失败 ≥2 次时是否自动回滚至干净检查点（默认 true） */
+  autoRollbackOnRepeatedFailure?: boolean;
   /** 可选外部中止信号 */
   signal?: AbortSignal;
   /** 可选注册/清理每轮 SIGINT 绑定（REPL 交互刹车用） */
@@ -220,6 +244,20 @@ export async function runGoalEngine(
   const goalStart = performance.now();
   const baseline = captureWorkspaceBaseline(opts.cwd);
   const verifyRunner = opts.verifyRunner ?? runGoalVerifyCommand;
+  const snapshots =
+    opts.snapshots === undefined ? getActiveSnapshotManager() : opts.snapshots;
+  const autoRollback = opts.autoRollbackOnRepeatedFailure !== false;
+
+  // Goal 启动前打下干净 Checkpoint，供连续同错升维时安全回滚
+  let cleanCheckpointId: string | null = null;
+  if (snapshots && !snapshots.disabled) {
+    const captured = await snapshots.captureIfChanged({
+      tool: "goal",
+      step: 0,
+      label: `goal-checkpoint-start:${opts.goal.slice(0, 40)}`,
+    });
+    cleanCheckpointId = captured?.id ?? snapshots.head()?.id ?? null;
+  }
 
   // Goal = Skill + Loop：若目标文本中带 $skill-name，自动继承该 Skill 的 SOP / verify / max_rounds / done_criteria
   const goalSkills = extractInlineSkillMentions(opts.goal, opts.skills);
@@ -292,6 +330,7 @@ export async function runGoalEngine(
   let lastEvidence: WorkspaceEvidence | undefined;
   let lastDod: DodEvaluationResult | undefined;
   let finalDiagnosis: ErrorDiagnosis | undefined;
+  const rollbacks: GoalRollbackRecord[] = [];
 
   const usageTotals = {
     promptTokens: 0,
@@ -451,19 +490,64 @@ export async function runGoalEngine(
               repeatedCount: sameVerifyFailureCount,
             });
             idleRounds = 0;
+
+            let rollbackHint =
+              "可先用 git diff / 快照审视已改动文件，必要时撤销失效补丁后换方案";
+            if (
+              autoRollback &&
+              sameVerifyFailureCount >= 2 &&
+              snapshots &&
+              !snapshots.disabled &&
+              cleanCheckpointId
+            ) {
+              try {
+                // 先备份当前失败状态，保证任何改动可随时 /restore 救回
+                const savedFailed = await snapshots.captureIfChanged({
+                  tool: "goal",
+                  step: round,
+                  label: `goal-failed-r${round}`,
+                });
+                const restored = await snapshots.restore(cleanCheckpointId);
+                rollbacks.push({
+                  round,
+                  targetSnapshotId: cleanCheckpointId,
+                  savedFailedSnapshotId: savedFailed?.id ?? null,
+                  restoredCount: restored.restoredCount,
+                  reason: `第 ${sameVerifyFailureCount} 次命中同类硬验收失败`,
+                });
+                opts.onEvent?.({
+                  type: "checkpoint_rollback",
+                  round,
+                  targetSnapshotId: cleanCheckpointId,
+                  savedFailedSnapshotId: savedFailed?.id ?? null,
+                  restoredCount: restored.restoredCount,
+                });
+                rollbackHint = `系统已自动将工作区回滚至干净检查点 ${cleanCheckpointId}（恢复 ${restored.restoredCount} 处变更${savedFailed ? `，失效尝试已备份为 ${savedFailed.id}` : ""}），请彻底抛弃旧补丁思路并重新设计方案`;
+              } catch {
+                // 快照回滚异常绝不阻断主循环，降级为文字提示
+              }
+            }
+
             roundPrompt = buildGoalContinuePrompt({
               round: round + 1,
               maxRounds: effectiveMaxRounds,
               goal: opts.goal,
               verifyFailure: suiteRes.combinedFailureOutput,
               repeatedFailureCount: sameVerifyFailureCount,
-              rollbackHint:
-                "可先用 git diff / 快照审视已改动文件，必要时撤销失效补丁后换方案",
+              rollbackHint,
             });
             continue;
           }
           lastVerifyFailureFp = "";
           sameVerifyFailureCount = 0;
+          if (snapshots && !snapshots.disabled) {
+            const passedSnap = await snapshots.captureIfChanged({
+              tool: "goal",
+              step: round,
+              label: `goal-verify-pass-r${round}`,
+            });
+            if (passedSnap) cleanCheckpointId = passedSnap.id;
+          }
           opts.onEvent?.({ type: "verify_pass", results: suiteRes.results });
         }
 
@@ -631,6 +715,7 @@ export async function runGoalEngine(
     dodResult,
     changedFiles: finalEvidence.changedFiles,
     tamperWarnings: finalEvidence.tamperWarnings,
+    rollbacks,
     risks,
     finalSummary: summarizeFinalReply(lastReplyText),
     recordFilePath: goalRec.filePath,
@@ -696,6 +781,15 @@ export function formatGoalDeliveryBriefMarkdown(brief: GoalDeliveryBrief): strin
     }
   }
 
+  if (brief.rollbacks.length > 0) {
+    lines.push("", `### 自动检查点回滚 (${brief.rollbacks.length} 次)`);
+    for (const rb of brief.rollbacks) {
+      lines.push(
+        `- 第 ${rb.round} 轮：回滚至 \`${rb.targetSnapshotId}\`（恢复 ${rb.restoredCount} 项${rb.savedFailedSnapshotId ? `，原失败状态已备份为 \`${rb.savedFailedSnapshotId}\`` : ""}）— ${rb.reason}`,
+      );
+    }
+  }
+
   if (brief.risks.length > 0) {
     lines.push("", "### 需人工关注的风险与拍板项");
     for (const r of brief.risks) {
@@ -754,6 +848,12 @@ export function formatGoalDeliveryBriefText(brief: GoalDeliveryBrief): string {
     );
   } else {
     lines.push("│ 变更: (无新增工作区文件变更)");
+  }
+
+  if (brief.rollbacks.length > 0) {
+    lines.push(
+      `│ 回滚: ↺ 触发 ${brief.rollbacks.length} 次同错自动回滚（最近还原至 ${brief.rollbacks[brief.rollbacks.length - 1]!.targetSnapshotId}）`,
+    );
   }
 
   if (brief.risks.length > 0) {

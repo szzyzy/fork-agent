@@ -1,0 +1,15 @@
+{
+  "id": "03-feature-semver-sort",
+  "category": "feature",
+  "title": "实现 SemVer 版本比较与 prerelease 排序",
+  "goal": "在 src/semver.ts 中实现 compareSemver 与 sortSemver，正确处理 major.minor.patch 以及 prerelease（无 prerelease 高于有 prerelease，数字标识符按数值比较），使 bun test 全部通过。",
+  "verifyCmds": ["bun test"],
+  "maxRounds": 4,
+  "files": {
+    "src/semver.ts": "export function compareSemver(a: string, b: string): number {\n  return a.localeCompare(b);\n}\n\nexport function sortSemver(versions: string[]): string[] {\n  return [...versions].sort(compareSemver);\n}\n",
+    "tests/semver.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { compareSemver, sortSemver } from \"../src/semver.ts\";\n\ndescribe(\"SemVer 排序\", () => {\n  test(\"数值版本号按数字而非字典序比较\", () => {\n    expect(compareSemver(\"1.10.0\", \"1.2.0\")).toBeGreaterThan(0);\n    expect(compareSemver(\"v2.0.0\", \"1.9.9\")).toBeGreaterThan(0);\n  });\n\n  test(\"正式版高于 prerelease，且 prerelease 数字段按数值比较\", () => {\n    expect(sortSemver([\"1.0.0\", \"1.0.0-alpha.10\", \"1.0.0-alpha.2\", \"1.0.0-beta.1\"])).toEqual([\n      \"1.0.0-alpha.2\",\n      \"1.0.0-alpha.10\",\n      \"1.0.0-beta.1\",\n      \"1.0.0\",\n    ]);\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/semver.ts": "interface ParsedSemver {\n  major: number;\n  minor: number;\n  patch: number;\n  pre: string[];\n}\n\nfunction parse(raw: string): ParsedSemver {\n  const cleaned = raw.trim().replace(/^v/i, \"\").split(\"+\")[0]!;\n  const [core, preStr] = cleaned.split(\"-\", 2);\n  const [major = 0, minor = 0, patch = 0] = core!.split(\".\").map((n) => Number(n) || 0);\n  return {\n    major,\n    minor,\n    patch,\n    pre: preStr ? preStr.split(\".\") : [],\n  };\n}\n\nexport function compareSemver(a: string, b: string): number {\n  const pa = parse(a);\n  const pb = parse(b);\n  if (pa.major !== pb.major) return pa.major - pb.major;\n  if (pa.minor !== pb.minor) return pa.minor - pb.minor;\n  if (pa.patch !== pb.patch) return pa.patch - pb.patch;\n  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;\n  if (pa.pre.length === 0) return 1;\n  if (pb.pre.length === 0) return -1;\n  const len = Math.max(pa.pre.length, pb.pre.length);\n  for (let i = 0; i < len; i++) {\n    const x = pa.pre[i];\n    const y = pb.pre[i];\n    if (x === undefined) return -1;\n    if (y === undefined) return 1;\n    const nx = /^\\d+$/.test(x) ? Number(x) : null;\n    const ny = /^\\d+$/.test(y) ? Number(y) : null;\n    if (nx !== null && ny !== null) {\n      if (nx !== ny) return nx - ny;\n      continue;\n    }\n    if (nx !== null) return -1;\n    if (ny !== null) return 1;\n    if (x !== y) return x < y ? -1 : 1;\n  }\n  return 0;\n}\n\nexport function sortSemver(versions: string[]): string[] {\n  return [...versions].sort(compareSemver);\n}\n"
+  }
+}

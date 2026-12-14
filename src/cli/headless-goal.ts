@@ -66,6 +66,12 @@ function emitHeadlessGoalEvent(
       if (event.type !== "tamper_warning") return;
       for (const w of event.warnings) console.log(`⚠ [防作弊] ${w}`);
     },
+    checkpoint_rollback: () => {
+      if (event.type !== "checkpoint_rollback") return;
+      console.log(
+        `↺ [自动回滚] 已还原至干净快照 ${event.targetSnapshotId}（恢复 ${event.restoredCount} 项）`,
+      );
+    },
     error: () => {
       if (event.type !== "error") return;
       console.error(`✗ [Goal 异常] ${event.message}`);
@@ -174,6 +180,7 @@ export async function runHeadlessGoalMode(
       getLastReportedWindowTokens: () => lastWindowTokens,
       getEffectiveContextMaxTokens: () => windowInfo.maxTokens,
       budgetGuard,
+      snapshots: rt.snapshots,
       signal: abortController.signal,
       onEvent: (ev) => emitHeadlessGoalEvent(format, ev),
       executeRound: async ({ messages, tracer, signal }) => {

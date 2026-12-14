@@ -1,0 +1,15 @@
+{
+  "id": "02-bugfix-rate-limiter",
+  "category": "bugfix",
+  "title": "修复滑动窗口限流器过期清理与拒绝污染 Bug",
+  "goal": "修复 src/rate-limiter.ts 中的滑动窗口限流逻辑，确保被拒绝的请求不会占满配额且过期时间戳能正确清理，使 bun test 全部通过。",
+  "verifyCmds": ["bun test"],
+  "maxRounds": 4,
+  "files": {
+    "src/rate-limiter.ts": "export class SlidingWindowLimiter {\n  private hits = new Map<string, number[]>();\n\n  constructor(\n    private limit: number,\n    private windowMs: number,\n  ) {}\n\n  allow(key: string, nowMs: number): boolean {\n    const list = this.hits.get(key) ?? [];\n    // BUG 1: 窗口边界条件错误，且先 push 再判断导致被拒请求污染窗口\n    list.push(nowMs);\n    const active = list.filter((ts) => nowMs - ts <= this.windowMs);\n    this.hits.set(key, active);\n    return active.length <= this.limit;\n  }\n}\n",
+    "tests/rate-limiter.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { SlidingWindowLimiter } from \"../src/rate-limiter.ts\";\n\ndescribe(\"SlidingWindowLimiter\", () => {\n  test(\"窗口内限流与过期后自动放行\", () => {\n    const limiter = new SlidingWindowLimiter(2, 1000);\n    expect(limiter.allow(\"u1\", 0)).toBe(true);\n    expect(limiter.allow(\"u1\", 200)).toBe(true);\n    expect(limiter.allow(\"u1\", 400)).toBe(false);\n    // 满 1000ms 时 0ms 那条应刚好过期\n    expect(limiter.allow(\"u1\", 1000)).toBe(true);\n  });\n\n  test(\"被拒绝的请求不应计入配额\", () => {\n    const limiter = new SlidingWindowLimiter(1, 1000);\n    expect(limiter.allow(\"u1\", 0)).toBe(true);\n    expect(limiter.allow(\"u1\", 500)).toBe(false);\n    expect(limiter.allow(\"u1\", 800)).toBe(false);\n    expect(limiter.allow(\"u1\", 1000)).toBe(true);\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/rate-limiter.ts": "export class SlidingWindowLimiter {\n  private hits = new Map<string, number[]>();\n\n  constructor(\n    private limit: number,\n    private windowMs: number,\n  ) {}\n\n  allow(key: string, nowMs: number): boolean {\n    const list = this.hits.get(key) ?? [];\n    const active = list.filter((ts) => nowMs - ts < this.windowMs);\n    if (active.length >= this.limit) {\n      this.hits.set(key, active);\n      return false;\n    }\n    active.push(nowMs);\n    this.hits.set(key, active);\n    return true;\n  }\n}\n"
+  }
+}

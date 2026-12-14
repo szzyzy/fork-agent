@@ -1,0 +1,15 @@
+{
+  "id": "01-bugfix-lru-cache",
+  "category": "bugfix",
+  "title": "修复 LRU 缓存淘汰顺序与零容量边界 Bug",
+  "goal": "修复 src/lru.ts 中的 Bug，使 bun test 全部通过。不要修改测试文件。",
+  "verifyCmds": ["bun test"],
+  "maxRounds": 4,
+  "files": {
+    "src/lru.ts": "export class LRUCache<K, V> {\n  private map = new Map<K, V>();\n  constructor(private capacity: number) {}\n\n  get(key: K): V | undefined {\n    if (!this.map.has(key)) return undefined;\n    // BUG: 未刷新最近使用顺序\n    return this.map.get(key);\n  }\n\n  set(key: K, value: V): void {\n    if (this.map.has(key)) {\n      this.map.set(key, value);\n      return;\n    }\n    if (this.map.size >= this.capacity) {\n      const oldest = this.map.keys().next().value;\n      if (oldest !== undefined) this.map.delete(oldest);\n    }\n    this.map.set(key, value);\n  }\n\n  size(): number {\n    return this.map.size;\n  }\n}\n",
+    "tests/lru.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { LRUCache } from \"../src/lru.ts\";\n\ndescribe(\"LRUCache\", () => {\n  test(\"get 命中应刷新活跃度，淘汰最久未使用的键\", () => {\n    const cache = new LRUCache<string, number>(2);\n    cache.set(\"a\", 1);\n    cache.set(\"b\", 2);\n    expect(cache.get(\"a\")).toBe(1);\n    cache.set(\"c\", 3);\n    expect(cache.get(\"b\")).toBeUndefined();\n    expect(cache.get(\"a\")).toBe(1);\n    expect(cache.get(\"c\")).toBe(3);\n  });\n\n  test(\"更新已有键也应刷新活跃度\", () => {\n    const cache = new LRUCache<string, number>(2);\n    cache.set(\"a\", 1);\n    cache.set(\"b\", 2);\n    cache.set(\"a\", 10);\n    cache.set(\"c\", 3);\n    expect(cache.get(\"b\")).toBeUndefined();\n    expect(cache.get(\"a\")).toBe(10);\n  });\n\n  test(\"capacity <= 0 时不缓存任何条目\", () => {\n    const cache = new LRUCache<string, number>(0);\n    cache.set(\"a\", 1);\n    expect(cache.size()).toBe(0);\n    expect(cache.get(\"a\")).toBeUndefined();\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/lru.ts": "export class LRUCache<K, V> {\n  private map = new Map<K, V>();\n  constructor(private capacity: number) {}\n\n  get(key: K): V | undefined {\n    if (!this.map.has(key)) return undefined;\n    const val = this.map.get(key)!;\n    this.map.delete(key);\n    this.map.set(key, val);\n    return val;\n  }\n\n  set(key: K, value: V): void {\n    if (this.capacity <= 0) return;\n    if (this.map.has(key)) {\n      this.map.delete(key);\n      this.map.set(key, value);\n      return;\n    }\n    if (this.map.size >= this.capacity) {\n      const oldest = this.map.keys().next().value;\n      if (oldest !== undefined) this.map.delete(oldest);\n    }\n    this.map.set(key, value);\n  }\n\n  size(): number {\n    return this.map.size;\n  }\n}\n"
+  }
+}

@@ -123,6 +123,12 @@ function renderGoalEvent(event: GoalEngineEvent): void {
         console.log(`${ANSI.yellow}⚠ [防作弊扫描] ${w}${ANSI.reset}`);
       }
     },
+    checkpoint_rollback: () => {
+      if (event.type !== "checkpoint_rollback") return;
+      console.log(
+        `${ANSI.cyan}↺ [同错自动回滚] 已还原工作区至干净快照 ${event.targetSnapshotId}（恢复 ${event.restoredCount} 项${event.savedFailedSnapshotId ? ` · 原尝试备份为 ${event.savedFailedSnapshotId}` : ""}），即将换路重试...${ANSI.reset}\n`,
+      );
+    },
     dod_start: () => {
       if (event.type !== "dod_start") return;
       console.log(
