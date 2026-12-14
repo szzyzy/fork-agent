@@ -379,9 +379,16 @@ export async function handleSessionSlashCommand(
           `  已挂载 Skills:   ~${mountedSkillsTokens} tokens ${ANSI.dim}(下轮随请求注入，保 System Prompt Cache)${ANSI.reset}`,
         );
       }
-      if (pipe.foldedReadCount > 0) {
+      if (pipe.foldedReadCount > 0 || pipe.decayedToolCount > 0) {
+        const parts: string[] = [];
+        if (pipe.foldedReadCount > 0) {
+          parts.push(`重复 read ×${pipe.foldedReadCount}`);
+        }
+        if (pipe.decayedToolCount > 0) {
+          parts.push(`早期工具衰减 ×${pipe.decayedToolCount}`);
+        }
         lines.push(
-          `  重复读自动折叠:  已折叠 ${pipe.foldedReadCount} 次旧版 read ${ANSI.dim}(下轮发请求约省 ~${pipe.savedTokens} tokens，磁盘历史完整保留)${ANSI.reset}`,
+          `  上下文智能瘦身:  ${parts.join(" · ")} ${ANSI.dim}(下轮发请求约省 ~${pipe.savedTokens} tokens，磁盘历史完整保留)${ANSI.reset}`,
         );
       }
       if (detail && pipe.topReadFiles.length > 0) {

@@ -1,5 +1,12 @@
 # Changelog
 
+## [2026-12-14]
+### 新增（Agent 智能体脚手架三板斧）
+- **落地工具实时语法诊断、`edit` 失败智能上下文提示与历史工具输出时间衰减折叠**（`src/tools/diagnostics.ts`、`src/tools/builtin.ts`、`src/agent/context-pipeline.ts`、`src/cli/slash-handlers/session.ts`、`tests/architecture-core.test.ts`）：
+  - **写后即诊（<1ms 零子进程）**：`write` / `edit` 成功后自动用 `Bun.Transpiler`（`.ts`/`.tsx`/`.js`/`.jsx`）或 `JSON.parse`（`.json`）校验语法，发现错误立即在工具返回中附带 `⚠ [语法诊断]`，让模型当场自纠
+  - **`edit` 失败智能定位提示**：未命中 `oldText` 时按空白归一 + 词元重合度返回文件中最接近的上下 5 行带行号片段；多处命中时返回全部精确行号（如 `L2, L6`），大幅减少盲目重读与重试
+  - **历史陈旧工具输出时间衰减折叠**：`ContextPipeline` 在重复 `read` 折叠基础上新增早期非 `read` 大工具输出（`bash` / `grep` / `glob` 等 ≥600 字符）时间衰减折叠（默认保留最近 6 条原文，磁盘 JSONL 100% 无损），并在 `/context` 直观展示瘦身统计
+
 ## [2026-12-13]
 ### 修复（Prompt 终端渲染契约）
 - 修复 **用户要求「加载/查看代码文件」时模型误以为 `read` 工具输出对用户可见而不输出 Markdown 代码块**（`prompts/{coding,research,review}.md`）：在三套内置 Prompt 的输出规范中明确告知模型「终端 UI 会将工具返回折叠为 2 行预览，用户看不到原文，语法高亮仅作用于回复中的 Markdown 代码块」，并细化 `code_outline` 仅用于 >200 行大文件以减少小文件多余步数

@@ -2,6 +2,11 @@ import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { spillLargeToolOutput } from "./output-spill.ts";
 import {
+  findNearestEditHint,
+  findOccurrenceLines,
+  runQuickSyntaxCheck,
+} from "./diagnostics.ts";
+import {
   createCodeOutlineTool,
   createFindReferencesTool,
   createFindSymbolTool,
@@ -110,9 +115,12 @@ export const writeTool: Tool = {
     await mkdir(dirname(absPath), { recursive: true });
     const bytes = await Bun.write(absPath, args.content);
     const lineCount = args.content.split(/\r?\n/).length;
+    const diag = runQuickSyntaxCheck(absPath, args.content);
 
     return {
-      output: `已写入 ${absPath}（${lineCount} 行，${bytes} 字节）`,
+      output: diag
+        ? `已写入 ${absPath}（${lineCount} 行，${bytes} 字节）\n${diag}`
+        : `已写入 ${absPath}（${lineCount} 行，${bytes} 字节）`,
     };
   },
 };
@@ -221,14 +229,20 @@ export const editTool: Tool = {
       const item = editItems[i]!;
       const occurrences = content.split(item.oldText).length - 1;
       if (occurrences === 0) {
+        const hint = findNearestEditHint(content, item.oldText);
         return {
-          output: `Error: 第 ${i + 1} 处修改在 ${absPath} 中未找到匹配的 oldText，已中止写入，请先用 read 确认原文与缩进。`,
+          output: `Error: 第 ${i + 1} 处修改在 ${absPath} 中未找到匹配的 oldText，已中止写入，请确认原文与缩进。${hint}`,
           isError: true,
         };
       }
       if (occurrences > 1 && !item.replaceAll) {
+        const hitLines = findOccurrenceLines(content, item.oldText);
+        const lineHint =
+          hitLines.length > 0
+            ? `（位于行号: ${hitLines.map((n) => `L${n}`).join(", ")}）`
+            : "";
         return {
-          output: `Error: 第 ${i + 1} 处 oldText 在 ${absPath} 中出现了 ${occurrences} 次，无法唯一确定位置。请包含更多上下文行，或传 replaceAll: true。`,
+          output: `Error: 第 ${i + 1} 处 oldText 在 ${absPath} 中出现了 ${occurrences} 次${lineHint}，无法唯一确定位置。请包含更多上下文行，或传 replaceAll: true。`,
           isError: true,
         };
       }
@@ -239,8 +253,11 @@ export const editTool: Tool = {
     }
 
     await Bun.write(absPath, content);
+    const diag = runQuickSyntaxCheck(absPath, content);
     return {
-      output: `已更新 ${absPath}（共替换 ${totalReplaced} 处）`,
+      output: diag
+        ? `已更新 ${absPath}（共替换 ${totalReplaced} 处）\n${diag}`
+        : `已更新 ${absPath}（共替换 ${totalReplaced} 处）`,
     };
   },
 };

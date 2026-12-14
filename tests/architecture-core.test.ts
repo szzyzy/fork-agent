@@ -13,7 +13,8 @@ import type { LLMClient, Message, StreamEvent } from "../src/llm/types.ts";
 import { PluginKernel } from "../src/plugin/kernel.ts";
 import { RpcEngine } from "../src/rpc/engine.ts";
 import { SessionTree } from "../src/session/tree.ts";
-import { createBuiltinRegistry } from "../src/tools/builtin.ts";
+import { createBuiltinRegistry, editTool, writeTool } from "../src/tools/builtin.ts";
+import { runQuickSyntaxCheck } from "../src/tools/diagnostics.ts";
 
 describe("架构核心：InteractionPort / ContextPipeline / TraceRecorder / AgentRuntime", () => {
   test("InteractionPort headless 适配器永不阻塞并按默认策略返回", async () => {
@@ -183,5 +184,81 @@ describe("架构核心：InteractionPort / ContextPipeline / TraceRecorder / Age
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  test("智能工具反馈：write/edit 实时语法诊断 + edit 失败最接近行号提示与多处命中行号", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "fa-diag-"));
+    try {
+      expect(runQuickSyntaxCheck("a.ts", "export const x: number = 1;\n")).toBeNull();
+      expect(runQuickSyntaxCheck("a.ts", "export const x = {\n")).toContain("语法诊断");
+      expect(runQuickSyntaxCheck("a.json", '{"ok":')).toContain("JSON 解析失败");
+      expect(runQuickSyntaxCheck("README.md", "### hello")).toBeNull();
+
+      // write 写入带语法错误的 TS -> 工具返回值自带语法诊断提醒
+      const wBad = await writeTool.execute(
+        { path: "broken.ts", content: "export function foo( {\n  return 1;\n}\n" },
+        { cwd: dir },
+      );
+      expect(wBad.output).toContain("⚠ [语法诊断]");
+
+      // 写入正常文件用于测试 edit 智能报错提示
+      await writeTool.execute(
+        {
+          path: "demo.ts",
+          content: [
+            "const a = 1;",
+            "const target = 'alpha';",
+            "function greet(name: string) {",
+            "  return `hello ${name}`;",
+            "}",
+            "const target = 'alpha';",
+          ].join("\n"),
+        },
+        { cwd: dir },
+      );
+
+      // 1) 未命中 oldText -> 返回最接近行号与上下文
+      const eMiss = await editTool.execute(
+        { path: "demo.ts", oldText: "function greet(user: string) {\n  return 'hi';\n}", newText: "x" },
+        { cwd: dir },
+      );
+      expect(eMiss.isError).toBe(true);
+      expect(eMiss.output).toContain("最接近的匹配位置");
+      expect(eMiss.output).toContain("function greet(name: string)");
+
+      // 2) 多处命中 -> 返回精确行号 L2, L6
+      const eMulti = await editTool.execute(
+        { path: "demo.ts", oldText: "const target = 'alpha';", newText: "const target = 'beta';" },
+        { cwd: dir },
+      );
+      expect(eMulti.isError).toBe(true);
+      expect(eMulti.output).toContain("L2, L6");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("ContextPipeline 早期陈旧大工具输出时间衰减折叠（保留最近 N 条原文）", () => {
+    const bigBash = "PASS test case line\n".repeat(60);
+    const messages: Message[] = [
+      { role: "system", content: "SYS" },
+      { role: "user", content: "跑测试" },
+      { role: "tool", toolCallId: "t1", name: "bash", content: bigBash },
+      { role: "tool", toolCallId: "t2", name: "bash", content: bigBash },
+      { role: "tool", toolCallId: "t3", name: "bash", content: bigBash },
+      { role: "tool", toolCallId: "t4", name: "bash", content: bigBash },
+    ];
+    const res = runContextPipeline({
+      messages,
+      decayStaleToolOutputs: true,
+      keepRecentToolMessages: 2,
+    });
+    expect(res.decayedToolCount).toBe(2);
+    expect(res.savedTokens).toBeGreaterThan(200);
+    expect(res.messages[2]!.content).toContain("已衰减折叠早期 bash 输出");
+    expect(res.messages[3]!.content).toContain("已衰减折叠早期 bash 输出");
+    // 最近 2 条原样保留
+    expect(res.messages[4]!.content).toBe(bigBash);
+    expect(res.messages[5]!.content).toBe(bigBash);
   });
 });
