@@ -189,12 +189,19 @@ describe("Batch 1-2: 声明式权限规则与 /permissions", () => {
         arguments: JSON.stringify({ path: "docs/guide.md", content: "hi" }),
       }),
     ).toBe(true);
-    // 防 ./ 前缀绕过
+    // 防 ./ 前缀绕过 + 目录规则自动前缀匹配（write(docs/) 等价于 write(docs/*)）
     expect(
       matchPermissionRule("write(.env*)", {
         id: "4",
         name: "write",
         arguments: JSON.stringify({ path: "./.env.local", content: "SECRET=1" }),
+      }),
+    ).toBe(true);
+    expect(
+      matchPermissionRule("write(docs/)", {
+        id: "5",
+        name: "write",
+        arguments: JSON.stringify({ path: "docs/sub/guide.md", content: "hi" }),
       }),
     ).toBe(true);
   });
@@ -358,12 +365,32 @@ describe("Batch 1-2: @file 补全、命令注册与跨平台桌面通知", () =>
     writeFileSync(join(dir, "README.md"), "# hi\n", "utf-8");
     writeFileSync(join(dir, "node_modules", "pkg", "x.js"), "", "utf-8");
 
-    const res = computeSlashCompletions("帮我看看 @src/", {
+    const res = computeSlashCompletions("帮我看看 @src", {
       getSkills: () => [],
       getCwd: () => dir,
     });
+    expect(res.candidates.some((c) => c.label === "@src/")).toBe(true);
     expect(res.candidates.some((c) => c.label === "@src/index.ts")).toBe(true);
     expect(res.candidates.some((c) => c.label.includes("node_modules"))).toBe(false);
+
+    // /permissions check write <路径> 与 /permissions deny write(<路径> 自动识别补全目录与文件
+    const checkPathComp = computeSlashCompletions("/permissions check write src", {
+      getSkills: () => [],
+      getPromptProfiles: () => [],
+      getCachedModels: () => [],
+      getCwd: () => dir,
+    });
+    expect(checkPathComp.candidates.map((c) => c.value.trim())).toContain("src/");
+    expect(checkPathComp.candidates.map((c) => c.value.trim())).toContain("src/index.ts");
+
+    const rulePathComp = computeSlashCompletions("/permissions deny write(src", {
+      getSkills: () => [],
+      getPromptProfiles: () => [],
+      getCachedModels: () => [],
+      getCwd: () => dir,
+    });
+    expect(rulePathComp.candidates.map((c) => c.value.trim())).toContain("write(src/*)");
+    expect(rulePathComp.candidates.map((c) => c.value.trim())).toContain("write(src/index.ts)");
 
     const names = SLASH_COMMANDS.map((c) => c.name);
     expect(names).toContain("/rewind");

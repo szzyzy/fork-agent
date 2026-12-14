@@ -59,7 +59,10 @@ const TOOL_TARGET_EXTRACTORS: Record<string, (args: Record<string, unknown>) => 
 };
 
 function compileGlobRegex(pattern: string): RegExp {
-  const escaped = pattern
+  const normalized = pattern.replace(/^\.\//, "");
+  // 若以 `/` 结尾（如 `docs/`），自动按目录前缀匹配该目录下全部文件
+  const effective = normalized.endsWith("/") ? `${normalized}*` : normalized;
+  const escaped = effective
     .replace(/[.+^${}()|[\]\\]/g, "\\$&")
     .replace(/\*/g, ".*")
     .replace(/\?/g, ".");

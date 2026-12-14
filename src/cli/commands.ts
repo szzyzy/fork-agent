@@ -886,15 +886,31 @@ const GENERAL_COMMANDS: CommandNode[] = [
             name: "规则",
             desc: "工具名或 <工具名>(<通配模式>)",
             required: true,
-            complete: () => [
-              { value: "bash(bun test*)", label: "bash(bun test*)", desc: "放行所有 bun test 命令" },
-              { value: "bash(git status*)", label: "bash(git status*)", desc: "放行 git status" },
-              { value: "bash(git commit*)", label: "bash(git commit*)", desc: "放行 git commit" },
-              { value: "write(docs/*)", label: "write(docs/*)", desc: "放行写入 docs/ 目录" },
-              { value: "edit(src/*)", label: "edit(src/*)", desc: "放行编辑 src/ 目录" },
-              { value: "write", label: "write", desc: "放行所有 write 工具调用" },
-              { value: "edit", label: "edit", desc: "放行所有 edit 工具调用" },
-            ],
+            complete: (ctx) => {
+              const cwd = getHostCtx(ctx).getCwd?.();
+              const pathRuleMatch = ctx.currentToken.match(
+                /^(write|edit|read)\(([^)]*)$/i,
+              );
+              if (cwd && pathRuleMatch) {
+                const tool = pathRuleMatch[1]!.toLowerCase();
+                const partial = pathRuleMatch[2] ?? "";
+                return buildWorkspacePathCandidates(cwd, partial, {
+                  prefix: `${tool}(`,
+                  suffix: ")",
+                  dirSuffix: "*)",
+                  limit: 15,
+                });
+              }
+              return [
+                { value: "bash(bun test*)", label: "bash(bun test*)", desc: "放行所有 bun test 命令" },
+                { value: "bash(git status*)", label: "bash(git status*)", desc: "放行 git status" },
+                { value: "bash(git commit*)", label: "bash(git commit*)", desc: "放行 git commit" },
+                { value: "write(docs/*)", label: "write(docs/*)", desc: "放行写入 docs/ 目录" },
+                { value: "edit(src/*)", label: "edit(src/*)", desc: "放行编辑 src/ 目录" },
+                { value: "write", label: "write", desc: "放行所有 write 工具调用" },
+                { value: "edit", label: "edit", desc: "放行所有 edit 工具调用" },
+              ];
+            },
           },
         ],
       },
@@ -911,13 +927,29 @@ const GENERAL_COMMANDS: CommandNode[] = [
             name: "规则",
             desc: "工具名或 <工具名>(<通配模式>)",
             required: true,
-            complete: () => [
-              { value: "write(.env*)", label: "write(.env*)", desc: "禁止写入任何 .env 文件" },
-              { value: "edit(.env*)", label: "edit(.env*)", desc: "禁止编辑任何 .env 文件" },
-              { value: "bash(rm -rf*)", label: "bash(rm -rf*)", desc: "禁止 rm -rf 命令" },
-              { value: "bash(git push --force*)", label: "bash(git push --force*)", desc: "禁止强制推送" },
-              { value: "bash(*curl*|*sh*)", label: "bash(*curl*|*sh*)", desc: "禁止远程脚本管道执行" },
-            ],
+            complete: (ctx) => {
+              const cwd = getHostCtx(ctx).getCwd?.();
+              const pathRuleMatch = ctx.currentToken.match(
+                /^(write|edit|read)\(([^)]*)$/i,
+              );
+              if (cwd && pathRuleMatch) {
+                const tool = pathRuleMatch[1]!.toLowerCase();
+                const partial = pathRuleMatch[2] ?? "";
+                return buildWorkspacePathCandidates(cwd, partial, {
+                  prefix: `${tool}(`,
+                  suffix: ")",
+                  dirSuffix: "*)",
+                  limit: 15,
+                });
+              }
+              return [
+                { value: "write(.env*)", label: "write(.env*)", desc: "禁止写入任何 .env 文件" },
+                { value: "edit(.env*)", label: "edit(.env*)", desc: "禁止编辑任何 .env 文件" },
+                { value: "bash(rm -rf*)", label: "bash(rm -rf*)", desc: "禁止 rm -rf 命令" },
+                { value: "bash(git push --force*)", label: "bash(git push --force*)", desc: "禁止强制推送" },
+                { value: "bash(*curl*|*sh*)", label: "bash(*curl*|*sh*)", desc: "禁止远程脚本管道执行" },
+              ];
+            },
           },
         ],
       },
@@ -989,7 +1021,16 @@ const GENERAL_COMMANDS: CommandNode[] = [
           },
           {
             name: "目标参数",
-            desc: "命令内容或文件路径（如 bun test / .env.local）",
+            desc: "命令内容或文件/目录路径（如 bun test / src/index.ts）",
+            complete: (ctx) => {
+              const tool = (ctx.positionalArgs[0] ?? "").toLowerCase();
+              const cwd = getHostCtx(ctx).getCwd?.();
+              if (!cwd) return [];
+              if (!PATH_AWARE_TOOLS.has(tool)) return [];
+              return buildWorkspacePathCandidates(cwd, ctx.currentToken, {
+                limit: 15,
+              });
+            },
           },
         ],
       },
@@ -1386,22 +1427,15 @@ export function computeSlashCompletions(
       }
     }
     if (ctx.getCwd) {
-      const files = getCachedWorkspaceFiles(ctx.getCwd());
-      const starts: string[] = [];
-      const contains: string[] = [];
-      for (const rel of files) {
-        const lower = rel.toLowerCase();
-        if (!prefix || lower.startsWith(prefix)) {
-          starts.push(rel);
-        } else if (lower.includes(prefix)) {
-          contains.push(rel);
-        }
-      }
-      for (const rel of [...starts, ...contains].slice(0, 15)) {
+      const pathCandidates = buildWorkspacePathCandidates(ctx.getCwd(), prefix, {
+        prefix: "@",
+        limit: 15,
+      });
+      for (const item of pathCandidates) {
         candidates.push({
-          value: `@${rel} `,
-          label: `@${rel}`,
-          desc: "工作区文件引用",
+          value: `${item.value} `,
+          label: item.label,
+          desc: item.desc,
           submitOnEnter: false,
         });
       }
@@ -1501,6 +1535,7 @@ export function computeSlashCompletions(
 }
 
 const IGNORED_PATH_NAMES = new Set(["node_modules", ".git", ".DS_Store"]);
+const PATH_AWARE_TOOLS = new Set(["write", "edit", "read", "glob", "grep"]);
 const IGNORED_AT_FILE_DIRS = new Set([
   "node_modules",
   ".git",
@@ -1512,45 +1547,104 @@ const IGNORED_AT_FILE_DIRS = new Set([
   ".turbo",
 ]);
 const WORKSPACE_FILE_CACHE_TTL_MS = 5_000;
-const MAX_WORKSPACE_FILES_SCAN = 800;
-let workspaceFileCache: { cwd: string; ts: number; files: string[] } | null = null;
+const MAX_WORKSPACE_FILES_SCAN = 1000;
 
-/** 扫描当前工作区文件列表（带 5s TTL 缓存与上限保护，供 @file 交互补全） */
-export function getCachedWorkspaceFiles(cwd: string): string[] {
+interface WorkspacePathEntry {
+  rel: string;
+  isDir: boolean;
+}
+
+let workspacePathCache: {
+  cwd: string;
+  ts: number;
+  entries: WorkspacePathEntry[];
+} | null = null;
+
+/** 扫描当前工作区目录与文件列表（带 5s TTL 缓存与上限保护） */
+export function getCachedWorkspacePaths(cwd: string): WorkspacePathEntry[] {
   const now = Date.now();
   if (
-    workspaceFileCache &&
-    workspaceFileCache.cwd === cwd &&
-    now - workspaceFileCache.ts < WORKSPACE_FILE_CACHE_TTL_MS
+    workspacePathCache &&
+    workspacePathCache.cwd === cwd &&
+    now - workspacePathCache.ts < WORKSPACE_FILE_CACHE_TTL_MS
   ) {
-    return workspaceFileCache.files;
+    return workspacePathCache.entries;
   }
-  const files: string[] = [];
+  const entries: WorkspacePathEntry[] = [];
   const walk = (dir: string, relPrefix: string, depth: number): void => {
-    if (depth > 5 || files.length >= MAX_WORKSPACE_FILES_SCAN) return;
-    let entries;
+    if (depth > 5 || entries.length >= MAX_WORKSPACE_FILES_SCAN) return;
+    let items;
     try {
-      entries = readdirSync(dir, { withFileTypes: true });
+      items = readdirSync(dir, { withFileTypes: true });
     } catch {
       return;
     }
-    for (const entry of entries) {
-      if (files.length >= MAX_WORKSPACE_FILES_SCAN) break;
-      if (IGNORED_AT_FILE_DIRS.has(entry.name) || entry.name === ".DS_Store") {
+    for (const item of items) {
+      if (entries.length >= MAX_WORKSPACE_FILES_SCAN) break;
+      if (IGNORED_AT_FILE_DIRS.has(item.name) || item.name === ".DS_Store") {
         continue;
       }
-      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) {
-        walk(join(dir, entry.name), rel, depth + 1);
-      } else if (entry.isFile()) {
-        files.push(rel);
+      const rel = relPrefix ? `${relPrefix}/${item.name}` : item.name;
+      if (item.isDirectory()) {
+        entries.push({ rel: `${rel}/`, isDir: true });
+        walk(join(dir, item.name), rel, depth + 1);
+      } else if (item.isFile()) {
+        entries.push({ rel, isDir: false });
       }
     }
   };
   walk(cwd, "", 0);
-  files.sort((a, b) => a.localeCompare(b));
-  workspaceFileCache = { cwd, ts: now, files };
-  return files;
+  entries.sort((a, b) => a.rel.localeCompare(b.rel));
+  workspacePathCache = { cwd, ts: now, entries };
+  return entries;
+}
+
+/** 扫描当前工作区文件列表（兼容旧调用方） */
+export function getCachedWorkspaceFiles(cwd: string): string[] {
+  return getCachedWorkspacePaths(cwd)
+    .filter((e) => !e.isDir)
+    .map((e) => e.rel);
+}
+
+/** 根据输入片段从工作区目录与文件中生成模糊匹配补全候选 */
+function buildWorkspacePathCandidates(
+  cwd: string,
+  query: string,
+  opts?: {
+    prefix?: string;
+    suffix?: string;
+    dirSuffix?: string;
+    limit?: number;
+  },
+): CommandCompletionCandidate[] {
+  const normalizedQuery = query.trim().replace(/^\.\//, "").toLowerCase();
+  const prefix = opts?.prefix ?? "";
+  const suffix = opts?.suffix ?? "";
+  const dirSuffix = opts?.dirSuffix ?? suffix;
+  const limit = opts?.limit ?? 15;
+
+  const entries = getCachedWorkspacePaths(cwd);
+  const starts: WorkspacePathEntry[] = [];
+  const contains: WorkspacePathEntry[] = [];
+  for (const e of entries) {
+    const lower = e.rel.toLowerCase();
+    if (!normalizedQuery || lower.startsWith(normalizedQuery)) {
+      starts.push(e);
+    } else if (lower.includes(normalizedQuery)) {
+      contains.push(e);
+    }
+  }
+
+  return [...starts, ...contains].slice(0, limit).map((e) => {
+    const end = e.isDir ? dirSuffix : suffix;
+    const val = `${prefix}${e.rel}${end}`;
+    return {
+      value: val,
+      label: val,
+      desc: e.isDir ? "📁 目录" : "📄 文件",
+      submitOnEnter: false,
+    };
+  });
 }
 const IMAGE_EXT_REGEX = /\.(png|jpe?g|webp|gif)$/i;
 
