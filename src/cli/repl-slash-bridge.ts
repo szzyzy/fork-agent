@@ -14,7 +14,10 @@ import {
   saveModelContextCache,
   saveUserPreferences,
 } from "../config/preferences.ts";
-import { getModelSupportedReasoningLevels } from "../llm/types.ts";
+import {
+  getModelSupportedReasoningLevels,
+  type ReasoningEffort,
+} from "../llm/types.ts";
 import { handleReplGoalCommand } from "./repl-goal.ts";
 import { handleReplPatternCommand } from "./repl-pattern.ts";
 import { resolvePlanSlashDirective } from "./repl-plan.ts";
@@ -298,6 +301,22 @@ export async function dispatchReplSlashCommand(
       copyBuffer: state.copyBuffer,
       currentModel: state.currentModel,
       currentFastModel: state.currentFastModel,
+      tracesDir: state.tracesDir,
+      budgetGuard: state.budgetGuard,
+      getReasoningEffort: () => {
+        const caps = state.buildModelCapabilitiesMap()[state.currentModel];
+        const supported = getModelSupportedReasoningLevels(caps);
+        if (supported.length === 0) return undefined;
+        const cur = state.getCurrentReasoningEffort();
+        if (cur === "auto") {
+          return (
+            supported.includes("high")
+              ? "high"
+              : supported[supported.length - 1]
+          ) as ReasoningEffort;
+        }
+        return supported.includes(cur) ? (cur as ReasoningEffort) : undefined;
+      },
       getLastReportedWindowTokens: () => state.lastReportedWindowTokens,
       getEffectiveContextMaxTokens: () => state.getEffectiveContextMaxTokens(),
       syncWindowTokensFromSession: () => state.syncWindowTokensFromSession(),

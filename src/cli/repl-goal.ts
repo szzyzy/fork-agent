@@ -1,5 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { BudgetGuard } from "../agent/budget-guard.ts";
+import { runContextPipeline } from "../agent/context-pipeline.ts";
 import {
   analyzeErrorWithFastModel,
   formatErrorDiagnosisLines,
@@ -26,11 +28,13 @@ import {
 } from "../agent/session-runtime.ts";
 import { extractInlineSkillMentions } from "../agent/skill-router.ts";
 import { parseSkillFrontmatter } from "../agent/skills.ts";
+import { TraceRecorder } from "../agent/trace.ts";
 import type { AppConfig } from "../config.ts";
-import type { LLMClient } from "../llm/types.ts";
+import type { LLMClient, ReasoningEffort } from "../llm/types.ts";
 import type { SessionTree } from "../session/tree.ts";
 import type { ToolRegistry } from "../tools/types.ts";
-import type { CopyBuffer } from "./clipboard.ts";
+import type { CopyBuffer } from "./markdown.ts";
+import type { AiActivityInfo } from "./status-bar.ts";
 import { getActiveTheme as T } from "./theme.ts";
 import { ANSI, runAgentTurn, type RunTurnResult } from "./turn-runner.ts";
 
@@ -43,18 +47,19 @@ export interface ReplGoalHandlerContext {
   copyBuffer: CopyBuffer;
   currentModel: string;
   currentFastModel: string;
+  tracesDir?: string;
+  budgetGuard?: BudgetGuard;
+  getReasoningEffort?: () => ReasoningEffort | undefined;
   getLastReportedWindowTokens: () => number | null;
   getEffectiveContextMaxTokens: () => number;
   syncWindowTokensFromSession: () => void;
   getPermissionMode: () => PermissionMode;
   unlockPlanMode: () => void;
   recordTurnUsage: (res: RunTurnResult) => void;
-  bindTurnActivity: (prefix?: string) => (label: string | null) => void;
-  bindTurnUsageUpdates: () => (u: {
-    promptTokens: number;
-    completionTokens: number;
-    windowTokens: number;
-  }) => void;
+  bindTurnActivity: (
+    prefix?: string,
+  ) => ((activity: AiActivityInfo | null) => void) | undefined;
+  bindTurnUsageUpdates: () => (windowTokens: number) => void;
 }
 
 /**
@@ -206,6 +211,18 @@ export async function handleReplGoalCommand(
   let sameCriteriaFailureCount = 0;
 
   for (let round = 1; round <= effectiveMaxRounds; round++) {
+    if (ctx.budgetGuard) {
+      ctx.budgetGuard.updateConfig(config.budget);
+      const budgetSnap = ctx.budgetGuard.evaluate();
+      if (budgetSnap.status === "blocked") {
+        console.log(
+          `${ANSI.yellow}⚠ [Goal 预算熔断] 今日费用已达每日预算上限（$${budgetSnap.spentUsd.toFixed(4)} / $${budgetSnap.dailyLimitUsd.toFixed(2)}），已安全停止推进。${ANSI.reset}\n`,
+        );
+        finalStatus = "stopped";
+        break;
+      }
+    }
+
     completedRounds = round;
     console.log(
       `${ANSI.dim}──── 🎯 [Goal 第 ${round}/${effectiveMaxRounds} 轮] ────${ANSI.reset}`,
@@ -236,9 +253,29 @@ export async function handleReplGoalCommand(
     if (goalCompact.compacted) {
       ctx.syncWindowTokensFromSession();
     }
-    const goalMessages = goalCompact.activeMessages;
-    goalMessages.push({ role: "user", content: roundPrompt });
+    const rawGoalMessages = [
+      ...goalCompact.activeMessages,
+      { role: "user" as const, content: roundPrompt },
+    ];
+    const pipeRes = runContextPipeline({
+      messages: rawGoalMessages,
+      toolDefinitions: ctx.tools.definitions(),
+      foldDuplicateReads: true,
+    });
+    const goalMessages = pipeRes.messages;
     const prevLen = goalMessages.length;
+    const tracesDir =
+      ctx.tracesDir ?? join(config.cwd, ".forkagent", "traces");
+    const tracer = new TraceRecorder(session.sessionId, tracesDir, config.pricing);
+    tracer.startTurn({
+      model: ctx.currentModel,
+      pattern: "goal",
+      lane: "slow",
+      readonly: false,
+      toolCount: ctx.tools.list().length,
+      foldedReadCount: pipeRes.foldedReadCount,
+      savedTokens: pipeRes.savedTokens,
+    });
 
     const roundAbort = new AbortController();
     const onGoalSigint = () => roundAbort.abort();
@@ -248,14 +285,20 @@ export async function handleReplGoalCommand(
       const turnRes = await runAgentTurn({
         client,
         model: ctx.currentModel,
+        fastModel: ctx.currentFastModel,
         messages: goalMessages,
         tools: ctx.tools,
         hooks: ctx.hooks,
         cwd: config.cwd,
         maxSteps: config.maxSteps,
+        maxTurnTokens: config.budget.maxTokensPerTurn,
+        reasoningEffort: ctx.getReasoningEffort?.(),
+        lane: "slow",
+        pricingOverrides: config.pricing,
         copyBuffer: ctx.copyBuffer,
         signal: roundAbort.signal,
         showMeta: true,
+        trace: tracer,
         onActivityChange: ctx.bindTurnActivity(`目标 #${round} · `),
         onUsageUpdate: ctx.bindTurnUsageUpdates(),
       });
@@ -269,6 +312,12 @@ export async function handleReplGoalCommand(
         added,
         turnRes.lastWindowTokens,
       );
+      await ctx.hooks.runAfterTurn({
+        steps: turnRes.steps,
+        hadToolError: turnRes.hadToolError,
+        newMessages: [{ role: "user", content: roundPrompt }, ...added],
+        cwd: config.cwd,
+      });
 
       const lastAssistant = [...added]
         .reverse()

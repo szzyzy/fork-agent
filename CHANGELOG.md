@@ -1,6 +1,14 @@
 # Changelog
 
 ## [2026-12-14]
+### 优化与闭环（`/goal` 全链路遥测/预算/思考深度/上下文管道闭环 + Web UI 思考深度选择器）
+- **`/goal` 自治循环补齐核心内核闭环**（`src/cli/{repl-goal,repl-slash-bridge}.ts`）：
+  - 接入 `TraceRecorder` 与 `BudgetGuard`（每轮落盘费用与 Token 至 `.forkagent/traces/` 并受每日预算上限保护，不再在 `/usage` 与日预算统计中漏记）；
+  - 接入 `runContextPipeline`（重复 `read` 折叠、早期工具输出衰减、噪声节流），显著降低长程多轮自治的上下文膨胀；
+  - 透传 `/think`（含 `/think -s`）思考深度、`maxTurnTokens` 单轮上限、`pricingOverrides` 与 `fastModel`，并在每轮结束后触发 `hooks.runAfterTurn`（记忆/画像蒸馏闭环），同步修正 `ReplGoalHandlerContext` 回调类型签名。
+- **Web UI 顶栏补齐思考深度控制与跨厂商会话模型同步**（`src/rpc/web-ui.ts`、`tests/session-closure-audit.test.ts`）：
+  - 新增 `sel-reasoning` 下拉框，按当前模型真实 `reasoningLevels` 动态显隐并调用 `agent.setReasoning({ scope: "session" })` 写入当前会话；
+  - 切换会话还原跨厂商自定义 `modelOverride` / `promptOverride` 时自动补齐下拉选项并精准选中。
 ### 修复与优化（全链路会话闭环深度核查、`/think` 动态补全、RPC/Web UI 与 `-p -s` 续聊闭环）
 - **核查修复 6 项本地改动 Bug 与未闭环缺陷**（`src/cli/{repl-turn-pipeline,repl-state,repl-slash-bridge}.ts`、`src/cli/slash-handlers/{types,config}.ts`、`src/config.ts`、`src/session/tree.ts`）：
   - **修复 `/think -s` 会话级思考覆盖在真实推理时未生效**：`ReplSessionState.getEffectiveModelReasoning()` 合并 `session.reasoningOverrides` 并透传至 `prepareRoutedTurn` 与 `executeRoutedTurnStream`；

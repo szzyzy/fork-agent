@@ -2,18 +2,22 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BudgetGuard, DEFAULT_BUDGET_CONFIG } from "../src/agent/budget-guard.ts";
 import { HookManager } from "../src/agent/hooks.ts";
 import { createDefaultPatternRegistry } from "../src/agent/patterns/registry.ts";
-import { DEFAULT_BUDGET_CONFIG } from "../src/agent/budget-guard.ts";
 import { DEFAULT_ROUTING_CONFIG } from "../src/agent/model-router.ts";
+import { summarizeTrace } from "../src/agent/trace.ts";
 import { computeSlashCompletions } from "../src/cli/commands.ts";
 import { runHeadlessPrintMode } from "../src/cli/headless.ts";
+import { CopyBuffer } from "../src/cli/markdown.ts";
+import { handleReplGoalCommand } from "../src/cli/repl-goal.ts";
 import { buildSlashCommandContext } from "../src/cli/repl-slash-bridge.ts";
 import { ReplSessionState } from "../src/cli/repl-state.ts";
 import type { AppConfig } from "../src/config.ts";
 import type { ChatRequest, LLMClient, StreamChunk } from "../src/llm/types.ts";
 import { PluginKernel } from "../src/plugin/kernel.ts";
 import { RpcEngine } from "../src/rpc/engine.ts";
+import { WEB_UI_HTML } from "../src/rpc/web-ui.ts";
 import { SessionTree } from "../src/session/tree.ts";
 import { SnapshotManager } from "../src/snapshot/manager.ts";
 import { ToolRegistry } from "../src/tools/types.ts";
@@ -371,5 +375,75 @@ describe("本地改动核查与三端闭环验证", () => {
     // 验证新消息已落盘回原会话 JSONL
     const reloaded = SessionTree.load(existing.filePath);
     expect(reloaded.getNodeCount()).toBe(4);
+  });
+
+  test("7. /goal 接入 TraceRecorder、reasoningEffort、afterTurn Hook 与 BudgetGuard 熔断", async () => {
+    const dir = makeTmpDir();
+    const sessionsDir = join(dir, "sessions");
+    const tracesDir = join(dir, ".forkagent", "traces");
+    const session = SessionTree.create(sessionsDir, dir);
+    const tools = new ToolRegistry();
+    const hooks = new HookManager();
+    let afterTurnFired = 0;
+    hooks.use({
+      name: "test-after-turn",
+      afterTurn: () => {
+        afterTurnFired++;
+      },
+    });
+
+    const captured: ChatRequest[] = [];
+    const client: LLMClient = {
+      async *streamChat(req: ChatRequest): AsyncGenerator<StreamChunk> {
+        captured.push(req);
+        yield { type: "text_delta", text: "任务已完成 <GOAL_DONE>" };
+        yield {
+          type: "usage",
+          usage: { promptTokens: 100, completionTokens: 40, totalTokens: 140 },
+        };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const origLog = console.log;
+    console.log = () => {};
+    try {
+      await handleReplGoalCommand("--max-rounds 2 修复单测", {
+        config: createMockConfig(dir),
+        client,
+        session,
+        tools,
+        hooks,
+        copyBuffer: new CopyBuffer(),
+        currentModel: "goal-brain",
+        currentFastModel: "goal-fast",
+        tracesDir,
+        budgetGuard: new BudgetGuard(tracesDir, { ...DEFAULT_BUDGET_CONFIG }, {}),
+        getReasoningEffort: () => "high",
+        getLastReportedWindowTokens: () => null,
+        getEffectiveContextMaxTokens: () => 64000,
+        syncWindowTokensFromSession: () => {},
+        getPermissionMode: () => "auto",
+        unlockPlanMode: () => {},
+        recordTurnUsage: () => {},
+        bindTurnActivity: () => undefined,
+        bindTurnUsageUpdates: () => () => {},
+      });
+    } finally {
+      console.log = origLog;
+    }
+
+    expect(captured.length).toBe(1);
+    expect(captured[0]!.reasoningEffort).toBe("high");
+    expect(afterTurnFired).toBe(1);
+    const traceSum = summarizeTrace(join(tracesDir, `${session.sessionId}.jsonl`));
+    expect(traceSum.turns).toBe(1);
+    expect(traceSum.totalPromptTokens).toBe(100);
+  });
+
+  test("8. Web UI 包含动态思考深度选择器 sel-reasoning 并绑定会话级 agent.setReasoning", () => {
+    expect(WEB_UI_HTML).toContain('id="sel-reasoning"');
+    expect(WEB_UI_HTML).toContain("info.reasoningLevels");
+    expect(WEB_UI_HTML).toContain('callRpc("agent.setReasoning", { level: selReasoning.value, scope: "session" })');
   });
 });

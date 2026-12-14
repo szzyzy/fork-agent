@@ -244,6 +244,7 @@ export const WEB_UI_HTML = `<!doctype html>
       <select class="ctrl-select" id="sel-model" title="切换大脑模型"></select>
       <select class="ctrl-select" id="sel-prompt" title="切换 System Prompt 角色预设"></select>
       <select class="ctrl-select" id="sel-pattern" title="切换 Agent 执行范式 (ReAct / Plan-Execute / Reflexion / Workflow)"></select>
+      <select class="ctrl-select" id="sel-reasoning" title="切换当前会话思考深度 (/think -s)" style="display:none"></select>
       <span class="ctx-pill">
         <span id="meta-ctx">◔ 0/64k</span>
         <span class="ctx-bar"><span class="ctx-bar-fill" id="meta-ctx-fill" style="width:0%"></span></span>
@@ -380,6 +381,7 @@ const lightboxImg = document.getElementById("lightbox-img");
 const selModel = document.getElementById("sel-model");
 const selPrompt = document.getElementById("sel-prompt");
 const selPattern = document.getElementById("sel-pattern");
+const selReasoning = document.getElementById("sel-reasoning");
 const btnDiff = document.getElementById("btn-diff");
 const btnUndo = document.getElementById("btn-undo");
 const diffModal = document.getElementById("diff-modal");
@@ -724,24 +726,43 @@ async function refreshInfo() {
     if (!res.ok) return;
     const info = await res.json();
     currentSessionId = info.sessionId;
-    if (selModel.options.length === 0) {
+    if (![...selModel.options].some((o) => o.value === info.model)) {
       const opt = document.createElement("option");
       opt.value = info.model;
       opt.textContent = "◈ " + info.model;
       selModel.appendChild(opt);
-    } else if ([...selModel.options].some((o) => o.value === info.model)) {
-      selModel.value = info.model;
     }
-    if (selPrompt.options.length === 0) {
+    selModel.value = info.model;
+    if (![...selPrompt.options].some((o) => o.value === info.promptProfile)) {
       const opt = document.createElement("option");
       opt.value = info.promptProfile;
       opt.textContent = "🎭 " + info.promptProfile;
       selPrompt.appendChild(opt);
-    } else if ([...selPrompt.options].some((o) => o.value === info.promptProfile)) {
-      selPrompt.value = info.promptProfile;
     }
+    selPrompt.value = info.promptProfile;
     if (info.pattern && [...selPattern.options].some((o) => o.value === info.pattern)) {
       selPattern.value = info.pattern;
+    }
+    if (selReasoning) {
+      const levels = Array.isArray(info.reasoningLevels) ? info.reasoningLevels : [];
+      if (levels.length === 0) {
+        selReasoning.style.display = "none";
+      } else {
+        const opts = ["auto", ...levels];
+        const key = opts.join(",");
+        if (selReasoning.dataset.levelsKey !== key) {
+          selReasoning.innerHTML = "";
+          for (const lvl of opts) {
+            const opt = document.createElement("option");
+            opt.value = lvl;
+            opt.textContent = "🧠 " + lvl;
+            selReasoning.appendChild(opt);
+          }
+          selReasoning.dataset.levelsKey = key;
+        }
+        selReasoning.value = opts.includes(info.reasoningEffort) ? info.reasoningEffort : "auto";
+        selReasoning.style.display = "inline-block";
+      }
     }
     if (info.userName) {
       currentUserName = info.userName;
@@ -1119,6 +1140,13 @@ selPattern.onchange = async () => {
   await callRpc("agent.setPattern", { pattern: selPattern.value });
   await refreshInfo();
 };
+if (selReasoning) {
+  selReasoning.onchange = async () => {
+    if (busy) return;
+    await callRpc("agent.setReasoning", { level: selReasoning.value, scope: "session" });
+    await refreshInfo();
+  };
+}
 
 btnDiff.onclick = async () => {
   diffModal.classList.add("show");
