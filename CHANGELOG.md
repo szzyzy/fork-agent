@@ -1,6 +1,8 @@
 # Changelog
 
 ## [2026-12-13]
+### 修复（Prompt 终端渲染契约）
+- 修复 **用户要求「加载/查看代码文件」时模型误以为 `read` 工具输出对用户可见而不输出 Markdown 代码块**（`prompts/{coding,research,review}.md`）：在三套内置 Prompt 的输出规范中明确告知模型「终端 UI 会将工具返回折叠为 2 行预览，用户看不到原文，语法高亮仅作用于回复中的 Markdown 代码块」，并细化 `code_outline` 仅用于 >200 行大文件以减少小文件多余步数
 ### 新增（工程规范与自动门禁）
 - **新增 Anti `if/else` 链规范与架构自动质量门禁**（`AGENTS.md`、`tests/code-quality.test.ts`、`src/plugin/subagent-plugin.ts`、`src/agent/{runtime,trace,loop}.ts`、`src/cli/debugger.ts`、`src/cli/slash-handlers/extensions.ts`）：
   - 在 `AGENTS.md` 固化「≥3 分支 `if / else if` 链必须改用表驱动 / 策略注册表 / 卫语句」工程约束与豁免边界
