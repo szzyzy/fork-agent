@@ -348,13 +348,24 @@ export async function runAgentTurn(options: {
           toolCalls++;
           emitActivity("整理工具结果");
           if (event.result.isError) hadToolError = true;
-          const badge = event.result.isError
-            ? `${ANSI.red}✗${ANSI.reset}`
-            : `${ANSI.green}✓${ANSI.reset}`;
-          const preview = formatToolOutputPreview(event.result.output);
-          output.write(
-            `  ${badge} ${ANSI.dim}(${event.durationMs}ms) ${preview}${ANSI.reset}\n`,
-          );
+          const isRejected =
+            event.result.isError &&
+            /^\[(?:权限规则拒绝|Plan 只读模式|用户已拒绝|Ask 审批模式|安全护栏|高危命令拦截)\]/.test(
+              event.result.output.trim(),
+            );
+          if (isRejected) {
+            output.write(
+              `  ${ANSI.red}⛔ [REJECT]${ANSI.reset} ${ANSI.dim}(${event.durationMs}ms)${ANSI.reset} ${ANSI.red}${event.result.output.trim()}${ANSI.reset}\n`,
+            );
+          } else {
+            const badge = event.result.isError
+              ? `${ANSI.red}✗${ANSI.reset}`
+              : `${ANSI.green}✓${ANSI.reset}`;
+            const preview = formatToolOutputPreview(event.result.output);
+            output.write(
+              `  ${badge} ${ANSI.dim}(${event.durationMs}ms) ${preview}${ANSI.reset}\n`,
+            );
+          }
           const diffBlock = pendingToolDiffs.get(event.call.id);
           pendingToolDiffs.delete(event.call.id);
           if (diffBlock && !event.result.isError) {

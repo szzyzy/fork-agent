@@ -14,6 +14,38 @@ export interface PermissionRulesConfig {
   deny: string[];
 }
 
+export type PermissionCheckAction = "allow" | "deny" | "ask";
+
+export type PermissionCheckSource =
+  | "deny_rule"
+  | "plan_mode"
+  | "readonly_tool"
+  | "readonly_bash"
+  | "allow_rule"
+  | "session_allowed"
+  | "auto_mode"
+  | "ask_prompt";
+
+export interface PermissionCheckResult {
+  action: PermissionCheckAction;
+  source: PermissionCheckSource;
+  matchedRule?: string;
+  reason: string;
+  elapsedMs: number;
+}
+
+interface CompiledRule {
+  raw: string;
+  tool: string;
+  /** null 表示匹配该工具的任意参数 */
+  regex: RegExp | null;
+}
+
+interface CompiledRuleIndex {
+  byTool: Map<string, CompiledRule[]>;
+  wildcard: CompiledRule[];
+}
+
 const WRITE_TOOL_NAMES = new Set(["write", "edit", "bash"]);
 
 const normalizePathTarget = (raw: unknown): string =>
@@ -26,12 +58,90 @@ const TOOL_TARGET_EXTRACTORS: Record<string, (args: Record<string, unknown>) => 
   read: (a) => normalizePathTarget(a.path),
 };
 
-function globMatchSimple(pattern: string, text: string): boolean {
+function compileGlobRegex(pattern: string): RegExp {
   const escaped = pattern
     .replace(/[.+^${}()|[\]\\]/g, "\\$&")
     .replace(/\*/g, ".*")
     .replace(/\?/g, ".");
-  return new RegExp(`^${escaped}$`, "i").test(text);
+  return new RegExp(`^${escaped}$`, "i");
+}
+
+function compileRule(rule: string): CompiledRule | null {
+  const trimmed = rule.trim();
+  if (!trimmed) return null;
+  const m = trimmed.match(/^(\*|[a-zA-Z0-9_.-]+)(?:\((.*)\))?$/);
+  if (!m) return null;
+  const tool = m[1]!;
+  const pattern = m[2]?.trim();
+  const regex = !pattern || pattern === "*" ? null : compileGlobRegex(pattern);
+  return { raw: trimmed, tool, regex };
+}
+
+function buildRuleIndex(rules: string[]): CompiledRuleIndex {
+  const byTool = new Map<string, CompiledRule[]>();
+  const wildcard: CompiledRule[] = [];
+  for (const r of rules) {
+    const compiled = compileRule(r);
+    if (!compiled) continue;
+    if (compiled.tool === "*") {
+      wildcard.push(compiled);
+      continue;
+    }
+    const bucket = byTool.get(compiled.tool);
+    if (bucket) {
+      bucket.push(compiled);
+    } else {
+      byTool.set(compiled.tool, [compiled]);
+    }
+  }
+  return { byTool, wildcard };
+}
+
+function extractCallTarget(call: ToolCall): string {
+  const raw = call.arguments || "";
+  const extractor = TOOL_TARGET_EXTRACTORS[call.name];
+  if (!extractor) return raw;
+  try {
+    const parsed = JSON.parse(raw || "{}") as Record<string, unknown>;
+    return extractor(parsed);
+  } catch {
+    return raw;
+  }
+}
+
+function findMatchedRule(
+  index: CompiledRuleIndex,
+  call: ToolCall,
+  getTarget: () => string,
+): string | null {
+  const candidates = index.byTool.get(call.name);
+  if (candidates) {
+    for (const rule of candidates) {
+      if (!rule.regex || rule.regex.test(getTarget())) return rule.raw;
+    }
+  }
+  for (const rule of index.wildcard) {
+    if (!rule.regex || rule.regex.test(getTarget())) return rule.raw;
+  }
+  return null;
+}
+
+/** 构造用于 /permissions check|test 的标准 ToolCall */
+export function buildSyntheticToolCall(toolName: string, rawTarget: string): ToolCall {
+  const tool = toolName.trim();
+  const target = rawTarget.trim();
+  const builders: Record<string, () => string> = {
+    bash: () => JSON.stringify({ command: target }),
+    write: () => JSON.stringify({ path: target }),
+    edit: () => JSON.stringify({ path: target }),
+    read: () => JSON.stringify({ path: target }),
+  };
+  const buildArgs = builders[tool];
+  return {
+    id: "perm-check",
+    name: tool,
+    arguments: buildArgs ? buildArgs() : target,
+  };
 }
 
 /** 校验声明式权限规则格式（如 `write`、`bash(bun test*)`、`write(docs/*)`） */
@@ -115,24 +225,11 @@ export function savePermissionRulesToFile(
  * - `bash(bun test*)` / `write(docs/*)` -> 匹配工具名 + 目标参数 glob
  */
 export function matchPermissionRule(rule: string, call: ToolCall): boolean {
-  const trimmed = rule.trim();
-  if (!trimmed) return false;
-  const m = trimmed.match(/^([a-zA-Z0-9_.-]+)(?:\((.*)\))?$/);
-  if (!m) return false;
-  const ruleTool = m[1]!;
-  const pattern = m[2]?.trim();
-  if (ruleTool !== "*" && ruleTool !== call.name) return false;
-  if (!pattern || pattern === "*") return true;
-
-  let target = call.arguments || "";
-  try {
-    const parsed = JSON.parse(call.arguments || "{}") as Record<string, unknown>;
-    const extractor = TOOL_TARGET_EXTRACTORS[call.name];
-    if (extractor) target = extractor(parsed);
-  } catch {
-    // 非 JSON 参数直接回退原始字符串匹配
-  }
-  return globMatchSimple(pattern, target);
+  const compiled = compileRule(rule);
+  if (!compiled) return false;
+  if (compiled.tool !== "*" && compiled.tool !== call.name) return false;
+  if (!compiled.regex) return true;
+  return compiled.regex.test(extractCallTarget(call));
 }
 
 /**
@@ -210,15 +307,45 @@ export function createPermissionHook(
   getRules: () => PermissionRulesConfig;
   addRule: (kind: "allow" | "deny", rule: string) => { added: boolean; rule: string };
   removeRule: (rule: string) => { removedFrom: Array<"allow" | "deny"> };
+  check: (call: ToolCall, modeOverride?: PermissionMode) => PermissionCheckResult;
 } {
   const sessionAllowed = new Set<string>();
   const runtimeAllowAdd = new Set<string>();
   const runtimeDenyAdd = new Set<string>();
   const runtimeRemovedAllow = new Set<string>();
   const runtimeRemovedDeny = new Set<string>();
+  let runtimeVersion = 0;
 
-  const readRules = (): PermissionRulesConfig => {
+  // 预编译规则索引缓存：仅在配置引用/内容或运行时规则版本变化时重建，热路径零正则编译
+  let cachedConfigRef: PermissionRulesConfig | undefined;
+  let cachedConfigSig = "";
+  let cachedVersion = -1;
+  let cachedRules: PermissionRulesConfig = { allow: [], deny: [] };
+  let cachedAllowIndex: CompiledRuleIndex = { byTool: new Map(), wildcard: [] };
+  let cachedDenyIndex: CompiledRuleIndex = { byTool: new Map(), wildcard: [] };
+
+  const ensureCompiled = (): {
+    rules: PermissionRulesConfig;
+    allowIndex: CompiledRuleIndex;
+    denyIndex: CompiledRuleIndex;
+  } => {
     const raw = options.getRules?.();
+    const sig =
+      raw === cachedConfigRef
+        ? cachedConfigSig
+        : `${(raw?.allow ?? []).join("\u0000")}||${(raw?.deny ?? []).join("\u0000")}`;
+    if (
+      raw === cachedConfigRef &&
+      sig === cachedConfigSig &&
+      cachedVersion === runtimeVersion
+    ) {
+      return {
+        rules: cachedRules,
+        allowIndex: cachedAllowIndex,
+        denyIndex: cachedDenyIndex,
+      };
+    }
+
     const allowSet = new Set<string>();
     for (const r of raw?.allow ?? []) {
       if (!runtimeRemovedAllow.has(r)) allowSet.add(r);
@@ -231,10 +358,103 @@ export function createPermissionHook(
     }
     for (const r of runtimeDenyAdd) denySet.add(r);
 
+    cachedConfigRef = raw;
+    cachedConfigSig = sig;
+    cachedVersion = runtimeVersion;
+    cachedRules = { allow: [...allowSet], deny: [...denySet] };
+    cachedAllowIndex = buildRuleIndex(cachedRules.allow);
+    cachedDenyIndex = buildRuleIndex(cachedRules.deny);
     return {
-      allow: [...allowSet],
-      deny: [...denySet],
+      rules: cachedRules,
+      allowIndex: cachedAllowIndex,
+      denyIndex: cachedDenyIndex,
     };
+  };
+
+  const readRules = (): PermissionRulesConfig => {
+    const { rules } = ensureCompiled();
+    return { allow: [...rules.allow], deny: [...rules.deny] };
+  };
+
+  const evaluate = (
+    call: ToolCall,
+    modeOverride?: PermissionMode,
+  ): PermissionCheckResult => {
+    const t0 = performance.now();
+    const done = (
+      action: PermissionCheckAction,
+      source: PermissionCheckSource,
+      reason: string,
+      matchedRule?: string,
+    ): PermissionCheckResult => ({
+      action,
+      source,
+      ...(matchedRule ? { matchedRule } : {}),
+      reason,
+      elapsedMs: Number((performance.now() - t0).toFixed(3)),
+    });
+
+    const { allowIndex, denyIndex } = ensureCompiled();
+    let cachedTarget: string | undefined;
+    const getTarget = () => {
+      if (cachedTarget === undefined) cachedTarget = extractCallTarget(call);
+      return cachedTarget;
+    };
+
+    const matchedDeny = findMatchedRule(denyIndex, call, getTarget);
+    if (matchedDeny) {
+      return done(
+        "deny",
+        "deny_rule",
+        `[权限规则拒绝] 工具 "${call.name}" 命中了 deny 规则 "${matchedDeny}"，已拦截。`,
+        matchedDeny,
+      );
+    }
+
+    const mode = modeOverride ?? options.getMode();
+    if (mode === "auto") {
+      return done("allow", "auto_mode", `当前为 auto 模式且未命中 deny 规则，直接放行。`);
+    }
+
+    if (!WRITE_TOOL_NAMES.has(call.name)) {
+      return done("allow", "readonly_tool", `工具 "${call.name}" 为只读/非写工具，直接放行。`);
+    }
+
+    if (call.name === "bash" && isReadOnlyBashCommand(getTarget())) {
+      return done("allow", "readonly_bash", `只读 bash 命令，在 ${mode} 模式下直接放行。`);
+    }
+
+    if (mode === "plan") {
+      return done(
+        "deny",
+        "plan_mode",
+        `[Plan 只读模式] 当前处于只读规划模式，已拦截写操作工具 "${call.name}"。请先给出完整方案与修改计划，待用户输入 /mode auto（或 /plan 关闭只读模式）后再动手执行。`,
+      );
+    }
+
+    const matchedAllow = findMatchedRule(allowIndex, call, getTarget);
+    if (matchedAllow) {
+      return done(
+        "allow",
+        "allow_rule",
+        `命中 allow 规则 "${matchedAllow}"，ask 模式下免审批放行。`,
+        matchedAllow,
+      );
+    }
+
+    if (sessionAllowed.has(call.name)) {
+      return done(
+        "allow",
+        "session_allowed",
+        `工具 "${call.name}" 已在本会话临时放行列表中，直接放行。`,
+      );
+    }
+
+    return done(
+      "ask",
+      "ask_prompt",
+      `当前为 ask 模式且未命中 allow 规则，执行前需用户交互审批。`,
+    );
   };
 
   const hook = defineHook({
@@ -242,52 +462,10 @@ export function createPermissionHook(
     description: "权限模式、声明式 allow/deny 规则与只读 Plan 护栏",
     source: "builtin",
     async beforeTool({ call }) {
-      const rules = readRules();
-      const matchedDeny = rules.deny.find((r) => matchPermissionRule(r, call));
-      if (matchedDeny) {
-        return {
-          block: true,
-          reason: `[权限规则拒绝] 工具 "${call.name}" 命中了 forkagent.yml 的 deny 规则 "${matchedDeny}"，已拦截。`,
-        };
-      }
-
-      const mode = options.getMode();
-      if (mode === "auto") return;
-
-      if (!WRITE_TOOL_NAMES.has(call.name)) {
-        return;
-      }
-
-      // bash 如果是纯只读命令，在 plan / ask 模式下均可直接放行
-      if (call.name === "bash") {
-        try {
-          const parsed = JSON.parse(call.arguments || "{}") as {
-            command?: string;
-          };
-          if (
-            typeof parsed.command === "string" &&
-            isReadOnlyBashCommand(parsed.command)
-          ) {
-            return;
-          }
-        } catch {
-          // 解析失败按写操作处理
-        }
-      }
-
-      if (mode === "plan") {
-        return {
-          block: true,
-          reason: `[Plan 只读模式] 当前处于只读规划模式，已拦截写操作工具 "${call.name}"。请先给出完整方案与修改计划，待用户输入 /mode auto（或 /plan 关闭只读模式）后再动手执行。`,
-        };
-      }
-
-      // mode === "ask"：先检查声明式 allow 规则与本会话临时放行
-      if (rules.allow.some((r) => matchPermissionRule(r, call))) {
-        return;
-      }
-      if (sessionAllowed.has(call.name)) {
-        return;
+      const verdict = evaluate(call);
+      if (verdict.action === "allow") return;
+      if (verdict.action === "deny") {
+        return { block: true, reason: verdict.reason };
       }
 
       if (!options.askApproval) {
@@ -320,12 +498,13 @@ export function createPermissionHook(
       runtimeDenyAdd.clear();
       runtimeRemovedAllow.clear();
       runtimeRemovedDeny.clear();
+      runtimeVersion++;
     },
     getSessionApprovals: () => [...sessionAllowed],
     getRules: readRules,
     addRule: (kind, rule) => {
       const normalized = rule.trim();
-      const cur = readRules();
+      const cur = ensureCompiled().rules;
       const targetList = kind === "allow" ? cur.allow : cur.deny;
       const already = targetList.includes(normalized);
       if (kind === "allow") {
@@ -335,11 +514,12 @@ export function createPermissionHook(
         runtimeRemovedDeny.delete(normalized);
         runtimeDenyAdd.add(normalized);
       }
+      runtimeVersion++;
       return { added: !already, rule: normalized };
     },
     removeRule: (rule) => {
       const normalized = rule.trim();
-      const cur = readRules();
+      const cur = ensureCompiled().rules;
       const removedFrom: Array<"allow" | "deny"> = [];
       if (cur.allow.includes(normalized)) {
         runtimeAllowAdd.delete(normalized);
@@ -351,7 +531,9 @@ export function createPermissionHook(
         runtimeRemovedDeny.add(normalized);
         removedFrom.push("deny");
       }
+      if (removedFrom.length > 0) runtimeVersion++;
       return { removedFrom };
     },
+    check: evaluate,
   };
 }

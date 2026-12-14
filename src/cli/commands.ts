@@ -862,8 +862,8 @@ const GENERAL_COMMANDS: CommandNode[] = [
   },
   {
     name: "/permissions",
-    usage: "/permissions [list | allow <规则> [--save] | deny <规则> [--save] | remove <规则> [--save] | reset [--all]]",
-    desc: "查看、动态增删与持久化工具权限 allow/deny 规则，或重置本会话临时放行",
+    usage: "/permissions [list | allow <规则> [--save] | deny <规则> [--save] | remove <规则> [--save] | check <工具> [目标] | reset [--all]]",
+    desc: "查看、动态增删、模拟测试（check/test）与持久化工具权限 allow/deny 规则",
     group: "general",
     takesArgs: true,
     subcommands: [
@@ -952,6 +952,44 @@ const GENERAL_COMMANDS: CommandNode[] = [
                 })),
               ];
             },
+          },
+        ],
+      },
+      {
+        name: "check",
+        usage: "/permissions check <工具名> [目标参数] [--mode auto|plan|ask]",
+        desc: "极速模拟判定指定工具调用会被放行（ALLOW）、拦截（REJECT）还是弹窗审批（ASK）（别名 test）",
+        aliases: ["test"],
+        options: [
+          {
+            flag: "--mode",
+            aliases: ["-m"],
+            valueHint: "<auto|plan|ask>",
+            desc: "可选：模拟指定权限模式（默认使用当前模式）",
+            choices: [
+              { value: "auto", label: "auto", desc: "模拟自动模式" },
+              { value: "plan", label: "plan", desc: "模拟只读规划模式" },
+              { value: "ask", label: "ask", desc: "模拟交互审批模式" },
+            ],
+          },
+        ],
+        args: [
+          {
+            name: "工具名",
+            desc: "要测试的工具名称",
+            required: true,
+            complete: () => [
+              { value: "bash", label: "bash", desc: "测试 shell 命令（如 bash bun test）" },
+              { value: "write", label: "write", desc: "测试写文件路径（如 write .env.local）" },
+              { value: "edit", label: "edit", desc: "测试编辑文件路径（如 edit src/index.ts）" },
+              { value: "read", label: "read", desc: "测试读取文件路径" },
+              { value: "glob", label: "glob", desc: "测试只读文件查找工具" },
+              { value: "grep", label: "grep", desc: "测试只读内容搜索工具" },
+            ],
+          },
+          {
+            name: "目标参数",
+            desc: "命令内容或文件路径（如 bun test / .env.local）",
           },
         ],
       },

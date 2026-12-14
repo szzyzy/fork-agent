@@ -1,5 +1,10 @@
 import type { HookManager } from "../../agent/hooks.ts";
-import type { PermissionMode, PermissionRulesConfig } from "../../agent/permission.ts";
+import type {
+  PermissionCheckResult,
+  PermissionMode,
+  PermissionRulesConfig,
+} from "../../agent/permission.ts";
+import type { ToolCall } from "../../llm/types.ts";
 import type { SkillMeta } from "../../agent/skills.ts";
 import type { AppConfig } from "../../config.ts";
 import type {
@@ -40,6 +45,7 @@ export interface SlashCommandContext {
     resetRuntimeRules: () => void;
     addRule: (kind: "allow" | "deny", rule: string) => { added: boolean; rule: string };
     removeRule: (rule: string) => { removedFrom: Array<"allow" | "deny"> };
+    check: (call: ToolCall, modeOverride?: PermissionMode) => PermissionCheckResult;
   };
   getReasoningEffort: () => ReasoningEffortSetting;
   setReasoningEffort: (level: ReasoningEffortSetting, persist?: boolean) => void;

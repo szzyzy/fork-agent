@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  buildSyntheticToolCall,
   createPermissionHook,
   matchPermissionRule,
   savePermissionRulesToFile,
@@ -315,6 +316,36 @@ describe("Batch 1-2: 声明式权限规则与 /permissions", () => {
       "bash(bun test*)",
       "write(.env*)",
     ]);
+
+    // /permissions check / test 子命令补全 + 预编译索引高速判定
+    const checkComp = computeSlashCompletions("/permissions check ", {
+      getSkills: () => [],
+      getPromptProfiles: () => [],
+      getCachedModels: () => [],
+    });
+    expect(checkComp.candidates.map((c) => c.value.trim())).toContain("bash");
+    expect(checkComp.candidates.map((c) => c.value.trim())).toContain("write");
+
+    const vDeny = hook.check(buildSyntheticToolCall("write", ".env.prod"), "auto");
+    expect(vDeny.action).toBe("deny");
+    expect(vDeny.source).toBe("deny_rule");
+    expect(vDeny.matchedRule).toBe("write(.env*)");
+
+    const vAllow = hook.check(buildSyntheticToolCall("bash", "bun test"), "ask");
+    expect(vAllow.action).toBe("allow");
+    expect(vAllow.source).toBe("allow_rule");
+
+    const vAsk = hook.check(buildSyntheticToolCall("write", "src/new.ts"), "ask");
+    expect(vAsk.action).toBe("ask");
+    expect(vAsk.source).toBe("ask_prompt");
+
+    // 预编译分桶性能验证：1000 次判定应在极短时间内完成
+    const t0 = performance.now();
+    const probe = buildSyntheticToolCall("bash", "bun test tests/a.test.ts");
+    for (let i = 0; i < 1000; i++) {
+      hook.check(probe, "ask");
+    }
+    expect(performance.now() - t0).toBeLessThan(100);
   });
 });
 

@@ -2,8 +2,10 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { discoverWorkflows } from "../../agent/patterns/workflow.ts";
 import {
+  buildSyntheticToolCall,
   savePermissionRulesToFile,
   validatePermissionRule,
+  type PermissionCheckAction,
   type PermissionMode,
 } from "../../agent/permission.ts";
 import { listPromptProfiles } from "../../agent/prompt.ts";
@@ -690,7 +692,7 @@ export async function handleConfigSlashCommand(
           `  ${ANSI.yellow}本会话临时放行${ANSI.reset}: ${sessionAllowed.length > 0 ? sessionAllowed.join(", ") : `${ANSI.dim}(无)${ANSI.reset}`}`,
         );
         console.log(
-          `${ANSI.dim}子命令: /permissions allow <规则> [--save] | deny <规则> [--save] | remove <规则> [--save] | reset [--all]${ANSI.reset}\n`,
+          `${ANSI.dim}子命令: /permissions allow <规则> [--save] | deny <规则> [--save] | remove <规则> [--save] | check <工具> [目标] [--mode auto|plan|ask] | reset [--all]${ANSI.reset}\n`,
         );
       };
 
@@ -739,6 +741,47 @@ export async function handleConfigSlashCommand(
           persistIfNeeded();
           console.log();
         },
+        check: () => {
+          if (!summary) return;
+          const argsTokens = rest.slice(1);
+          let modeOverride: PermissionMode | undefined;
+          const positional: string[] = [];
+          for (let i = 0; i < argsTokens.length; i++) {
+            const tok = argsTokens[i]!;
+            if (tok === "--mode" || tok === "-m") {
+              const val = argsTokens[i + 1]?.toLowerCase();
+              if (val === "auto" || val === "plan" || val === "ask") {
+                modeOverride = val;
+                i++;
+              }
+              continue;
+            }
+            positional.push(tok);
+          }
+          const toolName = positional[0]?.trim();
+          if (!toolName) {
+            console.log(
+              `${ANSI.yellow}用法: /permissions check <工具名> [目标参数] [--mode auto|plan|ask]（别名 test）${ANSI.reset}\n` +
+                `${ANSI.dim}示例: /permissions check bash bun test | /permissions test write .env.local --mode ask${ANSI.reset}\n`,
+            );
+            return;
+          }
+          const targetArg = positional.slice(1).join(" ").trim();
+          const call = buildSyntheticToolCall(toolName, targetArg);
+          const verdict = summary.check(call, modeOverride);
+          const badgeMap: Record<PermissionCheckAction, string> = {
+            allow: `${ANSI.green}✓ ALLOW${ANSI.reset}`,
+            deny: `${ANSI.red}⛔ REJECT${ANSI.reset}`,
+            ask: `${ANSI.yellow}🛡 ASK (需审批)${ANSI.reset}`,
+          };
+          const effMode = modeOverride ?? ctx.getPermissionMode();
+          const ruleInfo = verdict.matchedRule ? ` · 命中规则: ${verdict.matchedRule}` : "";
+          console.log(
+            `\n${badgeMap[verdict.action]} ${ANSI.cyan}[${toolName}]${ANSI.reset} ${targetArg || `${ANSI.dim}(无参数)${ANSI.reset}`} ` +
+              `${ANSI.dim}(mode=${effMode} · ${verdict.elapsedMs}ms${ruleInfo})${ANSI.reset}`,
+          );
+          console.log(`  ${ANSI.dim}${verdict.reason}${ANSI.reset}\n`);
+        },
         reset: () => {
           summary?.resetSessionApprovals();
           if (allFlag) {
@@ -752,11 +795,12 @@ export async function handleConfigSlashCommand(
       handlers.rm = handlers.remove!;
       handlers.del = handlers.remove!;
       handlers.clear = handlers.reset!;
+      handlers.test = handlers.check!;
 
       const run = handlers[sub];
       if (!run) {
         console.log(
-          `${ANSI.yellow}未知子命令 "${sub}"。可用: list | allow <规则> | deny <规则> | remove <规则> | reset${ANSI.reset}\n`,
+          `${ANSI.yellow}未知子命令 "${sub}"。可用: list | allow <规则> | deny <规则> | remove <规则> | check <工具> [目标] | reset${ANSI.reset}\n`,
         );
         return false;
       }

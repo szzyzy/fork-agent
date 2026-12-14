@@ -108,6 +108,7 @@ export function buildSlashCommandContext(
       resetRuntimeRules: () => state.permissionHook.resetRuntimeRules(),
       addRule: (kind, rule) => state.permissionHook.addRule(kind, rule),
       removeRule: (rule) => state.permissionHook.removeRule(rule),
+      check: (call, modeOverride) => state.permissionHook.check(call, modeOverride),
     }),
     getReasoningEffort: () => state.getCurrentReasoningEffort(),
     setReasoningEffort: (level, persist = true) => {
