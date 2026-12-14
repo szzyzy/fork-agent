@@ -10,6 +10,7 @@ import {
 import { basename, join } from "node:path";
 import { parseYaml } from "../config/yaml.ts";
 import { completeText } from "../llm/complete.ts";
+import { resolveHealthyFastModel } from "../llm/health.ts";
 import type { LLMClient } from "../llm/types.ts";
 
 export type GoalStatus = "running" | "done" | "stopped" | "failed";
@@ -212,6 +213,8 @@ export function buildGoalContinuePrompt(params: {
 export async function evaluateGoalDoneCriteria(params: {
   client: LLMClient;
   fastModel: string;
+  /** 可选：小脑硬故障时的兜底主大脑模型 */
+  fallbackModel?: string;
   goal: string;
   doneCriteria: string[];
   finalReply: string;
@@ -234,9 +237,14 @@ export async function evaluateGoalDoneCriteria(params: {
   ].join("\n");
 
   try {
+    const evalModel = resolveHealthyFastModel(
+      params.client,
+      params.fastModel,
+      params.fallbackModel ?? params.fastModel,
+    );
     const { text: raw } = await completeText({
       client: params.client,
-      model: params.fastModel,
+      model: evalModel,
       prompt,
       temperature: 0,
       signal: params.signal,

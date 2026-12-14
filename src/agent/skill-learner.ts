@@ -2,12 +2,15 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { completeText } from "../llm/complete.ts";
+import { resolveHealthyFastModel } from "../llm/health.ts";
 import type { LLMClient, Message } from "../llm/types.ts";
 import { parseSkillFrontmatter, type SkillMeta } from "./skills.ts";
 
 export interface LearnSkillOptions {
   client: LLMClient;
   fastModel: string;
+  /** 可选：小脑硬故障时的兜底主大脑模型 */
+  fallbackModel?: string;
   messages: Message[];
   cwd: string;
   scope: "project" | "global";
@@ -293,10 +296,15 @@ export async function learnSkillFromSession(
         );
       }
 
+      const targetLearnModel = resolveHealthyFastModel(
+        options.client,
+        options.fastModel,
+        options.fallbackModel ?? options.fastModel,
+      );
       const oldContent = readFileSync(targetMeta.filePath, "utf-8");
       const merged = await completeText({
         client: options.client,
-        model: options.fastModel,
+        model: targetLearnModel,
         systemPrompt: [
           "你是 Skill 迭代维护专家。请基于【旧版 SKILL.md】和【本次会话新经验/用户补充说明】，对旧技能做精准增量修订。",
           "要求：",
@@ -350,9 +358,14 @@ export async function learnSkillFromSession(
         ? `当前会话正在激活的技能：${options.activeSkillNames.join(", ")}（若本轮经验是对这些技能的修正或补充，请直接复用其 name 做增量更新，不要另起新名）。\n`
         : "";
 
+    const targetLearnModel = resolveHealthyFastModel(
+      options.client,
+      options.fastModel,
+      options.fallbackModel ?? options.fastModel,
+    );
     const { text } = await completeText({
       client: options.client,
-      model: options.fastModel,
+      model: targetLearnModel,
       systemPrompt: [
         "你是一位资深 Agent Skill 提炼专家。",
         "你的任务是从一段真实对话与工具执行记录中，提炼出一个**通用、去敏、可复用**的 SKILL.md 草案。",
@@ -394,7 +407,7 @@ export async function learnSkillFromSession(
       );
       const merged = await completeText({
         client: options.client,
-        model: options.fastModel,
+        model: targetLearnModel,
         systemPrompt: [
           "你是 Skill 融合专家。请将【旧版 SKILL.md】与【新提炼草案】合并为一份更完整、无重复、无冲突的 Skill JSON。",
           "保留旧版仍有效的步骤，修正过时内容，吸收新草案的改进与避坑点。",

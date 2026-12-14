@@ -1,6 +1,11 @@
 # Changelog
 
 ## [2026-12-14]
+### 优化与闭环（`/learn` & `/goal` DoD 小脑硬故障兜底 + RPC `agent.setFastModel` 与三端插件运行态同步）
+- **补齐剩余小脑消费者容灾与 RPC/Headless 插件同步闭环**（`src/agent/{skill-learner,goal-runner}.ts`、`src/cli/{repl-goal,headless}.ts`、`src/cli/slash-handlers/extensions.ts`、`src/rpc/engine.ts`、`tests/session-closure-audit.test.ts`）：
+  - `/learn`（`learnSkillFromSession`）与 `/goal` DoD 软验收（`evaluateGoalDoneCriteria`）接入 `resolveHealthyFastModel`，小脑硬故障时自动回退当前主大脑模型，避免提炼与验收失败；
+  - `RpcEngine` 新增 `agent.setFastModel` JSON-RPC 方法（写入会话覆盖并重置 `FastModelHealthTracker`），并在 `agent.setModel` / `agent.setFastModel` / `agent.setUserName` / `session.switch` 时同步更新 `subagent` 与 `memory` 插件运行态；
+  - `headless -p -s <sessionId>` 还原会话级模型覆盖后同步更新 `subagent` 与 `memory` 插件，确保无头续聊中的子代理与画像蒸馏使用一致模型。
 ### 修复与闭环（`/profile` 实时热刷新 System Prompt、`memory-store` 运行态同步与 Subagent/画像蒸馏小脑熔断）
 - **补齐用户画像与记忆插件的运行态热同步闭环**（`src/plugin/memory-plugin.ts`、`src/cli/{repl-state,repl-slash-bridge}.ts`、`src/agent/profile-distiller.ts`、`src/subagent/runner.ts`、`tests/session-closure-audit.test.ts`）：
   - **修复 `/profile add|distill|clear` 修改 `USER.md` 后当前会话不生效**：`MemoryService` 新增 `onProfileChange` 事件订阅，画像变更后 `ReplSessionState.refreshUserProfileInSystemPrompt()` 即时重建当前会话 `userProfileBlock` 与 `systemPrompt`，无需重启；

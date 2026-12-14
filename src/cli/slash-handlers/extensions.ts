@@ -69,6 +69,7 @@ export async function handleExtensionsSlashCommand(
         const res = await learnSkillFromSession({
           client: ctx.getClient(),
           fastModel: ctx.getFastModel(),
+          fallbackModel: ctx.getModel(),
           messages: msgs,
           cwd: cfg.cwd,
           scope: isGlobal ? "global" : "project",

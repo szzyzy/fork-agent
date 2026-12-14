@@ -7,6 +7,7 @@ import { HookManager } from "../src/agent/hooks.ts";
 import { createDefaultPatternRegistry } from "../src/agent/patterns/registry.ts";
 import { DEFAULT_ROUTING_CONFIG } from "../src/agent/model-router.ts";
 import { summarizeTrace } from "../src/agent/trace.ts";
+import { evaluateGoalDoneCriteria } from "../src/agent/goal-runner.ts";
 import { distillProfileWithFastModel } from "../src/agent/profile-distiller.ts";
 import { computeSlashCompletions } from "../src/cli/commands.ts";
 import { runHeadlessPrintMode } from "../src/cli/headless.ts";
@@ -535,5 +536,71 @@ describe("本地改动核查与三端闭环验证", () => {
 
     state.dispose();
     await plugins.disposeAll();
+  });
+
+  test("10. RpcEngine agent.setFastModel 持久化并重置健康追踪且同步子代理/记忆插件，DoD 验收在小脑硬故障时回退主模型", async () => {
+    const dir = makeTmpDir();
+    const sessionsDir = join(dir, "sessions");
+    const tools = new ToolRegistry();
+    const hooks = new HookManager();
+    const plugins = new PluginKernel({ cwd: dir, tools, hooks });
+    let syncedSub: { model: string; fastModel: string } | null = null;
+    await plugins.register({
+      name: "mock-sub",
+      setup(ctx) {
+        ctx.provide("subagent", {
+          updateRuntimeLLM: (p: { model: string; fastModel: string }) => {
+            syncedSub = { model: p.model, fastModel: p.fastModel };
+          },
+        });
+      },
+    });
+
+    const tracker = new FastModelHealthTracker({ getFastModel: () => "bad-fast" });
+    const capturedModels: string[] = [];
+    const observed = new HealthObservingLLMClient(
+      {
+        async *streamChat(req: ChatRequest): AsyncGenerator<StreamChunk> {
+          capturedModels.push(req.model);
+          yield { type: "text_delta", text: '{"passed": true, "missing": []}' };
+          yield { type: "done", finishReason: "stop" };
+        },
+      },
+      tracker,
+    );
+    tracker.recordFailure(new Error("HTTP 404 model bad-fast not found"));
+
+    // DoD 验收在小脑硬故障时回退主大脑模型
+    const dod = await evaluateGoalDoneCriteria({
+      client: observed,
+      fastModel: "bad-fast",
+      fallbackModel: "healthy-brain",
+      goal: "修复单测",
+      doneCriteria: ["测试全绿"],
+      finalReply: "已完成并运行 bun test 全绿",
+    });
+    expect(dod.passed).toBe(true);
+    expect(capturedModels).toEqual(["healthy-brain"]);
+
+    // RpcEngine agent.setFastModel 重置小脑健康态、写入会话并同步 subagent
+    const engine = new RpcEngine({
+      client: observed,
+      config: createMockConfig(dir),
+      tools,
+      hooks,
+      plugins,
+      sessionsDir,
+      patterns: createDefaultPatternRegistry(),
+      snapshots: new SnapshotManager({ cwd: dir }),
+    });
+    const res = await engine.dispatch({
+      id: 10,
+      method: "agent.setFastModel",
+      params: { fastModel: "recovered-fast" },
+    });
+    expect("result" in res).toBe(true);
+    expect(engine.getInfo().fastModel).toBe("recovered-fast");
+    expect(tracker.getSnapshot().status).toBe("healthy");
+    expect(syncedSub?.fastModel).toBe("recovered-fast");
   });
 });

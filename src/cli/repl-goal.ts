@@ -376,6 +376,7 @@ export async function handleReplGoalCommand(
           const evalRes = await evaluateGoalDoneCriteria({
             client,
             fastModel: ctx.currentFastModel,
+            fallbackModel: ctx.currentModel,
             goal: parsedGoal.goal,
             doneCriteria: effectiveDoneCriteria,
             finalReply: replyText,

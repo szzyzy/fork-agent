@@ -42,8 +42,10 @@ import {
   type ReasoningEffortSetting,
 } from "../llm/types.ts";
 import type { PluginKernel } from "../plugin/kernel.ts";
+import type { MemoryService } from "../plugin/memory-plugin.ts";
 import { SessionTree } from "../session/tree.ts";
 import { SnapshotManager } from "../snapshot/manager.ts";
+import type { SubagentManager } from "../subagent/runner.ts";
 import type { ToolRegistry } from "../tools/types.ts";
 
 export interface JsonRpcRequest {
@@ -208,6 +210,22 @@ export class RpcEngine {
       this.runtime.systemPrompt = this.currentSystemPrompt;
     }
     this.snapshots.setSessionId(this.session.sessionId);
+    this.syncPluginRuntimes();
+  }
+
+  private syncPluginRuntimes(): void {
+    const subagentMgr = this.opts.plugins.getService<SubagentManager>("subagent");
+    subagentMgr?.updateRuntimeLLM({
+      client: this.opts.client,
+      model: this.currentModel,
+      fastModel: this.currentFastModel,
+    });
+    const memSvc = this.opts.plugins.getService<MemoryService>("memory");
+    memSvc?.updateRuntime?.({
+      client: this.opts.client,
+      fastModel: this.currentFastModel,
+      userName: this.currentUserName,
+    });
   }
 
   private syncSessionToRuntime(): void {
@@ -438,6 +456,25 @@ export class RpcEngine {
         this.currentModel = model;
         this.runtime.model = model;
         this.session.setModelOverrides({ model });
+        this.syncPluginRuntimes();
+        return this.getInfo();
+      },
+
+      "agent.setFastModel": (params) => {
+        const fastModel =
+          typeof params.fastModel === "string"
+            ? params.fastModel.trim()
+            : typeof params.model === "string"
+              ? params.model.trim()
+              : "";
+        if (!fastModel) {
+          throw new Error("agent.setFastModel 必须提供 fastModel 参数");
+        }
+        this.currentFastModel = fastModel;
+        this.runtime.fastModel = fastModel;
+        this.session.setModelOverrides({ fastModel });
+        getFastModelHealthTracker(this.opts.client)?.reset();
+        this.syncPluginRuntimes();
         return this.getInfo();
       },
 
@@ -536,6 +573,7 @@ export class RpcEngine {
             : raw.slice(0, 24) || DEFAULT_USER_NAME;
         this.currentUserName = nextName;
         saveUserPreferences({ userName: nextName });
+        this.syncPluginRuntimes();
         return this.getInfo();
       },
 

@@ -26,7 +26,9 @@ import { TraceRecorder, type RouteLane } from "../agent/trace.ts";
 import { loadModelCapabilitiesCache } from "../config/preferences.ts";
 import { estimateCacheSavingsUsd, estimateTokenCostUsd } from "../llm/pricing.ts";
 import type { Message, ReasoningEffortSetting } from "../llm/types.ts";
+import type { MemoryService } from "../plugin/memory-plugin.ts";
 import { SessionTree } from "../session/tree.ts";
+import type { SubagentManager } from "../subagent/runner.ts";
 import type { CliArgs, HeadlessOutputFormat } from "./args.ts";
 import type { BootstrappedRuntime } from "./bootstrap.ts";
 import { runAgentTurn } from "./repl.ts";
@@ -307,6 +309,16 @@ export async function runHeadlessPrintMode(
     args.model || resumedSession?.modelOverride || rt.config.model;
   const effectiveFastModel =
     args.fastModel || resumedSession?.fastModelOverride || rt.config.fastModel;
+  rt.plugins.getService<SubagentManager>("subagent")?.updateRuntimeLLM({
+    client: rt.client,
+    model: effectiveMainModel,
+    fastModel: effectiveFastModel,
+  });
+  rt.plugins.getService<MemoryService>("memory")?.updateRuntime?.({
+    client: rt.client,
+    fastModel: effectiveFastModel,
+    userName: rt.config.userName,
+  });
   let effectiveSystemPrompt = rt.config.systemPrompt;
   if (resumedSession?.promptOverride && !args.promptProfile) {
     const resolved = resolvePromptTemplatePath(
