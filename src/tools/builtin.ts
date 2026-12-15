@@ -1,6 +1,7 @@
 import { mkdir, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { spillLargeToolOutput } from "./output-spill.ts";
+import { runShellCommand } from "./shell-exec.ts";
 import {
   findNearestEditHint,
   findOccurrenceLines,
@@ -317,63 +318,38 @@ export const bashTool: Tool = {
       Math.max(1_000, Number(args.timeoutMs) || 30_000),
     );
 
-    const proc = Bun.spawn(["bash", "-lc", command], {
+    const execRes = await runShellCommand(command, {
       cwd: ctx.cwd,
-      stdout: "pipe",
-      stderr: "pipe",
+      timeoutMs,
+      signal: ctx.signal,
     });
 
-    let timedOut = false;
-    let aborted = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      proc.kill();
-    }, timeoutMs);
-
-    const onAbort = () => {
-      aborted = true;
-      try {
-        proc.kill();
-      } catch {
-        // 忽略
-      }
-    };
-    ctx.signal?.addEventListener("abort", onAbort, { once: true });
-
-    try {
-      const [stdout, stderr, exitCode] = await Promise.all([
-        new Response(proc.stdout).text(),
-        new Response(proc.stderr).text(),
-        proc.exited,
-      ]);
-
-      const parts: string[] = [];
-      if (stdout.trimEnd()) parts.push(stdout.trimEnd());
-      if (stderr.trimEnd()) parts.push(`[stderr]\n${stderr.trimEnd()}`);
-
-      if (timedOut) {
-        parts.push(`[超时] 命令超过 ${timeoutMs}ms 已被终止`);
-      } else if (aborted) {
-        parts.push("[已中止] 命令已被用户中断");
-      }
-
-      const body = parts.length > 0 ? parts.join("\n\n") : "(无输出)";
-      const { output: resultText } = spillLargeToolOutput(
-        `exit_code=${exitCode}\n${body}`,
-        {
-          spillDir: join(ctx.cwd, ".forkagent", "tool-outputs"),
-          toolName: "bash",
-        },
-      );
-
-      return {
-        output: resultText,
-        isError: timedOut || aborted || exitCode !== 0,
-      };
-    } finally {
-      clearTimeout(timer);
-      ctx.signal?.removeEventListener("abort", onAbort);
+    const parts: string[] = [];
+    if (execRes.stdout.trimEnd()) parts.push(execRes.stdout.trimEnd());
+    if (execRes.stderr.trimEnd()) parts.push(`[stderr]\n${execRes.stderr.trimEnd()}`);
+    if (execRes.truncated) {
+      parts.push("[输出上限] 原始流超过 2MB 已安全截断");
     }
+
+    if (execRes.timedOut) {
+      parts.push(`[超时] 命令超过 ${timeoutMs}ms 已被终止`);
+    } else if (execRes.aborted) {
+      parts.push("[已中止] 命令已被用户中断");
+    }
+
+    const body = parts.length > 0 ? parts.join("\n\n") : "(无输出)";
+    const { output: resultText } = spillLargeToolOutput(
+      `exit_code=${execRes.exitCode}\n${body}`,
+      {
+        spillDir: join(ctx.cwd, ".forkagent", "tool-outputs"),
+        toolName: "bash",
+      },
+    );
+
+    return {
+      output: resultText,
+      isError: execRes.timedOut || execRes.aborted || execRes.exitCode !== 0,
+    };
   },
 };
 

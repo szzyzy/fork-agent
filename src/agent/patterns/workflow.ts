@@ -5,6 +5,7 @@ import { getBuiltinAssetsRoot } from "../../embedded-assets.ts";
 import { completeText } from "../../llm/complete.ts";
 import { resolveHealthyFastModel } from "../../llm/health.ts";
 import type { ToolCall } from "../../llm/types.ts";
+import { runShellCommand } from "../../tools/shell-exec.ts";
 import type { AgentPattern, PatternEvent, PatternRunContext } from "./types.ts";
 
 export interface WorkflowStepDef {
@@ -255,47 +256,24 @@ async function runShellNode(
   signal?: AbortSignal,
   timeoutMs = 60_000,
 ): Promise<{ ok: boolean; output: string }> {
-  const proc = Bun.spawn(["bash", "-lc", command], {
+  const execRes = await runShellCommand(command, {
     cwd,
-    stdout: "pipe",
-    stderr: "pipe",
+    timeoutMs,
+    signal,
   });
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      proc.kill();
-    } catch {
-      // ignore
-    }
-  }, timeoutMs);
-  const onAbort = () => {
-    try {
-      proc.kill();
-    } catch {
-      // ignore
-    }
+  const combined = [execRes.stdout.trim(), execRes.stderr.trim()].filter(Boolean).join("\n");
+  const clipped =
+    combined.length > 4000
+      ? `${combined.slice(0, 1800)}\n...[已截断]...\n${combined.slice(-1800)}`
+      : combined || "(无输出)";
+  return {
+    ok: !execRes.timedOut && !execRes.aborted && execRes.exitCode === 0,
+    output: execRes.timedOut
+      ? `[超时 ${timeoutMs}ms]\n${clipped}`
+      : execRes.aborted
+        ? `[已中止]\n${clipped}`
+        : clipped,
   };
-  signal?.addEventListener("abort", onAbort, { once: true });
-  try {
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n");
-    const clipped =
-      combined.length > 4000
-        ? `${combined.slice(0, 1800)}\n...[已截断]...\n${combined.slice(-1800)}`
-        : combined || "(无输出)";
-    return {
-      ok: !timedOut && exitCode === 0,
-      output: timedOut ? `[超时 ${timeoutMs}ms]\n${clipped}` : clipped,
-    };
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", onAbort);
-  }
 }
 
 function parseWorkflowInvocation(rawSpec: string): {

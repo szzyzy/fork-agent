@@ -12,6 +12,7 @@ import { parseYaml } from "../config/yaml.ts";
 import { completeText } from "../llm/complete.ts";
 import { resolveHealthyFastModel } from "../llm/health.ts";
 import type { LLMClient } from "../llm/types.ts";
+import { runShellCommand } from "../tools/shell-exec.ts";
 import {
   formatEvidenceForDodJudge,
   type VerifyCommandResult,
@@ -342,51 +343,25 @@ export async function runGoalVerifyCommand(
   signal?: AbortSignal,
   timeoutMs = 120_000,
 ): Promise<{ ok: boolean; exitCode: number; output: string }> {
-  const proc = Bun.spawn(["bash", "-lc", command], {
+  const execRes = await runShellCommand(command, {
     cwd,
-    stdout: "pipe",
-    stderr: "pipe",
+    timeoutMs,
+    signal,
   });
-
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      proc.kill();
-    } catch {
-      // 忽略
-    }
-  }, timeoutMs);
-
-  const onAbort = () => {
-    try {
-      proc.kill();
-    } catch {
-      // 忽略
-    }
+  const combined = [execRes.stdout.trim(), execRes.stderr.trim()].filter(Boolean).join("\n");
+  const clipped =
+    combined.length > 2400
+      ? `...（前略）\n${combined.slice(-2400)}`
+      : combined || "(无输出)";
+  return {
+    ok: !execRes.timedOut && !execRes.aborted && execRes.exitCode === 0,
+    exitCode: execRes.timedOut || execRes.aborted ? -1 : execRes.exitCode,
+    output: execRes.timedOut
+      ? `[验收超时 ${timeoutMs}ms]\n${clipped}`
+      : execRes.aborted
+        ? `[验收已中断]\n${clipped}`
+        : clipped,
   };
-  signal?.addEventListener("abort", onAbort, { once: true });
-
-  try {
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n");
-    const clipped =
-      combined.length > 2400
-        ? `...（前略）\n${combined.slice(-2400)}`
-        : combined || "(无输出)";
-    return {
-      ok: !timedOut && exitCode === 0,
-      exitCode: timedOut ? -1 : exitCode,
-      output: timedOut ? `[验收超时 ${timeoutMs}ms]\n${clipped}` : clipped,
-    };
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", onAbort);
-  }
 }
 
 // ── 持久化台账（done 保留 12h，其余保留 3 天，自动清理） ──
