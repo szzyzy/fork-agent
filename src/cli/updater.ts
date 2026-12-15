@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   copyFileSync,
@@ -11,6 +12,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { EMBEDDED_VERSION } from "../embedded-assets.ts";
+import { runExecProcess } from "../tools/shell-exec.ts";
 
 export const DEFAULT_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
@@ -148,35 +150,15 @@ async function runGit(
   args: string[],
   timeoutMs = 15_000,
 ): Promise<{ ok: boolean; stdout: string; stderr: string; exitCode: number }> {
-  const proc = Bun.spawn(["git", ...args], {
-    cwd,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      proc.kill();
-    } catch {
-      // ignore
-    }
-  }, timeoutMs);
-  try {
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    return {
-      ok: !timedOut && exitCode === 0,
-      stdout: stdout.trim(),
-      stderr: timedOut ? `git ${args[0]} 超时 (${timeoutMs}ms)` : stderr.trim(),
-      exitCode: timedOut ? -1 : exitCode,
-    };
-  } finally {
-    clearTimeout(timer);
-  }
+  const execRes = await runExecProcess("git", args, { cwd, timeoutMs });
+  return {
+    ok: !execRes.timedOut && !execRes.aborted && execRes.exitCode === 0,
+    stdout: execRes.stdout.trim(),
+    stderr: execRes.timedOut
+      ? `git ${args[0]} 超时 (${timeoutMs}ms)`
+      : execRes.stderr.trim(),
+    exitCode: execRes.timedOut || execRes.aborted ? -1 : execRes.exitCode,
+  };
 }
 
 /**
@@ -484,14 +466,20 @@ export async function applyBinaryUpgrade(params: {
   prevVersion: string;
   newVersion: string;
   statePath?: string;
+  /** 可选期望 SHA-256 十六进制校验和（若提供则强制核验防篡改/截断） */
+  expectedSha256?: string;
+  /** 下载超时毫秒数（默认 120000ms） */
+  downloadTimeoutMs?: number;
 }): Promise<UpgradeApplyResult> {
   const statePath = params.statePath ?? getUpgradeStatePath();
-  const tmpPath = `${params.targetBinaryPath}.new`;
+  const tmpPath = `${params.targetBinaryPath}.${process.pid}.new`;
   const backupPath = `${params.targetBinaryPath}.bak`;
+  const timeoutMs = Math.max(1_000, params.downloadTimeoutMs ?? 120_000);
 
   try {
     const res = await fetch(params.assetUrl, {
       headers: { "User-Agent": "ForkAgent-Updater" },
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) {
       return {
@@ -500,6 +488,32 @@ export async function applyBinaryUpgrade(params: {
       };
     }
     const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.byteLength === 0) {
+      return {
+        ok: false,
+        message: `下载产物为空 (0 字节)，已中止替换以保护原二进制`,
+      };
+    }
+    const contentLenHeader = res.headers.get("content-length");
+    if (contentLenHeader) {
+      const expectedLen = Number.parseInt(contentLenHeader, 10);
+      if (Number.isFinite(expectedLen) && expectedLen > 0 && bytes.byteLength !== expectedLen) {
+        return {
+          ok: false,
+          message: `下载产物不完整（期望 ${expectedLen} 字节，实收 ${bytes.byteLength} 字节），已中止替换`,
+        };
+      }
+    }
+    if (params.expectedSha256) {
+      const actualSha256 = createHash("sha256").update(bytes).digest("hex").toLowerCase();
+      const expected = params.expectedSha256.trim().toLowerCase();
+      if (actualSha256 !== expected) {
+        return {
+          ok: false,
+          message: `SHA-256 校验失败（期望 ${expected.slice(0, 12)}…，实得 ${actualSha256.slice(0, 12)}…），已中止替换`,
+        };
+      }
+    }
     writeFileSync(tmpPath, bytes);
     if (process.platform !== "win32") {
       chmodSync(tmpPath, 0o755);

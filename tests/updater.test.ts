@@ -192,4 +192,47 @@ describe("自升级系统 (--upgrade / /upgrade)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("applyBinaryUpgrade 拦截空包下载与 SHA-256 校验不匹配，保护原二进制不被覆盖", async () => {
+    const { applyBinaryUpgrade } = await import("../src/cli/updater.ts");
+    const dir = mkdtempSync(join(tmpdir(), "forkagent-bin-integrity-"));
+    const fakeBin = join(dir, "forkagent");
+    writeFileSync(fakeBin, "ORIGINAL-SAFE-BIN", "utf-8");
+
+    const srv = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const u = new URL(req.url);
+        if (u.pathname === "/empty") return new Response("", { status: 200 });
+        return new Response("TAMPERED-PAYLOAD", { status: 200 });
+      },
+    });
+    try {
+      const emptyRes = await applyBinaryUpgrade({
+        assetUrl: `http://127.0.0.1:${srv.port}/empty`,
+        targetBinaryPath: fakeBin,
+        prevVersion: "0.1.0",
+        newVersion: "0.2.0",
+        statePath: join(dir, "state.json"),
+      });
+      expect(emptyRes.ok).toBe(false);
+      expect(emptyRes.message).toContain("为空");
+      expect(readFileSync(fakeBin, "utf-8")).toBe("ORIGINAL-SAFE-BIN");
+
+      const badShaRes = await applyBinaryUpgrade({
+        assetUrl: `http://127.0.0.1:${srv.port}/bin`,
+        targetBinaryPath: fakeBin,
+        prevVersion: "0.1.0",
+        newVersion: "0.2.0",
+        statePath: join(dir, "state.json"),
+        expectedSha256: "0".repeat(64),
+      });
+      expect(badShaRes.ok).toBe(false);
+      expect(badShaRes.message).toContain("SHA-256 校验失败");
+      expect(readFileSync(fakeBin, "utf-8")).toBe("ORIGINAL-SAFE-BIN");
+    } finally {
+      srv.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
