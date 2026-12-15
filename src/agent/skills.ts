@@ -65,9 +65,11 @@ export function parseSkillFrontmatter(raw: string): {
   fails?: number;
   body: string;
 } {
-  const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+  // 剥离 Windows 编辑器可能写入的 UTF-8 BOM，避免首行 --- 匹配失败
+  const cleanRaw = raw.replace(/^\uFEFF/, "");
+  const match = cleanRaw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
   if (!match) {
-    return { body: raw.trim() };
+    return { body: cleanRaw.trim() };
   }
 
   try {

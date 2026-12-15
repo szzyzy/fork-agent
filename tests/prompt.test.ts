@@ -110,4 +110,21 @@ describe("AGENTS.md 自动发现与注入", () => {
     expect(prompt).toContain("子目录局部规范");
     expect(prompt).not.toContain("外层无关规范");
   });
+
+  test("非 Git 目录不向上越界扫描父目录 AGENTS.md，且 SKILL.md 兼容 UTF-8 BOM", async () => {
+    const outerDir = join(rootDir, "non-git-outer");
+    const innerDir = join(outerDir, "child");
+    await mkdir(innerDir, { recursive: true });
+    await writeFile(join(outerDir, "AGENTS.md"), "外层宿主目录无关规范");
+    await writeFile(join(innerDir, "AGENTS.md"), "当前目录规范");
+
+    const found = discoverAgentsMdFiles(innerDir, { includeGlobal: false });
+    expect(found.map((f) => f.content)).toEqual(["当前目录规范"]);
+
+    const { parseSkillFrontmatter } = await import("../src/agent/skills.ts");
+    const parsed = parseSkillFrontmatter("\uFEFF---\nname: bom-skill\ndescription: BOM 测试\n---\n\n正文");
+    expect(parsed.name).toBe("bom-skill");
+    expect(parsed.description).toBe("BOM 测试");
+    expect(parsed.body).toBe("正文");
+  });
 });

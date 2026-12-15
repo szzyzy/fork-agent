@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -12,7 +12,13 @@ const CANDIDATE_NAMES = ["AGENTS.md", "AGENTS.MD", "agents.md"];
 function findAgentsFileInDir(dir: string): string | null {
   for (const name of CANDIDATE_NAMES) {
     const candidate = join(dir, name);
-    if (existsSync(candidate)) return candidate;
+    try {
+      if (existsSync(candidate) && statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // 忽略不可访问路径
+    }
   }
   return null;
 }
@@ -42,19 +48,24 @@ export function discoverAgentsMdFiles(
     pushIfValid(findAgentsFileInDir(globalDir));
   }
 
-  // 从 cwd 向上收集目录，直到遇到 .git 根目录（避免无限制向上爬出项目）
+  // 从 cwd 向上收集目录，直到遇到 .git 根目录；若一路向上均无 .git（非 Git 目录），仅检查 cwd 本身防止越界爬到 ~ 或 /
   const dirsBottomUp: string[] = [];
   let current = resolve(cwd);
+  let foundGitBoundary = false;
   while (true) {
     dirsBottomUp.push(current);
-    if (existsSync(join(current, ".git"))) break;
+    if (existsSync(join(current, ".git"))) {
+      foundGitBoundary = true;
+      break;
+    }
     const parent = dirname(current);
     if (parent === current) break;
     current = parent;
   }
+  const scopedDirs = foundGitBoundary ? dirsBottomUp.reverse() : [resolve(cwd)];
 
-  // 反转为：仓库根 -> 子目录 -> cwd
-  for (const dir of dirsBottomUp.reverse()) {
+  // 按：仓库根 -> 子目录 -> cwd 顺序加载
+  for (const dir of scopedDirs) {
     pushIfValid(findAgentsFileInDir(dir));
   }
 

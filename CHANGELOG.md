@@ -17,6 +17,7 @@
 - **统一 Shell 进程组执行内核 `runShellCommand`（防孙进程孤儿与超时挂死）**（`src/tools/shell-exec.ts`、`src/tools/builtin.ts`、`src/agent/goal-runner.ts`、`src/agent/patterns/workflow.ts`、`tests/shell-exec.test.ts`）：收敛 3 处重复的 `bash -lc` 子进程管理逻辑，基于 POSIX 独立进程组（`detached: true` + `process.kill(-pid)` + `SIGKILL` 升级兜底）在超时或 `Ctrl+C` 时连同孙进程整棵进程树秒级回收，并施加单路 2MB 输出上限防 OOM。
 
 ### 修复
+- **非 Git 目录 `AGENTS.md` 边界防护与 `SKILL.md` UTF-8 BOM 兼容**（`src/agent/{agents-md,skills}.ts`、`tests/prompt.test.ts`）：当工作目录不在任何 Git 仓库内时，`discoverAgentsMdFiles` 仅读取当前目录不再一路爬升至 `~` 或 `/` 误注入无关规范，并校验 `isFile()`；`parseSkillFrontmatter` 自动剥离 UTF-8 BOM 兼容 Windows 编辑器保存的 `SKILL.md`。
 - **自升级引擎下载超时、空包/截断/SHA-256 完整性校验与 Git 进程组加固**（`src/cli/updater.ts`、`tests/updater.test.ts`）：`applyBinaryUpgrade` 增加 120s 下载超时、0 字节与 `Content-Length` 截断拦截以及可选 `expectedSha256` 校验，防止异常网络响应覆盖损坏原二进制；内部 `runGit` 复用 `runExecProcess` 消除 `git fetch` 超时孤儿进程。
 - **Git 快照后端修复中文文件名回滚失效与并发临时索引冲突**（`src/snapshot/git-store.ts`、`tests/snapshot.test.ts`）：在 `git` 调用中强制注入 `-c core.quotepath=false`，修复中文/UTF-8 文件名因八进制转义导致 `diff-tree`、`checkout-index` 与删除还原失效的问题；每次 `computeTree`/`restore` 分配独立 PID+随机后缀临时索引，彻底消除多终端/并发子代理竞争冲突。
 - **Workflow `llm` 节点容错重试与目录路径守卫**（`src/agent/patterns/workflow.ts`、`tests/patterns.test.ts`）：捕获 `llm` 节点瞬态异常转为结构化失败结果，使 `retry`、`continueOnError` 与 `parallel` 兄弟节点隔离真正生效；直接传路径加载工作流时校验 `isFile()` 防止传入目录名触发 `EISDIR`。
