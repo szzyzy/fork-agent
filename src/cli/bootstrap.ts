@@ -19,6 +19,7 @@ import {
 import type { LLMClient } from "../llm/types.ts";
 import { createCoreGuardrailsPlugin } from "../plugin/builtin-plugins.ts";
 import { discoverPlugins, PluginKernel } from "../plugin/kernel.ts";
+import { createLoopToolsPlugin } from "../plugin/loop-tools-plugin.ts";
 import { createMcpPlugin } from "../plugin/mcp-plugin.ts";
 import { createMemoryPlugin } from "../plugin/memory-plugin.ts";
 import { createSubagentPlugin } from "../plugin/subagent-plugin.ts";
@@ -125,6 +126,14 @@ export async function bootstrapRuntime(
       tools,
       hooks,
       customProfiles: config.subagents,
+    }),
+    createLoopToolsPlugin({
+      client,
+      config,
+      tools,
+      hooks,
+      snapshots,
+      sessionsDir,
     }),
     ...(await discoverPlugins(config.cwd)),
   ];

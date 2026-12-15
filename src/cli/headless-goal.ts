@@ -10,7 +10,7 @@ import { loadGoalSpecFile } from "../agent/goal-spec.ts";
 import { DEFAULT_GOAL_MAX_ROUNDS } from "../agent/goal-runner.ts";
 import { runAgentLoop } from "../agent/loop.ts";
 import { createPermissionHook } from "../agent/permission.ts";
-import { resolveContextWindowInfo } from "../agent/session-runtime.ts";
+import type { LoopToolsService } from "../plugin/loop-tools-plugin.ts";
 import { SessionTree } from "../session/tree.ts";
 import type { CliArgs, HeadlessOutputFormat } from "./args.ts";
 import type { BootstrappedRuntime } from "./bootstrap.ts";
@@ -167,7 +167,14 @@ export async function runHeadlessGoalMode(
       : {}),
   };
   const budgetGuard = new BudgetGuard(tracesDir, budgetConfig);
-  const windowInfo = resolveContextWindowInfo(rt.config.model, rt.config);
+  rt.plugins.getService<LoopToolsService>("loopTools")?.updateRuntime?.({
+    client: rt.client,
+    model: rt.config.model,
+    fastModel: rt.config.fastModel,
+    config: rt.config,
+    getSession: () => session,
+  });
+  const effectiveMaxTokens = rt.config.contextMaxTokens || 128_000;
   let lastWindowTokens: number | null = null;
   const maxSteps = args.maxSteps ?? rt.config.maxSteps;
   const maxRounds = args.maxRounds ?? DEFAULT_GOAL_MAX_ROUNDS;
@@ -210,7 +217,7 @@ export async function runHeadlessGoalMode(
       contextCompactThreshold: rt.config.contextCompactThreshold,
       contextKeepRecent: rt.config.contextKeepRecent,
       getLastReportedWindowTokens: () => lastWindowTokens,
-      getEffectiveContextMaxTokens: () => windowInfo.maxTokens,
+      getEffectiveContextMaxTokens: () => effectiveMaxTokens,
       budgetGuard,
       snapshots: rt.snapshots,
       signal: abortController.signal,
@@ -259,7 +266,6 @@ export async function runHeadlessGoalMode(
         if (typeof roundWindowTokens === "number") {
           lastWindowTokens = roundWindowTokens;
         }
-        tracer.endTurn({ steps, hadToolError, usage });
 
         return {
           steps,

@@ -27,6 +27,7 @@ import { loadModelCapabilitiesCache } from "../config/preferences.ts";
 import { getFastModelHealthTracker } from "../llm/health.ts";
 import { estimateCacheSavingsUsd, estimateTokenCostUsd } from "../llm/pricing.ts";
 import type { Message, ReasoningEffortSetting } from "../llm/types.ts";
+import type { LoopToolsService } from "../plugin/loop-tools-plugin.ts";
 import type { MemoryService } from "../plugin/memory-plugin.ts";
 import { SessionTree } from "../session/tree.ts";
 import type { SubagentManager } from "../subagent/runner.ts";
@@ -329,6 +330,13 @@ export async function runHeadlessPrintMode(
     client: rt.client,
     fastModel: effectiveFastModel,
     userName: rt.config.userName,
+  });
+  rt.plugins.getService<LoopToolsService>("loopTools")?.updateRuntime?.({
+    client: rt.client,
+    model: effectiveMainModel,
+    fastModel: effectiveFastModel,
+    config: rt.config,
+    getSession: () => resumedSession ?? null,
   });
   let effectiveSystemPrompt = rt.config.systemPrompt;
   if (resumedSession?.promptOverride && !args.promptProfile) {

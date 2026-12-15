@@ -240,10 +240,28 @@ function buildDeliveryRisks(params: {
   return risks;
 }
 
+let activeGoalRunCount = 0;
+
+/** 查询当前进程是否已处于 GoalEngine 自治闭环内部（供 run_goal 工具防递归套娃） */
+export function isGoalEngineActive(): boolean {
+  return activeGoalRunCount > 0;
+}
+
 /**
- * 统一核心 Goal 自治执行引擎（位于 src/agent/ 内核，供 REPL / CLI --goal / RPC / 测试共用）
+ * 统一核心 Goal 自治执行引擎（位于 src/agent/ 内核，供 REPL / CLI --goal / RPC / AI 工具共用）
  */
 export async function runGoalEngine(
+  opts: GoalEngineOptions,
+): Promise<GoalDeliveryBrief> {
+  activeGoalRunCount++;
+  try {
+    return await runGoalEngineInternal(opts);
+  } finally {
+    activeGoalRunCount = Math.max(0, activeGoalRunCount - 1);
+  }
+}
+
+async function runGoalEngineInternal(
   opts: GoalEngineOptions,
 ): Promise<GoalDeliveryBrief> {
   const goalStart = performance.now();

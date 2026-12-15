@@ -487,7 +487,17 @@ bun run eval:tasks --compare .forkagent/eval-reports/base.json .forkagent/eval-r
 /eval list
 ```
 
-### 11.3 如何添加自定义 Task Eval 题目
+### 11.3 AI 自主触发工具（`loop-tools` 内置插件）
+
+除人类手动执行 `/goal`、`/eval` 与 `bun run eval:tasks` 外，ForkAgent 通过内置 Mini-Cordis 插件 `loop-tools` 将整套闭环暴露为 **AI 可直接调用的原生工具**（REPL / `-p` / `--rpc` / `--serve` 全端生效，与 `delegate_subagent` / `parallel_subagents` 协同）：
+
+| 工具名 | 权限属性 | AI 典型触发场景 |
+| :--- | :---: | :--- |
+| `run_goal` | `dangerous` | 用户丢来 `spec.md` 或复杂多步验收任务时，AI 主动拉起 `GoalEngine`（自动享受多门禁验收、防作弊、禁改守卫与同错自动回滚；内置防递归锁禁止嵌套套娃） |
+| `run_eval` | 只读/沙箱 | AI 改完代码或调整提示词后，主动跑 `gold` / `live` 沙箱基准或 `compare` 两份报告量化收益 |
+| `capture_eval_case` | 写本地目录 | AI 在会话中被用户纠偏或修完真实 Bug 后，主动将当前会话脱敏沉淀为 `task` 或 `routing` 回归样本 |
+
+### 11.4 如何添加自定义 Task Eval 题目
 
 在 `eval/tasks/` 下新建 JSON 文件（如 `07-bugfix-my-case.json`），运行 `bun run eval:tasks --gold --filter 07` 即可立刻验证题目是否有效：
 

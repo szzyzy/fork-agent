@@ -2,6 +2,9 @@
 
 ## [2026-12-14]
 ### 新增（v0.2.0 核心闭环与体验升级）
+- **AI-Native 闭环工具化插件 `loop-tools`（AI 自主触发 Goal / Spec / Eval / Bad-Case）**（`src/plugin/loop-tools-plugin.ts`、`src/agent/goal-engine.ts`、`src/cli/{bootstrap,repl-state,headless,headless-goal}.ts`、`tests/loop-tools-plugin.test.ts`）：
+  - 通过 Mini-Cordis 标准插件注册 `loopTools` 服务与 3 个原生工具：`run_goal`（`dangerous: true`，支持 `spec_file` / `verify_cmds` / `done_criteria` / `forbidden_paths` 与防重入双保险锁）、`run_eval`（`gold` / `live` / `compare`）与 `capture_eval_case`（读取当前活跃会话一键脱敏沉淀）；
+  - REPL、无头 `-p`、`--goal` 与 RPC/Web UI 全端自动装配并随切模/切会话热同步，与 `subagent` 插件共同实现“人类可触发 + AI 可自驱动”的完整闭环。
 - **文档完善（AI-Native Loop 完整上手指南）**（`README.md`、`docs/USER_GUIDE.md`）：
   - 补充 `/goal --spec`、无头 `--goal` / `--goal-file`、Spec-First `spec.md` 契约模板、四重防线（证据驱动验收/防作弊扫描/禁改边界守卫/同错自动快照回滚）与交付卡解读；
   - 新增第 11 节《端到端评测基准与 Bad-Case 闭环》，完整说明 `bun run eval:tasks`（`--gold` / `--save` / `--compare`）、`/eval capture` 脱敏沉淀与自定义题目模板。
