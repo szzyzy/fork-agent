@@ -1,6 +1,13 @@
 # Changelog
 
 ## [2026-12-15]
+### 新增
+- **零依赖本地 LSP 语义增强内置插件 `lsp-bridge`（有则增强、无则零打扰/回退 AST-lite）**（`src/lsp/{types,client,registry}.ts`、`src/plugin/lsp-plugin.ts`、`src/cli/{bootstrap,doctor}.ts`、`forkagent.yml`、`tests/lsp-bridge.test.ts`）：
+  - 手写零依赖 LSP 3.17 stdio JSON-RPC 2.0 客户端（字节级 `Content-Length` 帧解析兼容多字节 UTF-8、自动文档 `didOpen`/`didChange` 同步、礼貌响应服务端反向请求与事件驱动 `publishDiagnostics` 推送缓存）；
+  - 内置 `typescript-language-server` / `pyright-langserver` / `gopls` / `rust-analyzer` / `jdtls` 按需懒启动预设（本地 0 个可用 LSP 时默认不注入 Tool Schema 做到 0 Token 零打扰；检测到可用 LSP 时自动挂载，支持 `forkagent.yml` `plugins.lsp-bridge.servers` 自定义覆盖）；
+  - 完整感知-执行-纠错-体检闭环：6 个只读语义增强工具（`lsp_definition`、`lsp_references`、`lsp_hover`、`lsp_symbols`、`lsp_call_hierarchy`、`lsp_diagnostics`）+ `lsp-bridge-guidance` 首步自声明 Hook + `lsp-auto-diagnostics` 改码后实时类型纠错 Hook + `/lsp [status|refresh|start|stop|restart]` + `forkagent --doctor` 体检接入。
+- **产品设计与开源 Agent 横向对比文档**（`docs/ARCHITECTURE_AND_DESIGN.md`、`src/embedded-assets.ts`、`README.md`）：系统梳理 ForkAgent 五大核心设计理念、四层无环架构映射及与 Pi/OMP、OpenCode、Aider、Codex CLI、Cline、OpenHands 等主流开源 Agent 的多维对比，并内嵌至 `--doc` 本地文档中心。
+
 ### 修复
 - **GitHub Actions CI/Release 检出兼容 SHA-256 仓库**（`.github/workflows/{ci,release}.yml`）：将 `actions/checkout@v4` 升级为 `actions/checkout@v7`，修复 SHA-256（64 位 commit hash）仓库在 Checkout 阶段报 `couldn't find remote ref`（exit code 128）的问题，同时消除 Node.js 20 弃用警告。
 

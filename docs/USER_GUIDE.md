@@ -294,6 +294,7 @@ ForkAgent 内置 3 个只读并发语义工具（支持 TS/JS/Python/Go/Rust/Jav
 | `/think [-s] [level]` | 查看或切换当前模型的思考级别层次（按模型 ID 维度全局记忆，`-s` 仅本会话生效；别名 `/reasoning`） |
 | `/compact [保留重点]` | 由小脑无损浓缩早期对话并保留最近几轮（原完整历史保留在 `/tree`，随时可 `/checkout` 回溯） |
 | `/mcp [use <名>\|off [名]]` | 查看 MCP 状态，或按会话按需挂载/卸载指定 MCP Server（支持配置 `lazy: true`） |
+| `/lsp [status\|refresh\|start\|stop\|restart]` | 查看或管理本地 LSP 语义增强服务器（`typescript`/`python`/`go`/`rust`/`java` 按需懒启动，0 可用时 0 Token 零打扰） |
 
 ### 7.2 `/clear` vs `/new` vs `/compact` 怎么选？
 

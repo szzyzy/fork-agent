@@ -20,6 +20,7 @@ import type { LLMClient } from "../llm/types.ts";
 import { createCoreGuardrailsPlugin } from "../plugin/builtin-plugins.ts";
 import { discoverPlugins, PluginKernel } from "../plugin/kernel.ts";
 import { createLoopToolsPlugin } from "../plugin/loop-tools-plugin.ts";
+import { createLspPlugin } from "../plugin/lsp-plugin.ts";
 import { createMcpPlugin } from "../plugin/mcp-plugin.ts";
 import { createMemoryPlugin } from "../plugin/memory-plugin.ts";
 import { createSubagentPlugin } from "../plugin/subagent-plugin.ts";
@@ -135,6 +136,7 @@ export async function bootstrapRuntime(
       snapshots,
       sessionsDir,
     }),
+    createLspPlugin(),
     ...(await discoverPlugins(config.cwd)),
   ];
   const mountErrors = await plugins.registerAll(

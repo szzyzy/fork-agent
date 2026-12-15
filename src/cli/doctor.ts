@@ -6,6 +6,7 @@ import type { AppConfig } from "../config.ts";
 import { getModelProfile } from "../config/model-profiles.ts";
 import { getForkAgentHome } from "../embedded-assets.ts";
 import type { FastModelHealthSnapshot } from "../llm/health.ts";
+import { LspManager, parseLspPluginConfigs } from "../lsp/registry.ts";
 import { SnapshotManager } from "../snapshot/manager.ts";
 import { ANSI } from "./turn-runner.ts";
 
@@ -63,6 +64,37 @@ function checkSubagentClis(): DoctorCheckItem {
     label: "外部 CLI 子代理",
     status: "pass",
     detail: `已就绪: ${found.join(", ")}`,
+  };
+}
+
+function checkLocalLspServers(config: AppConfig): DoctorCheckItem {
+  const disabled = config.disabledPlugins.some((p) => p.toLowerCase() === "lsp-bridge");
+  if (disabled) {
+    return {
+      id: "lsp",
+      label: "本地 LSP 语义增强",
+      status: "pass",
+      detail: "已通过 plugins.disabled 禁用（使用内置零依赖 AST-lite 索引）",
+    };
+  }
+  const custom = parseLspPluginConfigs(config.pluginConfigs["lsp-bridge"] ?? {});
+  const mgr = new LspManager(config.cwd, { servers: custom });
+  const statuses = mgr.listStatuses().filter((s) => s.enabled);
+  const avail = statuses.filter((s) => s.available);
+  if (avail.length === 0) {
+    return {
+      id: "lsp",
+      label: "本地 LSP 语义增强",
+      status: "pass",
+      detail: `0 / ${statuses.length} 已安装（0 Token 零打扰模式，自动使用内置 AST-lite）`,
+      hint: "可选安装 typescript-language-server / pyright / gopls 后用 /lsp 查看，即可自动激活跨文件类型与调用链增强",
+    };
+  }
+  return {
+    id: "lsp",
+    label: "本地 LSP 语义增强",
+    status: "pass",
+    detail: `已就绪 ${avail.length}/${statuses.length} (${avail.map((s) => s.language).join(", ")}) · 按需懒启动`,
   };
 }
 
@@ -181,6 +213,7 @@ export function runDoctorChecks(
           : "未配置（可在 forkagent.yml 的 mcp.servers 中接入）",
     }),
     () => checkSubagentClis(),
+    () => checkLocalLspServers(config),
   ];
 
   const items = checks.map((fn) => fn());

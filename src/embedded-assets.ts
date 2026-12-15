@@ -8,6 +8,7 @@ import changelogMd from "../CHANGELOG.md" with { type: "text" };
 import readmeMd from "../README.md" with { type: "text" };
 import roadmapMd from "../ROADMAP.md" with { type: "text" };
 
+import architectureAndDesignMd from "../docs/ARCHITECTURE_AND_DESIGN.md" with { type: "text" };
 import mcpGuideMd from "../docs/MCP_GUIDE.md" with { type: "text" };
 import pluginDevMd from "../docs/PLUGIN_DEV.md" with { type: "text" };
 import rpcGuideMd from "../docs/RPC_GUIDE.md" with { type: "text" };
@@ -60,6 +61,7 @@ export const EMBEDDED_FILES: Record<string, string> = {
   "CHANGELOG.md": changelogMd,
   "AGENTS.md": agentsMd,
   "docs/USER_GUIDE.md": userGuideMd,
+  "docs/ARCHITECTURE_AND_DESIGN.md": architectureAndDesignMd,
   "docs/PLUGIN_DEV.md": pluginDevMd,
   "docs/MCP_GUIDE.md": mcpGuideMd,
   "docs/SUBAGENT_GUIDE.md": subagentGuideMd,

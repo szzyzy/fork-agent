@@ -72,6 +72,7 @@ bun run eval:tasks --save                              # 实跑端到端编码�
 ## 文档
 
 - [完整使用手册](./docs/USER_GUIDE.md) — 命令、范式、工作流与进阶配置
+- [设计与实现理念（含开源 Agent 对比）](./docs/ARCHITECTURE_AND_DESIGN.md) — 核心哲学、架构分层与主流开源 Agent 横向对比
 - [插件开发指南](./docs/PLUGIN_DEV.md) · [MCP 接入](./docs/MCP_GUIDE.md) · [多代理 Subagent](./docs/SUBAGENT_GUIDE.md) · [RPC & Web UI](./docs/RPC_GUIDE.md)
 - [工程规范 (`AGENTS.md`)](./AGENTS.md) · [更新日志 (`CHANGELOG.md`)](./CHANGELOG.md) · [贡献指南 (`CONTRIBUTING.md`)](./CONTRIBUTING.md)
 

@@ -59,9 +59,16 @@ hooks:
 
 plugins:
   # Mini-Cordis 插件扩展目录：plugins/*.ts 或 plugins/<name>/index.ts（全局放 ~/.forkagent/plugins/）
-  # 内置插件：core-guardrails / memory-store / mcp-client
+  # 内置插件：core-guardrails / memory-store / mcp-client / loop-tools / lsp-bridge
   # 二次开发文档见 docs/PLUGIN_DEV.md；如需禁用指定插件可填名称列表：
-  # disabled: [core-guardrails]
+  # disabled: [core-guardrails, lsp-bridge]
+  # 可选：自定义本地 LSP 语言服务器（默认自动按需探测 typescript-language-server / pyright-langserver / gopls / rust-analyzer / jdtls，无则回退 AST-lite）：
+  # lsp-bridge:
+  #   servers:
+  #     python:
+  #       command: pylsp
+  #       args: []
+  #       extensions: [.py]
 
 mcp:
   # 零依赖手写 MCP 客户端，同时支持本地 stdio 与远程 Streamable HTTP（2025 有状态 / 2026 无状态）
