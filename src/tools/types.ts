@@ -15,6 +15,8 @@ export interface Tool {
   definition: ToolDefinition;
   /** 标记为纯只读无副作用工具：当模型单步返回多个只读工具调用时，AgentLoop 自动并发执行 */
   readOnly?: boolean;
+  /** 标记为高风险写入/自治闭环工具（如 run_goal），供权限引擎识别 */
+  dangerous?: boolean;
   execute(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult>;
 }
 

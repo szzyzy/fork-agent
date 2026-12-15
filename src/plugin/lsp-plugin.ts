@@ -803,11 +803,11 @@ export function createLspPlugin(options?: LspPluginOptions): ForkPlugin {
         description: "write/edit 成功后若对应语言 LSP 已在运行，自动附加 ERROR 级实时类型诊断供模型当场自纠",
         source: "builtin",
         async afterTool(hookCtx) {
-          const toolName = hookCtx.call.function.name;
+          const toolName = hookCtx.call.name;
           if (toolName !== "write" && toolName !== "edit") return;
           if (hookCtx.result.isError) return;
 
-          const relTarget = extractWriteEditPath(hookCtx.call.function.arguments);
+          const relTarget = extractWriteEditPath(hookCtx.call.arguments);
           if (!relTarget) return;
           const absPath = resolveToolPath(hookCtx.cwd, relTarget);
           if (!existsSync(absPath)) return;

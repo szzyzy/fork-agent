@@ -391,8 +391,8 @@ describe("lsp-bridge 零依赖本地 LSP 语义增强与 AST-lite 回退", () =>
       step: 2,
       call: {
         id: "call_1",
-        type: "function",
-        function: { name: "edit", arguments: JSON.stringify({ path: "demo.ts" }) },
+        name: "edit",
+        arguments: JSON.stringify({ path: "demo.ts" }),
       },
       result: { output: "已更新 demo.ts" },
       durationMs: 5,
@@ -408,8 +408,8 @@ describe("lsp-bridge 零依赖本地 LSP 语义增强与 AST-lite 回退", () =>
       step: 3,
       call: {
         id: "call_2",
-        type: "function",
-        function: { name: "edit", arguments: JSON.stringify({ path: "demo.ts" }) },
+        name: "edit",
+        arguments: JSON.stringify({ path: "demo.ts" }),
       },
       result: { output: "已修复 demo.ts" },
       durationMs: 5,

@@ -195,10 +195,14 @@ export function createLoopToolsPlugin(
         },
         async execute(args, toolCtx) {
           if (isGoalEngineActive()) {
-            return "错误: 当前已处于 GoalEngine 自治闭环内部，禁止递归调用 run_goal。请直接在当前闭环内完成任务并输出 <GOAL_DONE>。";
+            return {
+              output:
+                "错误: 当前已处于 GoalEngine 自治闭环内部，禁止递归调用 run_goal。请直接在当前闭环内完成任务并输出 <GOAL_DONE>。",
+              isError: true,
+            };
           }
           if (!currentConfig.llmConfigured) {
-            return "错误: 尚未配置大模型，无法启动 run_goal。";
+            return { output: "错误: 尚未配置大模型，无法启动 run_goal。", isError: true };
           }
 
           const specFile =
@@ -210,7 +214,10 @@ export function createLoopToolsPlugin(
             try {
               specContract = loadGoalSpecFile(specFile, toolCtx.cwd);
             } catch (err) {
-              return `错误: ${err instanceof Error ? err.message : String(err)}`;
+              return {
+                output: `错误: ${err instanceof Error ? err.message : String(err)}`,
+                isError: true,
+              };
             }
           }
 
@@ -221,7 +228,7 @@ export function createLoopToolsPlugin(
               : specContract.goal
             : rawGoal;
           if (!effectiveGoal) {
-            return "错误: 请至少提供 goal 或 spec_file 参数。";
+            return { output: "错误: 请至少提供 goal 或 spec_file 参数。", isError: true };
           }
 
           const argVerify = toStringArray(args.verify_cmds);
@@ -306,7 +313,7 @@ export function createLoopToolsPlugin(
                   steps = ev.step;
                   continue;
                 }
-                if (ev.type === "tool_result" && ev.isError) {
+                if (ev.type === "tool_call_end" && ev.result.isError) {
                   hadToolError = true;
                   continue;
                 }
@@ -333,22 +340,25 @@ export function createLoopToolsPlugin(
             },
           });
 
-          return `${formatGoalDeliveryBriefText(brief)}\n\n交付摘要 JSON:\n${JSON.stringify(
-            {
-              status: brief.status,
-              stopReason: brief.stopReason,
-              rounds: brief.rounds,
-              totalSteps: brief.totalSteps,
-              estimatedCostUsd: brief.estimatedCostUsd,
-              rollbacks: brief.rollbacks.length,
-              tamperWarnings: brief.tamperWarnings,
-              risks: brief.risks,
-              recordFilePath: brief.recordFilePath,
-              ...(brief.diagnosis ? { diagnosis: brief.diagnosis } : {}),
-            },
-            null,
-            2,
-          )}`;
+          return {
+            output: `${formatGoalDeliveryBriefText(brief)}\n\n交付摘要 JSON:\n${JSON.stringify(
+              {
+                status: brief.status,
+                stopReason: brief.stopReason,
+                rounds: brief.rounds,
+                totalSteps: brief.totalSteps,
+                estimatedCostUsd: brief.estimatedCostUsd,
+                rollbacks: brief.rollbacks.length,
+                tamperWarnings: brief.tamperWarnings,
+                risks: brief.risks,
+                recordFilePath: brief.recordFilePath,
+                ...(brief.diagnosis ? { diagnosis: brief.diagnosis } : {}),
+              },
+              null,
+              2,
+            )}`,
+            isError: brief.status !== "done",
+          };
         },
       });
 
@@ -407,17 +417,20 @@ export function createLoopToolsPlugin(
                 ? args.candidate_report.trim()
                 : "";
             if (!baseRaw || !candRaw) {
-              return "错误: compare 模式必须同时提供 baseline_report 与 candidate_report 路径。";
+              return {
+                output: "错误: compare 模式必须同时提供 baseline_report 与 candidate_report 路径。",
+                isError: true,
+              };
             }
             const basePath = isAbsolute(baseRaw) ? baseRaw : resolve(toolCtx.cwd, baseRaw);
             const candPath = isAbsolute(candRaw) ? candRaw : resolve(toolCtx.cwd, candRaw);
             const base = JSON.parse(readFileSync(basePath, "utf-8")) as EvalRunSummary;
             const cand = JSON.parse(readFileSync(candPath, "utf-8")) as EvalRunSummary;
-            return formatEvalComparison(compareEvalSummaries(base, cand));
+            return { output: formatEvalComparison(compareEvalSummaries(base, cand)) };
           }
 
           if (action !== "gold" && action !== "live") {
-            return "错误: action 仅支持 gold / live / compare。";
+            return { output: "错误: action 仅支持 gold / live / compare。", isError: true };
           }
 
           const tasksDir = join(toolCtx.cwd, "eval", "tasks");
@@ -427,7 +440,10 @@ export function createLoopToolsPlugin(
               : undefined;
           const tasks = loadEvalTasks(tasksDir, filter);
           if (tasks.length === 0) {
-            return `未找到匹配的 Task Eval 题目（目录: ${tasksDir}${filter ? `，filter=${filter}` : ""}）。`;
+            return {
+              output: `未找到匹配的 Task Eval 题目（目录: ${tasksDir}${filter ? `，filter=${filter}` : ""}）。`,
+              isError: true,
+            };
           }
 
           const isGold = action === "gold";
@@ -464,9 +480,9 @@ export function createLoopToolsPlugin(
               `task-eval-${action}-${stamp}.json`,
             );
             writeFileSync(reportPath, JSON.stringify(summary, null, 2), "utf-8");
-            return `${table}\n\n已保存报告: ${reportPath}`;
+            return { output: `${table}\n\n已保存报告: ${reportPath}` };
           }
-          return table;
+          return { output: table };
         },
       });
 
@@ -514,7 +530,9 @@ export function createLoopToolsPlugin(
           const tier: "simple" | "complex" =
             args.tier === "simple" ? "simple" : "complex";
           const session = getActiveSession();
-          const messages = session ? session.getActiveMessages() : [];
+          const messages = session
+            ? session.getActiveMessages(currentConfig.systemPrompt)
+            : [];
           try {
             const res = captureBadCaseFromSession({
               cwd: toolCtx.cwd,
@@ -528,9 +546,14 @@ export function createLoopToolsPlugin(
                 note: typeof args.note === "string" ? args.note.trim() : "",
               },
             });
-            return `✓ 已脱敏沉淀 Bad-Case 回归样本 (type=${res.type}, id=${res.id})\n文件: ${res.filePath}\n工作区变更文件数: ${res.changedFileCount}`;
+            return {
+              output: `✓ 已脱敏沉淀 Bad-Case 回归样本 (type=${res.type}, id=${res.id})\n文件: ${res.filePath}\n工作区变更文件数: ${res.changedFileCount}`,
+            };
           } catch (err) {
-            return `错误: ${err instanceof Error ? err.message : String(err)}`;
+            return {
+              output: `错误: ${err instanceof Error ? err.message : String(err)}`,
+              isError: true,
+            };
           }
         },
       });

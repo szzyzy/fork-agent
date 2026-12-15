@@ -96,16 +96,17 @@ describe("AI-Native Loop 内置插件 (loop-tools: run_goal / run_eval / capture
     };
 
     const { tools } = await mountPlugin(client);
-    const runGoalTool = tools.get("run_goal")!;
-    const out = await runGoalTool.execute(
-      { spec_file: "spec.md" },
+    const out = await tools.execute(
+      "run_goal",
+      JSON.stringify({ spec_file: "spec.md" }),
       { cwd: workDir },
     );
 
     expect(sawRunGoalInsideLoop).toBe(false);
-    expect(out).toContain("Goal 交付卡");
-    expect(out).toContain('"status": "done"');
-    expect(out).toContain("echo ok");
+    expect(out.isError).toBe(false);
+    expect(out.output).toContain("Goal 交付卡");
+    expect(out.output).toContain('"status": "done"');
+    expect(out.output).toContain("echo ok");
   });
 
   test("AI 调 run_eval(gold / compare) 与 capture_eval_case 闭环工作正常", async () => {
@@ -127,20 +128,24 @@ describe("AI-Native Loop 内置插件 (loop-tools: run_goal / run_eval / capture
       getSession: () => session,
     });
 
-    const captureOut = await tools.get("capture_eval_case")!.execute(
-      { type: "routing", tier: "complex", note: "路由误判记录" },
+    const captureOut = await tools.execute(
+      "capture_eval_case",
+      JSON.stringify({ type: "routing", tier: "complex", note: "路由误判记录" }),
       { cwd: workDir },
     );
-    expect(captureOut).toContain("已脱敏沉淀 Bad-Case 回归样本");
-    expect(captureOut).toContain("type=routing");
+    expect(captureOut.isError).toBeFalsy();
+    expect(captureOut.output).toContain("已脱敏沉淀 Bad-Case 回归样本");
+    expect(captureOut.output).toContain("type=routing");
 
     // 2. 验证 run_eval(gold) 对仓库真实 eval/tasks 生效
-    const evalOut = await tools.get("run_eval")!.execute(
-      { action: "gold", filter: "01-bugfix-lru-cache" },
+    const evalOut = await tools.execute(
+      "run_eval",
+      JSON.stringify({ action: "gold", filter: "01-bugfix-lru-cache" }),
       { cwd: process.cwd() },
     );
-    expect(evalOut).toContain("PASS");
-    expect(evalOut).toContain("01-bugfix-lru-cache");
+    expect(evalOut.isError).toBeFalsy();
+    expect(evalOut.output).toContain("PASS");
+    expect(evalOut.output).toContain("01-bugfix-lru-cache");
   });
 
   test("B+C+D 三层架构：插件自声明(chat_only 0-token)、@spec 自动识别与 spec-loop-delivery Skill", async () => {
