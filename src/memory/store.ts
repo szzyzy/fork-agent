@@ -129,9 +129,19 @@ function extractSearchTerms(raw: string): string[] {
   return parts.length > 0 ? parts.slice(0, 6) : [raw.trim()].filter(Boolean);
 }
 
+function escapeLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, "\\$&");
+}
+
 function openMemoryDb(dbPath: string): Database {
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new Database(dbPath);
+  // 开启 WAL 与 busy_timeout，避免多终端/并发子代理同时读写 memory.db 时触发 SQLITE_BUSY
+  try {
+    db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
+  } catch {
+    // 内存库或只读文件系统忽略 WAL 设置
+  }
   db.exec(`
     CREATE TABLE IF NOT EXISTS memories (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -197,6 +207,7 @@ function rowToItem(row: RawRow, scope: MemoryScope): MemoryItem {
 export class MemoryStore {
   private readonly projectDb: Database;
   private readonly globalDb: Database;
+  private closed = false;
   public readonly projectDbPath: string;
   public readonly globalDbPath: string;
 
@@ -329,13 +340,15 @@ export class MemoryStore {
         }
       }
 
-      // 2) 补充多词 LIKE 召回（兼容中文连续子串与特殊符号）
+      // 2) 补充多词 LIKE 召回（兼容中文连续子串与特殊符号，转义 %/_/\ 防通配符注入）
       if (collected.length < limit) {
         const terms = extractSearchTerms(trimmed);
-        const clauses = terms.map(() => "(content LIKE ? OR tags LIKE ?)").join(" OR ");
+        const clauses = terms
+          .map(() => "(content LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\')")
+          .join(" OR ");
         const params: Array<string | number> = [];
         for (const t of terms) {
-          const like = `%${t}%`;
+          const like = `%${escapeLikePattern(t)}%`;
           params.push(like, like);
         }
         params.push(limit);
@@ -444,23 +457,42 @@ export class MemoryStore {
   }
 
   /**
-   * 格式化用于注入当前会话的轻量长期记忆块（置顶 + 高置信度条目，自动过滤已被证伪的低置信脏记忆）
+   * 格式化用于注入当前会话的轻量长期记忆块（置顶 + 高置信度条目，支持按当前 query 优先召回相关记忆）
    */
   formatContextBlock(
     limit = 10,
     minConfidence: number = DEFAULT_MIN_INJECT_CONFIDENCE,
+    query?: string,
   ): string | undefined {
-    const candidates = this.search("", { scope: "all", limit: Math.min(50, limit * 2) });
-    const items = candidates
-      .filter((m) => m.pinned || m.confidence >= minConfidence)
-      .slice(0, limit);
-    if (items.length === 0) return undefined;
+    const trimmedQuery = query?.trim() ?? "";
+    const fetchLimit = Math.min(50, limit * 2);
+    const seen = new Set<string>();
+    const picked: MemoryItem[] = [];
+
+    const pushEligible = (list: MemoryItem[]) => {
+      for (const m of list) {
+        if (picked.length >= limit) break;
+        if (!m.pinned && m.confidence < minConfidence) continue;
+        const key = `${m.scope}:${m.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        picked.push(m);
+      }
+    };
+
+    if (trimmedQuery) {
+      pushEligible(this.search(trimmedQuery, { scope: "all", limit: fetchLimit }));
+    }
+    if (picked.length < limit) {
+      pushEligible(this.search("", { scope: "all", limit: fetchLimit }));
+    }
+    if (picked.length === 0) return undefined;
 
     const lines = [
       "<long_term_memory>",
       "以下是跨会话长期记忆（如事实与当前代码冲突，以最新工具查证结果为准）：",
     ];
-    for (const m of items) {
+    for (const m of picked) {
       const pin = m.pinned ? "📌" : "";
       const verifiedMark = m.verified ? "✓" : "";
       lines.push(`- [${m.scope}/${m.category}#${m.id}]${pin}${verifiedMark} ${m.content}`);
@@ -470,6 +502,8 @@ export class MemoryStore {
   }
 
   close(): void {
+    if (this.closed) return;
+    this.closed = true;
     this.projectDb.close();
     this.globalDb.close();
   }

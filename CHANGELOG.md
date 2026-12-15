@@ -9,6 +9,7 @@
 - **产品设计与开源 Agent 横向对比文档**（`docs/ARCHITECTURE_AND_DESIGN.md`、`src/embedded-assets.ts`、`README.md`）：系统梳理 ForkAgent 五大核心设计理念、四层无环架构映射及与 Pi/OMP、OpenCode、Aider、Codex CLI、Cline、OpenHands 等主流开源 Agent 的多维对比，并内嵌至 `--doc` 本地文档中心。
 
 ### 优化
+- **SQLite 长期记忆库并发安全、LIKE 转义与按 Query 相关度召回**（`src/memory/{store,sqlite-provider}.ts`、`tests/memory.test.ts`）：为 `memory.db` 开启 WAL 与 5s `busy_timeout` 消除并发子代理 `SQLITE_BUSY`；对 LIKE 兜底检索转义 `%`/`_`/`\` 防通配符误召回；打通 `formatContextBlock(opts.query)` 按当前问题优先召回相关记忆并保证 `close()` 幂等。
 - **统一 Shell 进程组执行内核 `runShellCommand`（防孙进程孤儿与超时挂死）**（`src/tools/shell-exec.ts`、`src/tools/builtin.ts`、`src/agent/goal-runner.ts`、`src/agent/patterns/workflow.ts`、`tests/shell-exec.test.ts`）：收敛 3 处重复的 `bash -lc` 子进程管理逻辑，基于 POSIX 独立进程组（`detached: true` + `process.kill(-pid)` + `SIGKILL` 升级兜底）在超时或 `Ctrl+C` 时连同孙进程整棵进程树秒级回收，并施加单路 2MB 输出上限防 OOM。
 
 ### 修复

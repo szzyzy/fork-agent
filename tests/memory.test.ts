@@ -122,4 +122,28 @@ describe("Stage 5: L3 跨会话持久化记忆 (MemoryStore + memory-store 插�
     expect(kernel.getCommand("/memory")).toBeUndefined();
     expect(kernel.getService("memory")).toBeUndefined();
   });
+
+  test("LIKE 通配符安全转义、按 query 精准召回注入与重复 close() 幂等", () => {
+    const store = new MemoryStore({
+      cwd: workDir,
+      projectDbPath: join(workDir, "proj-esc.db"),
+      globalDbPath: join(workDir, "glob-esc.db"),
+    });
+    store.write({ content: "折扣率 100% 封顶", scope: "project" });
+    store.write({ content: "普通数字 1000 测试", scope: "project" });
+    store.write({ content: "Redis 集群超时配置 5s", scope: "project" });
+
+    // 搜索 "100%" 不应把 "%" 当成通配符误命中 "1000"
+    const hits = store.search("100%", { scope: "project" });
+    expect(hits.some((h) => h.content.includes("100%"))).toBe(true);
+    expect(hits.some((h) => h.content.includes("1000"))).toBe(false);
+
+    // formatContextBlock(limit=1, undefined, query) 应优先命中 query 相关记忆
+    const block = store.formatContextBlock(1, undefined, "Redis");
+    expect(block).toContain("Redis 集群超时配置");
+
+    // 重复 close() 不抛异常
+    store.close();
+    expect(() => store.close()).not.toThrow();
+  });
 });

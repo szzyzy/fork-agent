@@ -95,7 +95,7 @@ export class SqliteMemoryProvider implements MemoryProvider {
     query?: string;
     limit?: number;
   }): Promise<string | undefined> {
-    return this.store.formatContextBlock(opts?.limit ?? 10);
+    return this.store.formatContextBlock(opts?.limit ?? 10, undefined, opts?.query);
   }
 
   close(): void {
