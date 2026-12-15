@@ -101,4 +101,28 @@ describe("P2 Bad-Case 一键脱敏沉淀 Eval (/eval capture)", () => {
     expect(computeSlashCompletions("/eval ca", ctx).completions).toEqual(["capture "]);
     expect(computeSlashCompletions("/eval capture --t", ctx).completions).toContain("--type ");
   });
+
+  test("sanitizeBadCaseText 脱敏 Google Key、GitHub PAT、URL 凭据、私钥与 Windows 路径，且跳过 compaction 边界消息", () => {
+    const raw =
+      "Key AIzaSyDummyGoogleApiKey1234567890abcdef and github_pat_11ABCDEFGH0123456789_xyz at https://alice:s3cr3t@git.example.com/repo in C:\\Users\\alice\\proj";
+    const cleaned = sanitizeBadCaseText(raw);
+    expect(cleaned).not.toContain("AIzaSyDummy");
+    expect(cleaned).not.toContain("github_pat_");
+    expect(cleaned).not.toContain("s3cr3t");
+    expect(cleaned).not.toContain("C:\\Users\\alice");
+    expect(cleaned).toContain("<REDACTED_GOOGLE_KEY>");
+    expect(cleaned).toContain("<REDACTED_TOKEN>");
+    expect(cleaned).toContain("https://<REDACTED_CRED>@git.example.com/repo");
+
+    const res = captureBadCaseFromSession({
+      cwd: workDir,
+      messages: [
+        { role: "user", content: "真正的用户提问：修复解析器" },
+        { role: "user", content: "<context_compaction count=\"5\">摘要内容</context_compaction>" },
+      ],
+      parsed: parseEvalCaptureArgs("--type routing --tier complex"),
+      nowMs: Date.parse("2026-12-15T12:00:00.000Z"),
+    });
+    expect(res.sanitizedQuery).toBe("真正的用户提问：修复解析器");
+  });
 });
