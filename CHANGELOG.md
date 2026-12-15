@@ -9,6 +9,7 @@
 - **产品设计与开源 Agent 横向对比文档**（`docs/ARCHITECTURE_AND_DESIGN.md`、`src/embedded-assets.ts`、`README.md`）：系统梳理 ForkAgent 五大核心设计理念、四层无环架构映射及与 Pi/OMP、OpenCode、Aider、Codex CLI、Cline、OpenHands 等主流开源 Agent 的多维对比，并内嵌至 `--doc` 本地文档中心。
 
 ### 修复
+- **Stdio MCP 客户端稳定性与协议加固**（`src/mcp/client.ts`、`tests/mcp.test.ts`）：新增 `connect()` 并发互斥锁与 `initialized` 就绪态校验、`listTools()` 断线自动重连；优先响应服务端反向请求（`ping` / `roots/list`）避免与客户端请求 ID 碰撞或挂起；将 `stderr` 改为 4KB 有界环形缓冲，消除长会话内存泄漏并在启动崩溃时附带尾日志。
 - **GitHub Actions CI/Release 检出兼容 SHA-256 仓库**（`.github/workflows/{ci,release}.yml`）：将 `actions/checkout@v4` 升级为 `actions/checkout@v7`，修复 SHA-256（64 位 commit hash）仓库在 Checkout 阶段报 `couldn't find remote ref`（exit code 128）的问题，同时消除 Node.js 20 弃用警告。
 
 ## [2026-12-14]

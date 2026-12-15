@@ -320,4 +320,69 @@ describe("Stage 5: 零依赖手写 stdio MCP Client 与 mcp-client 插件", () =
     await kernel.unmount("mcp-client");
     expect(tools.get("mcp_eager_add")).toBeUndefined();
   });
+
+  test("StdioMcpClient 并发 connect 互斥、服务端反向请求不与客户端 ID 碰撞且崩溃附带 stderr", async () => {
+    const { StdioMcpClient } = await import("../src/mcp/client.ts");
+
+    // 1. 服务端反向请求 ping（故意使用与客户端相同的 id=1）+ 并发 connect
+    const reverseServerFile = join(workDir, "mock-mcp-reverse.ts");
+    await writeFile(
+      reverseServerFile,
+      `
+let sawPingReply = false;
+for await (const chunk of Bun.stdin.stream()) {
+  const lines = new TextDecoder().decode(chunk).split(/\\r?\\n/).filter(Boolean);
+  for (const line of lines) {
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      // 故意发一个 id=1 的服务端反向 ping，验证不会错误 resolve 客户端的 id=1 initialize
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }) + "\\n");
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { protocolVersion: "2024-11-05", serverInfo: { name: "rev-mock" }, capabilities: {} },
+        }) + "\\n");
+      }, 30);
+    } else if (msg.id === 1 && msg.result && !msg.method) {
+      sawPingReply = true;
+    } else if (msg.method === "tools/list") {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { tools: sawPingReply ? [{ name: "ping_ok", description: "ok" }] : [] },
+      }) + "\\n");
+    }
+  }
+}
+`,
+      "utf-8",
+    );
+
+    const client = new StdioMcpClient("rev", {
+      command: process.execPath,
+      args: ["run", reverseServerFile],
+      timeoutMs: 5000,
+    });
+    await Promise.all([client.connect(), client.connect()]);
+    expect(client.isConnected()).toBe(true);
+    const listed = await client.listTools();
+    expect(listed.map((t) => t.name)).toContain("ping_ok");
+    await client.close();
+
+    // 2. 启动崩溃时错误消息携带 stderr 尾日志
+    const crashServerFile = join(workDir, "mock-mcp-crash.ts");
+    await writeFile(
+      crashServerFile,
+      `console.error("FATAL_MISSING_API_KEY_XYZ"); process.exit(2);`,
+      "utf-8",
+    );
+    const crashClient = new StdioMcpClient("crash", {
+      command: process.execPath,
+      args: ["run", crashServerFile],
+      timeoutMs: 5000,
+    });
+    await expect(crashClient.connect()).rejects.toThrow(/FATAL_MISSING_API_KEY_XYZ/);
+    await crashClient.close();
+  });
 });

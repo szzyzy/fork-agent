@@ -22,9 +22,11 @@ import {
 
 export type { McpServerConfig, McpToolSchema } from "./types.ts";
 
-interface JsonRpcResponse {
+interface JsonRpcMessage {
   jsonrpc?: string;
   id?: number | string | null;
+  method?: string;
+  params?: unknown;
   result?: unknown;
   error?: {
     code: number;
@@ -45,8 +47,11 @@ export class StdioMcpClient implements McpClient {
   private nextId = 1;
   private readonly pending = new Map<number, PendingRequest>();
   private closed = false;
+  private initialized = false;
   private supportsResources = false;
+  private connecting: Promise<void> | null = null;
   private reconnecting: Promise<void> | null = null;
+  private stderrTail = "";
   public serverInfo: { name?: string; version?: string } = {};
 
   constructor(
@@ -55,14 +60,25 @@ export class StdioMcpClient implements McpClient {
   ) {}
 
   /**
-   * 启动子进程并完成 MCP initialize -> notifications/initialized 握手
+   * 启动子进程并完成 MCP initialize -> notifications/initialized 握手（带并发互斥锁）
    */
   async connect(): Promise<void> {
-    if (this.proc) return;
+    if (this.isConnected()) return;
+    if (this.connecting) return this.connecting;
+
+    this.connecting = this.doConnect().finally(() => {
+      this.connecting = null;
+    });
+    return this.connecting;
+  }
+
+  private async doConnect(): Promise<void> {
     if (!this.config.command) {
       throw new Error(`Stdio MCP Server "${this.serverName}" 缺少 command 配置`);
     }
     this.closed = false;
+    this.initialized = false;
+    this.stderrTail = "";
 
     const proc = Bun.spawn([this.config.command, ...(this.config.args ?? [])], {
       cwd: this.config.cwd,
@@ -73,20 +89,24 @@ export class StdioMcpClient implements McpClient {
     });
     this.proc = proc;
 
-    // 后台持续读取 stdout 的换行分隔 JSON-RPC 2.0 响应流；同步排空 stderr 防止管道缓冲写满死锁
+    // 后台持续读取 stdout 的换行分隔 JSON-RPC 2.0 响应流；有界排空 stderr 防止内存泄漏并保留崩溃尾日志
     void this.readStdoutLoop(proc.stdout as ReadableStream<Uint8Array>);
     if (proc.stderr && typeof proc.stderr !== "number") {
-      void new Response(proc.stderr).text().catch(() => {});
+      void this.drainStderrLoop(proc.stderr as ReadableStream<Uint8Array>);
     }
 
     // 子进程意外退出时立即拒绝全部 pending 请求，避免挂死
     void proc.exited.then((code) => {
       if (this.proc === proc) {
         this.proc = null;
+        this.initialized = false;
       }
       if (!this.closed) {
+        const stderrHint = this.stderrTail.trim()
+          ? ` | stderr: ${this.stderrTail.trim().slice(-300)}`
+          : "";
         this.rejectAllPending(
-          new Error(`MCP Server "${this.serverName}" 意外退出 (exit_code=${code})`),
+          new Error(`MCP Server "${this.serverName}" 意外退出 (exit_code=${code})${stderrHint}`),
         );
       }
     });
@@ -110,6 +130,7 @@ export class StdioMcpClient implements McpClient {
 
       // 握手第二步：发送 notifications/initialized 单向通知（按 JSON-RPC 2.0 规范不带 id）
       this.notify("notifications/initialized", {});
+      this.initialized = true;
     } catch (err) {
       // 握手失败或超时：立即回收子进程防止僵尸进程与假连接状态
       await this.close();
@@ -122,6 +143,7 @@ export class StdioMcpClient implements McpClient {
    * 调用 tools/list 动态发现外部 MCP Server 提供的工具清单
    */
   async listTools(): Promise<McpToolSchema[]> {
+    await this.ensureConnected();
     const res = (await this.request("tools/list", {})) as
       | { tools?: McpToolSchema[] }
       | undefined;
@@ -189,6 +211,7 @@ export class StdioMcpClient implements McpClient {
    */
   async close(): Promise<void> {
     this.closed = true;
+    this.initialized = false;
     this.rejectAllPending(new Error(`MCP Server "${this.serverName}" 已关闭`));
     if (this.proc) {
       try {
@@ -209,7 +232,7 @@ export class StdioMcpClient implements McpClient {
   }
 
   isConnected(): boolean {
-    return this.proc !== null && !this.closed;
+    return this.proc !== null && this.initialized && !this.closed;
   }
 
   private sendLine(payload: Record<string, unknown>): void {
@@ -297,18 +320,55 @@ export class StdioMcpClient implements McpClient {
     }
   }
 
+  /**
+   * 有界消费 stderr，仅保留末尾 4KB 用于崩溃根因定位，防止长会话内存泄漏
+   */
+  private async drainStderrLoop(
+    stream: ReadableStream<Uint8Array>,
+  ): Promise<void> {
+    const reader = stream.getReader();
+    const decoder = new TextDecoder("utf-8");
+    const MAX_STDERR_CHARS = 4096;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!value || value.length === 0) continue;
+        this.stderrTail += decoder.decode(value, { stream: true });
+        if (this.stderrTail.length > MAX_STDERR_CHARS) {
+          this.stderrTail = this.stderrTail.slice(-MAX_STDERR_CHARS);
+        }
+      }
+    } catch {
+      // 管道关闭时静默结束
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
   private handleIncomingLine(line: string): void {
     const trimmed = line.trim();
     if (!trimmed) return;
 
-    let msg: JsonRpcResponse;
+    let msg: JsonRpcMessage;
     try {
-      msg = JSON.parse(trimmed) as JsonRpcResponse;
+      msg = JSON.parse(trimmed) as JsonRpcMessage;
     } catch {
       // 部分 MCP Server 可能向 stdout 打印非 JSON 调试日志，容错跳过
       return;
     }
 
+    // 1. 服务端单向通知（无 id）：静默忽略
+    if (msg.method && msg.id === undefined) return;
+
+    // 2. 服务端反向请求（同时带 method 和 id，如 ping / roots/list）：
+    //    必须先于 pending 响应匹配处理，防止与客户端请求 ID 碰撞并避免服务端挂起
+    if (msg.method && msg.id !== undefined) {
+      this.replyToServerRequest(msg.id, msg.method);
+      return;
+    }
+
+    // 3. 客户端请求的响应
     if (typeof msg.id !== "number") return;
     const req = this.pending.get(msg.id);
     if (!req) return;
@@ -324,6 +384,23 @@ export class StdioMcpClient implements McpClient {
       );
     } else {
       req.resolve(msg.result);
+    }
+  }
+
+  private replyToServerRequest(id: number | string | null, method: string): void {
+    const handlers: Record<string, Record<string, unknown>> = {
+      ping: { jsonrpc: "2.0", id, result: {} },
+      "roots/list": { jsonrpc: "2.0", id, result: { roots: [] } },
+    };
+    const reply = handlers[method] ?? {
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32601, message: `Method not found: ${method}` },
+    };
+    try {
+      this.sendLine(reply);
+    } catch {
+      // 忽略关闭竞态
     }
   }
 
