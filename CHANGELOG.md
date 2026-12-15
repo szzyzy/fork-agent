@@ -12,6 +12,7 @@
 - **统一 Shell 进程组执行内核 `runShellCommand`（防孙进程孤儿与超时挂死）**（`src/tools/shell-exec.ts`、`src/tools/builtin.ts`、`src/agent/goal-runner.ts`、`src/agent/patterns/workflow.ts`、`tests/shell-exec.test.ts`）：收敛 3 处重复的 `bash -lc` 子进程管理逻辑，基于 POSIX 独立进程组（`detached: true` + `process.kill(-pid)` + `SIGKILL` 升级兜底）在超时或 `Ctrl+C` 时连同孙进程整棵进程树秒级回收，并施加单路 2MB 输出上限防 OOM。
 
 ### 修复
+- **`web_fetch` DNS 解析级防 SSRF 与 IPv6 全段加固**（`src/tools/web-fetch.ts`、`tests/web-fetch.test.ts`）：在每跳请求（含重定向）前执行真实 DNS 解析并校验全部 A/AAAA 目标 IP，拦阻公网域名指向内网/回环/云元数据地址的 SSRF 绕过；补齐 `fe80::/10`、完整展开 `::1` 与 IPv4 兼容 IPv6 拦截，并在 3xx 重定向时主动释放响应体防连接泄漏。
 - **Stdio MCP 客户端稳定性与协议加固**（`src/mcp/client.ts`、`tests/mcp.test.ts`）：新增 `connect()` 并发互斥锁与 `initialized` 就绪态校验、`listTools()` 断线自动重连；优先响应服务端反向请求（`ping` / `roots/list`）避免与客户端请求 ID 碰撞或挂起；将 `stderr` 改为 4KB 有界环形缓冲，消除长会话内存泄漏并在启动崩溃时附带尾日志。
 - **GitHub Actions CI/Release 检出兼容 SHA-256 仓库**（`.github/workflows/{ci,release}.yml`）：将 `actions/checkout@v4` 升级为 `actions/checkout@v7`，修复 SHA-256（64 位 commit hash）仓库在 Checkout 阶段报 `couldn't find remote ref`（exit code 128）的问题，同时消除 Node.js 20 弃用警告。
 

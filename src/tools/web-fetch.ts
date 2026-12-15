@@ -1,3 +1,5 @@
+import { lookup as dnsLookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import { truncateOutput, type Tool } from "./types.ts";
 
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -20,14 +22,16 @@ export function isBlockedSsrfHost(hostname: string): boolean {
     return true;
   }
 
-  // IPv6 回环、链路本地、唯一本地与 IPv4 映射地址（防止 ::ffff:127.0.0.1 / ::ffff:7f00:1 绕过）
+  // IPv6 回环、未指定、链路本地（fe80::/10 即 fe80-febf）、唯一本地（fc00::/7）与 IPv4 映射/兼容地址
   if (
     raw === "::1" ||
     raw === "::" ||
-    raw.startsWith("fe80:") ||
+    /^0{1,4}(?::0{1,4}){6}:0{0,3}[01]$/.test(raw) ||
+    /^fe[89ab][0-9a-f]:/.test(raw) ||
     raw.startsWith("fc") ||
     raw.startsWith("fd") ||
-    raw.startsWith("::ffff:")
+    raw.startsWith("::ffff:") ||
+    /^::\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(raw)
   ) {
     return true;
   }
@@ -133,10 +137,50 @@ export function htmlToReadableMarkdown(html: string): string {
   return text;
 }
 
+export type DnsLookupFn = (
+  hostname: string,
+) => Promise<Array<{ address: string; family: number }>>;
+
+const defaultDnsLookup: DnsLookupFn = (hostname) =>
+  dnsLookup(hostname, { all: true });
+
+/**
+ * 结合静态主机名规则与真实 DNS 解析结果防 SSRF（拦阻将公网域名 A/AAAA 指向 127.0.0.1 / 169.254.169.254 / 内网的绕过）
+ */
+export async function checkSsrfWithDns(
+  hostname: string,
+  resolveHost: DnsLookupFn = defaultDnsLookup,
+): Promise<{ blocked: boolean; reason?: string }> {
+  const clean = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (isBlockedSsrfHost(clean)) {
+    return { blocked: true, reason: `本地或内网地址 "${hostname}"` };
+  }
+  // 纯 IP 已由 isBlockedSsrfHost 校验完毕，无需再走 DNS
+  if (isIP(clean) !== 0) {
+    return { blocked: false };
+  }
+  try {
+    const records = await resolveHost(clean);
+    for (const rec of records) {
+      if (isBlockedSsrfHost(rec.address)) {
+        return {
+          blocked: true,
+          reason: `域名 "${hostname}" 解析到受限内网地址 ${rec.address}`,
+        };
+      }
+    }
+  } catch {
+    // DNS 暂时无法解析时交由后续 fetch 报错，不误判为 SSRF
+  }
+  return { blocked: false };
+}
+
 export interface WebFetchToolOptions {
   /** 仅用于单元测试本地服务器时显式放开私网拦截（生产默认严格 false） */
   allowPrivateHosts?: boolean;
   timeoutMs?: number;
+  /** 可选自定义 DNS 解析函数（便于单测注入验证 DNS 级 SSRF 防护） */
+  dnsLookup?: DnsLookupFn;
 }
 
 /**
@@ -200,11 +244,14 @@ export function createWebFetchTool(opts?: WebFetchToolOptions): Tool {
               isError: true,
             };
           }
-          if (!allowPrivate && isBlockedSsrfHost(parsed.hostname)) {
-            return {
-              output: `Error: 安全策略已拦截本地或内网地址 "${parsed.hostname}" (防 SSRF)`,
-              isError: true,
-            };
+          if (!allowPrivate) {
+            const ssrf = await checkSsrfWithDns(parsed.hostname, opts?.dnsLookup);
+            if (ssrf.blocked) {
+              return {
+                output: `Error: 安全策略已拦截 ${ssrf.reason ?? parsed.hostname} (防 SSRF)`,
+                isError: true,
+              };
+            }
           }
 
           const res = await fetch(parsed.toString(), {
@@ -217,6 +264,7 @@ export function createWebFetchTool(opts?: WebFetchToolOptions): Tool {
           });
 
           if (res.status >= 300 && res.status < 400) {
+            await res.body?.cancel().catch(() => {});
             const loc = res.headers.get("location");
             if (!loc) {
               return {
