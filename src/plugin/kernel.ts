@@ -9,7 +9,10 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { createLogger } from "../logger.ts";
 import type { ContextHook, HookManager } from "../agent/hooks.ts";
+
+const log = createLogger("plugin");
 import type { PatternRegistry } from "../agent/patterns/registry.ts";
 import type { AgentPattern } from "../agent/patterns/types.ts";
 import type { CommandNode } from "../command/tree.ts";
@@ -516,7 +519,7 @@ function removeOnce<T>(list: T[], item: T): void {
         await fn();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        console.error(`[Plugin:${rec.plugin.name}] 清理异常已隔离: ${msg}`);
+        log.error(`[${rec.plugin.name}] 清理异常已隔离: ${msg}`);
       }
     }
     rec.tools.length = 0;
@@ -625,7 +628,7 @@ export async function discoverPlugins(
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        console.error(`[Plugin 加载失败] ${targetFile}: ${msg}`);
+        log.error(`加载失败 ${targetFile}: ${msg}`);
       }
     }
   }

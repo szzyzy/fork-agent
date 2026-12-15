@@ -17,6 +17,9 @@ import {
   HealthObservingLLMClient,
 } from "../llm/health.ts";
 import type { LLMClient } from "../llm/types.ts";
+import { createLogger } from "../logger.ts";
+
+const log = createLogger("bootstrap");
 import { createCoreGuardrailsPlugin } from "../plugin/builtin-plugins.ts";
 import { discoverPlugins, PluginKernel } from "../plugin/kernel.ts";
 import { createLoopToolsPlugin } from "../plugin/loop-tools-plugin.ts";
@@ -144,7 +147,7 @@ export async function bootstrapRuntime(
     config.disabledPlugins,
   );
   for (const e of mountErrors) {
-    console.error(`[Plugin:${e.name}] 启动挂载失败（已原子回滚）: ${e.error}`);
+    log.error(`[Plugin:${e.name}] 启动挂载失败（已原子回滚）: ${e.error}`);
   }
 
   return {
@@ -166,7 +169,7 @@ function installDaemonCrashGuards(
 ): () => void {
   const onFatal = (err: unknown) => {
     const msg = err instanceof Error ? err.message : String(err);
-    console.error(`[${modeName} 运行时异常已拦截，服务保持存活] ${msg}`);
+    log.error(`[${modeName} 运行时异常已拦截，服务保持存活] ${msg}`);
     void analyzeErrorWithFastModel({
       error: err,
       stage: "uncaught",
@@ -177,7 +180,7 @@ function installDaemonCrashGuards(
       contextHint: `${modeName} daemon`,
     }).then((diag) => {
       for (const line of formatErrorDiagnosisLines(diag)) {
-        console.error(line);
+        log.error(line);
       }
     });
   };

@@ -143,4 +143,41 @@ describe("架构与代码质量自动门禁（AGENTS.md 强制落地）", () => 
     const replLines = readFileSync("src/cli/repl.ts", "utf-8").split("\n").length;
     expect(replLines).toBeLessThanOrEqual(500);
   });
+
+  test("统一日志门禁：非 CLI 核心层与引擎层禁止裸调用 console.*（必须使用 src/logger.ts）", () => {
+    const guardedDirs = [
+      "src/llm",
+      "src/tools",
+      "src/session",
+      "src/snapshot",
+      "src/memory",
+      "src/lsp",
+      "src/mcp",
+      "src/subagent",
+      "src/eval",
+      "src/agent",
+    ];
+    const guardedFiles = [
+      "src/plugin/kernel.ts",
+      "src/rpc/engine.ts",
+      "src/rpc/http-server.ts",
+      "src/rpc/stdio-server.ts",
+      "src/index.ts",
+    ];
+    const files = [
+      ...guardedDirs.flatMap((d) => walkTsFiles(d)),
+      ...guardedFiles,
+    ];
+    const violations: string[] = [];
+    for (const file of files) {
+      const rel = relative(process.cwd(), file);
+      const lines = readFileSync(file, "utf-8").split("\n");
+      lines.forEach((line, idx) => {
+        if (/\bconsole\.(log|warn|error|info|debug)\s*\(/.test(line)) {
+          violations.push(`${rel}:${idx + 1} -> ${line.trim()}`);
+        }
+      });
+    }
+    expect(violations).toEqual([]);
+  });
 });

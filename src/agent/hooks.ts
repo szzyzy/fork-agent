@@ -2,7 +2,10 @@ import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { createLogger } from "../logger.ts";
 import type { Message, ToolCall } from "../llm/types.ts";
+
+const log = createLogger("hook");
 import type { ToolResult } from "../tools/types.ts";
 
 export interface BeforeModelContext {
@@ -159,7 +162,7 @@ export class HookManager {
       } catch (err) {
         // 故障隔离：单个 Hook 抛异常绝不拖垮主循环
         const msg = err instanceof Error ? err.message : String(err);
-        console.error(`[Hook:${hook.name}] beforeModel 异常已隔离: ${msg}`);
+        log.error(`[${hook.name}] beforeModel 异常已隔离: ${msg}`);
       }
     }
     return { aborted: false };
@@ -193,7 +196,7 @@ export class HookManager {
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        console.error(`[Hook:${hook.name}] beforeTool 异常已隔离: ${msg}`);
+        log.error(`[${hook.name}] beforeTool 异常已隔离: ${msg}`);
       }
     }
     return { blocked: false, aborted: false };
@@ -223,7 +226,7 @@ export class HookManager {
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        console.error(`[Hook:${hook.name}] afterTool 异常已隔离: ${msg}`);
+        log.error(`[${hook.name}] afterTool 异常已隔离: ${msg}`);
       }
     }
     return { result: currentResult, aborted: false };
@@ -236,7 +239,7 @@ export class HookManager {
         await hook.afterTurn(ctx);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        console.error(`[Hook:${hook.name}] afterTurn 异常已隔离: ${msg}`);
+        log.error(`[${hook.name}] afterTurn 异常已隔离: ${msg}`);
       }
     }
   }
@@ -285,7 +288,7 @@ export async function discoverCustomHooks(
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        console.error(`[Hook 加载失败] ${fullPath}: ${msg}`);
+        log.error(`加载失败 ${fullPath}: ${msg}`);
       }
     }
   }

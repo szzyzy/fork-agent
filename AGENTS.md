@@ -15,8 +15,9 @@
     2. **策略注册表（`{ match, run }[]`）**：适用于带条件谓词的模式分发（参考 `src/cli/entry-commands.ts`、`src/cli/bootstrap.ts`）；
     3. **卫语句早返回（Early Return）**：适用于前置校验与边界拦截，用扁平 `if (!ok) return;` 替代嵌套 `else`。
   - **豁免边界**：独立的扁平卫语句校验不计入 `if/else` 链；简单的 2 分支二选一保持 `if / else` 即可，不强行建表。
-- **运行态弹性与小脑诊断铁律（由 `tests/code-quality.test.ts` 自动门禁）**：
+- **运行态弹性、统一日志与小脑诊断铁律（由 `tests/code-quality.test.ts` 自动门禁）**：
   - `src/` 下**禁止直接调用 `process.exit()`**，所有退出路径统一设置 `process.exitCode` 并走正常 `finally` 资源释放；
+  - 非 CLI 核心引擎层（`llm/`、`tools/`、`session/`、`snapshot/`、`memory/`、`lsp/`、`mcp/`、`subagent/`、`eval/`、`agent/`、`plugin/kernel.ts`、`rpc/{engine,http-server,stdio-server}.ts`、`index.ts`）**禁止裸调用 `console.*`**，所有诊断/告警/异常日志统一通过 `src/logger.ts`（`createLogger("scope")`）输出至 `stderr`（自动脱敏、级别可控、支持 `FORKAGENT_LOG_LEVEL`/`FORKAGENT_LOG_FILE` JSONL 落盘，绝不污染 `--rpc` 与 `-o json` 的 `stdout` 协议流）；
   - REPL / `/goal` / `--serve` / `--rpc` 运行中任何异常不得导致进程崩溃，统一交由 `src/agent/error-analyzer.ts` 分级处理（认证/网络/限流/余额 0ms 规则秒判防雪崩，其余异常由小脑 `fastModel` 介入分析根因与恢复建议）。
 
 ## 2. 二次开发扩展点（按推荐优先级）

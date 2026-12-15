@@ -8,6 +8,9 @@ import { bootstrapRuntime, dispatchRunMode } from "./cli/bootstrap.ts";
 import { dispatchEarlyCommand } from "./cli/entry-commands.ts";
 import { loadTheme, NO_THEME_NAME, setActiveTheme } from "./cli/theme.ts";
 import { loadConfig } from "./config.ts";
+import { createLogger } from "./logger.ts";
+
+const log = createLogger("cli");
 
 async function main(): Promise<void> {
   const args = parseArgs(Bun.argv.slice(2));
@@ -29,7 +32,7 @@ async function main(): Promise<void> {
   try {
     setActiveTheme(loadTheme(config.cwd, config.themeName));
   } catch (err) {
-    console.warn(
+    log.warn(
       `[主题警告] ${err instanceof Error ? err.message : String(err)}，已回退默认主题。`,
     );
   }
@@ -46,10 +49,10 @@ async function main(): Promise<void> {
 
 main().catch((err) => {
   const msg = err instanceof Error ? err.message : String(err);
-  console.error(`[启动异常] ${msg}`);
+  log.error(`[启动异常] ${msg}`);
   const { diagnosis } = classifyErrorByRules(err);
   for (const line of formatErrorDiagnosisLines(diagnosis)) {
-    console.error(line);
+    log.error(line);
   }
   process.exitCode = 1;
 });

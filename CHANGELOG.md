@@ -2,6 +2,10 @@
 
 ## [2026-12-15]
 ### 新增
+- **零依赖统一结构化日志内核 `src/logger.ts` 与核心层裸 `console.*` 自动门禁**（`src/logger.ts`、`src/agent/hooks.ts`、`src/plugin/kernel.ts`、`src/cli/bootstrap.ts`、`src/index.ts`、`tests/{logger,code-quality}.test.ts`、`AGENTS.md`）：
+  - 支持 `debug`/`info`/`warn`/`error`/`silent` 级别控制（`FORKAGENT_LOG_LEVEL`）、模块作用域 `createLogger("scope")` / `.child()`、自动密钥/凭据脱敏与可选 JSONL 文件落盘轮转（`FORKAGENT_LOG_FILE`）；
+  - 所有诊断日志严格路由至 `stderr`，杜绝污染 `--rpc`（stdio JSON-RPC）与 `-o json` 的 `stdout` 协议流；
+  - 迁移核心层与启动入口全部散落 `console.error`/`console.warn`，并在 `tests/code-quality.test.ts` 新增自动门禁永久禁止非 CLI 核心层裸调 `console.*`。
 - **零依赖本地 LSP 语义增强内置插件 `lsp-bridge`（有则增强、无则零打扰/回退 AST-lite）**（`src/lsp/{types,client,registry}.ts`、`src/plugin/lsp-plugin.ts`、`src/cli/{bootstrap,doctor}.ts`、`forkagent.yml`、`tests/lsp-bridge.test.ts`）：
   - 手写零依赖 LSP 3.17 stdio JSON-RPC 2.0 客户端（字节级 `Content-Length` 帧解析兼容多字节 UTF-8、自动文档 `didOpen`/`didChange` 同步、礼貌响应服务端反向请求与事件驱动 `publishDiagnostics` 推送缓存）；
   - 内置 `typescript-language-server` / `pyright-langserver` / `gopls` / `rust-analyzer` / `jdtls` 按需懒启动预设（本地 0 个可用 LSP 时默认不注入 Tool Schema 做到 0 Token 零打扰；检测到可用 LSP 时自动挂载，支持 `forkagent.yml` `plugins.lsp-bridge.servers` 自定义覆盖）；
