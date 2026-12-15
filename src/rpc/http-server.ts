@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { PatternEvent } from "../agent/patterns/types.ts";
@@ -35,6 +36,13 @@ function jsonResponse(data: unknown, status = 200): Response {
   });
 }
 
+function safeTokenEqual(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided, "utf-8");
+  const b = Buffer.from(expected, "utf-8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
 /**
  * 启动零依赖 HTTP/SSE + JSON-RPC 2.0 + 内嵌 Web UI 服务（`bun start -- --serve`）
  */
@@ -44,11 +52,12 @@ export function startHttpRpcServer(
   const hostname = options.hostname ?? "127.0.0.1";
   const port = options.port ?? 4321;
   const requiredToken = options.token?.trim() || undefined;
+  const expectedBearer = requiredToken ? `Bearer ${requiredToken}` : undefined;
 
   const checkAuth = (req: Request): Response | null => {
-    if (!requiredToken) return null;
+    if (!expectedBearer) return null;
     const auth = req.headers.get("authorization") ?? "";
-    if (auth !== `Bearer ${requiredToken}`) {
+    if (!safeTokenEqual(auth, expectedBearer)) {
       return jsonResponse({ error: "Unauthorized: invalid Bearer token" }, 401);
     }
     return null;
@@ -80,12 +89,12 @@ export function startHttpRpcServer(
         req.method === "GET" &&
         url.pathname.startsWith("/api/attachments/")
       ) {
-        if (requiredToken) {
-          const queryToken = url.searchParams.get("token");
+        if (requiredToken && expectedBearer) {
+          const queryToken = url.searchParams.get("token") ?? "";
           const headerAuth = req.headers.get("authorization") ?? "";
           if (
-            queryToken !== requiredToken &&
-            headerAuth !== `Bearer ${requiredToken}`
+            !safeTokenEqual(queryToken, requiredToken) &&
+            !safeTokenEqual(headerAuth, expectedBearer)
           ) {
             return jsonResponse({ error: "Unauthorized: invalid token" }, 401);
           }
@@ -107,7 +116,13 @@ export function startHttpRpcServer(
         if (!existsSync(filePath) || !statSync(filePath).isFile()) {
           return jsonResponse({ error: "Attachment not found" }, 404);
         }
-        return new Response(Bun.file(filePath), { headers: CORS_HEADERS });
+        return new Response(Bun.file(filePath), {
+          headers: {
+            ...CORS_HEADERS,
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox",
+          },
+        });
       }
 
       // 其余 /rpc 与 /api/* 接口走可选 Bearer Token 鉴权

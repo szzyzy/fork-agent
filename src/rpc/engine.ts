@@ -42,6 +42,7 @@ import {
   type ReasoningEffortSetting,
 } from "../llm/types.ts";
 import type { PluginKernel } from "../plugin/kernel.ts";
+import type { LoopToolsService } from "../plugin/loop-tools-plugin.ts";
 import type { MemoryService } from "../plugin/memory-plugin.ts";
 import { SessionTree } from "../session/tree.ts";
 import { SnapshotManager } from "../snapshot/manager.ts";
@@ -250,6 +251,14 @@ export class RpcEngine {
       client: this.opts.client,
       fastModel: this.currentFastModel,
       userName: this.currentUserName,
+    });
+    const loopSvc = this.opts.plugins.getService<LoopToolsService>("loopTools");
+    loopSvc?.updateRuntime?.({
+      client: this.opts.client,
+      model: this.currentModel,
+      fastModel: this.currentFastModel,
+      config: this.opts.config,
+      getSession: () => this.session,
     });
   }
 

@@ -260,6 +260,16 @@ describe("Stage 7: Headless RPC（stdio JSON-RPC 2.0 + HTTP/SSE + Web UI）", ()
         method: "session.tree",
       });
       expect((treeRes as { result: { ascii: string } }).result.ascii).toContain("hello http");
+
+      // 校验附件安全响应头（nosniff + sandbox 防存储型 XSS）与常量时间鉴权
+      const { mkdirSync, writeFileSync } = await import("node:fs");
+      const attDir = join(workDir, ".forkagent", "attachments");
+      mkdirSync(attDir, { recursive: true });
+      writeFileSync(join(attDir, "sample.svg"), "<svg></svg>", "utf-8");
+      const attRes = await fetch(`${handle.url}/api/attachments/sample.svg?token=secret-123`);
+      expect(attRes.status).toBe(200);
+      expect(attRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(attRes.headers.get("content-security-policy")).toBe("sandbox");
     } finally {
       handle.stop();
     }
