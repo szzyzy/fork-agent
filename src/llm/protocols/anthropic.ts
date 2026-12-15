@@ -226,7 +226,10 @@ class AnthropicNativeClient implements LLMClient {
     let toolIndex = 0;
     const blockToToolIdx = new Map<number, number>();
 
-    for await (const rawData of parseSSEStream(res.body)) {
+    for await (const rawData of parseSSEStream(res.body, {
+      idleTimeoutMs: 90_000,
+      signal: request.signal,
+    })) {
       if (!rawData || rawData === "[DONE]") continue;
       let ev: Record<string, unknown>;
       try {

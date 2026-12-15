@@ -104,4 +104,72 @@ describe("parseSSEStream", () => {
       server.stop(true);
     }
   });
+
+  test("parseSSEStream 在半开静默连接时触发 idleTimeoutMs 防永久挂死", async () => {
+    const stalledStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"ok":1}\n\n'));
+        // 故意不关闭流也不再推送数据，模拟网关半开挂死
+      },
+    });
+    const received: string[] = [];
+    const run = async () => {
+      for await (const item of parseSSEStream(stalledStream, { idleTimeoutMs: 80 })) {
+        received.push(item);
+      }
+    };
+    await expect(run()).rejects.toThrow(/空闲超时/);
+    expect(received).toEqual(['{"ok":1}']);
+  });
+
+  test("OpenAICompatClient 遇旧网关不支持 stream_options(400) 自动降级重试并缓存", async () => {
+    let calls = 0;
+    let sawStreamOptionsOnSecond = true;
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        calls++;
+        const payload = (await req.json()) as Record<string, unknown>;
+        if (payload.stream_options !== undefined) {
+          return new Response("unknown field: stream_options", { status: 400 });
+        }
+        sawStreamOptionsOnSecond = payload.stream_options !== undefined;
+        return new Response(
+          'data: {"choices":[{"delta":{"content":"兼容通过"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          { headers: { "Content-Type": "text/event-stream" } },
+        );
+      },
+    });
+    try {
+      const client = new OpenAICompatClient({
+        apiKey: "test",
+        baseUrl: `http://127.0.0.1:${server.port}/v1`,
+        maxRetries: 1,
+        baseRetryDelayMs: 10,
+      });
+      let out = "";
+      for await (const ev of client.streamChat({
+        model: "legacy-model",
+        messages: [{ role: "user", content: "hi" }],
+      })) {
+        if (ev.type === "text_delta") out += ev.text;
+      }
+      expect(out).toBe("兼容通过");
+      expect(calls).toBe(2);
+      expect(sawStreamOptionsOnSecond).toBe(false);
+
+      // 第二次请求直接记忆不再带 stream_options（仅 1 次请求即成功）
+      out = "";
+      for await (const ev of client.streamChat({
+        model: "legacy-model",
+        messages: [{ role: "user", content: "hi again" }],
+      })) {
+        if (ev.type === "text_delta") out += ev.text;
+      }
+      expect(out).toBe("兼容通过");
+      expect(calls).toBe(3);
+    } finally {
+      server.stop(true);
+    }
+  });
 });

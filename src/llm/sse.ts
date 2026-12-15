@@ -7,8 +7,77 @@
  * 2. 一行 `data: {...}\n` 可能被拆成两半到达 -> 必须用 buffer 暂存未闭合的残余行
  * 3. 一个 chunk 里也可能一次包含多条 `data: ...` 事件
  */
+export interface ParseSSEOptions {
+  /** 单次 chunk 之间最大允许静默时长（毫秒），超时主动取消流并抛错防止半开连接永久挂死 */
+  idleTimeoutMs?: number;
+  /** 可选外部中止信号，触发时立即取消 reader 并退出 */
+  signal?: AbortSignal;
+}
+
+function readChunkWithGuard(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  options?: ParseSSEOptions,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  const idleMs = options?.idleTimeoutMs;
+  const signal = options?.signal;
+  if ((!idleMs || idleMs <= 0) && !signal) {
+    return reader.read();
+  }
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new Error("SSE 流已被中断"));
+  }
+
+  return new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      void reader.cancel().catch(() => {});
+      reject(err);
+    };
+
+    const onAbort = () => {
+      const reason = signal?.reason;
+      fail(reason instanceof Error ? reason : new Error("SSE 流已被中断"));
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    if (idleMs && idleMs > 0) {
+      timer = setTimeout(() => {
+        fail(new Error(`LLM 流式响应空闲超时 (${idleMs}ms 未收到任何数据)`));
+      }, idleMs);
+    }
+
+    reader.read().then(
+      (res) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(res);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      },
+    );
+  });
+}
+
 export async function* parseSSEStream(
   stream: ReadableStream<Uint8Array>,
+  options?: ParseSSEOptions,
 ): AsyncGenerator<string> {
   const reader = stream.getReader();
   const decoder = new TextDecoder("utf-8");
@@ -16,7 +85,7 @@ export async function* parseSSEStream(
 
   try {
     while (true) {
-      const { value, done } = await reader.read();
+      const { value, done } = await readChunkWithGuard(reader, options);
       if (done) break;
 
       // stream: true 告诉解码器：末尾如果出现不完整的多字节 UTF-8，暂存等下一个 chunk 拼齐

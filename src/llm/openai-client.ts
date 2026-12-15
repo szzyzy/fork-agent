@@ -75,9 +75,33 @@ export interface OpenAIClientConfig {
   maxRetries?: number;
   /** 指数退避初始延迟（毫秒），默认 600 */
   baseRetryDelayMs?: number;
+  /** 流式响应单 chunk 间最大静默超时（毫秒），默认 90000（防半开连接永久挂死） */
+  streamIdleTimeoutMs?: number;
 }
 
 const RETRYABLE_HTTP_STATUS = new Set([408, 429, 500, 502, 503, 504]);
+
+function parseRetryAfterMs(headerVal: string | null): number | null {
+  if (!headerVal) return null;
+  const trimmed = headerVal.trim();
+  if (!trimmed) return null;
+  const sec = Number(trimmed);
+  if (Number.isFinite(sec) && sec > 0) {
+    return Math.min(10_000, sec * 1000);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    if (delta > 0) return Math.min(10_000, delta);
+  }
+  return null;
+}
+
+function jitteredBackoffMs(baseMs: number, attempt: number): number {
+  const exp = baseMs * Math.pow(2, attempt);
+  const jitter = 0.8 + Math.random() * 0.4; // ±20% 防并发惊群
+  return Math.max(10, Math.round(exp * jitter));
+}
 
 function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0) return Promise.resolve();
@@ -163,8 +187,11 @@ export class OpenAICompatClient implements LLMClient {
   private readonly clientName: string;
   private readonly maxRetries: number;
   private readonly baseRetryDelayMs: number;
+  private readonly streamIdleTimeoutMs: number;
   /** 记录明确不支持 reasoning_effort 参数的模型，避免重复触发 HTTP 400 */
   private readonly unsupportedReasoningModels = new Set<string>();
+  /** 网关是否支持 stream_options（遇旧网关 400/422 时自动降级并缓存） */
+  private supportsStreamOptions = true;
 
   constructor(config: OpenAIClientConfig) {
     this.apiKey = config.apiKey;
@@ -173,6 +200,7 @@ export class OpenAICompatClient implements LLMClient {
     this.userAgent = config.userAgent ?? `${this.clientName}/0.3`;
     this.maxRetries = Math.max(0, config.maxRetries ?? 2);
     this.baseRetryDelayMs = Math.max(10, config.baseRetryDelayMs ?? 600);
+    this.streamIdleTimeoutMs = Math.max(0, config.streamIdleTimeoutMs ?? 90_000);
   }
 
   /**
@@ -253,8 +281,8 @@ export class OpenAICompatClient implements LLMClient {
       model: options.model,
       messages: options.messages.map(toOpenAIMessage),
       stream: true,
-      // 请求在最后一个 chunk 附带 token 用量（不支持该字段的服务通常会忽略）
-      stream_options: { include_usage: true },
+      // 请求在最后一个 chunk 附带 token 用量（旧网关若报 400/422 会自动降级剥离并缓存）
+      ...(this.supportsStreamOptions ? { stream_options: { include_usage: true } } : {}),
     };
 
     if (options.temperature !== undefined) {
@@ -283,6 +311,7 @@ export class OpenAICompatClient implements LLMClient {
 
     let requestBody = JSON.stringify(body);
     let strippedReasoningOnce = false;
+    let strippedStreamOptionsOnce = false;
     let response: Response | null = null;
     let lastError: Error | null = null;
 
@@ -323,6 +352,21 @@ export class OpenAICompatClient implements LLMClient {
           continue;
         }
 
+        // 兼容不支持 stream_options 的旧 OpenAI 兼容网关/本地推理服务：400/422 自动剥离并缓存
+        if (
+          !strippedStreamOptionsOnce &&
+          body.stream_options !== undefined &&
+          (res.status === 400 || res.status === 422) &&
+          /stream_options|include_usage/i.test(errorText)
+        ) {
+          strippedStreamOptionsOnce = true;
+          this.supportsStreamOptions = false;
+          delete body.stream_options;
+          requestBody = JSON.stringify(body);
+          attempt--;
+          continue;
+        }
+
         lastError = new Error(
           `LLM API 请求失败 (${res.status} ${res.statusText}): ${errorText.slice(0, 400)}`,
         );
@@ -331,11 +375,9 @@ export class OpenAICompatClient implements LLMClient {
           throw lastError;
         }
 
-        const retryAfterSec = Number(res.headers.get("retry-after"));
         const delayMs =
-          Number.isFinite(retryAfterSec) && retryAfterSec > 0
-            ? Math.min(10_000, retryAfterSec * 1000)
-            : this.baseRetryDelayMs * Math.pow(2, attempt);
+          parseRetryAfterMs(res.headers.get("retry-after")) ??
+          jitteredBackoffMs(this.baseRetryDelayMs, attempt);
         await sleepWithAbort(delayMs, options.signal);
       } catch (err) {
         if (options.signal?.aborted) {
@@ -350,7 +392,7 @@ export class OpenAICompatClient implements LLMClient {
           throw errObj;
         }
         await sleepWithAbort(
-          this.baseRetryDelayMs * Math.pow(2, attempt),
+          jitteredBackoffMs(this.baseRetryDelayMs, attempt),
           options.signal,
         );
       }
@@ -366,7 +408,10 @@ export class OpenAICompatClient implements LLMClient {
 
     let finishReason: string | null = null;
 
-    for await (const data of parseSSEStream(response.body)) {
+    for await (const data of parseSSEStream(response.body, {
+      idleTimeoutMs: this.streamIdleTimeoutMs,
+      signal: options.signal,
+    })) {
       let chunk: OpenAIChatChunk;
       try {
         chunk = JSON.parse(data) as OpenAIChatChunk;

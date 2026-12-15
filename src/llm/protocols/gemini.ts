@@ -183,7 +183,10 @@ class GeminiNativeClient implements LLMClient {
     let cachedInputTokens = 0;
     let completionTokens = 0;
 
-    for await (const rawData of parseSSEStream(res.body)) {
+    for await (const rawData of parseSSEStream(res.body, {
+      idleTimeoutMs: 90_000,
+      signal: request.signal,
+    })) {
       if (!rawData || rawData === "[DONE]") continue;
       let chunk: Record<string, unknown>;
       try {
