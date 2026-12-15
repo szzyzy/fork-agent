@@ -207,7 +207,14 @@ export class PluginKernel {
     }
     if (rec.enabled) return;
 
-    // 校验 requires：支持声明依赖前置插件名或服务名
+function removeOnce<T>(list: T[], item: T): void {
+  const idx = list.indexOf(item);
+  if (idx >= 0) list.splice(idx, 1);
+}
+
+/**
+ * 校验 requires：支持声明依赖前置插件名或服务名
+ */
     for (const dep of rec.plugin.requires ?? []) {
       const depPlugin = this.records.get(dep);
       const hasPluginReady = Boolean(depPlugin?.enabled);
@@ -246,10 +253,8 @@ export class PluginKernel {
             this.deps.tools.unregister(toolName);
             this.toolOwners.delete(toolName);
           }
-          const ti = rec.tools.indexOf(toolName);
-          if (ti >= 0) rec.tools.splice(ti, 1);
-          const di = rec.disposers.indexOf(dispose);
-          if (di >= 0) rec.disposers.splice(di, 1);
+          removeOnce(rec.tools, toolName);
+          removeOnce(rec.disposers, dispose);
         };
         rec.disposers.push(dispose);
         return dispose;
@@ -270,6 +275,8 @@ export class PluginKernel {
             this.deps.hooks.unregister(hookName);
             this.hookOwners.delete(hookName);
           }
+          removeOnce(rec.hooks, hookName);
+          removeOnce(rec.disposers, dispose);
         };
         rec.disposers.push(dispose);
         return dispose;
@@ -295,6 +302,7 @@ export class PluginKernel {
             this.deps.patterns?.unregister(key);
             this.patternOwners.delete(key);
           }
+          removeOnce(rec.disposers, dispose);
         };
         rec.disposers.push(dispose);
         return dispose;
@@ -323,6 +331,8 @@ export class PluginKernel {
             this.commands.delete(key);
             this.commandOwners.delete(key);
           }
+          removeOnce(rec.commands, normalizedName);
+          removeOnce(rec.disposers, dispose);
         };
         rec.disposers.push(dispose);
         return dispose;
@@ -342,6 +352,8 @@ export class PluginKernel {
             this.services.delete(serviceName);
             this.serviceOwners.delete(serviceName);
           }
+          removeOnce(rec.services, serviceName);
+          removeOnce(rec.disposers, dispose);
         };
         rec.disposers.push(dispose);
         return dispose;
@@ -402,61 +414,75 @@ export class PluginKernel {
       throw new Error(`未找到插件 "${name}"`);
     }
 
+    const previousPlugin = rec.plugin;
     const filePath = rec.plugin.filePath;
     const source = rec.plugin.source;
     const unmounted = await this.unmount(name);
-
-    let reloadedFromDisk = false;
-    if (filePath && existsSync(filePath)) {
-      // Bun 的模块缓存会忽略 file://?t=... 查询参数；
-      // 在同目录写一次性临时文件导入后立即删除，既 100% 绕过缓存又保持相对 import 路径不变。
-      const ext = extname(filePath) || ".ts";
-      const stem = basename(filePath, ext);
-      const tempFile = join(
-        dirname(filePath),
-        `.${stem}.reload-${Date.now()}-${Math.random().toString(36).slice(2, 6)}${ext}`,
-      );
-      try {
-        writeFileSync(tempFile, readFileSync(filePath, "utf-8"), "utf-8");
-        const mod = (await import(pathToFileURL(tempFile).href)) as {
-          default?: ForkPlugin;
-        };
-        const fresh = mod.default;
-        if (
-          !fresh ||
-          typeof fresh.name !== "string" ||
-          typeof fresh.setup !== "function"
-        ) {
-          throw new Error(`热重载失败: ${filePath} 未默认导出有效的 ForkPlugin`);
-        }
-        rec.plugin = { ...fresh, source, filePath };
-        reloadedFromDisk = true;
-      } finally {
-        try {
-          if (existsSync(tempFile)) unlinkSync(tempFile);
-        } catch {
-          // 忽略清理异常
-        }
-      }
-    }
-
-    // 按卸载的反序重新挂载（先挂自身，再恢复被级联卸载的下游插件）
     const toRemount = [...unmounted].reverse();
     if (!toRemount.includes(name)) toRemount.unshift(name);
-    for (const target of toRemount) {
-      await this.mount(target);
-    }
 
-    return { reloadedFromDisk, remounted: toRemount };
+    let reloadedFromDisk = false;
+    try {
+      if (filePath && existsSync(filePath)) {
+        // Bun 的模块缓存会忽略 file://?t=... 查询参数；
+        // 在同目录写一次性临时文件导入后立即删除，既 100% 绕过缓存又保持相对 import 路径不变。
+        const ext = extname(filePath) || ".ts";
+        const stem = basename(filePath, ext);
+        const tempFile = join(
+          dirname(filePath),
+          `.${stem}.reload-${Date.now()}-${Math.random().toString(36).slice(2, 6)}${ext}`,
+        );
+        try {
+          writeFileSync(tempFile, readFileSync(filePath, "utf-8"), "utf-8");
+          const mod = (await import(pathToFileURL(tempFile).href)) as {
+            default?: ForkPlugin;
+          };
+          const fresh = mod.default;
+          if (
+            !fresh ||
+            typeof fresh.name !== "string" ||
+            typeof fresh.setup !== "function"
+          ) {
+            throw new Error(`热重载失败: ${filePath} 未默认导出有效的 ForkPlugin`);
+          }
+          rec.plugin = { ...fresh, source, filePath };
+          reloadedFromDisk = true;
+        } finally {
+          try {
+            if (existsSync(tempFile)) unlinkSync(tempFile);
+          } catch {
+            // 忽略清理异常
+          }
+        }
+      }
+
+      // 按卸载的反序重新挂载（先挂自身，再恢复被级联卸载的下游插件）
+      for (const target of toRemount) {
+        await this.mount(target);
+      }
+
+      return { reloadedFromDisk, remounted: toRemount };
+    } catch (err) {
+      // 原子回滚：磁盘新版语法错误或 setup 抛错时自动恢复旧版插件及下游依赖，避免整个会话插件失联
+      rec.plugin = previousPlugin;
+      for (const target of toRemount) {
+        await this.mount(target).catch(() => {});
+      }
+      throw err;
+    }
   }
 
   /**
-   * 退出时清理全部已挂载插件（释放子进程、句柄等）
+   * 退出时清理全部已挂载插件（逐个隔离异常，确保单插件清理失败不阻塞释放其余子进程/句柄）
    */
   async disposeAll(): Promise<void> {
     const names = [...this.records.keys()].reverse();
     for (const name of names) {
-      await this.unmount(name);
+      try {
+        await this.unmount(name);
+      } catch {
+        // 单插件清理失败绝不影响后续插件释放资源
+      }
     }
   }
 

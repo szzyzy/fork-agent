@@ -270,5 +270,60 @@ describe("Mini-Cordis 插件内核 (PluginKernel)", () => {
     const res = await kernel.reload("live-ext");
     expect(res.reloadedFromDisk).toBe(true);
     expect(kernel.getCommand("/ver")?.desc).toBe("v2-reloaded");
+
+    // 回归：磁盘新版代码写坏时，reload() 抛错并自动回滚恢复旧版 v2-reloaded，不致插件失联
+    await writeFile(pluginFile, `export default { name: "live-ext", description: "broken" };`);
+    await expect(kernel.reload("live-ext")).rejects.toThrow("未默认导出有效的 ForkPlugin");
+    expect(kernel.getCommand("/ver")?.desc).toBe("v2-reloaded");
+  });
+
+  test("手动调用 hook/command/service disposer 同步清理元数据，且 disposeAll 隔离单插件异常", async () => {
+    const kernel = new PluginKernel({
+      cwd: workDir,
+      tools: new ToolRegistry(),
+      hooks: new HookManager(),
+    });
+    let disposeHook!: () => void;
+    let disposeCmd!: () => void;
+    let disposeSvc!: () => void;
+    let cleanedSecond = false;
+
+    await kernel.register(
+      definePlugin({
+        name: "dyn",
+        description: "dynamic disposers",
+        setup(ctx) {
+          disposeHook = ctx.registerHook({ name: "dyn-h", description: "h" });
+          disposeCmd = ctx.registerCommand({ name: "/dyn", desc: "c", execute() {} });
+          disposeSvc = ctx.provide("dyn-svc", { ok: true });
+          ctx.onDispose(() => {
+            cleanedSecond = true;
+          });
+        },
+      }),
+    );
+    await kernel.register(
+      definePlugin({
+        name: "bad-dispose",
+        description: "throws on dispose",
+        setup(ctx) {
+          ctx.onDispose(() => {
+            throw new Error("boom on dispose");
+          });
+        },
+      }),
+    );
+
+    disposeHook();
+    disposeCmd();
+    disposeSvc();
+    const summary = kernel.list().find((p) => p.name === "dyn")!;
+    expect(summary.hooks).toEqual([]);
+    expect(summary.commands).toEqual([]);
+    expect(summary.services).toEqual([]);
+
+    // bad-dispose 在逆序中先于 dyn 卸载并抛错，dyn 仍必须正常完成清理
+    await kernel.disposeAll();
+    expect(cleanedSecond).toBe(true);
   });
 });
