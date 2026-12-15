@@ -17,9 +17,9 @@ export function resolveContextWindowInfo(options: {
   session: SessionTree;
   systemPrompt: string;
   toolDefinitions: ToolDefinition[];
-  lastReportedWindowTokens: number;
+  lastReportedWindowTokens: number | null | undefined;
 }): ContextWindowInfo {
-  if (options.lastReportedWindowTokens > 0) {
+  if (typeof options.lastReportedWindowTokens === "number" && options.lastReportedWindowTokens > 0) {
     return { tokens: options.lastReportedWindowTokens, source: "api" };
   }
   const persisted = options.session.getHeadWindowTokens();
@@ -63,7 +63,7 @@ export async function maybeAutoCompact(options: {
   fastModel: string;
   systemPrompt: string;
   toolDefinitions: ToolDefinition[];
-  lastReportedWindowTokens: number;
+  lastReportedWindowTokens: number | null | undefined;
   maxTokens: number;
   compactThreshold: number;
   keepRecentMessages: number;

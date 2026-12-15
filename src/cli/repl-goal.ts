@@ -43,7 +43,7 @@ export interface ReplGoalHandlerContext {
   syncWindowTokensFromSession: () => void;
   getPermissionMode: () => PermissionMode;
   unlockPlanMode: () => void;
-  recordTurnUsage: (res: RunTurnResult) => void;
+  recordTurnUsage: (res: Awaited<ReturnType<typeof runAgentTurn>>) => void;
   bindTurnActivity: (
     prefix?: string,
   ) => ((activity: AiActivityInfo | null) => void) | undefined;
