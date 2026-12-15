@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { parseYaml, type YamlValue } from "../../config/yaml.ts";
 import { getBuiltinAssetsRoot } from "../../embedded-assets.ts";
@@ -384,7 +384,7 @@ async function runAtomicStepOnce(
     };
   }
 
-  // llm
+  // llm：捕获瞬态异常转为失败结果，确保 retry / continueOnError / parallel 兄弟隔离均生效
   const renderedPrompt = interpolateTemplate(node.prompt ?? "", vars);
   const targetModel =
     node.model === "fast"
@@ -392,19 +392,33 @@ async function runAtomicStepOnce(
       : node.model && node.model !== "brain"
         ? node.model
         : ctx.model;
-  const llmRes = await completeText({
-    client: ctx.client,
-    model: targetModel,
-    prompt: renderedPrompt,
-    temperature: 0.2,
-    signal: ctx.signal,
-  });
-  if (llmRes.usage) events.push({ type: "usage", usage: llmRes.usage });
-  events.push({ type: "text_delta", text: `${llmRes.text}\n` });
-  return {
-    result: { id: node.id, ok: true, output: llmRes.text },
-    events,
-  };
+  try {
+    const llmRes = await completeText({
+      client: ctx.client,
+      model: targetModel,
+      prompt: renderedPrompt,
+      temperature: 0.2,
+      signal: ctx.signal,
+    });
+    if (llmRes.usage) events.push({ type: "usage", usage: llmRes.usage });
+    events.push({ type: "text_delta", text: `${llmRes.text}\n` });
+    return {
+      result: { id: node.id, ok: true, output: llmRes.text },
+      events,
+    };
+  } catch (err) {
+    if (ctx.signal?.aborted) {
+      return {
+        result: { id: node.id, ok: false, output: "[已中止] LLM 节点被用户中断" },
+        events,
+      };
+    }
+    const errMsg = err instanceof Error ? err.message : String(err);
+    return {
+      result: { id: node.id, ok: false, output: `LLM 节点失败: ${errMsg}` },
+      events,
+    };
+  }
 }
 
 async function runAtomicStepWithRetry(
@@ -462,11 +476,13 @@ export const workflowPattern: AgentPattern = {
     const { wfName, wfInput, customVars } = parseWorkflowInvocation(rawSpec);
 
     const workflows = discoverWorkflows(ctx.cwd);
+    const directPath = wfName ? resolve(ctx.cwd, wfName) : "";
+    const isDirectFile = Boolean(
+      directPath && existsSync(directPath) && statSync(directPath).isFile(),
+    );
     const wf =
       workflows.find((w) => w.name === wfName) ??
-      (wfName && existsSync(resolve(ctx.cwd, wfName))
-        ? loadWorkflowFile(resolve(ctx.cwd, wfName), "project")
-        : undefined);
+      (isDirectFile ? loadWorkflowFile(directPath, "project") : undefined);
 
     if (!wf) {
       const available =

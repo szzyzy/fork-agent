@@ -16,6 +16,7 @@
 - **统一 Shell 进程组执行内核 `runShellCommand`（防孙进程孤儿与超时挂死）**（`src/tools/shell-exec.ts`、`src/tools/builtin.ts`、`src/agent/goal-runner.ts`、`src/agent/patterns/workflow.ts`、`tests/shell-exec.test.ts`）：收敛 3 处重复的 `bash -lc` 子进程管理逻辑，基于 POSIX 独立进程组（`detached: true` + `process.kill(-pid)` + `SIGKILL` 升级兜底）在超时或 `Ctrl+C` 时连同孙进程整棵进程树秒级回收，并施加单路 2MB 输出上限防 OOM。
 
 ### 修复
+- **Workflow `llm` 节点容错重试与目录路径守卫**（`src/agent/patterns/workflow.ts`、`tests/patterns.test.ts`）：捕获 `llm` 节点瞬态异常转为结构化失败结果，使 `retry`、`continueOnError` 与 `parallel` 兄弟节点隔离真正生效；直接传路径加载工作流时校验 `isFile()` 防止传入目录名触发 `EISDIR`。
 - **手写 YAML 解析器边界修复（列表行尾注释、`|-`/`>-` 块标量与引号键名）**（`src/config/yaml.ts`、`tests/yaml.test.ts`）：修复块级列表项未剥离行尾 `#` 注释、不支持 `|-`/`|+`/`>-`/`>+` 块标量修饰符及带引号键名残留引号的问题，提升 `forkagent.yml`、`workflows/*.yml` 与 Spec Frontmatter 兼容性。
 - **加固 Plan 只读模式 `isReadOnlyBashCommand` 防副作用绕过**（`src/agent/permission.ts`、`tests/permission-readonly.test.ts`）：表驱动拦截 `git branch <new>` / `git branch -f` 建/移分支、`git diff/log/show --output=` 写文件、`rg --pre` 外部命令执行与 `tree -o` 输出写盘；同时将 `savePermissionRulesToFile` 临时文件名改为 PID+时间戳防并发写冲突。
 - **Bad-Case 沉淀脱敏规则扩展与压缩边界过滤**（`src/eval/bad-case-capture.ts`、`tests/bad-case-capture.test.ts`）：补充脱敏 Google `AIza...`、GitHub Fine-Grained `github_pat_...`、URL 嵌入式账号密码、PEM 私钥与 Windows `C:\Users\...` 路径，防止 `--save-repo` 意外泄露凭据；`extractLastUserQuery` 自动跳过 `<context_compaction>` 摘要节点以准确提取真实用户提问。

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HookManager } from "../src/agent/hooks.ts";
@@ -332,5 +332,64 @@ describe("多范式 Agent 执行引擎 (PatternRegistry + 4 大模式)", () => {
       "---\nname: deep-review\ndescription: 深度评审\npattern: reflexion\n---\n\n正文",
     );
     expect(skill.pattern).toBe("reflexion");
+  });
+
+  test("workflow llm 节点瞬态抛错支持 retry 重试，且传入目录名不触发 EISDIR", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "forkagent-wf-retry-"));
+    try {
+      mkdirSync(join(dir, ".forkagent", "workflows"), { recursive: true });
+      writeFileSync(
+        join(dir, ".forkagent", "workflows", "flaky.yml"),
+        [
+          "name: flaky",
+          "description: 测试 llm 节点重试",
+          "steps:",
+          "  - id: ask",
+          "    type: llm",
+          "    retry: 1",
+          "    retry_delay_ms: 10",
+          "    prompt: say hi",
+        ].join("\n"),
+        "utf-8",
+      );
+
+      let attempts = 0;
+      const flakyClient: LLMClient = {
+        async *streamChat() {
+          attempts++;
+          if (attempts === 1) throw new Error("transient 503");
+          yield { type: "text_delta", text: "recovered-ok" };
+          yield { type: "done", finishReason: "stop" };
+        },
+      };
+
+      const events = await collectEvents(
+        workflowPattern.run({
+          client: flakyClient,
+          model: "brain",
+          messages: [{ role: "user", content: "flaky" }],
+          tools: new ToolRegistry(),
+          cwd: dir,
+          patternArgs: "flaky",
+        }),
+      );
+      expect(attempts).toBe(2);
+      expect(events.some((e) => e.type === "text_delta" && e.text.includes("recovered-ok"))).toBe(true);
+
+      // 传入 "." 目录作为工作流名时，应优雅提示未找到而非抛 EISDIR
+      const dirEvents = await collectEvents(
+        workflowPattern.run({
+          client: flakyClient,
+          model: "brain",
+          messages: [{ role: "user", content: "." }],
+          tools: new ToolRegistry(),
+          cwd: dir,
+          patternArgs: ".",
+        }),
+      );
+      expect(dirEvents.some((e) => e.type === "text_delta" && e.text.includes("未找到名为"))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
