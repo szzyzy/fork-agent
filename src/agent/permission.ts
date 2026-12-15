@@ -214,7 +214,7 @@ export function savePermissionRulesToFile(
     nextText = trimmed ? `${trimmed}\n\n${newBlock}\n` : `${newBlock}\n`;
   }
 
-  const tmp = `${filePath}.tmp`;
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   writeFileSync(tmp, nextText, "utf-8");
   renameSync(tmp, filePath);
 }
@@ -267,6 +267,72 @@ const READONLY_BASH_PREFIXES = [
   "git rev-parse",
 ];
 
+const READONLY_GIT_BRANCH_FLAGS = new Set([
+  "-a",
+  "--all",
+  "-r",
+  "--remotes",
+  "-v",
+  "-vv",
+  "--verbose",
+  "--list",
+  "--show-current",
+  "--abbrev",
+  "--no-abbrev",
+  "--merged",
+  "--no-merged",
+  "--contains",
+  "--no-contains",
+  "--sort",
+  "--format",
+  "--color",
+  "--no-color",
+]);
+
+function isReadOnlyGitBranchArgs(trimmed: string): boolean {
+  const rest = trimmed.slice("git branch".length).trim();
+  if (!rest) return true;
+  const tokens = rest.split(/\s+/);
+  for (const tok of tokens) {
+    if (tok === "--list") return true;
+    if (tok.startsWith("-")) {
+      const flagName = tok.split("=")[0]!;
+      if (!READONLY_GIT_BRANCH_FLAGS.has(flagName)) return false;
+      continue;
+    }
+    // 非 --list 场景下出现位置参数（如 `git branch new-name`）会创建新分支，属写操作
+    return false;
+  }
+  return true;
+}
+
+const READONLY_BASH_SIDE_EFFECT_GUARDS: Array<{
+  match: RegExp;
+  isAllowed: (trimmed: string) => boolean;
+}> = [
+  {
+    match: /^find(?:\s|$)/,
+    isAllowed: (t) =>
+      !/(?:^|\s)-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)(?:\s|$)/.test(t),
+  },
+  {
+    match: /^git\s+branch(?:\s|$)/,
+    isAllowed: isReadOnlyGitBranchArgs,
+  },
+  {
+    match: /^git\s+(?:diff|log|show)(?:\s|$)/,
+    isAllowed: (t) => !/(?:^|\s)--output(?:=|\s|$)/.test(t),
+  },
+  {
+    match: /^rg(?:\s|$)/,
+    isAllowed: (t) => !/(?:^|\s)--pre(?:=|\s|$)/.test(t),
+  },
+  {
+    match: /^tree(?:\s|$)/,
+    isAllowed: (t) => !/(?:^|\s)-o(?:\s|$)/.test(t),
+  },
+];
+
 export function isReadOnlyBashCommand(command: string): boolean {
   const trimmed = command.trim();
   if (!trimmed) return false;
@@ -276,20 +342,11 @@ export function isReadOnlyBashCommand(command: string): boolean {
     (prefix) => trimmed === prefix || trimmed.startsWith(`${prefix} `),
   );
   if (!matched) return false;
-  // 拦截自带写/删副作用的参数（find -delete/-exec、git branch -d/-D/-m/-M）
-  if (
-    /^find(?:\s|$)/.test(trimmed) &&
-    /(?:^|\s)-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)(?:\s|$)/.test(
-      trimmed,
-    )
-  ) {
-    return false;
-  }
-  if (
-    /^git\s+branch(?:\s|$)/.test(trimmed) &&
-    /(?:^|\s)(?:-[dDmMcC]|--delete|--move|--copy)(?:\s|$)/.test(trimmed)
-  ) {
-    return false;
+  // 表驱动拦截自带写/删/执行副作用的参数
+  for (const guard of READONLY_BASH_SIDE_EFFECT_GUARDS) {
+    if (guard.match.test(trimmed) && !guard.isAllowed(trimmed)) {
+      return false;
+    }
   }
   return true;
 }
