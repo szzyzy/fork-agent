@@ -303,7 +303,7 @@ export class FastModelHealthTracker {
  */
 export class HealthObservingLLMClient implements LLMClient {
   constructor(
-    private readonly inner: LLMClient,
+    public readonly inner: LLMClient,
     public readonly tracker: FastModelHealthTracker,
   ) {}
 
@@ -331,13 +331,20 @@ export class HealthObservingLLMClient implements LLMClient {
   }
 }
 
-/** 若 client 为 HealthObservingLLMClient 则提取其追踪器 */
+/** 沿装饰器链递归提取 FastModelHealthTracker（兼容 FallbackLLMClient 等任意外层包装顺序） */
 export function getFastModelHealthTracker(
   client: LLMClient,
 ): FastModelHealthTracker | undefined {
-  return client instanceof HealthObservingLLMClient
-    ? client.tracker
-    : undefined;
+  let cursor: unknown = client;
+  const seen = new Set<unknown>();
+  while (cursor && typeof cursor === "object" && !seen.has(cursor)) {
+    seen.add(cursor);
+    if (cursor instanceof HealthObservingLLMClient) {
+      return cursor.tracker;
+    }
+    cursor = "inner" in cursor ? (cursor as { inner?: unknown }).inner : undefined;
+  }
+  return undefined;
 }
 
 /**

@@ -262,5 +262,11 @@ describe("小脑健康监测与底栏告警（严格防误报/错报）", () => 
     tracker.reset();
     expect(isFastModelFatallyUnhealthy(observed)).toBe(false);
     expect(resolveHealthyFastModel(observed, "new-fast", "brain-main")).toBe("new-fast");
+
+    // 回归：FallbackLLMClient 包裹在 HealthObservingLLMClient 外层时仍能穿透识别健康追踪器
+    const { FallbackLLMClient } = await import("../src/llm/fallback-client.ts");
+    const wrapped = new FallbackLLMClient({ inner: observed, fallbackModels: [] });
+    tracker.recordFailure(new Error("HTTP 401 unauthorized"));
+    expect(isFastModelFatallyUnhealthy(wrapped)).toBe(true);
   });
 });

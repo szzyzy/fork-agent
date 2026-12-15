@@ -25,6 +25,7 @@ export class MultiProviderLLMClient implements LLMClient {
   private readonly cwd?: string;
   private readonly protocols: ProtocolRegistry;
   private readonly clientCache = new Map<string, LLMClient>();
+  private readonly pendingClients = new Map<string, Promise<LLMClient>>();
 
   constructor(opts: MultiProviderClientOptions) {
     this.providers = new Map(
@@ -64,6 +65,9 @@ export class MultiProviderLLMClient implements LLMClient {
     const cached = this.clientCache.get(key);
     if (cached) return cached;
 
+    const inflight = this.pendingClients.get(key);
+    if (inflight) return inflight;
+
     const cfg = this.providers.get(key);
     if (!cfg) {
       throw new Error(
@@ -71,10 +75,16 @@ export class MultiProviderLLMClient implements LLMClient {
       );
     }
 
-    const adapter = await this.protocols.resolve(cfg.api || "openai", this.cwd);
-    const client = adapter.createClient(cfg);
-    this.clientCache.set(key, client);
-    return client;
+    const creating = (async () => {
+      const adapter = await this.protocols.resolve(cfg.api || "openai", this.cwd);
+      const client = adapter.createClient(cfg);
+      this.clientCache.set(key, client);
+      return client;
+    })().finally(() => {
+      this.pendingClients.delete(key);
+    });
+    this.pendingClients.set(key, creating);
+    return creating;
   }
 
   async *streamChat(request: ChatRequest): AsyncGenerator<StreamEvent> {

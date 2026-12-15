@@ -32,7 +32,7 @@ export interface FallbackLLMClientOptions {
  * - AbortSignal 主动取消时立即终止，不触发容灾切换。
  */
 export class FallbackLLMClient implements LLMClient {
-  private readonly inner: LLMClient;
+  public readonly inner: LLMClient;
   private readonly resolveFallbacks: (requestedModel: string) => string[];
   private readonly onFallback?: (info: FallbackEventInfo) => void;
 
