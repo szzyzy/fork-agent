@@ -9,6 +9,7 @@
 - **产品设计与开源 Agent 横向对比文档**（`docs/ARCHITECTURE_AND_DESIGN.md`、`src/embedded-assets.ts`、`README.md`）：系统梳理 ForkAgent 五大核心设计理念、四层无环架构映射及与 Pi/OMP、OpenCode、Aider、Codex CLI、Cline、OpenHands 等主流开源 Agent 的多维对比，并内嵌至 `--doc` 本地文档中心。
 
 ### 优化
+- **Task Eval 沙箱执行器接入统一进程组回收与容错 JSON 解析**（`src/eval/task-harness.ts`）：`createLiveCliTaskRunner` 改用 `runExecProcess(process.execPath, ...)` 替代裸 `Bun.spawn("bun")` 与 `proc.kill()`，兼容非登录 Shell 无 `bun` PATH 的环境、防止超时孙进程挂死沙箱，并捕获尾段非合法 JSON 输出防止评测中断。
 - **`batch_read` 大文件/二进制防护与 `git_info` 接入统一超时进程组内核**（`src/tools/{batch-read,git-info}.ts`、`tests/builtin-tools-edge.test.ts`）：为 `batch_read` 补齐 10MB 单文件上限与 NUL 字节二进制跳过；`git_info` 复用 `runExecProcess` 补齐 20s 超时与进程组中断回收，防止大仓或 `.git/index.lock` 挂死。
 - **LLM 装饰器链穿透提取健康追踪器与多提供商并发懒加载互斥**（`src/llm/{health,fallback-client,multi-client}.ts`、`tests/fast-model-health.test.ts`）：`getFastModelHealthTracker()` 改为沿 `inner` 装饰器链递归查找，彻底解耦 `FallbackLLMClient` 与 `HealthObservingLLMClient` 的嵌套顺序；`MultiProviderLLMClient` 新增 `pendingClients` 并发互斥锁，避免首轮并发请求重复实例化同一厂商协议客户端。
 - **CLI 子代理接入统一进程组执行内核与 Worktree 残留自动 prune**（`src/tools/shell-exec.ts`、`src/subagent/{cli-backend,worktree}.ts`、`tests/shell-exec.test.ts`）：抽离 `runExecProcess`（支持 `stdinText` + EPIPE 防护 + POSIX 进程组级联终止），彻底消除外部 CLI 子代理超时/中断后孙进程孤儿挂死；`removeSubagentWorktree` 移除失败时自动 `git worktree prune` 防止分支锁死。

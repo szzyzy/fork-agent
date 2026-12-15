@@ -17,6 +17,7 @@ import {
   type VerifyCommandResult,
 } from "../agent/goal-verifier.ts";
 import { formatUsd } from "../llm/pricing.ts";
+import { runExecProcess } from "../tools/shell-exec.ts";
 
 export type EvalTaskCategory = "bugfix" | "feature" | "refactor" | "test";
 
@@ -184,38 +185,21 @@ export function createLiveCliTaskRunner(params: {
       cliArgs.push("--max-cost", String(params.maxCostUsd));
     }
 
-    const proc = Bun.spawn(["bun", ...cliArgs], {
-      cwd: sandboxDir,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-
     const timeoutMs = params.timeoutMs ?? 240_000;
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        proc.kill();
-      } catch {
-        // 忽略
-      }
-    }, timeoutMs);
-
+    const execRes = await runExecProcess(process.execPath, cliArgs, {
+      cwd: sandboxDir,
+      timeoutMs,
+    });
+    if (execRes.timedOut) {
+      return { error: `CLI 执行超时 (${timeoutMs}ms)`, stopReason: "timeout" };
+    }
+    const jsonMatch = execRes.stdout.match(/\{[\s\S]*\}\s*$/);
+    if (!jsonMatch) {
+      return {
+        error: `无法解析 CLI JSON 输出: ${(execRes.stderr || execRes.stdout).trim().slice(0, 240)}`,
+      };
+    }
     try {
-      const [stdout, stderr] = await Promise.all([
-        new Response(proc.stdout).text(),
-        new Response(proc.stderr).text(),
-        proc.exited,
-      ]);
-      if (timedOut) {
-        return { error: `CLI 执行超时 (${timeoutMs}ms)`, stopReason: "timeout" };
-      }
-      const jsonMatch = stdout.match(/\{[\s\S]*\}\s*$/);
-      if (!jsonMatch) {
-        return {
-          error: `无法解析 CLI JSON 输出: ${(stderr || stdout).trim().slice(0, 240)}`,
-        };
-      }
       const parsed = JSON.parse(jsonMatch[0]) as {
         rounds?: number;
         totalSteps?: number;
@@ -232,8 +216,10 @@ export function createLiveCliTaskRunner(params: {
         rollbackCount: Array.isArray(parsed.rollbacks) ? parsed.rollbacks.length : 0,
         error: parsed.error,
       };
-    } finally {
-      clearTimeout(timer);
+    } catch (err) {
+      return {
+        error: `CLI JSON 报告解析失败: ${err instanceof Error ? err.message : String(err)}`,
+      };
     }
   };
 }
