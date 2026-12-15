@@ -14,6 +14,7 @@
 - **统一 Shell 进程组执行内核 `runShellCommand`（防孙进程孤儿与超时挂死）**（`src/tools/shell-exec.ts`、`src/tools/builtin.ts`、`src/agent/goal-runner.ts`、`src/agent/patterns/workflow.ts`、`tests/shell-exec.test.ts`）：收敛 3 处重复的 `bash -lc` 子进程管理逻辑，基于 POSIX 独立进程组（`detached: true` + `process.kill(-pid)` + `SIGKILL` 升级兜底）在超时或 `Ctrl+C` 时连同孙进程整棵进程树秒级回收，并施加单路 2MB 输出上限防 OOM。
 
 ### 修复
+- **核心文件工具边界加固（`read`/`write`/`edit`/`grep`/`glob`）**（`src/tools/builtin.ts`、`tests/builtin-tools-edge.test.ts`）：`read` 自动拦截含 NUL 字节的二进制文件避免垃圾字符污染上下文；`write` 对目录目标返回清晰错误不抛 `EISDIR`；`edit` 自动兼容 CRLF 文件的 LF 片段匹配并保留原文件 `\r\n` 换行风格；`grep`/`glob` 扫描循环响应 `AbortSignal` 即时中断。
 - **Streamable HTTP MCP 会话过期（HTTP 404）自动重建与 SSE 超时防护**（`src/mcp/http-client.ts`、`tests/mcp.test.ts`）：遵循 MCP 2025-03-26 规范，当携带 `Mcp-Session-Id` 收到 404 时自动清空旧会话、重新 `initialize` 握手并透明重试一次；补充 `connect()` 并发互斥锁与 `parseSSEStream` 空闲超时/中断透传。
 - **修复 `bun run typecheck` 在零依赖环境因 `TS2688` 提前退出导致“假通过”的根因**（`scripts/typecheck.ts`、`tsconfig.json`）：无 `node_modules/bun-types` 时自动生成临时 tsconfig（`types: []` + `lib: ["ESNext", "DOM"]` + `allowImportingTsExtensions: true`）对全量 `src/**/*.ts` 执行真实静态类型检查，彻底杜绝未声明变量、错误字段访问与契约漂移漏网。
 - **清理 12 处全仓静态与运行态隐患**（`src/cli/slash-handlers/{session,eval}.ts`、`src/llm/{complete,model-probe}.ts`、`src/snapshot/manager.ts`、`src/cli/{commands,debugger,prompt-input,repl-state,repl-turn-pipeline}.ts`、`src/rpc/{http,stdio}-server.ts`）：修复 `/restore` 读取不存在的 `restored.removed`（改为 `restored.deleted`）、`/eval capture` 漏传 `systemPrompt`、`completeText` 透传 `maxTokens` 生效于小脑错误诊断、RPC 事件回调对齐 `PatternEvent` 及多处严格空值/类型边界。

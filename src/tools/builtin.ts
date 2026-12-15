@@ -77,6 +77,12 @@ export const readTool: Tool = {
 
     const file = Bun.file(absPath);
     const content = await file.text();
+    if (content.slice(0, 8192).includes("\x00")) {
+      return {
+        output: `Error: 目标文件包含 NUL 字节，疑似二进制文件，无法按纯文本读取: ${absPath}`,
+        isError: true,
+      };
+    }
     const lines = content.split(/\r?\n/);
     const offset = Math.max(1, Number(args.offset) || 1);
     const limit = Math.max(1, Number(args.limit) || 200);
@@ -130,6 +136,17 @@ export const writeTool: Tool = {
     }
 
     const absPath = resolveToolPath(ctx.cwd, targetPath);
+    try {
+      const existing = await stat(absPath);
+      if (existing.isDirectory()) {
+        return {
+          output: `Error: 目标路径是目录而非文件，无法写入: ${absPath}`,
+          isError: true,
+        };
+      }
+    } catch {
+      // 文件尚不存在，正常创建
+    }
     await mkdir(dirname(absPath), { recursive: true });
     const bytes = await Bun.write(absPath, args.content);
     const lineCount = args.content.split(/\r?\n/).length;
@@ -240,12 +257,25 @@ export const editTool: Tool = {
     }
 
     let content = await file.text();
+    const fileHasCrlf = content.includes("\r\n");
     let totalReplaced = 0;
 
     // 原子批量校验并按序应用，任意一处失败则整文件不写入
     for (let i = 0; i < editItems.length; i++) {
       const item = editItems[i]!;
-      const occurrences = content.split(item.oldText).length - 1;
+      let targetOld = item.oldText;
+      let targetNew = item.newText;
+      let occurrences = content.split(targetOld).length - 1;
+      // 兼容 CRLF 源码文件：模型基于 read 输出的 LF 片段自动适配 \r\n 并保持原文件换行风格
+      if (occurrences === 0 && fileHasCrlf && !targetOld.includes("\r\n") && targetOld.includes("\n")) {
+        const crlfOld = targetOld.replace(/\n/g, "\r\n");
+        const crlfOcc = content.split(crlfOld).length - 1;
+        if (crlfOcc > 0) {
+          targetOld = crlfOld;
+          targetNew = targetNew.replace(/\r?\n/g, "\r\n");
+          occurrences = crlfOcc;
+        }
+      }
       if (occurrences === 0) {
         const hint = findNearestEditHint(content, item.oldText);
         return {
@@ -254,7 +284,7 @@ export const editTool: Tool = {
         };
       }
       if (occurrences > 1 && !item.replaceAll) {
-        const hitLines = findOccurrenceLines(content, item.oldText);
+        const hitLines = findOccurrenceLines(content, targetOld);
         const lineHint =
           hitLines.length > 0
             ? `（位于行号: ${hitLines.map((n) => `L${n}`).join(", ")}）`
@@ -264,10 +294,10 @@ export const editTool: Tool = {
           isError: true,
         };
       }
-      // 使用回调 () => item.newText 避免 String.replace 将 newText 中的 $& / $$ / $' 误解析为特殊替换模式
+      // 使用回调 () => targetNew 避免 String.replace 将 newText 中的 $& / $$ / $' 误解析为特殊替换模式
       content = item.replaceAll
-        ? content.replaceAll(item.oldText, () => item.newText)
-        : content.replace(item.oldText, () => item.newText);
+        ? content.replaceAll(targetOld, () => targetNew)
+        : content.replace(targetOld, () => targetNew);
       totalReplaced += item.replaceAll ? occurrences : 1;
     }
 
@@ -395,6 +425,7 @@ export const globTool: Tool = {
 
     try {
       for await (const rel of glob.scan({ cwd: baseDir, onlyFiles: true })) {
+        if (ctx.signal?.aborted) break;
         if (shouldSkipRelPath(rel)) continue;
         matches.push(rel);
         if (matches.length >= maxResults) break;
@@ -501,6 +532,7 @@ export const grepTool: Tool = {
     } else {
       const glob = new Bun.Glob(fileGlob);
       for await (const rel of glob.scan({ cwd: baseDir, onlyFiles: true })) {
+        if (ctx.signal?.aborted) break;
         if (shouldSkipRelPath(rel)) continue;
         if (
           /\.(png|jpe?g|gif|webp|ico|pdf|zip|gz|wasm|sqlite|db|lock)$/i.test(rel)
