@@ -24,6 +24,18 @@ interface RawLine {
   trimmed: string;
 }
 
+function isBlockScalarHeader(val: string): val is "|" | "|-" | "|+" | ">" | ">-" | ">+" {
+  return val === "|" || val === "|-" || val === "|+" || val === ">" || val === ">-" || val === ">+";
+}
+
+function unquoteYamlKey(rawKey: string): string {
+  const k = rawKey.trim();
+  if (k.length >= 2 && ((k.startsWith('"') && k.endsWith('"')) || (k.startsWith("'") && k.endsWith("'")))) {
+    return k.slice(1, -1);
+  }
+  return k;
+}
+
 export function parseYaml(source: string): Record<string, YamlValue> {
   const rawLines = source.split(/\r?\n/);
   const lines: RawLine[] = rawLines.map((raw, idx) => {
@@ -88,17 +100,17 @@ export function parseYaml(source: string): Record<string, YamlValue> {
 
       if (!rest) {
         result.push(parseBlock(expectedIndent + 1));
-      } else if (rest === "|" || rest === ">") {
+      } else if (isBlockScalarHeader(rest)) {
         result.push(parseBlockScalar(expectedIndent, rest));
       } else {
         const inlineColon = findKeyValueColon(rest);
         if (inlineColon !== -1) {
           // 支持标准 YAML 对象列表项：`- id: step1\n    type: shell`
           const itemIndent = expectedIndent + 2;
-          const key = rest.slice(0, inlineColon).trim();
+          const key = unquoteYamlKey(rest.slice(0, inlineColon));
           const rawValue = stripInlineComment(rest.slice(inlineColon + 1)).trim();
           const itemObj: Record<string, YamlValue> = {};
-          if (rawValue === "|" || rawValue === ">") {
+          if (isBlockScalarHeader(rawValue)) {
             itemObj[key] = parseBlockScalar(itemIndent, rawValue);
           } else if (rawValue === "") {
             skipIgnorable();
@@ -116,7 +128,7 @@ export function parseYaml(source: string): Record<string, YamlValue> {
           }
           result.push(itemObj);
         } else {
-          result.push(parseScalar(rest));
+          result.push(parseScalar(stripInlineComment(rest).trim()));
         }
       }
     }
@@ -146,11 +158,11 @@ export function parseYaml(source: string): Record<string, YamlValue> {
         );
       }
 
-      const key = line.trimmed.slice(0, colonIdx).trim();
+      const key = unquoteYamlKey(line.trimmed.slice(0, colonIdx));
       const rawValue = stripInlineComment(line.trimmed.slice(colonIdx + 1)).trim();
       cursor++;
 
-      if (rawValue === "|" || rawValue === ">") {
+      if (isBlockScalarHeader(rawValue)) {
         obj[key] = parseBlockScalar(expectedIndent, rawValue);
       } else if (rawValue === "") {
         skipIgnorable();
@@ -172,7 +184,12 @@ export function parseYaml(source: string): Record<string, YamlValue> {
    * - `|` 保留每行换行（适合 System Prompt）
    * - `>` 将相邻非空行折叠为空格
    */
-  function parseBlockScalar(parentIndent: number, style: "|" | ">"): string {
+  function parseBlockScalar(
+    parentIndent: number,
+    style: "|" | "|-" | "|+" | ">" | ">-" | ">+",
+  ): string {
+    const isLiteral = style.startsWith("|");
+    const keepTrailing = style.endsWith("+");
     const collected: string[] = [];
     let contentIndent: number | null = null;
 
@@ -196,12 +213,14 @@ export function parseYaml(source: string): Record<string, YamlValue> {
       cursor++;
     }
 
-    // 去掉块末尾多余的空行
-    while (collected.length > 0 && collected[collected.length - 1] === "") {
-      collected.pop();
+    if (!keepTrailing) {
+      // 去掉块末尾多余的空行
+      while (collected.length > 0 && collected[collected.length - 1] === "") {
+        collected.pop();
+      }
     }
 
-    if (style === "|") {
+    if (isLiteral) {
       return collected.join("\n");
     }
 

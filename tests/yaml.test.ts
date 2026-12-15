@@ -70,4 +70,22 @@ prompt_folded: >
     expect(cfg.promptName).toBe("coding");
     expect(getConfigFingerprint(process.cwd())).toContain("forkagent.yml:");
   });
+
+  test("支持块列表行尾注释、|- / >- 块标量与带引号键名", () => {
+    const parsed = parseYaml(
+      [
+        "verify:",
+        "  - bun test # 运行全部单测",
+        '  - "echo # keep inside quotes" # 外部注释',
+        "prompt: |-",
+        "  第一行",
+        "  第二行",
+        "models:",
+        '  "auto/glm-5.4": high',
+      ].join("\n"),
+    );
+    expect(parsed.verify).toEqual(["bun test", "echo # keep inside quotes"]);
+    expect(parsed.prompt).toBe("第一行\n第二行");
+    expect((parsed.models as Record<string, unknown>)["auto/glm-5.4"]).toBe("high");
+  });
 });
