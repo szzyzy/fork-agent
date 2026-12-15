@@ -24,7 +24,7 @@ import { sendDesktopNotification } from "./desktop-notify.ts";
 import type { CopyBuffer } from "./markdown.ts";
 import type { AiActivityInfo } from "./status-bar.ts";
 import { getActiveTheme as T } from "./theme.ts";
-import { ANSI, runAgentTurn, type RunTurnResult } from "./turn-runner.ts";
+import { ANSI, runAgentTurn } from "./turn-runner.ts";
 
 export interface ReplGoalHandlerContext {
   config: AppConfig;
@@ -367,7 +367,12 @@ export async function handleReplGoalCommand(
         steps: turnRes.steps,
         hadToolError: turnRes.hadToolError,
         lastWindowTokens: turnRes.lastWindowTokens,
-        usage: turnRes.usage,
+        usage: {
+          promptTokens: turnRes.promptTokens,
+          completionTokens: turnRes.completionTokens,
+          cachedInputTokens: turnRes.cachedInputTokens,
+          totalTokens: turnRes.promptTokens + turnRes.completionTokens,
+        },
         addedMessages: messages.slice(prevLen),
       };
     },

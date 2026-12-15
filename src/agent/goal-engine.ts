@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { PricingTable } from "../llm/pricing.ts";
+import type { ModelPricing } from "../llm/pricing.ts";
 import { estimateTokenCostUsd, formatUsd } from "../llm/pricing.ts";
 import type { LLMClient, Message, TokenUsage } from "../llm/types.ts";
 import type { SessionTree } from "../session/tree.ts";
@@ -159,7 +159,7 @@ export interface GoalEngineOptions {
   session: SessionTree;
   tools: ToolRegistry;
   hooks: HookManager;
-  pricing?: PricingTable;
+  pricing?: Record<string, ModelPricing>;
   contextCompactThreshold: number;
   contextKeepRecent: number;
   getLastReportedWindowTokens: () => number | null;
@@ -167,7 +167,7 @@ export interface GoalEngineOptions {
   syncWindowTokensFromSession?: () => void;
   budgetGuard?: BudgetGuard;
   evaluateBudget?: () => {
-    status: "ok" | "warning" | "blocked";
+    status: "ok" | "warning" | "blocked" | "normal" | "degraded" | "exhausted";
     spentUsd: number;
     dailyLimitUsd: number;
   } | null;
@@ -383,7 +383,10 @@ async function runGoalEngineInternal(
       : opts.budgetGuard
         ? opts.budgetGuard.evaluate()
         : null;
-    if (budgetSnap && budgetSnap.status === "blocked") {
+    if (
+      budgetSnap &&
+      (budgetSnap.status === "blocked" || budgetSnap.status === "exhausted")
+    ) {
       opts.onEvent?.({
         type: "budget_blocked",
         spentUsd: budgetSnap.spentUsd,
@@ -403,7 +406,7 @@ async function runGoalEngineInternal(
       fastModel: opts.fastModel,
       systemPrompt: opts.systemPrompt,
       toolDefinitions: opts.tools.list().map((t) => t.definition),
-      lastReportedWindowTokens: opts.getLastReportedWindowTokens(),
+      lastReportedWindowTokens: opts.getLastReportedWindowTokens() ?? undefined,
       maxTokens: opts.getEffectiveContextMaxTokens(),
       compactThreshold: opts.contextCompactThreshold,
       keepRecentMessages: opts.contextKeepRecent,
@@ -476,7 +479,7 @@ async function runGoalEngineInternal(
       appendTurnMessagesWithWindowTokens(
         opts.session,
         added,
-        turnRes.lastWindowTokens,
+        turnRes.lastWindowTokens ?? 0,
       );
       await opts.hooks.runAfterTurn({
         steps: turnRes.steps,
@@ -539,11 +542,12 @@ async function runGoalEngineInternal(
                   label: `goal-failed-r${round}`,
                 });
                 const restored = await snapshots.restore(cleanCheckpointId);
+                const restoredCount = restored.restored + restored.deleted;
                 rollbacks.push({
                   round,
                   targetSnapshotId: cleanCheckpointId,
                   savedFailedSnapshotId: savedFailed?.id ?? null,
-                  restoredCount: restored.restoredCount,
+                  restoredCount,
                   reason: `第 ${sameVerifyFailureCount} 次命中同类硬验收失败`,
                 });
                 opts.onEvent?.({
@@ -551,9 +555,9 @@ async function runGoalEngineInternal(
                   round,
                   targetSnapshotId: cleanCheckpointId,
                   savedFailedSnapshotId: savedFailed?.id ?? null,
-                  restoredCount: restored.restoredCount,
+                  restoredCount,
                 });
-                rollbackHint = `系统已自动将工作区回滚至干净检查点 ${cleanCheckpointId}（恢复 ${restored.restoredCount} 处变更${savedFailed ? `，失效尝试已备份为 ${savedFailed.id}` : ""}），请彻底抛弃旧补丁思路并重新设计方案`;
+                rollbackHint = `系统已自动将工作区回滚至干净检查点 ${cleanCheckpointId}（恢复 ${restoredCount} 处变更${savedFailed ? `，失效尝试已备份为 ${savedFailed.id}` : ""}），请彻底抛弃旧补丁思路并重新设计方案`;
               } catch {
                 // 快照回滚异常绝不阻断主循环，降级为文字提示
               }
@@ -727,7 +731,7 @@ async function runGoalEngineInternal(
     usageTotals.promptTokens,
     usageTotals.completionTokens,
     opts.pricing,
-    usageTotals.cachedInputTokens,
+    { cachedInputTokens: usageTotals.cachedInputTokens },
   );
 
   const dodResult: GoalDeliveryBrief["dodResult"] = {

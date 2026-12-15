@@ -142,9 +142,9 @@ export async function runHeadlessGoalMode(
   const permissionMode = args.mode ?? "auto";
   rt.hooks.use(
     createPermissionHook({
+      cwd: rt.config.cwd,
       getMode: () => permissionMode,
-      isDangerous: (name) => rt.tools.get(name)?.dangerous ?? false,
-      confirm: async () => true,
+      askApproval: async () => "allow_once",
     }),
   );
 
@@ -250,7 +250,7 @@ export async function runHeadlessGoalMode(
             steps = ev.step;
             continue;
           }
-          if (ev.type === "tool_result" && ev.isError) {
+          if (ev.type === "tool_call_end" && ev.result.isError) {
             hadToolError = true;
             continue;
           }

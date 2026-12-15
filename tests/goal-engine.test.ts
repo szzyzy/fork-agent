@@ -317,9 +317,57 @@ describe("P0 证据驱动验收器与 GoalEngine 内核", () => {
     expect(brief.rounds).toBe(3);
     expect(brief.rollbacks).toHaveLength(1);
     expect(brief.rollbacks[0]?.round).toBe(2);
+    expect(brief.rollbacks[0]?.restoredCount).toBeGreaterThan(0);
     expect(events).toContain("checkpoint_rollback");
     expect(observedBeforeRound3).toContain("'clean'");
     expect(readFileSync(targetFile, "utf-8")).toContain("'fixed'");
     expect(formatGoalDeliveryBriefText(brief)).toContain("同错自动回滚");
+  });
+
+  test("回归：BudgetGuard 返回 exhausted 时立即触发 budget_blocked 熔断", async () => {
+    const sessionsDir = join(workDir, "sessions");
+    const goalsDir = join(workDir, "goals");
+    const tracesDir = join(workDir, "traces");
+    const session = SessionTree.create(sessionsDir, workDir);
+    const tools = new ToolRegistry();
+    const hooks = new HookManager();
+    let executedRounds = 0;
+    const mockClient: LLMClient = {
+      async *streamChat() {
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+    const brief = await runGoalEngine({
+      goal: "测试日预算熔断",
+      maxRounds: 3,
+      cwd: workDir,
+      goalsDir,
+      tracesDir,
+      skills: [],
+      client: mockClient,
+      model: "claude-sonnet-4",
+      fastModel: "gpt-4o-mini",
+      llmConfigured: true,
+      systemPrompt: "test",
+      session,
+      tools,
+      hooks,
+      contextCompactThreshold: 0.85,
+      contextKeepRecent: 4,
+      getLastReportedWindowTokens: () => null,
+      getEffectiveContextMaxTokens: () => 128_000,
+      evaluateBudget: () => ({
+        status: "exhausted",
+        spentUsd: 1.5,
+        dailyLimitUsd: 1.0,
+      }),
+      executeRound: async () => {
+        executedRounds++;
+        return { steps: 1, hadToolError: false, addedMessages: [] };
+      },
+    });
+    expect(executedRounds).toBe(0);
+    expect(brief.stopReason).toBe("budget_blocked");
+    expect(brief.status).toBe("stopped");
   });
 });
