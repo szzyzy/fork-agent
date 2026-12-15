@@ -734,7 +734,7 @@ export class ReplSessionState {
       session: this.session,
       systemPrompt: this.config.systemPrompt,
       toolDefinitions: this.opts.tools.list().map((t) => t.definition),
-      lastReportedWindowTokens: this.lastReportedWindowTokens,
+      lastReportedWindowTokens: this.lastReportedWindowTokens ?? undefined,
     });
   }
 

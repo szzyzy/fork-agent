@@ -1,6 +1,6 @@
 import { existsSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
-import type { AgentEvent } from "../agent/loop.ts";
+import type { PatternEvent } from "../agent/patterns/types.ts";
 import type { ImageAttachment } from "../llm/types.ts";
 import type { JsonRpcRequest, RpcEngine } from "./engine.ts";
 import { WEB_UI_HTML } from "./web-ui.ts";
@@ -187,7 +187,7 @@ export function startHttpRpcServer(
                   model: body.model,
                   maxSteps: body.maxSteps,
                 },
-                (ev: AgentEvent) => sendEvent("agent_event", ev),
+                (ev: PatternEvent) => sendEvent("agent_event", ev),
               );
               sendEvent("result", result);
             } catch (err) {

@@ -647,6 +647,7 @@ const MODEL_COMMANDS: CommandNode[] = [
         args: [
           {
             name: "模型ID",
+            desc: "目标模型 ID（省略则使用当前模型）",
             complete: (ctx) => buildModelCandidates(ctx, "model"),
           },
         ],
@@ -661,6 +662,7 @@ const MODEL_COMMANDS: CommandNode[] = [
         args: [
           {
             name: "模型ID",
+            desc: "目标模型 ID（省略则使用当前模型）",
             complete: (ctx) => buildModelCandidates(ctx, "model"),
           },
         ],

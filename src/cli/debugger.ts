@@ -30,7 +30,7 @@ export function formatMessagesSnapshot(
     const isNew = idx >= prevCount;
     const newBadge = isNew ? `${c.success}[NEW] ${c.reset}` : "      ";
     const tok = estimateTokens(m.content);
-    let label = m.role;
+    let label: string = m.role;
     let preview = m.content.replace(/\s+/g, " ").trim().slice(0, 72);
 
     if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {

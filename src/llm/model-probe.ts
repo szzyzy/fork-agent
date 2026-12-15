@@ -171,8 +171,9 @@ export function getProbePngBase64(): string {
     full.set(part, off);
     off += part.length;
   }
-  cachedProbePngBase64 = Buffer.from(full).toString("base64");
-  return cachedProbePngBase64;
+  const encoded = Buffer.from(full).toString("base64");
+  cachedProbePngBase64 = encoded;
+  return encoded;
 }
 
 async function runSingleProbeCall(

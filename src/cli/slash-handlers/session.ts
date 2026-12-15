@@ -216,7 +216,7 @@ export async function handleSessionSlashCommand(
         const restored = await ctx.snapshots.restore(snap.id);
         console.log(
           `${ANSI.green}⏪ 已同步回溯至节点 ${nodeDesc} + 快照 [${snap.id}]${ANSI.reset} ` +
-            `${ANSI.dim}(还原 ${restored.restored} 个文件，移除 ${restored.removed} 个新增文件)${ANSI.reset}\n`,
+            `${ANSI.dim}(还原 ${restored.restored} 个文件，移除 ${restored.deleted} 个新增文件)${ANSI.reset}\n`,
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

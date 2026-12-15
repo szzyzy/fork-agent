@@ -6,6 +6,7 @@ export interface CompleteTextOptions {
   prompt: string;
   systemPrompt?: string;
   temperature?: number;
+  maxTokens?: number;
   reasoningEffort?: ReasoningEffort;
   signal?: AbortSignal;
 }
@@ -29,6 +30,9 @@ export async function completeText(
     model: options.model,
     messages,
     temperature: options.temperature ?? 0.2,
+    ...(options.maxTokens !== undefined && options.maxTokens > 0
+      ? { maxTokens: options.maxTokens }
+      : {}),
     ...(options.reasoningEffort
       ? { reasoningEffort: options.reasoningEffort }
       : {}),

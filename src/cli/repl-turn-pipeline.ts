@@ -383,7 +383,7 @@ export async function executeReplUserTurn(
     fastModel: state.currentFastModel,
     systemPrompt: state.config.systemPrompt,
     toolDefinitions: state.opts.tools.list().map((t) => t.definition),
-    lastReportedWindowTokens: state.lastReportedWindowTokens,
+    lastReportedWindowTokens: state.lastReportedWindowTokens ?? undefined,
     maxTokens: state.getEffectiveContextMaxTokens(),
     compactThreshold: state.getEffectiveCompactThreshold(),
     keepRecentMessages: state.config.contextKeepRecent,

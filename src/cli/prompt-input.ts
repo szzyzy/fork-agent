@@ -540,7 +540,7 @@ async function readNonTtyLine(promptText: string): Promise<string | null> {
   }
   output.write(promptText);
   try {
-    const next = await pipedLineIterator.next();
+    const next = await pipedLineIterator!.next();
     if (next.done) {
       closeInteractiveInput();
       return null;

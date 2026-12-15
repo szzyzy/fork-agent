@@ -384,13 +384,16 @@ export class SnapshotManager {
   async undo(n = 1): Promise<UndoOutcome> {
     this.ensureLoaded();
     const steps = Math.max(1, Math.floor(n));
-    let cursor = this.head();
-    if (!cursor) {
+    const head = this.head();
+    if (!head) {
       return { target: null, requested: steps, applied: 0, result: null };
     }
+    let cursor: SnapshotEntry = head;
     let applied = 0;
     for (let i = 0; i < steps; i++) {
-      const parent = cursor.parentId ? this.get(cursor.parentId) : null;
+      const parent: SnapshotEntry | null = cursor.parentId
+        ? this.get(cursor.parentId)
+        : null;
       if (!parent) break;
       cursor = parent;
       applied++;

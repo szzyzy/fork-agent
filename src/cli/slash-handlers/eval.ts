@@ -5,13 +5,13 @@ import {
   parseEvalCaptureArgs,
 } from "../../eval/bad-case-capture.ts";
 import { ANSI } from "../turn-runner.ts";
-import type { ParsedSlashCommand, SlashCommandContext } from "./types.ts";
+import type { ParsedSlashInput, SlashCommandContext } from "./types.ts";
 
 /**
  * 处理 `/eval` 斜杠命令（Bad-Case 一键脱敏沉淀为 Eval 回归集，打通 Loop 3 → Loop 1 闭环）
  */
 export async function handleEvalSlashCommand(
-  { cmd, arg }: ParsedSlashCommand,
+  { cmd, arg }: ParsedSlashInput,
   ctx: SlashCommandContext,
 ): Promise<boolean | null> {
   if (cmd !== "/eval") return null;
@@ -46,7 +46,7 @@ export async function handleEvalSlashCommand(
     try {
       const res = captureBadCaseFromSession({
         cwd: config.cwd,
-        messages: session.getActiveMessages(),
+        messages: session.getActiveMessages(config.systemPrompt),
         parsed,
       });
       console.log(

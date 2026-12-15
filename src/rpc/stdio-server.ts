@@ -1,4 +1,4 @@
-import type { AgentEvent } from "../agent/loop.ts";
+import type { PatternEvent } from "../agent/patterns/types.ts";
 import type { JsonRpcRequest, RpcEngine } from "./engine.ts";
 
 export interface StdioRpcServerOptions {
@@ -57,7 +57,7 @@ export async function startStdioRpcServer(
       return;
     }
 
-    const res = await options.engine.dispatch(req, (event: AgentEvent) => {
+    const res = await options.engine.dispatch(req, (event: PatternEvent) => {
       sendJson({
         jsonrpc: "2.0",
         method: "agent.event",
