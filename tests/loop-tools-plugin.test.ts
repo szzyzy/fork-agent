@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { discoverGoalSpecs, isGoalSpecText } from "../src/agent/goal-spec.ts";
 import { HookManager } from "../src/agent/hooks.ts";
 import { createDefaultPatternRegistry } from "../src/agent/patterns/registry.ts";
+import { discoverSkills } from "../src/agent/skills.ts";
+import { resolveInlineAtReferences } from "../src/cli/at-file-resolver.ts";
 import { loadConfig } from "../src/config.ts";
 import type { LLMClient, StreamEvent } from "../src/llm/types.ts";
 import { PluginKernel } from "../src/plugin/kernel.ts";
@@ -55,7 +58,7 @@ describe("AI-Native Loop 内置插件 (loop-tools: run_goal / run_eval / capture
       }),
     ]);
     expect(errors).toEqual([]);
-    return { tools, plugins, sessionsDir, config: readyConfig };
+    return { tools, hooks, plugins, sessionsDir, config: readyConfig };
   }
 
   test("插件挂载后正确注册 3 个工具与 loopTools 服务，且 run_goal 标记 dangerous", async () => {
@@ -138,5 +141,82 @@ describe("AI-Native Loop 内置插件 (loop-tools: run_goal / run_eval / capture
     );
     expect(evalOut).toContain("PASS");
     expect(evalOut).toContain("01-bugfix-lru-cache");
+  });
+
+  test("B+C+D 三层架构：插件自声明(chat_only 0-token)、@spec 自动识别与 spec-loop-delivery Skill", async () => {
+    const specsDir = join(workDir, "specs");
+    mkdirSync(specsDir, { recursive: true });
+    writeFileSync(
+      join(specsDir, "auth.md"),
+      "---\ntitle: \"认证契约\"\nverify:\n  - \"bun test\"\nforbidden_paths:\n  - \"legacy/**\"\n---\n重构认证模块\n",
+      "utf-8",
+    );
+    writeFileSync(
+      join(specsDir, "notes.md"),
+      "# 普通笔记\n不含 Spec Frontmatter\n",
+      "utf-8",
+    );
+
+    // 1. discoverGoalSpecs 精准发现合法 Spec，忽略普通 Markdown
+    const discovered = discoverGoalSpecs(workDir);
+    expect(discovered).toHaveLength(1);
+    expect(discovered[0]?.relPath).toBe("specs/auth.md");
+    expect(isGoalSpecText("# 普通文档")).toBe(false);
+
+    // 2. Layer B: beforeModel 在无工具 chat_only 档 0-token 跳过，有 run_goal 时幂等注入
+    const client: LLMClient = {
+      async *streamChat(): AsyncGenerator<StreamEvent> {
+        yield { type: "text_delta", text: "ok" };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+    const { hooks } = await mountPlugin(client);
+
+    const chatOnlyMsgs = [{ role: "system" as const, content: "base" }];
+    await hooks.runBeforeModel({
+      step: 1,
+      model: "fast",
+      messages: chatOnlyMsgs,
+      cwd: workDir,
+      toolNames: [],
+    });
+    expect(chatOnlyMsgs[0]!.content).toBe("base");
+
+    const normalMsgs = [{ role: "system" as const, content: "base" }];
+    await hooks.runBeforeModel({
+      step: 1,
+      model: "main",
+      messages: normalMsgs,
+      cwd: workDir,
+      toolNames: ["read", "run_goal"],
+    });
+    expect(normalMsgs[0]!.content).toContain("<loop_tools_guidance>");
+    expect(normalMsgs[0]!.content).toContain("specs/auth.md");
+    const lenAfterFirst = normalMsgs[0]!.content.length;
+    await hooks.runBeforeModel({
+      step: 1,
+      model: "main",
+      messages: normalMsgs,
+      cwd: workDir,
+      toolNames: ["read", "run_goal"],
+    });
+    expect(normalMsgs[0]!.content.length).toBe(lenAfterFirst);
+
+    // 3. Layer C: @file 预装载自动识别 Spec Contract 与普通文件
+    const atRes = resolveInlineAtReferences(
+      "请按 @specs/auth.md 执行，顺便参考 @specs/notes.md",
+      { cwd: workDir },
+    );
+    expect(atRes.attached.find((a) => a.displayPath === "specs/auth.md")?.kind).toBe("spec");
+    expect(atRes.attached.find((a) => a.displayPath === "specs/notes.md")?.kind).toBe("file");
+    expect(atRes.injectedBlock).toContain("[Spec Contract]");
+    expect(atRes.injectedBlock).toContain('run_goal(spec_file="specs/auth.md")');
+
+    // 4. Layer D: 内置 spec-loop-delivery Skill 可被正常发现
+    const skills = discoverSkills(process.cwd(), { includeGlobal: false });
+    const sld = skills.find((s) => s.name === "spec-loop-delivery");
+    expect(sld).toBeDefined();
+    expect(sld?.verify).toBe("bun test");
+    expect(sld?.doneCriteria?.length).toBeGreaterThanOrEqual(3);
   });
 });

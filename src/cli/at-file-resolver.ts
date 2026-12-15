@@ -1,11 +1,12 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
+import { isGoalSpecText } from "../agent/goal-spec.ts";
 
 export interface AtRefAttachedItem {
   raw: string;
   displayPath: string;
-  kind: "file" | "dir" | "large_file" | "binary_file";
+  kind: "file" | "spec" | "dir" | "large_file" | "binary_file";
   detail: string;
 }
 
@@ -184,14 +185,17 @@ export function resolveInlineAtReferences(
 
     const text = buf.toString("utf-8");
     const lineCount = text === "" ? 0 : text.split("\n").length;
-    const body = `### 📄 ${displayPath} (${lineCount} 行)\n\`\`\`\n${text}\n\`\`\``;
+    const isSpec = displayPath.endsWith(".md") && isGoalSpecText(text);
+    const body = isSpec
+      ? `### 🎯 [Spec Contract] ${displayPath} (${lineCount} 行 — 检测到 Goal Spec 契约，建议直接调用 \`run_goal(spec_file="${displayPath}")\` 启动验收闭环)\n\`\`\`markdown\n${text}\n\`\`\``
+      : `### 📄 ${displayPath} (${lineCount} 行)\n\`\`\`\n${text}\n\`\`\``;
     sections.push(body);
     usedChars += body.length;
     attached.push({
       raw,
       displayPath,
-      kind: "file",
-      detail: `${lineCount} 行`,
+      kind: isSpec ? "spec" : "file",
+      detail: isSpec ? `${lineCount} 行 · Spec 契约` : `${lineCount} 行`,
     });
   }
 

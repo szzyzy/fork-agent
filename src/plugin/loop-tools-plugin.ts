@@ -6,7 +6,7 @@ import {
   runGoalEngine,
 } from "../agent/goal-engine.ts";
 import { DEFAULT_GOAL_MAX_ROUNDS } from "../agent/goal-runner.ts";
-import { loadGoalSpecFile } from "../agent/goal-spec.ts";
+import { discoverGoalSpecs, loadGoalSpecFile } from "../agent/goal-spec.ts";
 import type { HookManager } from "../agent/hooks.ts";
 import { runAgentLoop } from "../agent/loop.ts";
 import type { SkillMeta } from "../agent/skills.ts";
@@ -120,6 +120,38 @@ export function createLoopToolsPlugin(
       };
 
       ctx.provide("loopTools", service);
+
+      // Layer B：插件自声明感知层（Co-location）
+      // 仅在首步、非 Goal 内部、且本轮工具集包含 run_goal 时幂等注入极简能力指引与工作区 Spec 清单
+      // （chat_only 无工具极速档、Goal 内部、或禁用本插件时严格 0 token 注入）
+      ctx.registerHook({
+        name: "loop-tools-guidance",
+        description: "按需注入 Goal/Spec/Eval 能力声明与工作区 specs/*.md 渐进索引",
+        source: "builtin",
+        beforeModel(hookCtx) {
+          if (hookCtx.step !== 1) return;
+          if (isGoalEngineActive()) return;
+          if (hookCtx.toolNames && !hookCtx.toolNames.includes("run_goal")) {
+            return;
+          }
+          const sysMsg = hookCtx.messages[0];
+          if (!sysMsg || sysMsg.role !== "system") return;
+          if (sysMsg.content.includes("<loop_tools_guidance>")) return;
+
+          const specs = discoverGoalSpecs(hookCtx.cwd);
+          const specLines =
+            specs.length > 0
+              ? `\n当前工作区可用 Spec 契约：\n${specs.map((s) => `- \`${s.relPath}\` — ${s.title} (verify:${s.verifyCount}, forbidden:${s.forbiddenCount})`).join("\n")}`
+              : "";
+
+          const block =
+            "\n\n<loop_tools_guidance>\n" +
+            "- **自治闭环 (`run_goal`)**：当用户提供 Spec 契约文件，或明确要求“多轮迭代直到验收全绿 / 强制禁改边界”时调用；普通问答与简单小改动直接处理，勿滥用。\n" +
+            "- **评测与沉淀 (`run_eval` / `capture_eval_case`)**：需要跑隔离沙箱基准或对比报告时调 `run_eval`；排查完典型坑或被用户纠偏时可调 `capture_eval_case` 沉淀回归样本。" +
+            `${specLines}\n</loop_tools_guidance>`;
+          sysMsg.content = `${sysMsg.content}${block}`;
+        },
+      });
 
       // 1. run_goal：AI 自主发起带硬验收、防作弊、禁改守卫与同错自动回滚的 Spec/Goal 闭环
       ctx.registerTool({

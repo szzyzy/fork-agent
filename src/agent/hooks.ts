@@ -10,6 +10,8 @@ export interface BeforeModelContext {
   model: string;
   messages: Message[];
   cwd: string;
+  /** 当前步下发给模型的工具名清单（供插件按工具可用性按需注入，chat_only 无工具档可 0 token 跳过） */
+  toolNames?: string[];
 }
 
 export interface BeforeModelOutcome {

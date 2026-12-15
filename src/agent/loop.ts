@@ -357,6 +357,7 @@ export async function* runAgentLoop(
         model: options.model,
         messages: options.messages,
         cwd: options.cwd,
+        toolNames: options.tools.definitions().map((t) => t.name),
       });
       if (preModel.aborted) {
         yield {

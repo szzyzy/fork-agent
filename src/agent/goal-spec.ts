@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { parseYaml } from "../config/yaml.ts";
 import type { ChangedFileEntry } from "./goal-verifier.ts";
 
@@ -26,6 +26,83 @@ function toStringList(value: unknown): string[] {
       .filter(Boolean);
   }
   return [];
+}
+
+export interface GoalSpecSummary {
+  relPath: string;
+  absPath: string;
+  title: string;
+  verifyCount: number;
+  doneCriteriaCount: number;
+  forbiddenCount: number;
+}
+
+const SPEC_FRONTMATTER_KEYS = [
+  "verify",
+  "verify_cmds",
+  "done_criteria",
+  "dod",
+  "forbidden_paths",
+  "readonly_paths",
+  "non_goals",
+] as const;
+
+/**
+ * 严格判定一段 Markdown 文本是否为 Goal Spec 契约文件：
+ * 必须包含 YAML Frontmatter 且至少声明 1 项契约字段（verify / done_criteria / forbidden_paths / non_goals），
+ * 避免将普通 Markdown 文档误判为 Spec。
+ */
+export function isGoalSpecText(raw: string): boolean {
+  const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  if (!match) return false;
+  try {
+    const meta = parseYaml(match[1]!);
+    return SPEC_FRONTMATTER_KEYS.some((key) => toStringList(meta[key]).length > 0);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 扫描工作区 specs/*.md 与 .forkagent/specs/*.md，发现所有合法 Spec 契约文件（供插件感知层渐进披露）
+ */
+export function discoverGoalSpecs(
+  cwd: string,
+  maxItems = 10,
+): GoalSpecSummary[] {
+  const roots = [join(cwd, "specs"), join(cwd, ".forkagent", "specs")];
+  const found: GoalSpecSummary[] = [];
+
+  for (const dir of roots) {
+    if (!existsSync(dir)) continue;
+    let names: string[];
+    try {
+      names = readdirSync(dir).sort();
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (found.length >= maxItems) return found;
+      if (!name.endsWith(".md")) continue;
+      const absPath = join(dir, name);
+      try {
+        const raw = readFileSync(absPath, "utf-8");
+        if (!isGoalSpecText(raw)) continue;
+        const spec = parseGoalSpecText(raw, absPath);
+        found.push({
+          relPath: relative(cwd, absPath).replace(/\\/g, "/"),
+          absPath,
+          title: spec.title,
+          verifyCount: spec.verifyCmds.length,
+          doneCriteriaCount: spec.doneCriteria.length,
+          forbiddenCount: spec.forbiddenPaths.length,
+        });
+      } catch {
+        // 忽略单个文件读取或解析异常
+      }
+    }
+  }
+  return found;
 }
 
 /**

@@ -497,6 +497,11 @@ bun run eval:tasks --compare .forkagent/eval-reports/base.json .forkagent/eval-r
 | `run_eval` | 只读/沙箱 | AI 改完代码或调整提示词后，主动跑 `gold` / `live` 沙箱基准或 `compare` 两份报告量化收益 |
 | `capture_eval_case` | 写本地目录 | AI 在会话中被用户纠偏或修完真实 Bug 后，主动将当前会话脱敏沉淀为 `task` 或 `routing` 回归样本 |
 
+**AI 如何自动感知并正确触发（B + C + D 三层正交设计）**：
+- **感知层（插件自声明）**：`loop-tools` 自带 `beforeModel` Hook，自动扫描工作区 `specs/*.md` 与 `.forkagent/specs/*.md` 并向有工具的会话注入极简索引（纯问答 `chat_only` / Goal 内部 / 禁用插件时严格 0 token）；
+- **确定性触发层（`@spec`）**：在对话里直接输入 `@specs/auth.md 帮我做完`，预装载器会自动识别其 Spec Frontmatter 并标注 `[Spec Contract]`，引导 AI 精准调用 `run_goal(spec_file="specs/auth.md")`；
+- **深度 SOP 层（`$spec-loop-delivery`）**：内置 `skills/spec-loop-delivery/SKILL.md` 平时 0 token，需要端到端走完“起草 Spec → 跑 Goal → 跑 Eval 对比 → 沉淀 Bad-Case”时按需装配。
+
 ### 11.4 如何添加自定义 Task Eval 题目
 
 在 `eval/tasks/` 下新建 JSON 文件（如 `07-bugfix-my-case.json`），运行 `bun run eval:tasks --gold --filter 07` 即可立刻验证题目是否有效：

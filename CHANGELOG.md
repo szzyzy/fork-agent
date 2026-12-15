@@ -2,6 +2,10 @@
 
 ## [2026-12-14]
 ### 新增（v0.2.0 核心闭环与体验升级）
+- **AI 感知与触发三层正交架构（B + C + D）**（`src/agent/{goal-spec,hooks,loop}.ts`、`src/plugin/loop-tools-plugin.ts`、`src/cli/at-file-resolver.ts`、`skills/spec-loop-delivery/SKILL.md`、`tests/loop-tools-plugin.test.ts`）：
+  - **感知层（插件自声明，Co-location）**：`BeforeModelContext` 透传 `toolNames`，`loop-tools` 通过 `loop-tools-guidance` Hook 仅在首步、非 Goal 内部且下发 `run_goal` 时幂等注入极简能力指引与 `discoverGoalSpecs(cwd)` 扫到的 `specs/*.md` / `.forkagent/specs/*.md` 清单；`chat_only` 无工具档、Goal 内部或禁用插件时严格 0 token 注入，零耦合 `prompts/*.md`；
+  - **确定性触发层（`@spec` 识别）**：`@file` 预装载遇到含 Spec Frontmatter 的 Markdown 文件时自动标记 `[Spec Contract]` 并引导直接调用 `run_goal(spec_file=...)`；
+  - **深度 SOP 层（内置 Skill）**：新增 `skills/spec-loop-delivery/SKILL.md`，平时 0 token，按需提供从起草 Spec → `run_goal` 验收 → `run_eval` 对比 → `capture_eval_case` 沉淀的完整操作手册。
 - **AI-Native 闭环工具化插件 `loop-tools`（AI 自主触发 Goal / Spec / Eval / Bad-Case）**（`src/plugin/loop-tools-plugin.ts`、`src/agent/goal-engine.ts`、`src/cli/{bootstrap,repl-state,headless,headless-goal}.ts`、`tests/loop-tools-plugin.test.ts`）：
   - 通过 Mini-Cordis 标准插件注册 `loopTools` 服务与 3 个原生工具：`run_goal`（`dangerous: true`，支持 `spec_file` / `verify_cmds` / `done_criteria` / `forbidden_paths` 与防重入双保险锁）、`run_eval`（`gold` / `live` / `compare`）与 `capture_eval_case`（读取当前活跃会话一键脱敏沉淀）；
   - REPL、无头 `-p`、`--goal` 与 RPC/Web UI 全端自动装配并随切模/切会话热同步，与 `subagent` 插件共同实现“人类可触发 + AI 可自驱动”的完整闭环。
