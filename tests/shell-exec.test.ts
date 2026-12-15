@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { runShellCommand } from "../src/tools/shell-exec.ts";
+import { runExecProcess, runShellCommand } from "../src/tools/shell-exec.ts";
 
 describe("runShellCommand 统一进程组执行内核", () => {
   test("正常命令返回 stdout/stderr 与 exitCode", async () => {
@@ -49,5 +49,15 @@ describe("runShellCommand 统一进程组执行内核", () => {
     expect(res.exitCode).toBe(0);
     expect(res.truncated).toBe(true);
     expect(Buffer.byteLength(res.stdout, "utf-8")).toBe(4096);
+  });
+
+  test("runExecProcess 支持 stdinText 投喂并在 EOF 后正常退出", async () => {
+    const res = await runExecProcess("cat", [], {
+      cwd: process.cwd(),
+      timeoutMs: 5000,
+      stdinText: "hello-from-stdin",
+    });
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout).toBe("hello-from-stdin");
   });
 });

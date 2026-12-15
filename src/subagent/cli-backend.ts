@@ -1,3 +1,4 @@
+import { runExecProcess } from "../tools/shell-exec.ts";
 import {
   expandEnvMap,
   type SubagentProfile,
@@ -123,87 +124,50 @@ export async function runCliSubagent(
     ...expandEnvMap(profile.env),
   };
 
-  const proc = Bun.spawn([command, ...resolvedArgs], {
+  const execRes = await runExecProcess(command, resolvedArgs, {
     cwd,
     env,
-    stdin: inputMode === "stdin" ? "pipe" : "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
+    timeoutMs,
+    signal,
+    ...(inputMode === "stdin" ? { stdinText: prompt } : {}),
   });
 
-  if (inputMode === "stdin" && proc.stdin && typeof proc.stdin !== "number") {
-    proc.stdin.write(prompt);
-    proc.stdin.end();
-  }
-
-  let timedOut = false;
-  let aborted = false;
-
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      proc.kill();
-    } catch {
-      // 忽略
-    }
-  }, timeoutMs);
-
-  const onAbort = () => {
-    aborted = true;
-    try {
-      proc.kill();
-    } catch {
-      // 忽略
-    }
-  };
-  signal?.addEventListener("abort", onAbort, { once: true });
-
-  try {
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-
-    if (timedOut) {
-      return {
-        ok: false,
-        output: truncateTail(stdout.trim()),
-        error: `CLI 子代理 "${profile.name}" 执行超时 (${timeoutMs}ms)`,
-        exitCode,
-      };
-    }
-
-    if (aborted) {
-      return {
-        ok: false,
-        output: truncateTail(stdout.trim()),
-        error: `CLI 子代理 "${profile.name}" 已被用户中止`,
-        exitCode,
-      };
-    }
-
-    const rawOut = stdout.trim();
-    const parsedOut =
-      profile.outputMode === "json" ? extractJsonCliOutput(rawOut) : rawOut;
-
-    if (exitCode !== 0) {
-      const errDetail = stderr.trim() || parsedOut || `exit_code=${exitCode}`;
-      return {
-        ok: false,
-        output: truncateTail(parsedOut),
-        error: `CLI 子代理 "${profile.name}" 返回非零退出码 (${exitCode}): ${truncateTail(errDetail, 1200)}`,
-        exitCode,
-      };
-    }
-
+  if (execRes.timedOut) {
     return {
-      ok: true,
-      output: truncateTail(parsedOut || stderr.trim() || "(无输出)"),
-      exitCode,
+      ok: false,
+      output: truncateTail(execRes.stdout.trim()),
+      error: `CLI 子代理 "${profile.name}" 执行超时 (${timeoutMs}ms)`,
+      exitCode: execRes.exitCode,
     };
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", onAbort);
   }
+
+  if (execRes.aborted) {
+    return {
+      ok: false,
+      output: truncateTail(execRes.stdout.trim()),
+      error: `CLI 子代理 "${profile.name}" 已被用户中止`,
+      exitCode: execRes.exitCode,
+    };
+  }
+
+  const rawOut = execRes.stdout.trim();
+  const parsedOut =
+    profile.outputMode === "json" ? extractJsonCliOutput(rawOut) : rawOut;
+
+  if (execRes.exitCode !== 0) {
+    const errDetail =
+      execRes.stderr.trim() || parsedOut || `exit_code=${execRes.exitCode}`;
+    return {
+      ok: false,
+      output: truncateTail(parsedOut),
+      error: `CLI 子代理 "${profile.name}" 返回非零退出码 (${execRes.exitCode}): ${truncateTail(errDetail, 1200)}`,
+      exitCode: execRes.exitCode,
+    };
+  }
+
+  return {
+    ok: true,
+    output: truncateTail(parsedOut || execRes.stderr.trim() || "(无输出)"),
+    exitCode: execRes.exitCode,
+  };
 }

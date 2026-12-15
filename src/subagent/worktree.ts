@@ -132,12 +132,16 @@ export async function inspectWorktreeChanges(
 export async function removeSubagentWorktree(
   handle: WorktreeHandle,
 ): Promise<void> {
-  await runGit(handle.repoRoot, [
+  const rmRes = await runGit(handle.repoRoot, [
     "worktree",
     "remove",
     "--force",
     handle.path,
   ]);
+  if (rmRes.exitCode !== 0) {
+    // 若目录已被外部手动删除，prune 清理残留元数据，确保后续 branch -D 成功
+    await runGit(handle.repoRoot, ["worktree", "prune"]);
+  }
   await runGit(handle.repoRoot, ["branch", "-D", handle.branch]);
 }
 

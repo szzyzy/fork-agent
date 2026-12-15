@@ -17,6 +17,8 @@ export interface ShellExecOptions {
   /** 单路（stdout 或 stderr）最大采集字节数，默认 2MB */
   maxOutputBytes?: number;
   env?: NodeJS.ProcessEnv;
+  /** 可选写入子进程 stdin 的文本（写入后自动关闭 EOF） */
+  stdinText?: string;
 }
 
 export interface ShellExecResult {
@@ -50,8 +52,9 @@ function terminateProcessTree(child: ChildProcess, sig: NodeJS.Signals): void {
   }
 }
 
-export function runShellCommand(
+export function runExecProcess(
   command: string,
+  args: string[],
   options: ShellExecOptions,
 ): Promise<ShellExecResult> {
   const timeoutMs = Math.max(100, options.timeoutMs ?? 30_000);
@@ -69,12 +72,20 @@ export function runShellCommand(
   }
 
   return new Promise<ShellExecResult>((resolve) => {
-    const child = spawn("bash", ["-lc", command], {
+    const child = spawn(command, args, {
       cwd: options.cwd,
       env: options.env ?? process.env,
       detached: process.platform !== "win32",
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [options.stdinText !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
     });
+
+    if (options.stdinText !== undefined && child.stdin) {
+      child.stdin.on("error", () => {
+        // 子进程提前退出关闭管道时忽略 EPIPE
+      });
+      child.stdin.write(options.stdinText);
+      child.stdin.end();
+    }
 
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
@@ -168,4 +179,11 @@ export function runShellCommand(
     };
     options.signal?.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+export function runShellCommand(
+  command: string,
+  options: ShellExecOptions,
+): Promise<ShellExecResult> {
+  return runExecProcess("bash", ["-lc", command], options);
 }
