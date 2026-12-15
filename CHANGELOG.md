@@ -1,5 +1,9 @@
 # Changelog
 
+## [2026-12-15]
+### 修复
+- **GitHub Actions CI/Release 检出兼容 SHA-256 仓库**（`.github/workflows/{ci,release}.yml`）：将 `actions/checkout@v4` 升级为 `actions/checkout@v7`，修复 SHA-256（64 位 commit hash）仓库在 Checkout 阶段报 `couldn't find remote ref`（exit code 128）的问题，同时消除 Node.js 20 弃用警告。
+
 ## [2026-12-14]
 ### 新增（v0.2.0 核心闭环与体验升级）
 - **AI 感知与触发三层正交架构（B + C + D）**（`src/agent/{goal-spec,hooks,loop}.ts`、`src/plugin/loop-tools-plugin.ts`、`src/cli/at-file-resolver.ts`、`skills/spec-loop-delivery/SKILL.md`、`tests/loop-tools-plugin.test.ts`）：
