@@ -385,4 +385,63 @@ for await (const chunk of Bun.stdin.stream()) {
     await expect(crashClient.connect()).rejects.toThrow(/FATAL_MISSING_API_KEY_XYZ/);
     await crashClient.close();
   });
+
+  test("StreamableHttpMcpClient 遇服务端会话过期返回 404 时自动重新 initialize 并透明重试", async () => {
+    const { StreamableHttpMcpClient } = await import("../src/mcp/http-client.ts");
+    let activeSession = "sess-v1";
+    let initCount = 0;
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        if (req.method === "DELETE") return new Response(null, { status: 204 });
+        const body = (await req.json()) as { id?: number; method?: string };
+        if (body.method === "initialize") {
+          initCount++;
+          activeSession = `sess-v${initCount}`;
+          return Response.json(
+            {
+              jsonrpc: "2.0",
+              id: body.id,
+              result: { protocolVersion: "2025-03-26", serverInfo: { name: "http-mock" }, capabilities: {} },
+            },
+            { headers: { "Mcp-Session-Id": activeSession } },
+          );
+        }
+        if (body.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        const sid = req.headers.get("mcp-session-id");
+        if (sid !== activeSession) {
+          return new Response("Session expired", { status: 404 });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { content: [{ type: "text", text: `ok:${activeSession}` }] },
+        });
+      },
+    });
+
+    try {
+      const client = new StreamableHttpMcpClient("remote", {
+        url: `http://127.0.0.1:${server.port}/mcp`,
+        timeoutMs: 5000,
+      });
+      await Promise.all([client.connect(), client.connect()]);
+      expect(initCount).toBe(1);
+
+      const first = await client.callTool("ping", {});
+      expect(first.output).toBe("ok:sess-v1");
+
+      // 模拟服务端重启导致旧 Mcp-Session-Id 失效
+      activeSession = "server-restarted-invalid";
+      const recovered = await client.callTool("ping", {});
+      expect(initCount).toBe(2);
+      expect(recovered.output).toBe("ok:sess-v2");
+      await client.close();
+    } finally {
+      server.stop(true);
+    }
+  });
 });

@@ -37,6 +37,7 @@ export class StreamableHttpMcpClient implements McpClient {
   private sessionId: string | null = null;
   private nextId = 1;
   private connected = false;
+  private connecting: Promise<void> | null = null;
   private supportsResources = false;
 
   constructor(
@@ -54,7 +55,15 @@ export class StreamableHttpMcpClient implements McpClient {
 
   async connect(): Promise<void> {
     if (this.connected) return;
+    if (this.connecting) return this.connecting;
 
+    this.connecting = this.doConnect().finally(() => {
+      this.connecting = null;
+    });
+    return this.connecting;
+  }
+
+  private async doConnect(): Promise<void> {
     // 2026-07-28 无状态模式可直接跳过 initialize 握手
     if (this.stateless) {
       this.connected = true;
@@ -65,7 +74,7 @@ export class StreamableHttpMcpClient implements McpClient {
       protocolVersion: "2025-03-26",
       capabilities: {},
       clientInfo: { name: "ForkAgent", version: "0.5.0" },
-    })) as
+    }, { allowSessionRecovery: false })) as
       | {
           serverInfo?: { name?: string; version?: string };
           capabilities?: { resources?: unknown };
@@ -181,10 +190,13 @@ export class StreamableHttpMcpClient implements McpClient {
   private async request(
     method: string,
     params?: Record<string, unknown>,
+    options?: { allowSessionRecovery?: boolean },
   ): Promise<unknown> {
     const id = this.nextId++;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const hadSessionId = Boolean(this.sessionId);
+    const allowRecovery = options?.allowSessionRecovery !== false;
 
     try {
       const response = await fetch(this.url, {
@@ -198,6 +210,21 @@ export class StreamableHttpMcpClient implements McpClient {
         }),
         signal: controller.signal,
       });
+
+      // MCP 2025-03-26 规范：携带 Mcp-Session-Id 收到 404 代表服务端会话过期/重启，必须清空会话并重新 initialize 后重试一次
+      if (
+        response.status === 404 &&
+        !this.stateless &&
+        hadSessionId &&
+        allowRecovery
+      ) {
+        await response.body?.cancel().catch(() => {});
+        clearTimeout(timer);
+        this.sessionId = null;
+        this.connected = false;
+        await this.connect();
+        return this.request(method, params, { allowSessionRecovery: false });
+      }
 
       const returnedSessionId = response.headers.get("mcp-session-id");
       if (returnedSessionId) {
@@ -213,9 +240,12 @@ export class StreamableHttpMcpClient implements McpClient {
 
       const contentType = (response.headers.get("content-type") || "").toLowerCase();
 
-      // 分支 A：Streamable HTTP 返回 SSE 流（复用 Stage 1 手写 parseSSEStream）
+      // 分支 A：Streamable HTTP 返回 SSE 流（复用统一 parseSSEStream，带空闲超时与 AbortSignal 保护）
       if (contentType.includes("text/event-stream") && response.body) {
-        for await (const data of parseSSEStream(response.body)) {
+        for await (const data of parseSSEStream(response.body, {
+          idleTimeoutMs: this.timeoutMs,
+          signal: controller.signal,
+        })) {
           let msg: JsonRpcResponse;
           try {
             msg = JSON.parse(data) as JsonRpcResponse;
