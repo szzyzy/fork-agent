@@ -73,13 +73,20 @@ export interface SessionCompactionNode {
   keptMessages: Message[];
 }
 
+export interface SessionHeadUpdateRecord {
+  type: "head_update";
+  headId: string | null;
+  createdAt: string;
+}
+
 export type SessionTreeNode = SessionMessageNode | SessionCompactionNode;
 
 export type SessionRecord =
   | SessionMetaRecord
   | SessionMessageNode
   | SessionCompactionNode
-  | SessionBranchLabelRecord;
+  | SessionBranchLabelRecord
+  | SessionHeadUpdateRecord;
 
 export interface SessionSummary {
   sessionId: string;
@@ -226,15 +233,31 @@ export class SessionTree {
     }
 
     const tree = new SessionTree(firstMeta, filePath);
+    const replayHandlers: Record<SessionRecord["type"], (rec: SessionRecord) => void> = {
+      session_meta: (rec) => tree.applyMetaRecord(rec as SessionMetaRecord),
+      message: (rec) => {
+        const node = rec as SessionMessageNode;
+        tree.indexNode(node);
+        tree.headId = node.id;
+      },
+      compaction: (rec) => {
+        const node = rec as SessionCompactionNode;
+        tree.indexNode(node);
+        tree.headId = node.id;
+      },
+      branch_label: (rec) => {
+        const lbl = rec as SessionBranchLabelRecord;
+        tree.indexLabel(lbl.nodeId, lbl.label);
+      },
+      head_update: (rec) => {
+        const upd = rec as SessionHeadUpdateRecord;
+        if (upd.headId === null || tree.nodes.has(upd.headId)) {
+          tree.headId = upd.headId;
+        }
+      },
+    };
     for (const rec of records) {
-      if (rec.type === "session_meta") {
-        tree.applyMetaRecord(rec);
-      } else if (rec.type === "message" || rec.type === "compaction") {
-        tree.indexNode(rec);
-        tree.headId = rec.id;
-      } else if (rec.type === "branch_label") {
-        tree.indexLabel(rec.nodeId, rec.label);
-      }
+      replayHandlers[rec.type]?.(rec);
     }
 
     return tree;
@@ -605,7 +628,14 @@ export class SessionTree {
     let baseNode: SessionTreeNode | null = null;
     if (target) {
       baseNode = this.resolveNode(target);
-      this.headId = baseNode.id;
+      if (this.headId !== baseNode.id) {
+        this.headId = baseNode.id;
+        this.writeRecord({
+          type: "head_update",
+          headId: baseNode.id,
+          createdAt: new Date().toISOString(),
+        });
+      }
     } else if (this.headId) {
       baseNode = this.nodes.get(this.headId) ?? null;
     }
@@ -621,11 +651,25 @@ export class SessionTree {
    */
   checkout(target: string): SessionTreeNode | null {
     if (target === "root" || target === "/") {
-      this.headId = null;
+      if (this.headId !== null) {
+        this.headId = null;
+        this.writeRecord({
+          type: "head_update",
+          headId: null,
+          createdAt: new Date().toISOString(),
+        });
+      }
       return null;
     }
     const node = this.resolveNode(target);
-    this.headId = node.id;
+    if (this.headId !== node.id) {
+      this.headId = node.id;
+      this.writeRecord({
+        type: "head_update",
+        headId: node.id,
+        createdAt: new Date().toISOString(),
+      });
+    }
     return node;
   }
 
@@ -680,9 +724,11 @@ export class SessionTree {
   getActiveMessages(systemPrompt: string): Message[] {
     const afterCompaction: Message[] = [];
     let compactionPrefix: Message[] | null = null;
+    const seen = new Set<string>();
     let cursor = this.headId;
 
-    while (cursor) {
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor);
       const node = this.nodes.get(cursor);
       if (!node) break;
 

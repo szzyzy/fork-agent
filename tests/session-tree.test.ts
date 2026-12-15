@@ -155,4 +155,27 @@ describe("SessionTree (树形 JSONL 会话与 /fork 分叉)", () => {
     expect(reloaded2.modelOverride).toBe("auto/deepseek-v4-pro");
     expect(reloaded2.fastModelOverride).toBeUndefined();
   });
+
+  test("checkout / clear / fork 的 HEAD 指针落盘持久化，重启恢复不丢失分叉位置", () => {
+    const s = SessionTree.create(sessionsDir, "/tmp/demo", "HEAD 持久化");
+    const n1 = s.appendMessage({ role: "user", content: "第一轮" });
+    const n2 = s.appendMessage({ role: "assistant", content: "第一轮回复" });
+    s.appendMessage({ role: "user", content: "第二轮" });
+
+    // checkout 到历史节点 n2 后直接重载（不追加新消息），HEAD 应仍停在 n2
+    s.checkout(n2.id);
+    const afterCheckout = SessionTree.load(s.filePath);
+    expect(afterCheckout.headId).toBe(n2.id);
+
+    // /clear（checkout("root")）后重载，HEAD 应保持 null（空根）
+    afterCheckout.checkout("root");
+    const afterClear = SessionTree.load(s.filePath);
+    expect(afterClear.headId).toBeNull();
+    expect(afterClear.getActiveMessages("sys")).toHaveLength(1);
+
+    // fork 到 n1 后重载，HEAD 应停在 n1
+    afterClear.fork(n1.id, "branch-a");
+    const afterFork = SessionTree.load(s.filePath);
+    expect(afterFork.headId).toBe(n1.id);
+  });
 });
