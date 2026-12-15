@@ -4,6 +4,7 @@ import { spillLargeToolOutput } from "./output-spill.ts";
 import { resolveToolPath, type Tool } from "./types.ts";
 
 const MAX_BATCH_FILES = 10;
+const MAX_SINGLE_FILE_BYTES = 10_000_000;
 
 /**
  * 零依赖并发批量读文件工具（readOnly: true）：
@@ -59,11 +60,17 @@ export function createBatchReadTool(): Tool {
             if (st.isDirectory()) {
               return `## [${absPath}]\nError: 目标是目录而非文件`;
             }
+            if (st.size > MAX_SINGLE_FILE_BYTES) {
+              return `## [${absPath}]\nError: 文件体积过大 (${(st.size / 1_000_000).toFixed(1)} MB > 10 MB 限制)`;
+            }
           } catch {
             return `## [${absPath}]\nError: 文件不存在`;
           }
           try {
             const content = await Bun.file(absPath).text();
+            if (content.slice(0, 8192).includes("\x00")) {
+              return `## [${absPath}]\nError: 目标文件包含 NUL 字节，疑似二进制文件，已跳过纯文本读取`;
+            }
             const lines = content.split(/\r?\n/);
             const offset = Math.max(1, Number(obj.offset) || 1);
             const limit = Math.max(1, Number(obj.limit) || 120);

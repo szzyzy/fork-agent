@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { spillLargeToolOutput } from "./output-spill.ts";
+import { runExecProcess } from "./shell-exec.ts";
 import type { Tool } from "./types.ts";
 
 export type GitInfoAction =
@@ -129,48 +130,38 @@ export function createGitInfoTool(): Tool {
         return { output: built.error, isError: true };
       }
 
-      try {
-        const proc = Bun.spawn(["git", ...built], {
-          cwd: ctx.cwd,
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        const onAbort = () => {
-          try {
-            proc.kill();
-          } catch {
-            // ignore
-          }
-        };
-        ctx.signal?.addEventListener("abort", onAbort, { once: true });
-        try {
-          const [stdout, stderr, exitCode] = await Promise.all([
-            new Response(proc.stdout).text(),
-            new Response(proc.stderr).text(),
-            proc.exited,
-          ]);
-          const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n");
-          if (exitCode !== 0) {
-            return {
-              output: `Error: git ${built[0]} 执行失败 (exit=${exitCode}): ${combined || "非 Git 仓库或参数无效"}`,
-              isError: true,
-            };
-          }
-          const body = combined || `(git ${actionRaw} 无输出)`;
-          const { output } = spillLargeToolOutput(body, {
-            spillDir: join(ctx.cwd, ".forkagent", "tool-outputs"),
-            toolName: `git_${actionRaw}`,
-          });
-          return { output };
-        } finally {
-          ctx.signal?.removeEventListener("abort", onAbort);
-        }
-      } catch (err) {
+      const execRes = await runExecProcess("git", built, {
+        cwd: ctx.cwd,
+        timeoutMs: 20_000,
+        signal: ctx.signal,
+      });
+      if (execRes.timedOut) {
         return {
-          output: `Error: 调用 git 失败: ${err instanceof Error ? err.message : String(err)}`,
+          output: `Error: git ${built[0]} 执行超时 (20000ms) 已终止`,
           isError: true,
         };
       }
+      if (execRes.aborted) {
+        return {
+          output: `[已中止] git ${built[0]} 已被用户中断`,
+          isError: true,
+        };
+      }
+      const combined = [execRes.stdout.trim(), execRes.stderr.trim()]
+        .filter(Boolean)
+        .join("\n");
+      if (execRes.exitCode !== 0) {
+        return {
+          output: `Error: git ${built[0]} 执行失败 (exit=${execRes.exitCode}): ${combined || "非 Git 仓库或参数无效"}`,
+          isError: true,
+        };
+      }
+      const body = combined || `(git ${actionRaw} 无输出)`;
+      const { output } = spillLargeToolOutput(body, {
+        spillDir: join(ctx.cwd, ".forkagent", "tool-outputs"),
+        toolName: `git_${actionRaw}`,
+      });
+      return { output };
     },
   };
 }

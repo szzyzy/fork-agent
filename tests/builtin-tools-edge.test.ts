@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createBatchReadTool } from "../src/tools/batch-read.ts";
 import { editTool, grepTool, readTool, writeTool } from "../src/tools/builtin.ts";
 
 describe("核心文件工具边界防护 (read / write / edit / grep)", () => {
@@ -55,5 +56,17 @@ describe("核心文件工具边界防护 (read / write / edit / grep)", () => {
       { cwd: dir, signal: ac.signal },
     );
     expect(res.output).toContain("未找到");
+  });
+
+  test("batch_read 自动跳过包含 NUL 字节的二进制文件且不影响同批其余文本文件", async () => {
+    writeFileSync(join(dir, "ok.txt"), "hello batch\n", "utf-8");
+    writeFileSync(join(dir, "img.bin"), Buffer.from([0x00, 0x01, 0x02, 0x03]));
+    const tool = createBatchReadTool();
+    const res = await tool.execute(
+      { files: [{ path: "ok.txt" }, { path: "img.bin" }] },
+      { cwd: dir },
+    );
+    expect(res.output).toContain("hello batch");
+    expect(res.output).toContain("疑似二进制文件");
   });
 });
