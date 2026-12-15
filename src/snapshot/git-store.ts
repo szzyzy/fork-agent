@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, rmSync, unlinkSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, rmSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
 import { buildGitExcludePathspec } from "./hash.ts";
 import {
   EMPTY_TREE_SHA,
@@ -35,12 +35,12 @@ export class GitSnapshotStore implements SnapshotStore {
   readonly backend = "git" as const;
   readonly root: string;
 
-  private readonly tmpIndexPath: string;
+  private readonly snapshotDir: string;
   private readonly excludeSpecs: string[];
 
   constructor(root: string, snapshotDir: string, excludes: string[]) {
     this.root = root;
-    this.tmpIndexPath = join(snapshotDir, ".tmp-index");
+    this.snapshotDir = snapshotDir;
     this.excludeSpecs = buildGitExcludePathspec(excludes);
   }
 
@@ -64,7 +64,8 @@ export class GitSnapshotStore implements SnapshotStore {
   private exec(args: string[], extraEnv?: Record<string, string>): GitExecResult {
     try {
       const proc = Bun.spawnSync({
-        cmd: ["git", ...args],
+        // 强制禁用 core.quotepath，确保中文/UTF-8 文件名在 diff-tree/ls-tree/restore 中不被八进制转义
+        cmd: ["git", "-c", "core.quotepath=false", ...args],
         cwd: this.root,
         stdout: "pipe",
         stderr: "pipe",
@@ -84,29 +85,35 @@ export class GitSnapshotStore implements SnapshotStore {
     }
   }
 
+  private allocTmpIndexPath(): string {
+    mkdirSync(this.snapshotDir, { recursive: true });
+    return join(
+      this.snapshotDir,
+      `.tmp-index-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    );
+  }
+
   /** 清理临时索引，避免残留文件被用户看到 */
-  private cleanupIndex(): void {
+  private cleanupIndex(indexPath: string): void {
     try {
-      if (existsSync(this.tmpIndexPath)) unlinkSync(this.tmpIndexPath);
+      if (existsSync(indexPath)) unlinkSync(indexPath);
     } catch {
       // 忽略：临时文件清理失败不影响主流程
     }
   }
 
-  /** 用独立临时索引把当前工作区写成 tree 对象（不落 ref、不改 HEAD） */
+  /** 用每次调用独立的临时索引把当前工作区写成 tree 对象（防并发冲突，不落 ref、不改 HEAD） */
   private computeTree(): string | null {
-    mkdirSync(dirname(this.tmpIndexPath), { recursive: true });
-    this.cleanupIndex();
-    const env = { GIT_INDEX_FILE: this.tmpIndexPath };
-
-    const add = this.exec(["add", "-A", "--", ".", ...this.excludeSpecs], env);
-    if (!add.ok) {
-      this.cleanupIndex();
-      return null;
+    const tmpIndex = this.allocTmpIndexPath();
+    const env = { GIT_INDEX_FILE: tmpIndex };
+    try {
+      const add = this.exec(["add", "-A", "--", ".", ...this.excludeSpecs], env);
+      if (!add.ok) return null;
+      const wt = this.exec(["write-tree"], env);
+      return wt.ok && /^[0-9a-f]{40,64}$/.test(wt.stdout) ? wt.stdout : null;
+    } finally {
+      this.cleanupIndex(tmpIndex);
     }
-    const wt = this.exec(["write-tree"], env);
-    this.cleanupIndex();
-    return wt.ok && /^[0-9a-f]{40,64}$/.test(wt.stdout) ? wt.stdout : null;
   }
 
   /** 把 commit / tree sha 统一解析成 tree sha（对 tree sha 幂等） */
@@ -255,22 +262,23 @@ export class GitSnapshotStore implements SnapshotStore {
     const toDelete = changes.filter((c) => c.status === "D").map((c) => c.path);
 
     if (toWrite.length > 0) {
-      const env = { GIT_INDEX_FILE: this.tmpIndexPath };
-      this.cleanupIndex();
-      const readTree = this.exec(["read-tree", targetTree], env);
-      if (!readTree.ok) {
-        this.cleanupIndex();
-        throw new Error(`read-tree 失败: ${readTree.stderr || "未知错误"}`);
-      }
-      for (let i = 0; i < toWrite.length; i += CHECKOUT_BATCH) {
-        const batch = toWrite.slice(i, i + CHECKOUT_BATCH);
-        const co = this.exec(["checkout-index", "-f", "--", ...batch], env);
-        if (!co.ok) {
-          this.cleanupIndex();
-          throw new Error(`checkout-index 失败: ${co.stderr || "未知错误"}`);
+      const tmpIndex = this.allocTmpIndexPath();
+      const env = { GIT_INDEX_FILE: tmpIndex };
+      try {
+        const readTree = this.exec(["read-tree", targetTree], env);
+        if (!readTree.ok) {
+          throw new Error(`read-tree 失败: ${readTree.stderr || "未知错误"}`);
         }
+        for (let i = 0; i < toWrite.length; i += CHECKOUT_BATCH) {
+          const batch = toWrite.slice(i, i + CHECKOUT_BATCH);
+          const co = this.exec(["checkout-index", "-f", "--", ...batch], env);
+          if (!co.ok) {
+            throw new Error(`checkout-index 失败: ${co.stderr || "未知错误"}`);
+          }
+        }
+      } finally {
+        this.cleanupIndex(tmpIndex);
       }
-      this.cleanupIndex();
     }
 
     for (const rel of toDelete) {
@@ -301,7 +309,13 @@ export class GitSnapshotStore implements SnapshotStore {
       this.exec(["update-ref", "-d", `${REF_PREFIX}${id}`]);
     }
     try {
-      if (existsSync(this.tmpIndexPath)) rmSync(this.tmpIndexPath, { force: true });
+      if (existsSync(this.snapshotDir)) {
+        for (const name of readdirSync(this.snapshotDir)) {
+          if (name.startsWith(".tmp-index")) {
+            rmSync(join(this.snapshotDir, name), { force: true });
+          }
+        }
+      }
     } catch {
       // 忽略
     }

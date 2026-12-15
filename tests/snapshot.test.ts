@@ -259,4 +259,28 @@ describe("SnapshotManager / 开关与清理", () => {
     expect(reopened.head()?.id).toBe(second!.id);
     expect(reopened.list().length).toBe(2);
   });
+
+  test("Git 快照后端完整支持中文文件名建点、diff 与精确回滚删除", async () => {
+    const cwd = repo();
+    const cnFile = join(cwd, "中文说明.md");
+    const extraCnFile = join(cwd, "新增草稿.md");
+    writeFileSync(cnFile, "第一版中文内容\n", "utf-8");
+
+    const mgr = new SnapshotManager({ cwd });
+    expect(mgr.backend).toBe("git");
+    const s1 = await mgr.captureIfChanged({ tool: "write", step: 1 });
+    expect(s1).not.toBeNull();
+
+    writeFileSync(cnFile, "第二版被改坏\n", "utf-8");
+    writeFileSync(extraCnFile, "临时新增中文文件\n", "utf-8");
+    const s2 = await mgr.captureIfChanged({ tool: "write", step: 2 });
+    expect(s2).not.toBeNull();
+
+    const diff = await mgr.diff(s1!.id, s2!.id);
+    expect(diff.files.map((f) => f.path).sort()).toEqual(["中文说明.md", "新增草稿.md"].sort());
+
+    await mgr.undo(1);
+    expect(readFileSync(cnFile, "utf-8")).toBe("第一版中文内容\n");
+    expect(existsSync(extraCnFile)).toBe(false);
+  });
 });
