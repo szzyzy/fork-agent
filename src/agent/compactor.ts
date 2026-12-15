@@ -36,7 +36,9 @@ export interface CompactResult {
  * 安全切分待压缩消息与保留消息：
  * 关键规则：绝不能把 `assistant(toolCalls)` 与紧随其后的 `role: "tool"` 从中间劈断，
  * 否则后续发给 OpenAI/DeepSeek/GLM API 会报 400（孤立 tool 消息）。
- * 因此切分点会自动向更早位置回退，直到落在一个干净的 `user` 消息起点上。
+ * 1. 优先向前回退到干净的 `user` 消息起点；
+ * 2. 若处于超长单轮多步工具链（仅首条为 `user`，后跟数十步 `assistant(toolCalls)+tool`），
+ *    回退到最近的非 `tool`（即 `assistant`）边界，避免长单轮任务完全无法压缩撑爆窗口。
  */
 export function splitForCompaction(
   historyMessages: Message[],
@@ -46,11 +48,23 @@ export function splitForCompaction(
     return { toCompact: [], toKeep: [...historyMessages] };
   }
 
-  let cutIdx = Math.max(0, historyMessages.length - keepRecentMessages);
+  const targetCut = Math.max(0, historyMessages.length - keepRecentMessages);
 
-  // 向前回退，确保保留区第一条不是孤立的 tool 消息或带 toolCalls 的半截轮次
+  // 1) 优先向前回退至干净的 user 边界
+  let cutIdx = targetCut;
   while (cutIdx > 0 && historyMessages[cutIdx]!.role !== "user") {
     cutIdx--;
+  }
+
+  // 2) 若整段都是同一轮 user 触发的长工具链，则退而对齐到不劈断 tool_calls/tool 组的 assistant 边界
+  if (cutIdx === 0) {
+    let fallbackIdx = targetCut;
+    while (fallbackIdx > 0 && historyMessages[fallbackIdx]!.role === "tool") {
+      fallbackIdx--;
+    }
+    if (fallbackIdx > 0) {
+      cutIdx = fallbackIdx;
+    }
   }
 
   if (cutIdx === 0) {
@@ -197,6 +211,7 @@ export async function compactHistoryWithFastModel(
           .filter(Boolean)
           .join("\n"),
         temperature: 0.1,
+        maxTokens: 1200,
         signal: controller.signal,
       });
       summary = text.trim() || buildFallbackSummary(toCompact);

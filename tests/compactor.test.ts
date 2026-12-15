@@ -138,6 +138,28 @@ describe("Stage 4: 上下文工程与无损 Compaction", () => {
     expect(split.toKeep).toHaveLength(4);
   });
 
+  test("splitForCompaction 支持超长单轮工具链在安全 assistant 边界压缩（不再因仅 1 条 user 放弃压缩）", () => {
+    const history: Message[] = [
+      { role: "user", content: "重构整个模块并跑测试" },
+      { role: "assistant", content: "", toolCalls: [{ id: "c1", name: "read", arguments: "{}" }] },
+      { role: "tool", toolCallId: "c1", name: "read", content: "file1" },
+      { role: "assistant", content: "", toolCalls: [{ id: "c2", name: "read", arguments: "{}" }] },
+      { role: "tool", toolCallId: "c2", name: "read", content: "file2" },
+      { role: "assistant", content: "", toolCalls: [{ id: "c3", name: "edit", arguments: "{}" }] },
+      { role: "tool", toolCallId: "c3", name: "edit", content: "ok" },
+      { role: "assistant", content: "", toolCalls: [{ id: "c4", name: "bash", arguments: "{}" }] },
+      { role: "tool", toolCallId: "c4", name: "bash", content: "pass" },
+    ];
+
+    // keepRecent=3 落在 index 6（role: "tool"），应回退到 index 5（assistant c3），绝不劈断 c3+tool 且成功压缩前 5 条
+    const split = splitForCompaction(history, 3);
+    expect(split.toCompact).toHaveLength(5);
+    expect(split.toKeep).toHaveLength(4);
+    expect(split.toKeep[0]?.role).toBe("assistant");
+    expect(split.toKeep[0]?.toolCalls?.[0]?.id).toBe("c3");
+    expect(split.toKeep[1]?.role).toBe("tool");
+  });
+
   test("SessionTree 无损 Compaction：压缩后上下文瘦身、重启可还原、且 /checkout 可无损回到压缩前", async () => {
     const tree = SessionTree.create(join(workDir, "sessions"), workDir);
     tree.appendMessage({ role: "user", content: "早期问题 A" });

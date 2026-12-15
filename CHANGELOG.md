@@ -14,6 +14,7 @@
 - **统一 Shell 进程组执行内核 `runShellCommand`（防孙进程孤儿与超时挂死）**（`src/tools/shell-exec.ts`、`src/tools/builtin.ts`、`src/agent/goal-runner.ts`、`src/agent/patterns/workflow.ts`、`tests/shell-exec.test.ts`）：收敛 3 处重复的 `bash -lc` 子进程管理逻辑，基于 POSIX 独立进程组（`detached: true` + `process.kill(-pid)` + `SIGKILL` 升级兜底）在超时或 `Ctrl+C` 时连同孙进程整棵进程树秒级回收，并施加单路 2MB 输出上限防 OOM。
 
 ### 修复
+- **修复超长单轮多步工具链无法触发无损压缩的盲区**（`src/agent/compactor.ts`、`tests/compactor.test.ts`）：`splitForCompaction` 优先回退至 `user` 边界，当整段历史均为单条 `user` 触发的长工具调用链时，安全回退至不劈断 `assistant(toolCalls) + tool` 组的 `assistant` 边界（配合 `compaction` 摘要 `user` 头天然合法），同时为小脑摘要补齐 `maxTokens: 1200` 上限。
 - **SessionTree `HEAD` 指针持久化与回溯防环保护**（`src/session/tree.ts`、`tests/session-tree.test.ts`）：新增向后兼容的 append-only `head_update` 记录，修复 `/clear`、`/checkout`、`/fork` 后未发新消息直接退出重启时 `HEAD` 回跳至最末节点的闭环缺陷；同时为 `getActiveMessages()` 增加 `visited` 集合防损坏 JSONL 引起环路死循环。
 - **核心文件工具边界加固（`read`/`write`/`edit`/`grep`/`glob`）**（`src/tools/builtin.ts`、`tests/builtin-tools-edge.test.ts`）：`read` 自动拦截含 NUL 字节的二进制文件避免垃圾字符污染上下文；`write` 对目录目标返回清晰错误不抛 `EISDIR`；`edit` 自动兼容 CRLF 文件的 LF 片段匹配并保留原文件 `\r\n` 换行风格；`grep`/`glob` 扫描循环响应 `AbortSignal` 即时中断。
 - **Streamable HTTP MCP 会话过期（HTTP 404）自动重建与 SSE 超时防护**（`src/mcp/http-client.ts`、`tests/mcp.test.ts`）：遵循 MCP 2025-03-26 规范，当携带 `Mcp-Session-Id` 收到 404 时自动清空旧会话、重新 `initialize` 握手并透明重试一次；补充 `connect()` 并发互斥锁与 `parseSSEStream` 空闲超时/中断透传。
