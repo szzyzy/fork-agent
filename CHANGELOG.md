@@ -2,6 +2,9 @@
 
 ## [2026-12-14]
 ### 新增（v0.2.0 核心闭环与体验升级）
+- **文档完善（AI-Native Loop 完整上手指南）**（`README.md`、`docs/USER_GUIDE.md`）：
+  - 补充 `/goal --spec`、无头 `--goal` / `--goal-file`、Spec-First `spec.md` 契约模板、四重防线（证据驱动验收/防作弊扫描/禁改边界守卫/同错自动快照回滚）与交付卡解读；
+  - 新增第 11 节《端到端评测基准与 Bad-Case 闭环》，完整说明 `bun run eval:tasks`（`--gold` / `--save` / `--compare`）、`/eval capture` 脱敏沉淀与自定义题目模板。
 - **AI-Native Loop P3 升级：Spec-First 契约驱动（`--goal-file` / `--spec`）与 Eval 消融对比（`--compare`）**（`src/agent/{goal-spec,goal-engine,goal-runner}.ts`、`src/cli/{args,bootstrap,headless-goal,repl-goal,commands}.ts`、`src/eval/task-harness.ts`、`scripts/eval-tasks.ts`、`tests/goal-spec-and-compare.test.ts`）：
   - **Spec-First 契约驱动与禁改边界守卫**：支持 Markdown + YAML Frontmatter 契约文件（声明 `title` / `verify` / `max_rounds` / `done_criteria` / `forbidden_paths` / `non_goals`），CLI 新增 `--goal-file <spec.md>`、REPL `/goal` 新增 `--spec <spec.md>`；若工作区变更越界触碰 `forbidden_paths`，`GoalEngine` 自动硬拦截并驳回本轮完工；
   - **Task Eval 消融与回归对比**：`bun run eval:tasks --compare <base.json> <cand.json>` 一键对比两份基准报告的 Pass@1、轮次、耗时、费用变化与逐题 `IMPROVED` / `REGRESSED` 明细（存在回归时自动返回非零退出码，可直接接入 CI 门禁）。

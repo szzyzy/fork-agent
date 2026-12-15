@@ -160,26 +160,84 @@ permissions:
 
 ---
 
-## 4. 持久自治目标循环（`/goal` · 别名 `/task`）
+## 4. 持久自治目标循环（`/goal` · `--goal` · Spec-First 契约）
 
-用于需要多轮接力直到彻底交付的复杂任务（与 `/pattern` 解耦，专注于外层持久迭代与验收闭环）：
+用于需要多轮接力、自动验收并最终交付的复杂任务（与 `/pattern` 解耦，专注于外层持久自治闭环；核心编排位于 `src/agent/goal-engine.ts`，REPL 与无头 CLI 共用同一套引擎）。
+
+### 4.1 快速上手：四种常见用法
 
 ```text
-# 挂载内置 feature-delivery 技能（自动继承 verify="bun test"、12 轮上限与 3 条 DoD）
+# 1) 挂载内置 feature-delivery 技能（自动继承 verify="bun test"、12 轮上限与 3 条 DoD）
 /goal $feature-delivery 为 ForkAgent 补齐导出 CSV 能力
 
-# 手动指定硬验收命令与最大轮次
-/goal --verify "bun test" --max-rounds 10 修复并发竞态并补齐单测
+# 2) 指定多条硬验收门禁（全部 exit 0 才算通过，任一失败自动退回修复）
+/goal --verify "bun test" --verify "bun run typecheck" --max-rounds 10 修复并发竞态并补齐单测
 
-# 查看台账、查看详情、清空记录
+# 3) 从 Spec-First 契约文件启动（自动加载 verify / done_criteria / forbidden_paths / non_goals）
+/goal --spec specs/auth-refactor.md
+
+# 4) 查看历史台账、回看完整交付卡、清空记录
 /goal list
 /goal show [文件名前缀]
 /goal clean
 ```
 
-- 每轮自动检查上下文预算并在超阈值时触发小脑无损压缩防爆窗；
-- 大脑输出 `<GOAL_DONE>` 后，依次通过 `--verify` **硬命令门禁** 与 Skill 声明的 `done_criteria` **小脑软验收门禁**，任意一项未通过自动驳回并喂回具体缺项继续修复；
-- 随时按 `Ctrl+C` 安全刹车并保留已有进度。
+> 脱离终端交互、用于脚本/CI/夜间任务时，可直接使用无头命令行：
+> ```bash
+> forkagent --goal "补齐 CSV 解析器边界修复" --verify "bun test" --verify "bun run typecheck" -o json
+> forkagent --goal-file specs/auth-refactor.md -o json
+> ```
+
+### 4.2 Spec-First 契约文件写法（`spec.md`）
+
+把“目标、非目标、验收命令、禁止修改路径”写成一份 Markdown + YAML Frontmatter 契约文件，人类只需把控边界，AI 负责闭环实现：
+
+```markdown
+---
+title: "重构 Token 校验模块"
+max_rounds: 8
+verify:
+  - "bun test"
+  - "bun run typecheck"
+done_criteria:
+  - "新增单元测试覆盖过期与非法签名场景"
+  - "同步更新 CHANGELOG.md"
+forbidden_paths:
+  - "legacy/**"
+  - "package.json"
+non_goals:
+  - "不修改数据库表结构与历史迁移脚本"
+---
+
+将分散在中间件中的 Token 解析与校验逻辑抽取为纯函数模块 `src/auth/token.ts`，并保持现有对外接口完全兼容。
+```
+
+| 字段 | 必填 | 作用 |
+| :--- | :---: | :--- |
+| `title` | 否 | 契约标题（省略时自动取正文首行标题） |
+| `verify` / `verify_cmds` | 否 | 一条或多条硬验收命令，全部退出码为 0 才算通过 |
+| `max_rounds` | 否 | 最大自动接力轮次（1–100，默认 8） |
+| `done_criteria` / `dod` | 否 | 交付完成标准清单，由小脑结合客观证据逐条核验 |
+| `forbidden_paths` | 否 | 禁止修改的路径或 Glob（如 `legacy/**`、`docs/`），**越界即硬拦截驳回** |
+| `non_goals` | 否 | 明确声明的非目标边界，自动注入首轮提示防范围蔓延 |
+
+### 4.3 内置四重防线与决策级交付卡（Delivery Brief）
+
+1. **证据驱动验收 + 防作弊扫描（Anti Reward Hacking）**：
+   - 大脑输出 `<GOAL_DONE>` 后，先顺序执行全部 `--verify` 硬门禁并提取测试通过/失败计数；
+   - 自动采集 `git status`、`git diff --stat` 与测试 diff，检测可疑作弊信号：**删除测试文件**、**新增 `.skip`/`test.skip`/`xtest`**、**净删 ≥3 处 `expect()` 且无新增断言**；
+   - 小脑 DoD 软验收裁判会强制拿到上述客观证据与工具调用次数，杜绝“口头汇报已通过”；若小脑异常/解析失败，会明确标记 `degraded: true` 并在交付卡标黄提醒人工复核，绝不伪装绿灯。
+2. **禁改路径硬拦截**：若变更文件命中 `forbidden_paths`，系统直接驳回本轮完工并要求撤销越界改动。
+3. **同错 ≥2 次自动真 Checkpoint 回滚**：
+   - Goal 启动前与每次硬验收通过后，自动联动 `SnapshotManager` 打下干净检查点；
+   - 若连续 2 轮命中同类硬验收失败（按去噪后的错误指纹判定），系统会**先备份当前失败尝试**（随时可 `/restore` 救回），再自动把工作区还原回干净检查点，并在下一轮提示大脑彻底换思路，打断“脏补丁死循环”。
+4. **决策级交付卡（Delivery Brief）**：
+   - 无论成功、达到轮次上限还是 `Ctrl+C` 刹车，结束时都会输出一份紧凑交付卡并自动落盘到 `.forkagent/goals/goal-*.md`（随时用 `/goal show` 回看）：
+     - 最终状态、轮次/步数/耗时/估算费用；
+     - 每条硬验收命令的通过状态与耗时；
+     - 变更文件按 `code / test / doc / config` 分类统计；
+     - 自动触发的回滚次数与快照 ID；
+     - 需人类拍板的风险清单（如未配 `--verify`、DoD 降级、防作弊告警、无文件改动等）。
 
 ---
 
@@ -372,6 +430,81 @@ $ bun start -- -s        # 下次启动上下键选择历史会话恢复，直�
 
 ## 10. 无头模式与多端接入
 
-- **CI / 脚本单次执行**：`bun start -- -p "任务"`（可组合 `--pattern`、`--mode`、`-m`）。
+- **CI / 脚本单次执行**：`bun start -- -p "任务"`（可组合 `--pattern`、`--mode`、`-m`、`-o text|json|jsonl`、`--max-cost`、`--max-steps`）。
+- **无头持久自治目标（`--goal` / `--goal-file`）**：
+  ```bash
+  # 直接传目标 + 多硬验收门禁，输出机器可解析的 JSON 交付卡（未达成返回非零退出码）
+  forkagent --goal "修复限流器窗口边界 Bug" --verify "bun test" --verify "bun run typecheck" --max-rounds 6 -o json
+
+  # 从 Spec-First 契约文件启动（含 verify / done_criteria / forbidden_paths）
+  forkagent --goal-file specs/auth-refactor.md --max-cost 0.50 -o json
+  ```
 - **stdio JSON-RPC 2.0**：`bun start -- --rpc`（供 IDE / 桌面端集成）。
 - **HTTP/SSE + Web UI**：`bun start -- --serve [port] [--token <secret>]`，浏览器打开即用（支持会话侧栏、Markdown 渲染、贴图上传、模型/Prompt 切换与分支树分叉）。详见 [RPC_GUIDE.md](./RPC_GUIDE.md)。
+
+---
+
+## 11. 端到端评测基准与 Bad-Case 闭环（`eval:tasks` · `/eval capture`）
+
+为了避免“改了提示词或换了模型却不知道效果是涨是跌”，ForkAgent 内置了一套零依赖的端到端评测与回归沉淀体系，打通 **Loop 1（编码自治）→ Loop 2（交付卡与 Spec）→ Loop 3（真实 Bad-Case 反哺 Eval）**。
+
+### 11.1 端到端 Task Eval 沙箱基准（`bun run eval:tasks`）
+
+仓库 `eval/tasks/` 内置首批 6 个隔离沙箱编码任务（覆盖 `bugfix`、`feature`、`refactor`、`test`）。每道题都在独立临时 `git init` 目录中运行：先确认初始状态必失败 → 执行目标引擎 → 在沙箱侧**独立复验所有测试 + 防作弊扫描**。
+
+```bash
+# 1) 0-token 离线自检：验证全部题目沙箱初始必失败、goldPatch 必通过且 0 防作弊误报
+bun run eval:tasks --gold
+
+# 2) 实跑真实 CLI 自治闭环并保存 JSON 报告至 .forkagent/eval-reports/
+bun run eval:tasks --save
+
+# 3) 按关键字/分类过滤、指定模型与预算上限
+bun run eval:tasks --filter bugfix -m auto/glm-5.4 --max-cost 0.30 --save
+
+# 4) 消融与回归对比：对比两份报告的通过率、轮次、耗时、费用及逐题 IMPROVED/REGRESSED
+#    （存在 REGRESSED 时自动返回非零退出码，可直接作为 CI 回归门禁）
+bun run eval:tasks --compare .forkagent/eval-reports/base.json .forkagent/eval-reports/cand.json
+```
+
+> 路由分级与成本双控离线评测仍通过 `bun run eval`（读取 `eval/routing-cases.json`）运行。
+
+### 11.2 一键沉淀真实 Bad-Case（`/eval capture`）
+
+日常使用中遇到 AI 改错、路由误判或人工打断纠偏的场景时，直接在 REPL 输入 `/eval capture`，系统会自动脱敏凭据（`sk-*`、`Bearer`、GitHub/AWS Token）与本机绝对路径（`/Users/<name>` → `~`），将当前会话转为可回归样本：
+
+```text
+# 导出为沙箱编码回归用例（默认落盘 .forkagent/eval-captured/captured-*.json）
+/eval capture --verify "bun test" 修复解析器引号转义边界
+
+# 导出为路由回归样本（默认落盘 .forkagent/eval-captured/routing-captured.json）
+/eval capture --type routing --tier simple --readonly 简单概念问答误入慢道
+
+# 加 --save-repo 直接写入仓库 eval/tasks/ 或 eval/routing-cases.json 供团队共享回归
+/eval capture --type routing --tier complex --save-repo 多文件重构路由样本
+
+# 查看所有已沉淀的 Bad-Case 回归样本
+/eval list
+```
+
+### 11.3 如何添加自定义 Task Eval 题目
+
+在 `eval/tasks/` 下新建 JSON 文件（如 `07-bugfix-my-case.json`），运行 `bun run eval:tasks --gold --filter 07` 即可立刻验证题目是否有效：
+
+```json
+{
+  "id": "07-bugfix-my-case",
+  "category": "bugfix",
+  "title": "简短标题",
+  "goal": "交给 --goal 的明确任务描述",
+  "verifyCmds": ["bun test"],
+  "maxRounds": 4,
+  "files": {
+    "src/demo.ts": "export const add = (a: number, b: number) => a - b;\n",
+    "tests/demo.test.ts": "import { expect, test } from 'bun:test';\nimport { add } from '../src/demo.ts';\ntest('add', () => expect(add(1, 2)).toBe(3));\n"
+  },
+  "goldPatch": {
+    "src/demo.ts": "export const add = (a: number, b: number) => a + b;\n"
+  }
+}
+```
