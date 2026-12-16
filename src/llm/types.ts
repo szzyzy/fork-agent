@@ -139,6 +139,7 @@ export function resolveEffortForModel(options: {
 
 export type PromptCacheRejectedFeature =
   | "explicit_1h"
+  | "anthropic_cache_control"
   | "openai_cache_control"
   | "openai_prompt_cache_key";
 
@@ -149,8 +150,8 @@ export interface StreamChatOptions {
   temperature?: number;
   maxTokens?: number;
   reasoningEffort?: ReasoningEffort;
-  /** 可选调用用途标记（供健康监测精准区分大脑/小脑归属，避免同模错报） */
-  purpose?: "main" | "fast";
+  /** 可选调用用途标记（供健康监测区分大脑/小脑，以及隔离进程内 subagent 不污染主会话缓存时钟） */
+  purpose?: "main" | "fast" | "subagent";
   /** 可选 Prompt Cache TTL 提示（由 PromptCacheManager 解析并透传给支持显式 TTL 的协议层） */
   cacheTtl?: "5m" | "1h" | "off";
   /** OpenAI 协议会话级缓存粘性路由键（遇不支持网关返回 400/422 自动剥离并记忆） */

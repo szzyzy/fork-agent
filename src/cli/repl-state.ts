@@ -44,6 +44,7 @@ import {
 } from "../config/preferences.ts";
 import { SystemPromptFreezeTracker } from "../agent/system-delta.ts";
 import { getModelProfile } from "../config/model-profiles.ts";
+import { getPromptCacheManager } from "../llm/prompt-cache.ts";
 import {
   mergeCapabilityWithProfile,
   resolveModelTuning,
@@ -198,6 +199,7 @@ export class ReplSessionState {
       getFastModel: () => this.currentFastModel,
     });
     this.client = this.wrapObservedClient(opts.client);
+    getPromptCacheManager(this.client)?.setSessionCacheKey(this.session.sessionId);
     this.syncSubagentRuntime();
     this.modelReasoning = { ...this.config.modelReasoning };
     this.tracesDir = join(this.config.cwd, ".forkagent", "traces");
@@ -573,6 +575,7 @@ export class ReplSessionState {
       this.config.themeFile,
     );
     this.fastModelHealth.reset();
+    getPromptCacheManager(this.client)?.setSessionCacheKey(next.sessionId);
     this.syncSubagentRuntime();
     this.hydrateSessionUsageFromTrace();
     this.bottomDock.refresh();

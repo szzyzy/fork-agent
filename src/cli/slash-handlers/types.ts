@@ -80,6 +80,7 @@ export interface SlashCommandContext {
   };
   resetSessionUsage: () => void;
   syncWindowTokensFromSession: () => void;
+  resetSystemPromptFreeze?: () => void;
   getContextWindowInfo: () => { tokens: number; source: "api" | "estimate" };
   snapshots: SnapshotManager;
   getHooks: () => HookManager;

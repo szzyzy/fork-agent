@@ -730,6 +730,7 @@ export class SubagentManager {
     let lastNonEmptyText = "";
 
     try {
+      const subCacheKey = `forkagent-sub-${profile.name}-${start.toString(36)}`;
       for await (const event of runAgentLoop({
         client: this.options.client,
         model,
@@ -738,6 +739,8 @@ export class SubagentManager {
         hooks: this.options.hooks,
         cwd,
         maxSteps,
+        purpose: "subagent",
+        promptCacheKey: subCacheKey,
         signal: controller.signal,
       })) {
         if (event.type === "step_start") {

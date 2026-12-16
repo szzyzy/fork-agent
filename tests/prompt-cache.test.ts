@@ -989,3 +989,207 @@ describe("Agent 端 6 项 Prompt Cache 架构级优化回归测试", () => {
     mgr.dispose();
   });
 });
+
+describe("Prompt Cache 深度核查闭环回归测试（7 项边界修复）", () => {
+  test("保活重放强制剥离 reasoningEffort（防 thinking 放大 max_tokens）并完整保留 promptCacheKey", async () => {
+    let now = 90_000_000;
+    const { client, calls } = createStubClient(() => ({
+      promptTokens: 8000,
+      cachedInputTokens: 6000,
+    }));
+    const mgr = new PromptCacheManager({
+      config: { ttl: "auto", keepalive: true, maxIdleWarms: 3, minWarmTokens: 4096 },
+      humanPaced: true,
+      resolveRoute: (model) => ({
+        routeKey: `oa|openai|https://api.openai.com/v1|${model}`,
+        provider: "openai",
+        api: "openai",
+        baseUrl: "https://api.openai.com/v1",
+        model,
+      }),
+      nowFn: () => now,
+    });
+    mgr.setSessionCacheKey("sess-sticky-99");
+    const observed = new PromptCacheObservingLLMClient(client, mgr);
+
+    await drain(
+      observed.streamChat({
+        model: "o3",
+        messages: MULTI_TURN_MESSAGES,
+        tools: [SAMPLE_TOOL],
+        reasoningEffort: "high",
+      }),
+    );
+    expect(calls[0]!.reasoningEffort).toBe("high");
+    expect(calls[0]!.promptCacheKey).toBe("forkagent-sess-sticky-99");
+
+    now += 60_000;
+    expect(await mgr.runKeepaliveOnce()).toBe(true);
+    const keepaliveCall = calls[calls.length - 1]!;
+    expect(keepaliveCall.isKeepalive).toBe(true);
+    expect(keepaliveCall.maxTokens).toBe(1);
+    expect(keepaliveCall.reasoningEffort).toBeUndefined();
+    expect(keepaliveCall.promptCacheKey).toBe("forkagent-sess-sticky-99");
+    mgr.dispose();
+  });
+
+  test("从未产生真实缓存读写的网关（hadCacheActivity=false）绝不白发后台保活请求", async () => {
+    let now = 95_000_000;
+    const { client, calls } = createStubClient(() => ({
+      promptTokens: 12000,
+      cachedInputTokens: 0,
+      cacheCreationInputTokens: 0,
+    }));
+    const mgr = new PromptCacheManager({
+      config: { ttl: "1h", keepalive: true, maxIdleWarms: 3, minWarmTokens: 4096 },
+      humanPaced: true,
+      resolveRoute: (model) => ({
+        routeKey: `proxy|anthropic|https://proxy.example.com|${model}`,
+        provider: "proxy",
+        api: "anthropic",
+        baseUrl: "https://proxy.example.com",
+        model,
+      }),
+      nowFn: () => now,
+    });
+    const observed = new PromptCacheObservingLLMClient(client, mgr);
+
+    await drain(
+      observed.streamChat({
+        model: "claude-sonnet-4",
+        messages: MULTI_TURN_MESSAGES,
+        tools: [SAMPLE_TOOL],
+      }),
+    );
+    expect(calls.length).toBe(1);
+    expect(await mgr.runKeepaliveOnce()).toBe(false);
+    expect(calls.length).toBe(1);
+
+    // 原生 Anthropic 代理拒绝 cache_control 后自动降级 off
+    mgr.recordFeatureRejected("claude-sonnet-4", "anthropic_cache_control");
+    expect(
+      mgr.resolveRequestCacheTtl({
+        model: "claude-sonnet-4",
+        messages: MULTI_TURN_MESSAGES,
+        tools: [SAMPLE_TOOL],
+      }),
+    ).toBe("off");
+    mgr.dispose();
+  });
+
+  test("进程内 subagent (purpose=subagent) 隔离缓存通道：固定 5m 且绝不覆盖主会话重放上下文与热窗状态", async () => {
+    let now = 100_000_000;
+    let nextCached = 6000;
+    const { client, calls } = createStubClient(() => ({
+      promptTokens: 8000,
+      cachedInputTokens: nextCached,
+    }));
+    const mgr = new PromptCacheManager({
+      config: { ttl: "auto", keepalive: true, minWarmTokens: 4096 },
+      humanPaced: true,
+      resolveRoute: (model) => ({
+        routeKey: `anth|anthropic|https://api.anthropic.com|${model}`,
+        provider: "anthropic",
+        api: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+        model,
+      }),
+      nowFn: () => now,
+    });
+    const observed = new PromptCacheObservingLLMClient(client, mgr);
+
+    // 主会话两轮（间隔 >5m 触发主会话升档 1h）
+    await drain(
+      observed.streamChat({
+        model: "claude-sonnet-4",
+        messages: MULTI_TURN_MESSAGES,
+        tools: [SAMPLE_TOOL],
+      }),
+    );
+    now += 6 * 60 * 1000;
+    await drain(
+      observed.streamChat({
+        model: "claude-sonnet-4",
+        messages: MULTI_TURN_MESSAGES,
+        tools: [SAMPLE_TOOL],
+      }),
+    );
+    expect(mgr.getSnapshot().tier).toBe("1h");
+
+    // 期间跑 3 次进程内 subagent（全部 0 命中且 messages 完全不同）
+    nextCached = 0;
+    for (let i = 0; i < 3; i++) {
+      await drain(
+        observed.streamChat({
+          model: "claude-sonnet-4",
+          messages: [
+            { role: "system", content: "subagent sys" },
+            { role: "user", content: "subagent task" },
+          ],
+          tools: [SAMPLE_TOOL],
+          purpose: "subagent",
+          promptCacheKey: "forkagent-sub-test",
+        }),
+      );
+    }
+    // subagent 固定走 5m，且主会话 1h 热窗、无异常告警、保活重放消息均不受污染
+    expect(calls[calls.length - 1]!.cacheTtl).toBe("5m");
+    expect(mgr.getSnapshot().tier).toBe("1h");
+    expect(mgr.getSnapshot().anomalyWarning).toBeNull();
+
+    nextCached = 6000;
+    expect(await mgr.runKeepaliveOnce()).toBe(true);
+    const replayMsgs = calls[calls.length - 1]!.messages;
+    expect(replayMsgs[0]!.content).toBe(MULTI_TURN_MESSAGES[0]!.content);
+    mgr.dispose();
+  });
+
+  test("动态挂载/卸载工具（tools Schema 变更）自动重置路由旧热态，不误报异常未命中", async () => {
+    let now = 110_000_000;
+    let nextCached = 6000;
+    const { client } = createStubClient(() => ({
+      promptTokens: 8000,
+      cachedInputTokens: nextCached,
+      cacheCreationInputTokens: nextCached > 0 ? 0 : 8000,
+    }));
+    const mgr = new PromptCacheManager({
+      config: { ttl: "1h", keepalive: false, minWarmTokens: 4096 },
+      resolveRoute: (model) => ({
+        routeKey: `anth|anthropic|https://api.anthropic.com|${model}`,
+        provider: "anthropic",
+        api: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+        model,
+      }),
+      nowFn: () => now,
+    });
+    const observed = new PromptCacheObservingLLMClient(client, mgr);
+
+    await drain(
+      observed.streamChat({
+        model: "claude-sonnet-4",
+        messages: MULTI_TURN_MESSAGES,
+        tools: [SAMPLE_TOOL],
+      }),
+    );
+    expect(mgr.getSnapshot().state).toBe("warm");
+
+    // 模拟 /mcp use 新增了一个工具 -> 工具签名变化自动清空旧 guaranteedUntil，当轮 miss 属于正常冷写不计入异常
+    const mcpTool: ToolDefinition = {
+      name: "mcp_github_list_issues",
+      description: "list issues",
+      parameters: { type: "object" },
+    };
+    nextCached = 0;
+    now += 10_000;
+    await drain(
+      observed.streamChat({
+        model: "claude-sonnet-4",
+        messages: MULTI_TURN_MESSAGES,
+        tools: [mcpTool, SAMPLE_TOOL],
+      }),
+    );
+    expect(mgr.getSnapshot().anomalyWarning).toBeNull();
+    mgr.dispose();
+  });
+});

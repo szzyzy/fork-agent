@@ -46,6 +46,7 @@ export async function handleSessionSlashCommand(
       session.checkout("root");
       ctx.syncWindowTokensFromSession();
       getPromptCacheManager(ctx.getClient())?.invalidate("clear");
+      ctx.resetSystemPromptFreeze?.();
       ctx.deactivateSkill();
       await ctx.plugins.getService<McpService>("mcp")?.resetToDefaults();
       ctx.clearCurrentPlanFile();
@@ -68,6 +69,7 @@ export async function handleSessionSlashCommand(
       const cfg = ctx.getConfig();
       const fresh = SessionTree.create(ctx.sessionsDir, cfg.cwd, arg || "");
       ctx.setSession(fresh);
+      getPromptCacheManager(ctx.getClient())?.setSessionCacheKey(fresh.sessionId);
       ctx.snapshots.setSessionId(fresh.sessionId);
       ctx.deactivateSkill();
       await ctx.plugins.getService<McpService>("mcp")?.resetToDefaults();
@@ -694,6 +696,7 @@ export async function handleSessionSlashCommand(
           keptMessages: res.keptMessages,
         });
         getPromptCacheManager(ctx.getClient())?.invalidate("compact");
+        ctx.resetSystemPromptFreeze?.();
         ctx.syncWindowTokensFromSession();
         console.log(
           `${ANSI.green}✓ 无损压缩完成 [${node.id}]${ANSI.reset} ${ANSI.dim}(${res.durationMs}ms，浓缩 ${res.compactedCount} 条，保留 ${res.keptMessages.length} 条，~${res.tokensBefore} -> ~${res.tokensAfter} tokens)${ANSI.reset}`,

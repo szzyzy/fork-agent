@@ -45,6 +45,9 @@ function sanitizeRouteProfile(raw: unknown): PromptCacheRouteProfile | null {
     ...(typeof o.supportsExplicit1h === "boolean"
       ? { supportsExplicit1h: o.supportsExplicit1h }
       : {}),
+    ...(typeof o.supportsAnthropicCacheControl === "boolean"
+      ? { supportsAnthropicCacheControl: o.supportsAnthropicCacheControl }
+      : {}),
     ...(typeof o.supportsOpenAICacheControl === "boolean"
       ? { supportsOpenAICacheControl: o.supportsOpenAICacheControl }
       : {}),

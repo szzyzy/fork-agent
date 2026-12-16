@@ -45,6 +45,8 @@ export interface PromptCacheRouteProfile {
   calibrated?: boolean;
   /** 网关是否支持显式 ttl: "1h"（遇 400/422 自动置 false 并记忆） */
   supportsExplicit1h?: boolean;
+  /** 原生 Anthropic 网关/代理是否支持 cache_control（遇 400/422 自动置 false 并记忆） */
+  supportsAnthropicCacheControl?: boolean;
   /** OpenAI 协议下是否支持向 Claude 注入 cache_control（遇 400/422 自动置 false 并记忆） */
   supportsOpenAICacheControl?: boolean;
   /** OpenAI 协议下是否支持 prompt_cache_key 粘性路由（遇 400/422 自动置 false 并记忆） */
@@ -233,7 +235,9 @@ export function resolveCachePolicy(
   }
   const api = route.api.trim().toLowerCase();
   if (api === "anthropic") {
-    return PROMPT_CACHE_POLICIES.anthropic_explicit;
+    return profile?.supportsAnthropicCacheControl === false
+      ? PROMPT_CACHE_POLICIES.auto_prefix
+      : PROMPT_CACHE_POLICIES.anthropic_explicit;
   }
   // OpenRouter 等 OpenAI 兼容网关调用 Claude 时，若未被 400 降级则走显式 cache_control 策略
   if (
@@ -243,6 +247,11 @@ export function resolveCachePolicy(
     return PROMPT_CACHE_POLICIES.anthropic_explicit;
   }
   return PROMPT_CACHE_POLICIES.auto_prefix;
+}
+
+function computeToolSetSignature(tools: ToolDefinition[] | undefined): string {
+  if (!tools || tools.length === 0) return "";
+  return tools.map((t) => t.name).join(",");
 }
 
 /**
@@ -261,9 +270,11 @@ interface RouteCacheState {
   observedTtlMs: number | null;
   calibrated: boolean;
   supportsExplicit1h: boolean;
+  supportsAnthropicCacheControl: boolean;
   supportsOpenAICacheControl: boolean;
   supportsPromptCacheKey: boolean;
   hadCacheActivity: boolean;
+  lastToolSignature: string | null;
   hitCount: number;
   missCount: number;
   guaranteedUntil: number | null;
@@ -438,6 +449,7 @@ export class PromptCacheManager {
       slot.observedTtlMs = null;
       slot.calibrated = false;
       slot.supportsExplicit1h = true;
+      slot.supportsAnthropicCacheControl = true;
       slot.supportsOpenAICacheControl = true;
       slot.supportsPromptCacheKey = true;
       slot.adaptiveUpgraded = false;
@@ -463,6 +475,7 @@ export class PromptCacheManager {
       ...(slot.observedTtlMs !== null ? { observedTtlMs: slot.observedTtlMs } : {}),
       ...(slot.calibrated ? { calibrated: true } : {}),
       supportsExplicit1h: slot.supportsExplicit1h,
+      supportsAnthropicCacheControl: slot.supportsAnthropicCacheControl,
       supportsOpenAICacheControl: slot.supportsOpenAICacheControl,
       supportsPromptCacheKey: slot.supportsPromptCacheKey,
       hitCount: slot.hitCount,
@@ -501,9 +514,11 @@ export class PromptCacheManager {
       observedTtlMs: saved?.observedTtlMs ?? null,
       calibrated: Boolean(saved?.calibrated),
       supportsExplicit1h: saved?.supportsExplicit1h !== false,
+      supportsAnthropicCacheControl: saved?.supportsAnthropicCacheControl !== false,
       supportsOpenAICacheControl: saved?.supportsOpenAICacheControl !== false,
       supportsPromptCacheKey: saved?.supportsPromptCacheKey !== false,
       hadCacheActivity: false,
+      lastToolSignature: null,
       hitCount: saved?.hitCount ?? 0,
       missCount: saved?.missCount ?? 0,
       guaranteedUntil: null,
@@ -543,6 +558,25 @@ export class PromptCacheManager {
         slot.effectiveTtlMs = TTL_MS["5m"];
       }
       log.warn("网关不支持显式 1h Prompt Cache，已自动降级为 5m 并写入路由画像", {
+        provider: slot.route.provider,
+        model: slot.route.model,
+      });
+      this.persistSlotProfile(slot);
+      return;
+    }
+    if (feature === "anthropic_cache_control") {
+      if (!slot.supportsAnthropicCacheControl) return;
+      slot.supportsAnthropicCacheControl = false;
+      slot.policy = resolveCachePolicy(slot.route, {
+        ...slot.route,
+        supportsAnthropicCacheControl: false,
+        hitCount: slot.hitCount,
+        missCount: slot.missCount,
+        updatedAt: this.nowFn(),
+      });
+      slot.effectiveTtlMs =
+        slot.observedTtlMs ?? resolveInitialAutoPrefixTtlMs(slot.route);
+      log.warn("Anthropic 兼容代理不支持 cache_control，已自动降级为无断点模式并写入画像", {
         provider: slot.route.provider,
         model: slot.route.model,
       });
@@ -630,8 +664,10 @@ export class PromptCacheManager {
       return slot.supportsExplicit1h ? "1h" : "5m";
     }
 
-    // ttl === "auto"
-    if (!this.humanPaced || !slot.supportsExplicit1h) return "5m";
+    // ttl === "auto"（机器节奏与进程内 subagent 固定 5m，避免短生命周期任务白付 2x 1h 写缓存费）
+    if (!this.humanPaced || options.purpose === "subagent" || !slot.supportsExplicit1h) {
+      return "5m";
+    }
     if (slot.adaptiveUpgraded) return "1h";
 
     const now = this.nowFn();
@@ -651,14 +687,30 @@ export class PromptCacheManager {
   }
 
   /**
-   * 新用户轮次开始前调用：取消在途保活、切换活跃路由并重置该路由本轮保活预算
+   * 新主对话步骤开始前调用：取消在途保活、切换活跃路由、重置保活预算，并检测工具集 Schema 变更自动失效旧热态
    */
-  onMainRequestStart(model: string, isKeepalive = false): void {
+  onMainRequestStart(
+    model: string,
+    isKeepalive = false,
+    tools?: ToolDefinition[],
+  ): void {
     if (isKeepalive) return;
     this.cancelKeepalive();
     const slot = this.getOrCreateRoute(model);
     this.activeRouteKey = slot.route.routeKey;
     slot.keepaliveUsed = 0;
+    const nextToolSig = computeToolSetSignature(tools);
+    if (slot.lastToolSignature !== null && slot.lastToolSignature !== nextToolSig) {
+      slot.guaranteedUntil = null;
+      slot.mainConsecutiveMisses = 0;
+      slot.anomalyWarning = null;
+      slot.lastReplayOptions = null;
+      log.debug("检测到工具集 Schema 变更，自动重置该路由前缀热态", {
+        provider: slot.route.provider,
+        model: slot.route.model,
+      });
+    }
+    slot.lastToolSignature = nextToolSig;
   }
 
   /**
@@ -824,13 +876,16 @@ export class PromptCacheManager {
     }
 
     if (!isKeepalive) {
+      slot.lastToolSignature = computeToolSetSignature(options.tools);
       slot.lastReplayClient = params.client;
       slot.lastReplayOptions = {
         model: options.model,
         messages: options.messages.map((m) => ({ ...m })),
         tools: options.tools,
-        reasoningEffort: options.reasoningEffort,
+        // 保活重放严禁携带 reasoningEffort（避免 Anthropic thinkingBudget 将 max_tokens 放大到 20480 或 OpenAI 推理模型 400）
+        reasoningEffort: undefined,
         cacheTtl: resolvedTtl,
+        ...(options.promptCacheKey ? { promptCacheKey: options.promptCacheKey } : {}),
         purpose: "main",
       };
     }
@@ -854,6 +909,7 @@ export class PromptCacheManager {
       slot.keepaliveUsed = 0;
       slot.mainConsecutiveMisses = 0;
       slot.anomalyWarning = null;
+      slot.lastToolSignature = null;
       slot.lastReplayOptions = null;
       if (options?.resetAdaptiveTier) {
         slot.adaptiveUpgraded = false;
@@ -901,10 +957,11 @@ export class PromptCacheManager {
     ) {
       return false;
     }
+    // 仅当该路由至少真实产生过一次缓存读或缓存写（hadCacheActivity=true）才允许发后台保活，杜绝对不支持缓存的网关白发请求
+    if (!slot.hadCacheActivity) return false;
     const effectiveCached = Math.max(
       slot.lastCachedTokens,
       slot.lastCacheWriteTokens,
-      slot.lastPromptTokens,
     );
     return effectiveCached >= this.config.minWarmTokens;
   }
@@ -1169,12 +1226,16 @@ export class PromptCacheObservingLLMClient implements LLMClient {
 
   async *streamChat(options: StreamChatOptions): AsyncGenerator<StreamEvent> {
     const isKeepalive = Boolean(options.isKeepalive);
-    const isMain = options.purpose !== "fast" && !isOneShotRequest(options.messages, options.tools);
+    const isSubagent = options.purpose === "subagent";
+    const isMain =
+      !isSubagent &&
+      options.purpose !== "fast" &&
+      !isOneShotRequest(options.messages, options.tools);
     const resolvedTtl = this.cacheManager.resolveRequestCacheTtl(options);
     const resolvedPromptCacheKey = this.cacheManager.resolveRequestPromptCacheKey(options);
 
     if (isMain && !isKeepalive) {
-      this.cacheManager.onMainRequestStart(options.model, false);
+      this.cacheManager.onMainRequestStart(options.model, false, options.tools);
     }
 
     let promptTokens = 0;
@@ -1182,10 +1243,14 @@ export class PromptCacheObservingLLMClient implements LLMClient {
     let cacheCreationInputTokens = 0;
     let sawUsage = false;
 
-    for await (const ev of this.inner.streamChat({
+    const forwardedOptions: StreamChatOptions = {
       ...options,
       cacheTtl: resolvedTtl,
       ...(resolvedPromptCacheKey ? { promptCacheKey: resolvedPromptCacheKey } : {}),
+    };
+
+    for await (const ev of this.inner.streamChat({
+      ...forwardedOptions,
       onCacheFeatureRejected: (feat) => {
         this.cacheManager.recordFeatureRejected(options.model, feat);
         options.onCacheFeatureRejected?.(feat);
@@ -1203,7 +1268,7 @@ export class PromptCacheObservingLLMClient implements LLMClient {
     if (isMain && !isKeepalive && sawUsage && !options.signal?.aborted) {
       this.cacheManager.recordResponseUsage({
         client: this.inner,
-        options,
+        options: forwardedOptions,
         resolvedTtl,
         promptTokens,
         cachedInputTokens,

@@ -331,11 +331,13 @@ export async function* executeRoutedTurnStream(
         fallbackFast: options.routing.fastReasoning,
         fallbackSlow: options.routing.slowReasoning,
       });
-    const slowTools = options.prepared.writeGuard?.trimWriteTools
-      ? options.fullTools.filter(
-          (t) => !DIRECT_WRITE_TOOL_NAMES.has(t.definition.name),
-        )
-      : options.fullTools;
+    const slowTools =
+      options.prepared.writeGuard?.trimWriteTools &&
+      !options.prepared.toolSchemaPreservedForCache
+        ? options.fullTools.filter(
+            (t) => !DIRECT_WRITE_TOOL_NAMES.has(t.definition.name),
+          )
+        : options.fullTools;
     for await (const ev of createStream(
       options.mainModel,
       slowTools,

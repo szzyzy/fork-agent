@@ -171,6 +171,10 @@ export interface AgentLoopOptions {
   maxTokens?: number;
   /** 防死循环/空转护栏配置（默认开启 doom_loop=3 / error_streak=5 / no_progress=6） */
   guard?: LoopGuardOptions;
+  /** 调用归属标记（进程内 subagent 设为 "subagent" 以隔离主会话 Prompt Cache 时钟与保活） */
+  purpose?: "main" | "subagent";
+  /** 可选独立缓存路由键（供 subagent 绑定独立 OpenAI 粘性槽位） */
+  promptCacheKey?: string;
   signal?: AbortSignal;
   /** 可插拔上下文 Hook 管道（安全护栏、脱敏、落盘截断、/debug 单步调试统一走这里） */
   hooks?: HookManager;
@@ -386,6 +390,8 @@ export async function* runAgentLoop(
         ? { reasoningEffort: options.reasoningEffort }
         : {}),
       ...(options.maxTokens ? { maxTokens: options.maxTokens } : {}),
+      ...(options.purpose ? { purpose: options.purpose } : {}),
+      ...(options.promptCacheKey ? { promptCacheKey: options.promptCacheKey } : {}),
       signal: options.signal,
     })) {
       switch (event.type) {
@@ -497,8 +503,9 @@ export async function* runAgentLoop(
         prepared.push({ call, blockedReason });
       }
 
-      // 3b. 并发执行所有未拦截的只读工具（耗时工具执行期开启 Prompt Cache 保活）
-      const cacheMgrParallel = getPromptCacheManager(options.client);
+      // 3b. 并发执行所有未拦截的只读工具（主会话耗时工具执行期开启 Prompt Cache 保活）
+      const cacheMgrParallel =
+        options.purpose === "subagent" ? undefined : getPromptCacheManager(options.client);
       cacheMgrParallel?.setInFlightTool(true);
       let executed: Array<{ call: ToolCall; result: ToolResult; durationMs: number }>;
       try {
@@ -626,7 +633,8 @@ export async function* runAgentLoop(
       if (blockedReason) {
         result = { output: blockedReason, isError: true };
       } else {
-        const cacheMgrSeq = getPromptCacheManager(options.client);
+        const cacheMgrSeq =
+          options.purpose === "subagent" ? undefined : getPromptCacheManager(options.client);
         cacheMgrSeq?.setInFlightTool(true);
         try {
           result = await options.tools.execute(call.name, call.arguments, {

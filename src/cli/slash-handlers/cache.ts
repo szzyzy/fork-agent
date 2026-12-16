@@ -43,6 +43,7 @@ function renderCacheStatus(mgr: PromptCacheManager): void {
         : "默认";
       const flags: string[] = [];
       if (p.supportsExplicit1h === false) flags.push("no-1h");
+      if (p.supportsAnthropicCacheControl === false) flags.push("no-anth-cc");
       if (p.supportsOpenAICacheControl === false) flags.push("no-cc");
       if (p.supportsPromptCacheKey === false) flags.push("no-key");
       const flagText = flags.length > 0 ? ` [${flags.join(",")}]` : "";

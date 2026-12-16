@@ -147,6 +147,8 @@ export function buildSlashCommandContext(
       state.resetSessionUsage();
     },
     syncWindowTokensFromSession: () => state.syncWindowTokensFromSession(),
+    resetSystemPromptFreeze: () =>
+      state.systemPromptFreeze.reset(state.config.systemPrompt),
     getContextWindowInfo: () => state.getContextWindowInfo(),
     snapshots: state.snapshotManager,
     getHooks: () => state.hookManager,

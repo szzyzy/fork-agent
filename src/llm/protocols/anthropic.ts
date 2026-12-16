@@ -176,6 +176,8 @@ export function toAnthropicPayload(req: ChatRequest) {
 class AnthropicNativeClient implements LLMClient {
   /** 记录不支持显式 ttl: "1h" 的模型/代理路由，避免后续重复 400 */
   private readonly unsupported1hModels = new Set<string>();
+  /** 记录完全不支持 cache_control 的第三方 /v1/messages 转换代理 */
+  private readonly unsupportedCacheControlModels = new Set<string>();
 
   constructor(private readonly provider: ProviderConfig) {}
 
@@ -210,10 +212,12 @@ class AnthropicNativeClient implements LLMClient {
   async *streamChat(request: ChatRequest): AsyncGenerator<StreamEvent> {
     const base = this.provider.baseUrl.replace(/\/+$/, "");
     const url = base.endsWith("/v1") ? `${base}/messages` : `${base}/v1/messages`;
-    const effectiveCacheTtl =
-      request.cacheTtl === "1h" && this.unsupported1hModels.has(request.model)
-        ? "5m"
-        : request.cacheTtl;
+    let effectiveCacheTtl: ChatRequest["cacheTtl"] =
+      this.unsupportedCacheControlModels.has(request.model)
+        ? "off"
+        : request.cacheTtl === "1h" && this.unsupported1hModels.has(request.model)
+          ? "5m"
+          : request.cacheTtl;
     const headers = {
       "content-type": "application/json",
       "x-api-key": this.provider.apiKey,
@@ -232,23 +236,37 @@ class AnthropicNativeClient implements LLMClient {
     let res = await sendReq(effectiveCacheTtl);
 
     if (!res.ok || !res.body) {
-      const errText = await res.text().catch(() => "");
-      // 第三方 Anthropic 代理/旧版网关不认 ttl: "1h" 时自动降级 5m 原地重试 1 次并记忆
+      let errText = await res.text().catch(() => "");
+      // 1. 第三方 Anthropic 代理/旧版网关明确拒绝 ttl: "1h" 时，自动降级 5m 重试
       if (
         effectiveCacheTtl === "1h" &&
         (res.status === 400 || res.status === 422) &&
-        /ttl|cache_control|ephemeral|extra|invalid|unsupported|unknown/i.test(errText)
+        /\b(ttl|1h)\b/i.test(errText)
       ) {
         this.unsupported1hModels.add(request.model);
         request.onCacheFeatureRejected?.("explicit_1h");
+        effectiveCacheTtl = "5m";
         res = await sendReq("5m");
         if (!res.ok || !res.body) {
-          const retryErr = await res.text().catch(() => "");
-          throw new Error(
-            `Anthropic API 请求失败 (HTTP ${res.status}): ${retryErr.slice(0, 300)}`,
-          );
+          errText = await res.text().catch(() => "");
         }
-      } else {
+      }
+      // 2. 若代理连 5m cache_control 块都不支持（如极简转换网关），自动剥离 cache_control 重试并记忆
+      if (
+        (!res.ok || !res.body) &&
+        effectiveCacheTtl !== "off" &&
+        (res.status === 400 || res.status === 422) &&
+        /\b(cache_control|ephemeral)\b/i.test(errText)
+      ) {
+        this.unsupportedCacheControlModels.add(request.model);
+        request.onCacheFeatureRejected?.("anthropic_cache_control");
+        effectiveCacheTtl = "off";
+        res = await sendReq("off");
+        if (!res.ok || !res.body) {
+          errText = await res.text().catch(() => "");
+        }
+      }
+      if (!res.ok || !res.body) {
         throw new Error(
           `Anthropic API 请求失败 (HTTP ${res.status}): ${errText.slice(0, 300)}`,
         );

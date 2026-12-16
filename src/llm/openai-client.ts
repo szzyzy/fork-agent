@@ -443,12 +443,12 @@ export class OpenAICompatClient implements LLMClient {
           continue;
         }
 
-        // 兼容不支持 prompt_cache_key 的第三方 OpenAI 兼容网关：400/422 自动剥离重试并记忆
+        // 兼容不支持 prompt_cache_key 的第三方 OpenAI 兼容网关：仅当报错明确提及该字段时自动剥离，避免普通 400 误污染画像
         if (
           !strippedPromptCacheKeyOnce &&
           body.prompt_cache_key !== undefined &&
           (res.status === 400 || res.status === 422) &&
-          /prompt_cache_key|unknown|unrecognized|unsupported|extra|invalid/i.test(errorText)
+          /\b(prompt_cache_key|cache_key)\b/i.test(errorText)
         ) {
           strippedPromptCacheKeyOnce = true;
           this.unsupportedPromptCacheKeyModels.add(options.model);
@@ -459,14 +459,22 @@ export class OpenAICompatClient implements LLMClient {
           continue;
         }
 
-        // 兼容不认 cache_control 或 ttl: "1h" 的 OpenAI 兼容网关：400/422 自动降级重试并通知 PromptCacheManager 记忆
+        // 兼容不认 cache_control 或 ttl: "1h" 的 OpenAI 兼容网关：精确匹配字段名，防止其他参数 400 误伤缓存画像
+        const is1hTtlRejected =
+          activeCacheControlTtl === "1h" &&
+          /\b(ttl|1h)\b/i.test(errorText) &&
+          /\b(cache_control|ephemeral|ttl)\b/i.test(errorText);
+        const isCacheControlRejected =
+          /\b(cache_control|ephemeral)\b|system[^\n]{0,60}(string|text)|expected\s+string/i.test(
+            errorText,
+          );
         if (
           !downgradedCacheControlOnce &&
           activeCacheControlTtl !== "off" &&
           (res.status === 400 || res.status === 422) &&
-          /cache_control|ephemeral|ttl|content|invalid|unsupported|unknown/i.test(errorText)
+          (is1hTtlRejected || isCacheControlRejected)
         ) {
-          if (activeCacheControlTtl === "1h" && /\bttl\b/i.test(errorText)) {
+          if (is1hTtlRejected) {
             this.unsupported1hModels.add(options.model);
             options.onCacheFeatureRejected?.("explicit_1h");
             activeCacheControlTtl = "5m";
