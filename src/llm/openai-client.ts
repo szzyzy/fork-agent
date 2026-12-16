@@ -1,3 +1,4 @@
+import { isClaudeModelId } from "./prompt-cache.ts";
 import { parseSSEStream } from "./sse.ts";
 import type {
   LLMClient,
@@ -43,6 +44,8 @@ interface OpenAIChatChunk {
     };
     /** DeepSeek 原生缓存命中字段 */
     prompt_cache_hit_tokens?: number;
+    /** OpenRouter / Anthropic 代理透传的缓存写入字段 */
+    cache_creation_input_tokens?: number;
   } | null;
 }
 
@@ -177,6 +180,50 @@ function toOpenAIMessage(msg: Message): Record<string, unknown> {
 }
 
 /**
+ * 为走 OpenAI 兼容协议的 Claude 模型（如 OpenRouter anthropic/claude-*）注入 cache_control 断点：
+ * - 在首条 system 消息与多轮对话最后一条 user 消息的末尾块添加 ephemeral 断点；
+ * - 若网关返回 400/422 拒绝，OpenAICompatClient 会自动降级剥离并持久化记忆。
+ */
+export function buildOpenAIMessagesWithCacheControl(
+  messages: Message[],
+  cacheTtl: "5m" | "1h" | "off" | undefined,
+): Array<Record<string, unknown>> {
+  const wire = messages.map(toOpenAIMessage);
+  if (!cacheTtl || cacheTtl === "off") return wire;
+  const cacheControl: Record<string, string> =
+    cacheTtl === "1h"
+      ? { type: "ephemeral", ttl: "1h" }
+      : { type: "ephemeral" };
+
+  // 1. system 消息打断点
+  for (const m of wire) {
+    if (m.role !== "system") continue;
+    if (typeof m.content === "string" && m.content.trim().length > 0) {
+      m.content = [{ type: "text", text: m.content, cache_control: cacheControl }];
+    }
+    break;
+  }
+
+  // 2. 多轮对话最后一条 user 消息打断点
+  if (wire.length >= 2) {
+    for (let i = wire.length - 1; i >= 0; i--) {
+      const m = wire[i]!;
+      if (m.role !== "user") continue;
+      if (typeof m.content === "string" && m.content.length > 0) {
+        m.content = [{ type: "text", text: m.content, cache_control: cacheControl }];
+      } else if (Array.isArray(m.content) && m.content.length > 0) {
+        const last = m.content[m.content.length - 1] as Record<string, unknown>;
+        if (last && typeof last === "object") {
+          last.cache_control = cacheControl;
+        }
+      }
+      break;
+    }
+  }
+  return wire;
+}
+
+/**
  * OpenAI 兼容协议客户端（零第三方 SDK 依赖）
  * 任何实现 /v1/chat/completions 的服务（DeepSeek / OpenRouter / Kimi / Ollama / OpenAI）都能直接接入。
  */
@@ -190,6 +237,10 @@ export class OpenAICompatClient implements LLMClient {
   private readonly streamIdleTimeoutMs: number;
   /** 记录明确不支持 reasoning_effort 参数的模型，避免重复触发 HTTP 400 */
   private readonly unsupportedReasoningModels = new Set<string>();
+  /** 记录在 OpenAI 兼容网关下不支持 cache_control 块的 Claude 模型 */
+  private readonly unsupportedCacheControlModels = new Set<string>();
+  /** 记录不支持显式 ttl: "1h" 的 Claude 模型 */
+  private readonly unsupported1hModels = new Set<string>();
   /** 网关是否支持 stream_options（遇旧网关 400/422 时自动降级并缓存） */
   private supportsStreamOptions = true;
 
@@ -277,9 +328,22 @@ export class OpenAICompatClient implements LLMClient {
     }
 
     const url = `${this.baseUrl}/chat/completions`;
+    let activeCacheControlTtl: "5m" | "1h" | "off" =
+      options.cacheTtl &&
+      options.cacheTtl !== "off" &&
+      isClaudeModelId(options.model) &&
+      !this.unsupportedCacheControlModels.has(options.model)
+        ? options.cacheTtl === "1h" && this.unsupported1hModels.has(options.model)
+          ? "5m"
+          : options.cacheTtl
+        : "off";
+
     const body: Record<string, unknown> = {
       model: options.model,
-      messages: options.messages.map(toOpenAIMessage),
+      messages:
+        activeCacheControlTtl !== "off"
+          ? buildOpenAIMessagesWithCacheControl(options.messages, activeCacheControlTtl)
+          : options.messages.map(toOpenAIMessage),
       stream: true,
       // 请求在最后一个 chunk 附带 token 用量（旧网关若报 400/422 会自动降级剥离并缓存）
       ...(this.supportsStreamOptions ? { stream_options: { include_usage: true } } : {}),
@@ -312,6 +376,7 @@ export class OpenAICompatClient implements LLMClient {
     let requestBody = JSON.stringify(body);
     let strippedReasoningOnce = false;
     let strippedStreamOptionsOnce = false;
+    let downgradedCacheControlOnce = false;
     let response: Response | null = null;
     let lastError: Error | null = null;
 
@@ -362,6 +427,30 @@ export class OpenAICompatClient implements LLMClient {
           strippedStreamOptionsOnce = true;
           this.supportsStreamOptions = false;
           delete body.stream_options;
+          requestBody = JSON.stringify(body);
+          attempt--;
+          continue;
+        }
+
+        // 兼容不认 cache_control 或 ttl: "1h" 的 OpenAI 兼容网关：400/422 自动降级重试并通知 PromptCacheManager 记忆
+        if (
+          !downgradedCacheControlOnce &&
+          activeCacheControlTtl !== "off" &&
+          (res.status === 400 || res.status === 422) &&
+          /cache_control|ephemeral|ttl|content|invalid|unsupported|unknown/i.test(errorText)
+        ) {
+          if (activeCacheControlTtl === "1h" && /\bttl\b/i.test(errorText)) {
+            this.unsupported1hModels.add(options.model);
+            options.onCacheFeatureRejected?.("explicit_1h");
+            activeCacheControlTtl = "5m";
+            body.messages = buildOpenAIMessagesWithCacheControl(options.messages, "5m");
+          } else {
+            downgradedCacheControlOnce = true;
+            this.unsupportedCacheControlModels.add(options.model);
+            options.onCacheFeatureRejected?.("openai_cache_control");
+            activeCacheControlTtl = "off";
+            body.messages = options.messages.map(toOpenAIMessage);
+          }
           requestBody = JSON.stringify(body);
           attempt--;
           continue;
@@ -433,6 +522,8 @@ export class OpenAICompatClient implements LLMClient {
           chunk.usage.prompt_tokens_details?.cached_tokens ??
           chunk.usage.prompt_cache_hit_tokens ??
           0;
+        const cacheCreationInputTokens =
+          chunk.usage.cache_creation_input_tokens ?? 0;
         yield {
           type: "usage",
           usage: {
@@ -440,6 +531,7 @@ export class OpenAICompatClient implements LLMClient {
             completionTokens: chunk.usage.completion_tokens ?? 0,
             totalTokens: chunk.usage.total_tokens ?? 0,
             ...(cachedInputTokens > 0 ? { cachedInputTokens } : {}),
+            ...(cacheCreationInputTokens > 0 ? { cacheCreationInputTokens } : {}),
           },
         };
       }

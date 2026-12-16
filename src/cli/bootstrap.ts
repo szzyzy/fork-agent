@@ -11,6 +11,7 @@ import {
   createDefaultPatternRegistry,
   type PatternRegistry,
 } from "../agent/patterns/registry.ts";
+import { createFilePromptCacheProfileStore } from "../config/prompt-cache-profiles.ts";
 import { createLLMClientFromConfig, type AppConfig } from "../config.ts";
 import {
   FastModelHealthTracker,
@@ -76,6 +77,7 @@ export async function bootstrapRuntime(
   const promptCacheManager = new PromptCacheManager({
     config: config.promptCache,
     humanPaced: true,
+    profileStore: createFilePromptCacheProfileStore(),
     resolveRoute: (model) => {
       const trimmed = model.trim();
       const slash = trimmed.indexOf("/");

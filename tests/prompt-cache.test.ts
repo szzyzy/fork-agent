@@ -1,14 +1,21 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createFilePromptCacheProfileStore } from "../src/config/prompt-cache-profiles.ts";
+import { buildOpenAIMessagesWithCacheControl } from "../src/llm/openai-client.ts";
 import {
   PromptCacheManager,
   PromptCacheObservingLLMClient,
   computeKeepaliveDelayMs,
   formatPromptCacheStatusLine,
   getPromptCacheManager,
+  isClaudeModelId,
   isLocalBaseUrl,
   isOneShotRequest,
   parsePromptCacheTtlSetting,
   resolveCachePolicy,
+  resolveInitialAutoPrefixTtlMs,
   TTL_MS,
   type PromptCacheRouteDescriptor,
 } from "../src/llm/prompt-cache.ts";
@@ -331,7 +338,7 @@ describe("PromptCacheManager 多模型隔离、自适应升档与有界保活", 
     expect(mgr.getSnapshot("claude-sonnet-4").tier).toBe("1h");
     expect(mgr.getSnapshot("claude-sonnet-4").state).toBe("warm");
 
-    // 2. 切到 DeepSeek (auto_prefix 30m)
+    // 2. 切到 DeepSeek (auto_prefix 初始 15m)
     now += 60_000;
     await drain(
       observed.streamChat({
@@ -342,7 +349,7 @@ describe("PromptCacheManager 多模型隔离、自适应升档与有界保活", 
     );
     expect(mgr.getSnapshot().model).toBe("deepseek-chat");
     expect(mgr.getSnapshot().policyKind).toBe("auto_prefix");
-    expect(mgr.getSnapshot().tier).toBe("30m");
+    expect(mgr.getSnapshot().tier).toBe("15m");
 
     // 3. 切到本地 Ollama (local_vram)
     now += 60_000;
@@ -426,5 +433,193 @@ describe("PromptCacheManager 多模型隔离、自适应升档与有界保活", 
     expect(getPromptCacheManager(outerWrapper)).toBe(mgr);
     expect(getPromptCacheManager(client)).toBeUndefined();
     mgr.dispose();
+  });
+});
+
+describe("Prompt Cache 自动探测、被动 TTL 自校准、400 降级与跨会话持久化", () => {
+  test("按模型族解析隐式初始窗口与 OpenAI 网关 Claude 显式断点", () => {
+    expect(isClaudeModelId("anthropic/claude-sonnet-4")).toBe(true);
+    expect(isClaudeModelId("deepseek-chat")).toBe(false);
+
+    expect(
+      resolveInitialAutoPrefixTtlMs({
+        routeKey: "g|gemini|gemini-2.5-pro",
+        provider: "google",
+        api: "gemini",
+        model: "gemini-2.5-pro",
+      }),
+    ).toBe(TTL_MS["5m"]);
+    expect(
+      resolveInitialAutoPrefixTtlMs({
+        routeKey: "o|openai|gpt-4.1",
+        provider: "openai",
+        api: "openai",
+        model: "gpt-4.1",
+      }),
+    ).toBe(TTL_MS["10m"]);
+
+    // OpenRouter 走 OpenAI 协议调 Claude 自动启用 anthropic_explicit 策略
+    expect(
+      resolveCachePolicy({
+        routeKey: "or|openai|https://openrouter.ai/api/v1|anthropic/claude-sonnet-4",
+        provider: "openrouter",
+        api: "openai",
+        baseUrl: "https://openrouter.ai/api/v1",
+        model: "anthropic/claude-sonnet-4",
+      }).kind,
+    ).toBe("anthropic_explicit");
+
+    // buildOpenAIMessagesWithCacheControl 准确在 system 与末尾 user 注入断点
+    const wire = buildOpenAIMessagesWithCacheControl(MULTI_TURN_MESSAGES, "1h");
+    const sysContent = wire[0]!.content as Array<Record<string, unknown>>;
+    const lastUserContent = wire[wire.length - 1]!.content as Array<Record<string, unknown>>;
+    expect(sysContent[0]!.cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+    expect(lastUserContent[0]!.cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+  });
+
+  test("被动实测自校准 TTL（提前过期自动收紧、超期命中自动放宽）并跨会话持久化", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "forkagent-cache-profile-"));
+    const profilePath = join(tmpDir, "prompt-cache-profiles.json");
+    try {
+      const store = createFilePromptCacheProfileStore(profilePath);
+      let now = 100_000_000;
+      let nextCached = 5000;
+      const { client } = createStubClient(() => ({
+        promptTokens: 8000,
+        cachedInputTokens: nextCached,
+      }));
+      const resolveRoute = (model: string): PromptCacheRouteDescriptor => ({
+        routeKey: `ds|openai|https://api.deepseek.com|${model}`,
+        provider: "deepseek",
+        api: "openai",
+        baseUrl: "https://api.deepseek.com",
+        model,
+      });
+
+      const mgr1 = new PromptCacheManager({
+        config: { ttl: "auto", keepalive: false },
+        humanPaced: true,
+        resolveRoute,
+        profileStore: store,
+        nowFn: () => now,
+      });
+      const observed1 = new PromptCacheObservingLLMClient(client, mgr1);
+
+      // 第 1 轮命中：初始 15m 估算
+      await drain(
+        observed1.streamChat({
+          model: "deepseek-chat",
+          messages: MULTI_TURN_MESSAGES,
+          tools: [SAMPLE_TOOL],
+        }),
+      );
+      expect(mgr1.getSnapshot().effectiveTtlMs).toBe(TTL_MS["15m"]);
+      expect(mgr1.getSnapshot().calibrated).toBe(false);
+
+      // 间隔 6m 却返回 0 命中（提前过期）-> 自动收紧为 6m * 0.85 = 306_000ms 并落盘
+      now += 6 * 60 * 1000;
+      nextCached = 0;
+      await drain(
+        observed1.streamChat({
+          model: "deepseek-chat",
+          messages: MULTI_TURN_MESSAGES,
+          tools: [SAMPLE_TOOL],
+        }),
+      );
+      expect(mgr1.getSnapshot().calibrated).toBe(true);
+      expect(mgr1.getSnapshot().effectiveTtlMs).toBe(Math.floor(6 * 60 * 1000 * 0.85));
+      mgr1.dispose();
+
+      // 模拟重启：新 PromptCacheManager 直接从磁盘加载实测校准值
+      const mgr2 = new PromptCacheManager({
+        config: { ttl: "auto", keepalive: false },
+        humanPaced: true,
+        resolveRoute,
+        profileStore: createFilePromptCacheProfileStore(profilePath),
+        nowFn: () => now,
+      });
+      const observed2 = new PromptCacheObservingLLMClient(client, mgr2);
+      nextCached = 5000;
+      await drain(
+        observed2.streamChat({
+          model: "deepseek-chat",
+          messages: MULTI_TURN_MESSAGES,
+          tools: [SAMPLE_TOOL],
+        }),
+      );
+      expect(mgr2.getSnapshot().calibrated).toBe(true);
+      expect(mgr2.getSnapshot().effectiveTtlMs).toBe(Math.floor(6 * 60 * 1000 * 0.85));
+      expect(formatPromptCacheStatusLine(mgr2.getSnapshot())).toContain("实测校准");
+      mgr2.dispose();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("400 协议降级（explicit_1h 与 openai_cache_control）即时生效并跨会话记忆", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "forkagent-cache-downgrade-"));
+    const profilePath = join(tmpDir, "prompt-cache-profiles.json");
+    try {
+      const resolveRoute = (model: string): PromptCacheRouteDescriptor => ({
+        routeKey: `proxy|openai|https://proxy.example.com/v1|${model}`,
+        provider: "proxy",
+        api: "openai",
+        baseUrl: "https://proxy.example.com/v1",
+        model,
+      });
+
+      const mgr1 = new PromptCacheManager({
+        config: { ttl: "1h", keepalive: false },
+        resolveRoute,
+        profileStore: createFilePromptCacheProfileStore(profilePath),
+      });
+
+      // 初始对 OpenAI 网关 Claude 尝试 1h
+      expect(
+        mgr1.resolveRequestCacheTtl({
+          model: "anthropic/claude-sonnet-4",
+          messages: MULTI_TURN_MESSAGES,
+          tools: [SAMPLE_TOOL],
+        }),
+      ).toBe("1h");
+
+      // 网关拒绝 1h -> 立即降级为 5m 并落盘
+      mgr1.recordFeatureRejected("anthropic/claude-sonnet-4", "explicit_1h");
+      expect(
+        mgr1.resolveRequestCacheTtl({
+          model: "anthropic/claude-sonnet-4",
+          messages: MULTI_TURN_MESSAGES,
+          tools: [SAMPLE_TOOL],
+        }),
+      ).toBe("5m");
+      mgr1.dispose();
+
+      // 重启后新实例直接跳过 1h，仅使用 5m
+      const mgr2 = new PromptCacheManager({
+        config: { ttl: "1h", keepalive: false },
+        resolveRoute,
+        profileStore: createFilePromptCacheProfileStore(profilePath),
+      });
+      expect(
+        mgr2.resolveRequestCacheTtl({
+          model: "anthropic/claude-sonnet-4",
+          messages: MULTI_TURN_MESSAGES,
+          tools: [SAMPLE_TOOL],
+        }),
+      ).toBe("5m");
+
+      // 若网关连 cache_control 块也拒绝 -> 切回 auto_prefix 并永久返回 off（不再注入断点）
+      mgr2.recordFeatureRejected("anthropic/claude-sonnet-4", "openai_cache_control");
+      expect(
+        mgr2.resolveRequestCacheTtl({
+          model: "anthropic/claude-sonnet-4",
+          messages: MULTI_TURN_MESSAGES,
+          tools: [SAMPLE_TOOL],
+        }),
+      ).toBe("off");
+      mgr2.dispose();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

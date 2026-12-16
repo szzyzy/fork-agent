@@ -20,6 +20,7 @@ import type {
   LLMClient,
   Message,
   ModelInfo,
+  PromptCacheRejectedFeature,
   StreamChatOptions,
   StreamEvent,
   ToolDefinition,
@@ -28,9 +29,34 @@ import type {
 const log = createLogger("prompt-cache");
 
 export type PromptCacheTtlSetting = "auto" | "5m" | "1h" | "off";
-export type PromptCacheWireTier = "5m" | "30m" | "1h";
+export type PromptCacheWireTier = "5m" | "10m" | "15m" | "30m" | "1h";
 export type PromptCachePolicyKind = "anthropic_explicit" | "auto_prefix" | "local_vram";
 export type PromptCacheState = "warm" | "cold" | "local" | "unknown";
+
+/** 跨会话持久化的单路由 Prompt Cache 实测画像（按 provider|api|baseUrl|model 隔离） */
+export interface PromptCacheRouteProfile {
+  routeKey: string;
+  provider: string;
+  api: string;
+  model: string;
+  /** 被动实测收敛出的有效 TTL（毫秒），覆盖协议默认估算值 */
+  observedTtlMs?: number;
+  /** 是否经过真实命中/过期样本校准 */
+  calibrated?: boolean;
+  /** 网关是否支持显式 ttl: "1h"（遇 400/422 自动置 false 并记忆） */
+  supportsExplicit1h?: boolean;
+  /** OpenAI 协议下是否支持向 Claude 注入 cache_control（遇 400/422 自动置 false 并记忆） */
+  supportsOpenAICacheControl?: boolean;
+  hitCount: number;
+  missCount: number;
+  updatedAt: number;
+}
+
+/** 可注入的路由画像持久化接口（保持 llm/ 无环分层，具体文件存储由 config/ 注入） */
+export interface PromptCacheProfileStore {
+  loadAll(): Record<string, PromptCacheRouteProfile>;
+  save(profile: PromptCacheRouteProfile): void;
+}
 
 export interface PromptCacheRouteDescriptor {
   /** 归一化路由键，如 "anthropic|https://api.anthropic.com|claude-sonnet-4" */
@@ -52,9 +78,33 @@ export interface PromptCachePolicy {
 
 export const TTL_MS: Record<PromptCacheWireTier, number> = {
   "5m": 5 * 60 * 1000,
+  "10m": 10 * 60 * 1000,
+  "15m": 15 * 60 * 1000,
   "30m": 30 * 60 * 1000,
   "1h": 60 * 60 * 1000,
 };
+
+/** 隐式自动前缀缓存的初始默认窗口表（运行期会随真实 hit/miss 自动校准覆盖） */
+const AUTO_PREFIX_INITIAL_TTL_RULES: ReadonlyArray<{
+  match: RegExp;
+  ttlMs: number;
+}> = [
+  { match: /gemini/i, ttlMs: TTL_MS["5m"] },
+  { match: /\b(gpt-|o[134]-|o[134]\b|chatgpt)/i, ttlMs: TTL_MS["10m"] },
+  { match: /(deepseek|qwen|kimi|moonshot|glm|minimax|doubao)/i, ttlMs: TTL_MS["15m"] },
+];
+
+export function isClaudeModelId(model: string): boolean {
+  return /(^|\/)claude[-_a-z0-9.]*/i.test(model.trim());
+}
+
+export function resolveInitialAutoPrefixTtlMs(route: PromptCacheRouteDescriptor): number {
+  const hint = `${route.provider}/${route.model}`;
+  for (const rule of AUTO_PREFIX_INITIAL_TTL_RULES) {
+    if (rule.match.test(hint)) return rule.ttlMs;
+  }
+  return TTL_MS["15m"];
+}
 
 /** 表驱动协议缓存策略注册表（新增协议/模型族只需声明一条策略，无分散 if/else） */
 export const PROMPT_CACHE_POLICIES: Record<PromptCachePolicyKind, PromptCachePolicy> = {
@@ -104,6 +154,10 @@ const MAX_TRACKED_ROUTES = 16;
 const ADAPTIVE_UPGRADE_GAP_MS = 5 * 60 * 1000;
 const REAL_MISSES_TO_DISABLE_WARMING = 2;
 const WARM_REQUEST_TIMEOUT_MS = 45_000;
+const MIN_CALIBRATION_GAP_MS = 30_000;
+const MAX_CALIBRATION_GAP_MS = 2 * 60 * 60 * 1000;
+const MIN_OBSERVED_TTL_MS = 2 * 60 * 1000;
+const MAX_OBSERVED_TTL_MS = 60 * 60 * 1000;
 
 export function parsePromptCacheTtlSetting(
   raw: unknown,
@@ -164,13 +218,24 @@ export function isLocalBaseUrl(baseUrl: string | undefined): boolean {
 }
 
 /**
- * 根据路由描述符解析缓存策略（支持多厂商、多协议、本地推理节点自动识别）
+ * 根据路由描述符解析缓存策略（支持多厂商、多协议、OpenAI 网关透传 Claude 与本地推理节点自动识别）
  */
-export function resolveCachePolicy(route: PromptCacheRouteDescriptor): PromptCachePolicy {
+export function resolveCachePolicy(
+  route: PromptCacheRouteDescriptor,
+  profile?: PromptCacheRouteProfile,
+): PromptCachePolicy {
   if (isLocalBaseUrl(route.baseUrl)) {
     return PROMPT_CACHE_POLICIES.local_vram;
   }
-  if (route.api.trim().toLowerCase() === "anthropic") {
+  const api = route.api.trim().toLowerCase();
+  if (api === "anthropic") {
+    return PROMPT_CACHE_POLICIES.anthropic_explicit;
+  }
+  // OpenRouter 等 OpenAI 兼容网关调用 Claude 时，若未被 400 降级则走显式 cache_control 策略
+  if (
+    isClaudeModelId(route.model) &&
+    profile?.supportsOpenAICacheControl !== false
+  ) {
     return PROMPT_CACHE_POLICIES.anthropic_explicit;
   }
   return PROMPT_CACHE_POLICIES.auto_prefix;
@@ -188,6 +253,14 @@ interface RouteCacheState {
   route: PromptCacheRouteDescriptor;
   policy: PromptCachePolicy;
   tier: PromptCacheWireTier | null;
+  effectiveTtlMs: number | null;
+  observedTtlMs: number | null;
+  calibrated: boolean;
+  supportsExplicit1h: boolean;
+  supportsOpenAICacheControl: boolean;
+  hadCacheActivity: boolean;
+  hitCount: number;
+  missCount: number;
   guaranteedUntil: number | null;
   lastTouchedAt: number | null;
   lastCachedTokens: number;
@@ -208,6 +281,10 @@ export interface PromptCacheSnapshot {
   model: string;
   policyKind: PromptCachePolicyKind | null;
   tier: PromptCacheWireTier | null;
+  effectiveTtlMs: number | null;
+  calibrated: boolean;
+  supportsExplicit1h: boolean;
+  supportsOpenAICacheControl: boolean;
   ttlSetting: PromptCacheTtlSetting;
   adaptiveUpgraded: boolean;
   guaranteedUntil: number | null;
@@ -230,6 +307,8 @@ export interface PromptCacheManagerOptions {
   humanPaced?: boolean;
   /** 多模型路由解析器：将 model 字符串映射为 (provider, api, baseUrl, model) */
   resolveRoute?: (model: string) => PromptCacheRouteDescriptor;
+  /** 可选跨会话持久化存储（记录每路由实测 TTL 与 400 能力降级结果） */
+  profileStore?: PromptCacheProfileStore;
   /** 可选自定义时钟（便于单测确定性推进时间） */
   nowFn?: () => number;
 }
@@ -254,6 +333,8 @@ export class PromptCacheManager {
   private config: PromptCacheConfig;
   private humanPaced: boolean;
   private readonly resolveRoute: (model: string) => PromptCacheRouteDescriptor;
+  private readonly profileStore?: PromptCacheProfileStore;
+  private readonly persistedProfiles: Record<string, PromptCacheRouteProfile>;
   private readonly nowFn: () => number;
 
   private readonly routes = new Map<string, RouteCacheState>();
@@ -268,7 +349,34 @@ export class PromptCacheManager {
     this.config = { ...DEFAULT_PROMPT_CACHE_CONFIG, ...(opts?.config ?? {}) };
     this.humanPaced = opts?.humanPaced ?? true;
     this.resolveRoute = opts?.resolveRoute ?? defaultResolveRoute;
+    this.profileStore = opts?.profileStore;
+    this.persistedProfiles = opts?.profileStore ? opts.profileStore.loadAll() : {};
     this.nowFn = opts?.nowFn ?? (() => Date.now());
+  }
+
+  private persistSlotProfile(slot: RouteCacheState): void {
+    const profile: PromptCacheRouteProfile = {
+      routeKey: slot.route.routeKey,
+      provider: slot.route.provider,
+      api: slot.route.api,
+      model: slot.route.model,
+      ...(slot.observedTtlMs !== null ? { observedTtlMs: slot.observedTtlMs } : {}),
+      ...(slot.calibrated ? { calibrated: true } : {}),
+      supportsExplicit1h: slot.supportsExplicit1h,
+      supportsOpenAICacheControl: slot.supportsOpenAICacheControl,
+      hitCount: slot.hitCount,
+      missCount: slot.missCount,
+      updatedAt: this.nowFn(),
+    };
+    this.persistedProfiles[slot.route.routeKey] = profile;
+    try {
+      this.profileStore?.save(profile);
+    } catch (err) {
+      log.debug("持久化 Prompt Cache 路由画像失败（忽略）", {
+        routeKey: slot.route.routeKey,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   private getOrCreateRoute(model: string): RouteCacheState {
@@ -280,10 +388,22 @@ export class PromptCacheManager {
       this.routes.set(desc.routeKey, existing);
       return existing;
     }
+    const saved = this.persistedProfiles[desc.routeKey];
+    const policy = resolveCachePolicy(desc, saved);
     const created: RouteCacheState = {
       route: desc,
-      policy: resolveCachePolicy(desc),
+      policy,
       tier: null,
+      effectiveTtlMs:
+        saved?.observedTtlMs ??
+        (policy.kind === "auto_prefix" ? resolveInitialAutoPrefixTtlMs(desc) : null),
+      observedTtlMs: saved?.observedTtlMs ?? null,
+      calibrated: Boolean(saved?.calibrated),
+      supportsExplicit1h: saved?.supportsExplicit1h !== false,
+      supportsOpenAICacheControl: saved?.supportsOpenAICacheControl !== false,
+      hadCacheActivity: false,
+      hitCount: saved?.hitCount ?? 0,
+      missCount: saved?.missCount ?? 0,
       guaranteedUntil: null,
       lastTouchedAt: null,
       lastCachedTokens: 0,
@@ -303,6 +423,46 @@ export class PromptCacheManager {
       this.routes.delete(oldestKey);
     }
     return created;
+  }
+
+  /**
+   * 协议层遇到 400/422 拒绝缓存扩展字段时调用：即时降级并跨会话持久化，避免后续重复试错
+   */
+  recordFeatureRejected(model: string, feature: PromptCacheRejectedFeature): void {
+    const slot = this.getOrCreateRoute(model);
+    if (feature === "explicit_1h") {
+      if (!slot.supportsExplicit1h) return;
+      slot.supportsExplicit1h = false;
+      slot.adaptiveUpgraded = false;
+      if (slot.tier === "1h") {
+        slot.tier = "5m";
+        slot.effectiveTtlMs = TTL_MS["5m"];
+      }
+      log.warn("网关不支持显式 1h Prompt Cache，已自动降级为 5m 并写入路由画像", {
+        provider: slot.route.provider,
+        model: slot.route.model,
+      });
+      this.persistSlotProfile(slot);
+      return;
+    }
+    if (feature === "openai_cache_control") {
+      if (!slot.supportsOpenAICacheControl) return;
+      slot.supportsOpenAICacheControl = false;
+      slot.policy = resolveCachePolicy(slot.route, {
+        ...slot.route,
+        supportsOpenAICacheControl: false,
+        hitCount: slot.hitCount,
+        missCount: slot.missCount,
+        updatedAt: this.nowFn(),
+      });
+      slot.effectiveTtlMs =
+        slot.observedTtlMs ?? resolveInitialAutoPrefixTtlMs(slot.route);
+      log.warn("OpenAI 兼容网关拒绝 cache_control 块，已自动切回隐式自动前缀策略并写入画像", {
+        provider: slot.route.provider,
+        model: slot.route.model,
+      });
+      this.persistSlotProfile(slot);
+    }
   }
 
   setHumanPaced(humanPaced: boolean): void {
@@ -331,14 +491,15 @@ export class PromptCacheManager {
 
     const slot = this.getOrCreateRoute(options.model);
     if (!slot.policy.supportsExplicitTtl) {
-      return "5m";
+      return "off";
     }
-    if (this.config.ttl === "5m" || this.config.ttl === "1h") {
-      return this.config.ttl;
+    if (this.config.ttl === "5m") return "5m";
+    if (this.config.ttl === "1h") {
+      return slot.supportsExplicit1h ? "1h" : "5m";
     }
 
     // ttl === "auto"
-    if (!this.humanPaced) return "5m";
+    if (!this.humanPaced || !slot.supportsExplicit1h) return "5m";
     if (slot.adaptiveUpgraded) return "1h";
 
     const now = this.nowFn();
@@ -411,19 +572,68 @@ export class PromptCacheManager {
       }
     }
 
+    const prevTouchedAt = slot.lastTouchedAt;
+    const hadPriorCache = slot.hadCacheActivity;
     const touchedCache = cachedInputTokens > 0 || cacheCreationInputTokens > 0;
     if (slot.policy.kind === "local_vram") {
       slot.tier = null;
+      slot.effectiveTtlMs = null;
       slot.guaranteedUntil = null;
       slot.lastTouchedAt = now;
       this.cancelKeepalive();
       return;
     }
 
+    // 零成本被动实测校准：仅对隐式 auto_prefix 路由依据真实 (Δt, hit/miss) 自动收敛有效 TTL
+    let profileDirty = false;
+    if (
+      slot.policy.kind === "auto_prefix" &&
+      prevTouchedAt !== null &&
+      promptTokens >= this.config.minWarmTokens
+    ) {
+      const gapMs = now - prevTouchedAt;
+      if (gapMs >= MIN_CALIBRATION_GAP_MS && gapMs <= MAX_CALIBRATION_GAP_MS) {
+        const currentEst = slot.observedTtlMs ?? resolveInitialAutoPrefixTtlMs(slot.route);
+        if (cachedInputTokens > 0) {
+          slot.hitCount++;
+          if (slot.observedTtlMs === null || gapMs > slot.observedTtlMs) {
+            slot.observedTtlMs = Math.min(
+              MAX_OBSERVED_TTL_MS,
+              Math.max(MIN_OBSERVED_TTL_MS, gapMs),
+            );
+            slot.effectiveTtlMs = slot.observedTtlMs;
+            slot.calibrated = true;
+            profileDirty = true;
+          }
+        } else if (hadPriorCache && gapMs < currentEst) {
+          slot.missCount++;
+          slot.observedTtlMs = Math.max(
+            MIN_OBSERVED_TTL_MS,
+            Math.floor(gapMs * 0.85),
+          );
+          slot.effectiveTtlMs = slot.observedTtlMs;
+          slot.calibrated = true;
+          profileDirty = true;
+          log.info("被动实测发现隐式缓存提前过期，已自动收紧路由有效 TTL", {
+            provider: slot.route.provider,
+            model: slot.route.model,
+            gapSec: Math.round(gapMs / 1000),
+            calibratedTtlSec: Math.round(slot.observedTtlMs / 1000),
+          });
+        }
+      }
+    }
+
+    if (touchedCache) {
+      slot.hadCacheActivity = true;
+    }
+
     if (slot.policy.kind === "anthropic_explicit" && resolvedTtl !== "off") {
-      const wireTier: PromptCacheWireTier = resolvedTtl === "1h" ? "1h" : "5m";
+      const wireTier: PromptCacheWireTier =
+        resolvedTtl === "1h" && slot.supportsExplicit1h ? "1h" : "5m";
       if (touchedCache || promptTokens >= 1024) {
         slot.tier = wireTier;
+        slot.effectiveTtlMs = TTL_MS[wireTier];
         slot.lastTouchedAt = now;
         slot.guaranteedUntil = slot.policy.refreshDeadline(
           slot.guaranteedUntil,
@@ -432,14 +642,28 @@ export class PromptCacheManager {
         );
       }
     } else if (touchedCache && slot.policy.defaultTier) {
-      const wireTier = slot.policy.defaultTier;
-      slot.tier = wireTier;
+      const effMs = slot.observedTtlMs ?? resolveInitialAutoPrefixTtlMs(slot.route);
+      slot.effectiveTtlMs = effMs;
+      slot.tier =
+        effMs <= TTL_MS["5m"]
+          ? "5m"
+          : effMs <= TTL_MS["10m"]
+            ? "10m"
+            : effMs <= TTL_MS["15m"]
+              ? "15m"
+              : effMs <= TTL_MS["30m"]
+                ? "30m"
+                : "1h";
       slot.lastTouchedAt = now;
       slot.guaranteedUntil = slot.policy.refreshDeadline(
         slot.guaranteedUntil,
-        TTL_MS[wireTier],
+        effMs,
         now,
       );
+    }
+
+    if (profileDirty) {
+      this.persistSlotProfile(slot);
     }
 
     if (!isKeepalive) {
@@ -530,9 +754,10 @@ export class PromptCacheManager {
       this.warmTimer = null;
       this.keepaliveScheduledAt = null;
     }
-    if (!this.canScheduleKeepalive(slot) || !slot.tier || !slot.guaranteedUntil) return;
+    if (!this.canScheduleKeepalive(slot) || !slot.guaranteedUntil) return;
 
-    const delayMs = computeKeepaliveDelayMs(TTL_MS[slot.tier]);
+    const ttlMs = slot.effectiveTtlMs ?? (slot.tier ? TTL_MS[slot.tier] : 0);
+    const delayMs = computeKeepaliveDelayMs(ttlMs);
     if (delayMs === null) return;
 
     const now = this.nowFn();
@@ -575,6 +800,7 @@ export class PromptCacheManager {
         maxTokens: 1,
         temperature: 0,
         isKeepalive: true,
+        onCacheFeatureRejected: (feat) => this.recordFeatureRejected(baseOpts.model, feat),
         signal: ac.signal,
       })) {
         if (ev.type === "usage") {
@@ -638,6 +864,10 @@ export class PromptCacheManager {
         model: modelArg ?? "",
         policyKind: null,
         tier: null,
+        effectiveTtlMs: null,
+        calibrated: false,
+        supportsExplicit1h: true,
+        supportsOpenAICacheControl: true,
         ttlSetting: this.config.ttl,
         adaptiveUpgraded: false,
         guaranteedUntil: null,
@@ -676,6 +906,10 @@ export class PromptCacheManager {
       model: slot.route.model,
       policyKind: slot.policy.kind,
       tier: slot.tier,
+      effectiveTtlMs: slot.effectiveTtlMs,
+      calibrated: slot.calibrated,
+      supportsExplicit1h: slot.supportsExplicit1h,
+      supportsOpenAICacheControl: slot.supportsOpenAICacheControl,
       ttlSetting: this.config.ttl,
       adaptiveUpgraded: slot.adaptiveUpgraded,
       guaranteedUntil: slot.guaranteedUntil,
@@ -726,11 +960,15 @@ export function formatPromptCacheStatusLine(snap: PromptCacheSnapshot): string {
       ? `WARM（剩余 ${fmtDur(snap.remainingMs)}）`
       : "COLD（已过期，下轮将重建前缀）";
   const tierHint =
-    snap.policyKind === "anthropic_explicit" && snap.ttlSetting === "auto"
-      ? snap.adaptiveUpgraded
-        ? "(auto→1h)"
-        : "(auto:5m起步)"
-      : "";
+    snap.policyKind === "anthropic_explicit" && !snap.supportsExplicit1h
+      ? "(网关仅支持5m)"
+      : snap.policyKind === "anthropic_explicit" && snap.ttlSetting === "auto"
+        ? snap.adaptiveUpgraded
+          ? "(auto→1h)"
+          : "(auto:5m起步)"
+        : snap.calibrated
+          ? `(实测校准 ${fmtDur(snap.effectiveTtlMs ?? 0)})`
+          : "";
   const parts = [
     `Prompt Cache: ${stateLabel}`,
     `档位=${snap.tier ?? "?"}${tierHint}`,
@@ -778,6 +1016,10 @@ export class PromptCacheObservingLLMClient implements LLMClient {
     for await (const ev of this.inner.streamChat({
       ...options,
       cacheTtl: resolvedTtl,
+      onCacheFeatureRejected: (feat) => {
+        this.cacheManager.recordFeatureRejected(options.model, feat);
+        options.onCacheFeatureRejected?.(feat);
+      },
     })) {
       if (ev.type === "usage") {
         sawUsage = true;

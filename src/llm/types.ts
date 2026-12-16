@@ -137,6 +137,8 @@ export function resolveEffortForModel(options: {
   return supportedLevels[supportedLevels.length - 1];
 }
 
+export type PromptCacheRejectedFeature = "explicit_1h" | "openai_cache_control";
+
 export interface StreamChatOptions {
   model: string;
   messages: Message[];
@@ -150,6 +152,8 @@ export interface StreamChatOptions {
   cacheTtl?: "5m" | "1h" | "off";
   /** 内部标记：本次请求属于后台轻量保活重放 */
   isKeepalive?: boolean;
+  /** 协议层遇 400/422 自动降级缓存扩展字段时通知 PromptCacheManager 持久化记忆 */
+  onCacheFeatureRejected?: (feature: PromptCacheRejectedFeature) => void;
   signal?: AbortSignal;
 }
 

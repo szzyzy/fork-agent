@@ -5,7 +5,8 @@
 - **零依赖多模型 Prompt Cache 生命周期管理与有界保活内核**（`src/llm/prompt-cache.ts`、`src/llm/protocols/anthropic.ts`、`src/llm/types.ts`、`src/config.ts`、`src/cli/bootstrap.ts`、`src/cli/slash-handlers/session.ts`、`src/agent/session-runtime.ts`、`forkagent.yml`、`tests/prompt-cache.test.ts`）：
   - **表驱动多模型策略 + 按路由 LRU 隔离**：内置 `anthropic_explicit`（5m/1h 显式断点 + 命中重置时钟）、`auto_prefix`（OpenAI/DeepSeek/GLM 等 30m 自动前缀续期）与 `local_vram`（本地 Ollama/vLLM/内网免时钟）策略，多模型按 `provider|api|baseUrl|model` 独立追踪（LRU=16），切换模型再切回无缝保留热态不串台；
   - **One-shot 零浪费与自适应 `5m → 1h` 升档（`ttl: "auto"`）**：自动识别无工具单轮辅助请求（起标题、压缩、错误诊断）强制 `cacheTtl: "off"` 避免白付写缓存费；机器节奏（`-p`/`--goal`）固定 `5m`，人机交互（REPL/Web UI）`5m` 起步并在首次停顿 `>= 5m` 后自动升档 `1h`；
-  - **有界低成本保活与全生命周期联动**：5/6 TTL 触发 `maxTokens: 1` 轻量重放（默认每轮上限 3 次、最小前缀阈值 4096 tokens、连续 2 次真实未命中自动熔断、`timer.unref()` 不阻塞退出），`/clear`、`/new`、自动/手动 `/compact` 自动失效旧缓存，`/context` 实时展示缓存热态/剩余倒计时/档位/保活计数。
+  - **有界低成本保活与全生命周期联动**：5/6 TTL 触发 `maxTokens: 1` 轻量重放（默认每轮上限 3 次、最小前缀阈值 4096 tokens、连续 2 次真实未命中自动熔断、`timer.unref()` 不阻塞退出），`/clear`、`/new`、自动/手动 `/compact` 自动失效旧缓存，`/context` 实时展示缓存热态/剩余倒计时/档位/保活计数；
+  - **被动实测 TTL 自校准、400 协议自动降级与跨会话持久化**（`src/config/prompt-cache-profiles.ts`、`src/llm/openai-client.ts`、`src/llm/protocols/anthropic.ts`）：按真实 `(Δt, hit/miss)` 零额外开销收敛隐式缓存有效窗口；支持 OpenRouter 等 OpenAI 兼容网关调 Claude 自动注入 `cache_control` 断点；遇不支持 `ttl: "1h"` 或 `cache_control` 的网关返回 HTTP 400/422 时原地透明降级重试并将路由画像原子落盘至 `~/.forkagent/prompt-cache-profiles.json`。
 
 ## [2026-12-15]
 ### 新增
