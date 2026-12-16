@@ -43,7 +43,9 @@ import tddSkill from "../skills/tdd/SKILL.md" with { type: "text" };
 
 import catppuccinTheme from "../themes/catppuccin.yml" with { type: "text" };
 import draculaTheme from "../themes/dracula.yml" with { type: "text" };
+import githubLightTheme from "../themes/github-light.yml" with { type: "text" };
 import minimalTheme from "../themes/minimal.yml" with { type: "text" };
+import nordTheme from "../themes/nord.yml" with { type: "text" };
 import tokyoNightTheme from "../themes/tokyo-night.yml" with { type: "text" };
 
 import ciTriageWorkflow from "../workflows/ci-triage.yml" with { type: "text" };
@@ -102,7 +104,9 @@ export const EMBEDDED_FILES: Record<string, string> = {
   "themes/tokyo-night.yml": tokyoNightTheme,
   "themes/catppuccin.yml": catppuccinTheme,
   "themes/dracula.yml": draculaTheme,
+  "themes/github-light.yml": githubLightTheme,
   "themes/minimal.yml": minimalTheme,
+  "themes/nord.yml": nordTheme,
   "workflows/ci-triage.yml": ciTriageWorkflow,
   "workflows/graph-delivery.yml": graphDeliveryWorkflow,
   "workflows/pr-review.yml": prReviewWorkflow,

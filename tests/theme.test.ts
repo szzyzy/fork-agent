@@ -30,14 +30,16 @@ describe("可插拔终端主题系统 (themes/*.yml)", () => {
     expect(colorToAnsiFg("cyan", "")).toBe("\x1b[36m");
   });
 
-  test("自动发现 4 套内置主题，且支持项目自定义 themes/*.yml 扩展与覆盖", async () => {
+  test("自动发现 6 套内置主题（含浅色 github-light 与护眼 nord），且支持项目自定义 themes/*.yml 扩展与覆盖", async () => {
     const builtinNames = listThemes(workDir, { includeGlobal: false }).map(
       (t) => t.name,
     );
     expect(builtinNames).toEqual([
       "catppuccin",
       "dracula",
+      "github-light",
       "minimal",
+      "nord",
       "tokyo-night",
     ]);
 

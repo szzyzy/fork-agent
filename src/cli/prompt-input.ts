@@ -505,10 +505,52 @@ export function moveMenuSelection(
   return (current + delta + total) % total;
 }
 
+/** 按终端视觉列宽右侧补齐空格（兼容中文双宽字符与 ANSI 序列，修复 .padEnd() 错位） */
+export function padByTerminalWidth(text: string, targetCols: number): string {
+  const width = terminalWidth(text);
+  if (width >= targetCols) return text;
+  return text + " ".repeat(targetCols - width);
+}
+
+/** 在纯文本中对查询词做不区分大小写的高亮标记 */
+export function highlightQueryMatch(
+  text: string,
+  query: string,
+  highlightStyle: string,
+  resetStyle: string,
+): string {
+  const q = query.trim();
+  if (!q || !highlightStyle) return text;
+  const idx = text.toLowerCase().indexOf(q.toLowerCase());
+  if (idx < 0) return text;
+  const before = text.slice(0, idx);
+  const hit = text.slice(idx, idx + q.length);
+  const after = text.slice(idx + q.length);
+  return `${before}${highlightStyle}${hit}${resetStyle}${after}`;
+}
+
+/** 从最新到最旧按关键字过滤输入历史（去重，用于 Ctrl+R 增量反向搜索） */
+export function searchInputHistory(history: string[], query: string): string[] {
+  const q = query.trim().toLowerCase();
+  const seen = new Set<string>();
+  const matches: string[] = [];
+  for (let i = history.length - 1; i >= 0; i--) {
+    const entry = history[i]!;
+    if (seen.has(entry)) continue;
+    if (!q || entry.toLowerCase().includes(q)) {
+      seen.add(entry);
+      matches.push(entry);
+    }
+  }
+  return matches;
+}
+
 export interface InteractivePromptOptions {
   prompt: string;
   history: string[];
   completionCtx: CompletionContext;
+  /** 空输入时在光标右侧显示的柔和占位提示（键入任意字符即消失） */
+  placeholder?: string;
   /** 可选底部常驻状态栏渲染器（输入时贴底显示，补全菜单展开或提交消息时自动隐藏/擦除） */
   statusLine?: (termCols: number) => string;
   /** 读取系统剪贴板（支持图片与文字；在 Ctrl+V / Cmd+V 空粘贴时触发） */
@@ -595,6 +637,39 @@ export async function readInteractiveInput(
     let lastCursorVisualRow = 0;
     let lastInputVisualRows = 1;
     let renderedStatusVisible = true;
+
+    // Ctrl+R 增量历史反向搜索状态
+    let historySearchOpen = false;
+    let historySearchQuery = "";
+    let historySearchMatches: string[] = [];
+    let historySearchIdx = 0;
+    let draftBeforeSearch = "";
+
+    const refreshHistorySearch = (resetIndex = true) => {
+      historySearchMatches = searchInputHistory(opts.history, historySearchQuery);
+      if (resetIndex || historySearchIdx >= historySearchMatches.length) {
+        historySearchIdx = 0;
+      }
+    };
+
+    const closeHistorySearch = (applySelection: boolean) => {
+      if (!historySearchOpen) return;
+      const picked = applySelection ? historySearchMatches[historySearchIdx] : undefined;
+      historySearchOpen = false;
+      historySearchQuery = "";
+      historySearchMatches = [];
+      historySearchIdx = 0;
+      if (picked !== undefined) {
+        tokens = [];
+        previewOpen = false;
+        lastPreviewedTokenId = null;
+        syncMouseTracking();
+        setText(picked);
+      } else if (!applySelection) {
+        setText(draftBeforeSearch);
+      }
+      render();
+    };
 
     // Bracketed Paste 状态缓冲
     let inPaste = false;
@@ -693,8 +768,13 @@ export async function readInteractiveInput(
       const info = getMultilineCursorInfo(chars, cursor);
 
       const promptCols = terminalWidth(opts.prompt);
-      const contPrompt = `${c.muted}  │ ${c.reset}`;
-      const contCols = terminalWidth(contPrompt);
+      const isMultiline = info.lines.length > 1;
+      const lineNoWidth = Math.max(2, String(info.lines.length).length);
+      const makeContPrompt = (rowIdx: number) =>
+        isMultiline
+          ? `${c.muted}${String(rowIdx + 1).padStart(lineNoWidth)} │ ${c.reset}`
+          : `${c.muted}  │ ${c.reset}`;
+      const contCols = terminalWidth(makeContPrompt(1));
 
       let buf = "";
       if (lastCursorVisualRow > 0) {
@@ -708,11 +788,28 @@ export async function readInteractiveInput(
 
       for (let i = 0; i < info.lines.length; i++) {
         const lineText = info.lines[i]!;
-        const prefix = i === 0 ? opts.prompt : contPrompt;
+        const prefix = i === 0 ? opts.prompt : makeContPrompt(i);
         const prefixCols = i === 0 ? promptCols : contCols;
 
         if (i > 0) buf += "\n";
-        buf += `${prefix}${lineText}`;
+        // 空输入时在光标右侧渲染柔和幽灵占位提示（不改变光标列位置）
+        if (
+          i === 0 &&
+          chars.length === 0 &&
+          opts.placeholder &&
+          !menuOpen &&
+          !historySearchOpen &&
+          renderedStatusVisible
+        ) {
+          const placeholderBudget = Math.max(0, termCols - promptCols - 1);
+          const ghost =
+            placeholderBudget >= 8
+              ? `${c.muted}${clipByTerminalWidth(opts.placeholder, placeholderBudget)}${c.reset}`
+              : "";
+          buf += `${prefix}${ghost}`;
+        } else {
+          buf += `${prefix}${lineText}`;
+        }
 
         const lineVisualWidth = prefixCols + terminalWidth(lineText);
         const wrappedRows = Math.max(
@@ -733,7 +830,52 @@ export async function readInteractiveInput(
       }
 
       let renderedMenuLines = 0;
-      if (menuOpen && menuCandidates.length > 0) {
+      if (historySearchOpen) {
+        const maxCols = Math.max(40, termCols - 2);
+        const total = historySearchMatches.length;
+        const countTag =
+          total > 0 ? `${historySearchIdx + 1}/${total}` : "无匹配";
+        const queryView = historySearchQuery
+          ? `${c.primary}${c.bold}${historySearchQuery}${c.reset}`
+          : `${c.muted}输入关键词过滤历史…${c.reset}`;
+        const header = clipByTerminalWidth(
+          `  ${c.primary}⌕ 历史搜索${c.reset} ${queryView}  ${c.muted}(${countTag} · Ctrl+R 下一条 · Enter 填入 · Esc 取消)${c.reset}`,
+          maxCols,
+        );
+        buf += `\n${header}`;
+        renderedMenuLines++;
+
+        const visibleHits = Math.min(total, 5);
+        const start = Math.max(
+          0,
+          Math.min(historySearchIdx - 2, Math.max(0, total - visibleHits)),
+        );
+        for (let i = 0; i < visibleHits; i++) {
+          const absIdx = start + i;
+          const rawEntry = historySearchMatches[absIdx]!;
+          const singleLine = rawEntry.replace(/\r?\n/g, " ↵ ");
+          const clipped = clipByTerminalWidth(singleLine, Math.max(16, maxCols - 6));
+          const isSel = absIdx === historySearchIdx;
+          if (isSel) {
+            const hl = highlightQueryMatch(
+              clipped,
+              historySearchQuery,
+              `${c.underline}`,
+              `${c.reset}${c.highlightBg}${c.primary}${c.bold}`,
+            );
+            buf += `\n${c.highlightBg}${c.primary}${c.bold} ${theme.icons.selected} ${hl}${c.reset}`;
+          } else {
+            const hl = highlightQueryMatch(
+              clipped,
+              historySearchQuery,
+              `${c.primary}${c.bold}`,
+              `${c.reset}${c.muted}`,
+            );
+            buf += `\n   ${c.muted}${hl}${c.reset}`;
+          }
+          renderedMenuLines++;
+        }
+      } else if (menuOpen && menuCandidates.length > 0) {
         const total = menuCandidates.length;
         const visibleCount = Math.min(total, MAX_VISIBLE_MENU_ITEMS);
         const start = Math.max(
@@ -754,28 +896,44 @@ export async function readInteractiveInput(
           headerLine =
             terminalWidth(compact) <= maxCols
               ? compact
-              : `  (${menuIndex + 1}/${total})${currentHint}`.slice(0, maxCols);
+              : clipByTerminalWidth(`  (${menuIndex + 1}/${total})${currentHint}`, maxCols);
         }
         buf += `\n${c.muted}${headerLine}${c.reset}`;
         renderedMenuLines++;
+
+        const labelColWidth = Math.min(
+          28,
+          Math.max(18, ...slice.map((it) => Math.min(28, terminalWidth(it.label) + 2))),
+        );
+        const descBudget = Math.max(12, maxCols - labelColWidth - 6);
+        const matchNeedle = menuSubstring.replace(/^[/$\-@]+/, "");
 
         for (let i = 0; i < slice.length; i++) {
           const item = slice[i]!;
           const absIdx = start + i;
           const isSelected = absIdx === menuIndex;
-          const label = item.label.padEnd(26);
-          const descBudget = Math.max(12, maxCols - 32);
-          const desc =
-            item.desc.length > descBudget
-              ? `${item.desc.slice(0, descBudget - 1)}…`
-              : item.desc;
+          const clippedLabel = clipByTerminalWidth(item.label, labelColWidth);
+          const paddedLabel = padByTerminalWidth(clippedLabel, labelColWidth);
+          const desc = clipByTerminalWidth(item.desc, descBudget);
 
           if (isSelected) {
-            buf += `\n${c.highlightBg}${c.primary}${c.bold} ${theme.icons.selected} ${label}${c.reset}${c.highlightBg} ${desc}${c.reset}`;
+            const hlLabel = highlightQueryMatch(
+              paddedLabel,
+              matchNeedle,
+              c.underline,
+              `${c.reset}${c.highlightBg}${c.primary}${c.bold}`,
+            );
+            buf += `\n${c.highlightBg}${c.primary}${c.bold} ${theme.icons.selected} ${hlLabel}${c.reset}${c.highlightBg} ${desc}${c.reset}`;
           } else if (item.isCurrent) {
-            buf += `\n ${c.success}✓${c.reset} ${c.success}${c.bold}${label}${c.reset} ${c.muted}${desc}${c.reset}`;
+            buf += `\n ${c.success}✓${c.reset} ${c.success}${c.bold}${paddedLabel}${c.reset} ${c.muted}${desc}${c.reset}`;
           } else {
-            buf += `\n   ${c.primary}${label}${c.reset} ${c.muted}${desc}${c.reset}`;
+            const hlLabel = highlightQueryMatch(
+              paddedLabel,
+              matchNeedle,
+              `${c.bold}${c.assistant}`,
+              `${c.reset}${c.primary}`,
+            );
+            buf += `\n   ${c.primary}${hlLabel}${c.reset} ${c.muted}${desc}${c.reset}`;
           }
           renderedMenuLines++;
         }
@@ -970,6 +1128,80 @@ export async function readInteractiveInput(
             !parsedKey.alt &&
             !parsedKey.super,
         );
+
+      // Ctrl+R -> 增量历史反向搜索（Reverse-i-search）
+      if (s === "\x12" || isCtrlLetter(114)) {
+        if (!historySearchOpen) {
+          historySearchOpen = true;
+          menuOpen = false;
+          draftBeforeSearch = getText();
+          historySearchQuery = draftBeforeSearch.includes("\n")
+            ? ""
+            : draftBeforeSearch;
+          refreshHistorySearch(true);
+        } else if (historySearchMatches.length > 0) {
+          historySearchIdx = moveMenuSelection(
+            historySearchIdx,
+            1,
+            historySearchMatches.length,
+          );
+        }
+        render();
+        return;
+      }
+
+      // 历史搜索模式按键拦截
+      if (historySearchOpen) {
+        if (
+          s === "\x1b" ||
+          s === "\x07" ||
+          (parsedKey && parsedKey.codepoint === 27) ||
+          isCtrlLetter(103)
+        ) {
+          closeHistorySearch(false);
+          return;
+        }
+        if (s === "\x03" || isCtrlLetter(99)) {
+          closeHistorySearch(false);
+          return;
+        }
+        if (isSubmitKeySequence(s) || s === "\t" || (parsedKey && parsedKey.codepoint === 9)) {
+          closeHistorySearch(true);
+          return;
+        }
+        const searchArrow = parseArrowKey(s);
+        if (searchArrow === "up" || searchArrow === "down") {
+          if (historySearchMatches.length > 0) {
+            historySearchIdx = moveMenuSelection(
+              historySearchIdx,
+              searchArrow === "down" ? 1 : -1,
+              historySearchMatches.length,
+            );
+            render();
+          }
+          return;
+        }
+        if (
+          s === "\x7f" ||
+          s === "\x08" ||
+          (parsedKey && parsedKey.codepoint === 127)
+        ) {
+          const qChars = [...historySearchQuery];
+          if (qChars.length > 0) {
+            qChars.pop();
+            historySearchQuery = qChars.join("");
+            refreshHistorySearch(true);
+            render();
+          }
+          return;
+        }
+        if (!s.startsWith("\x1b") && s.charCodeAt(0) >= 0x20) {
+          historySearchQuery += s.replace(/[\r\n]+/g, " ");
+          refreshHistorySearch(true);
+          render();
+        }
+        return;
+      }
 
       // Ctrl+C（兼容传统 \x03 与 Kitty CSI-u）
       if (s === "\x03" || isCtrlLetter(99)) {

@@ -29,7 +29,7 @@ import type { SnapshotEntry } from "../snapshot/types.ts";
 import type { SubagentStatus } from "../subagent/types.ts";
 import type { CopyableBlock } from "./markdown.ts";
 import { formatRelativeTime } from "./session-picker.ts";
-import type { ThemeInfo } from "./theme.ts";
+import { getActiveTheme, type ThemeInfo } from "./theme.ts";
 
 export {
   CommandRegistry,
@@ -2101,35 +2101,79 @@ export function computePathCompletions(
   }
 }
 
+function displayColsSimple(text: string): number {
+  let w = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    w += code > 0x7f ? 2 : 1;
+  }
+  return w;
+}
+
+function padUsageCols(text: string, targetCols: number): string {
+  const w = displayColsSimple(text);
+  return w >= targetCols ? `${text} ` : text + " ".repeat(targetCols - w);
+}
+
 /**
- * 从命令注册中心生成 /help 分组说明文本（含插件动态注册的命令）
+ * 从命令注册中心生成 A+ 极简杂志风 /help 分组说明文本（含插件动态注册的命令）
  */
 export function formatHelpText(pluginCommands: PluginCommandSpec[] = []): string {
+  const { colors: c, icons } = getActiveTheme();
   const groups: Array<{ key: SlashCommandSpec["group"]; title: string }> = [
-    { key: "session", title: "树形会话与分叉（Stage 3）：" },
-    { key: "skill", title: "Prompt 预设与 Skills：" },
-    { key: "model", title: "模型与配置：" },
-    { key: "general", title: "通用命令：" },
+    { key: "session", title: "树形会话与分叉" },
+    { key: "skill", title: "Prompt 预设与技能" },
+    { key: "model", title: "模型与配置" },
+    { key: "general", title: "通用与工作流" },
   ];
 
   const allBuiltin = defaultCommandRegistry.list();
-  const lines: string[] = [];
+  const totalCount = allBuiltin.length + pluginCommands.length;
+  const lines: string[] = [
+    "",
+    `  ${c.primary}${c.bold}${icons.assistant} 命令速查${c.reset}  ${c.muted}共 ${totalCount} 条 · 任意命令后加 --help 查看子帮助${c.reset}`,
+    `  ${c.muted}${"─".repeat(66)}${c.reset}`,
+    "",
+  ];
+
+  const formatCmdRow = (usage: string, desc: string) => {
+    const firstSpace = usage.indexOf(" ");
+    const cmdHead = firstSpace > 0 ? usage.slice(0, firstSpace) : usage;
+    const cmdTail = firstSpace > 0 ? usage.slice(firstSpace) : "";
+    const padLen = Math.max(1, 30 - displayColsSimple(usage));
+    return `  ${c.primary}${cmdHead}${c.reset}${c.muted}${cmdTail}${c.reset}${" ".repeat(padLen)}${desc}`;
+  };
+
   for (const g of groups) {
-    lines.push(g.title);
-    for (const c of allBuiltin.filter((x) => x.group === g.key)) {
-      lines.push(`  ${(c.usage ?? c.name).padEnd(28)} ${c.desc}`);
+    const items = allBuiltin.filter((x) => x.group === g.key);
+    if (items.length === 0) continue;
+    lines.push(
+      `  ${c.subheading}${c.bold}${icons.h2} ${g.title}${c.reset} ${c.muted}(${items.length})${c.reset}`,
+    );
+    for (const item of items) {
+      const usage = item.usage ?? item.name;
+      lines.push(formatCmdRow(usage, item.desc));
     }
     lines.push("");
   }
+
   if (pluginCommands.length > 0) {
-    lines.push("插件扩展命令：");
-    for (const c of pluginCommands) {
-      lines.push(`  ${(c.usage ?? c.name).padEnd(28)} ${c.desc}`);
+    lines.push(
+      `  ${c.subheading}${c.bold}${icons.h2} 插件扩展命令${c.reset} ${c.muted}(${pluginCommands.length})${c.reset}`,
+    );
+    for (const item of pluginCommands) {
+      const usage = item.usage ?? item.name;
+      lines.push(formatCmdRow(usage, item.desc));
     }
     lines.push("");
   }
+
+  lines.push(`  ${c.muted}${"─".repeat(66)}${c.reset}`);
   lines.push(
-    "提示: 输入 / 或在句子任意位置输入 $ 后按 Tab，即可上下键选择并查看说明；任意命令后加 `help` 或 `--help` 可逐级查看子帮助（如 `/provider add --help`）。",
+    `  ${c.muted}快捷键: ${padUsageCols("/ 或 $ + Tab", 14)}补全命令与技能   ${padUsageCols("Ctrl+R", 8)}反向搜历史   Shift+Enter 换行${c.reset}`,
+  );
+  lines.push(
+    `  ${c.muted}提示:   任意命令后加 \`help\` 或 \`--help\` 可逐级查看子帮助（如 \`/provider add --help\`）${c.reset}`,
   );
   return lines.join("\n");
 }

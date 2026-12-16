@@ -1,0 +1,35 @@
+name: nord
+description: Nord 北欧冷峻极简主题（冰川蓝 + 极光绿 + 霜灰，长时间阅读极度护眼）
+
+colors:
+  primary: "#88c0d0"
+  secondary: "#b48ead"
+  user: "#a3be8c"
+  assistant: "#81a1c1"
+  tool: "#b48ead"
+  success: "#a3be8c"
+  warning: "#ebcb8b"
+  error: "#bf616a"
+  muted: "#616e88"
+  code: "#8fbcbb"
+  heading: "#88c0d0"
+  subheading: "#ebcb8b"
+  link: "#81a1c1"
+  code_bg: "#2e3440"
+  highlight_bg: "#3b4252"
+  status_bg: "#2e3440"
+  status_fg: "#d8dee9"
+  status_accent: "#88c0d0"
+
+icons:
+  user: "❯"
+  assistant: "✦"
+  tool: "⚙"
+  code: "📋"
+  table: "📊"
+  bullet: "•"
+  h1: "◆"
+  h2: "▸"
+  selected: "❯"
+  model: "◈"
+  context: "◔"

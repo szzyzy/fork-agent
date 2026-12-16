@@ -77,12 +77,14 @@ import {
   createToolApprovalPrompter,
 } from "./repl-approval.ts";
 import {
+  formatTokenCompact,
   readGitBranchFast,
   renderStatusBar,
   type AiActivityInfo,
 } from "./status-bar.ts";
 import { loadTheme, setActiveTheme } from "./theme.ts";
 import { ANSI } from "./turn-runner.ts";
+import { renderDashboardHeader, resolveDashboardWidth } from "./ui-dashboard.ts";
 
 export interface StartReplOptions {
   client: LLMClient;
@@ -856,16 +858,31 @@ export class ReplSessionState {
     this.bottomDock.detach();
     await this.opts.plugins.disposeAll();
     if (this.session.deleteIfEmpty()) {
-      console.log("Bye!");
+      console.log(`${ANSI.dim}Bye!${ANSI.reset}`);
       return;
     }
+    const width = resolveDashboardWidth();
+    const titlePart = this.session.title ? ` · ${this.session.title}` : "";
+    const totalIn = this.sessionUsage.promptTokens + this.inFlightUsage.promptTokens;
+    const totalOut =
+      this.sessionUsage.completionTokens + this.inFlightUsage.completionTokens;
+    const usageNote =
+      totalIn > 0 || totalOut > 0
+        ? `Token ${formatTokenCompact(totalIn)}→${formatTokenCompact(totalOut)}`
+        : `${this.session.getNodeCount()} 节点`;
+
+    console.log("");
     console.log(
-      `\n${ANSI.cyan}会话已保存${ANSI.reset}: ${ANSI.green}${this.session.sessionId}${ANSI.reset}${this.session.title ? ` (${this.session.title})` : ""} ${ANSI.dim}[保留 ${this.config.sessionRetentionDays} 天]${ANSI.reset}`,
+      renderDashboardHeader(
+        `${ANSI.cyan}${ANSI.bold}会话已保存${ANSI.reset} ${ANSI.green}${this.session.sessionId}${ANSI.reset}${ANSI.dim}${titlePart}${ANSI.reset}`,
+        `${ANSI.dim}${usageNote} · 保留 ${this.config.sessionRetentionDays} 天${ANSI.reset}`,
+        width,
+      ),
     );
     console.log(
-      `${ANSI.dim}下次恢复: bun start -- -s ${this.session.sessionId}  (或 bun start -- -s 上下键选择)${ANSI.reset}`,
+      `  ${ANSI.dim}恢复会话: bun start -- -s ${this.session.sessionId}  (或 -s 上下键选择)${ANSI.reset}`,
     );
-    console.log("Bye!");
+    console.log(`  ${ANSI.dim}Bye!${ANSI.reset}`);
   }
 
   async reportRuntimeError(
@@ -874,7 +891,7 @@ export class ReplSessionState {
     contextHint?: string,
   ): Promise<void> {
     const msg = err instanceof Error ? err.message : String(err);
-    console.error(`\n${ANSI.red}[错误] ${msg}${ANSI.reset}`);
+    console.error(`\n  ${ANSI.red}┃ ✗ 运行异常${ANSI.reset} ${msg}`);
     const diag = await analyzeErrorWithFastModel({
       error: err,
       stage,
@@ -886,10 +903,10 @@ export class ReplSessionState {
       contextHint,
     });
     for (const line of formatErrorDiagnosisLines(diag)) {
-      console.error(`${ANSI.yellow}${line}${ANSI.reset}`);
+      console.error(`  ${ANSI.yellow}┃${ANSI.reset} ${ANSI.yellow}${line.trim()}${ANSI.reset}`);
     }
     console.error(
-      `${ANSI.dim}  (会话保持存活未退出，可直接调整输入或使用上述建议恢复)${ANSI.reset}\n`,
+      `  ${ANSI.dim}┃ 会话保持存活未退出，可直接调整输入或按建议恢复${ANSI.reset}\n`,
     );
   }
 

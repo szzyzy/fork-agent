@@ -22,7 +22,7 @@ import {
   renderMarkdownText,
   StreamingMarkdownRenderer,
 } from "./markdown.ts";
-import type { AiActivityInfo } from "./status-bar.ts";
+import { type AiActivityInfo, formatTokenCompact } from "./status-bar.ts";
 import { getActiveTheme } from "./theme.ts";
 
 export const T = () => getActiveTheme();
@@ -55,8 +55,112 @@ export const ANSI = {
   },
 };
 
-/** 终端展示辅助：把工具参数压缩为可读的一行摘要 */
-export function formatToolArgsPreview(rawArgs: string): string {
+/** 终端展示辅助：人性化格式化耗时（42ms / 1.8s / 1m12s） */
+export function formatDurationHuman(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "0ms";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const sec = ms / 1000;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const mins = Math.floor(sec / 60);
+  const remSec = Math.round(sec % 60);
+  return `${mins}m${String(remSec).padStart(2, "0")}s`;
+}
+
+function clipSingleLine(text: string, maxLen = 88): string {
+  const single = text.replace(/\s+/g, " ").trim();
+  return single.length > maxLen ? `${single.slice(0, maxLen - 1)}…` : single;
+}
+
+function asNonEmptyStr(v: unknown): string {
+  return typeof v === "string" ? v.trim() : "";
+}
+
+function formatReadArgs(obj: Record<string, unknown>): string {
+  const path = asNonEmptyStr(obj.path);
+  if (!path) return "";
+  const start = typeof obj.startLine === "number" ? obj.startLine : typeof obj.offset === "number" ? obj.offset : null;
+  const end = typeof obj.endLine === "number" ? obj.endLine : null;
+  const limit = typeof obj.limit === "number" ? obj.limit : null;
+  if (start !== null && end !== null) return `${path}:${start}-${end}`;
+  if (start !== null && limit !== null) return `${path}:${start}+${limit}`;
+  if (start !== null) return `${path}:${start}`;
+  return path;
+}
+
+function formatGrepArgs(obj: Record<string, unknown>): string {
+  const pat = asNonEmptyStr(obj.pattern) || asNonEmptyStr(obj.query);
+  const scope = asNonEmptyStr(obj.path) || asNonEmptyStr(obj.glob);
+  if (!pat) return "";
+  return scope ? `"${clipSingleLine(pat, 44)}" in ${scope}` : `"${clipSingleLine(pat, 60)}"`;
+}
+
+const TOOL_ARG_FORMATTERS: Record<string, (obj: Record<string, unknown>) => string> = {
+  read: formatReadArgs,
+  read_file: formatReadArgs,
+  batch_read: (obj) => {
+    const paths = Array.isArray(obj.paths) ? obj.paths.filter((p) => typeof p === "string") : [];
+    if (paths.length === 0) return "";
+    const head = paths.slice(0, 2).join(", ");
+    return paths.length > 2 ? `${head} (+${paths.length - 2})` : head;
+  },
+  write: (obj) => asNonEmptyStr(obj.path),
+  edit: (obj) => asNonEmptyStr(obj.path),
+  bash: (obj) => {
+    const cmd = asNonEmptyStr(obj.command);
+    return cmd ? `\`${clipSingleLine(cmd, 78)}\`` : "";
+  },
+  grep: formatGrepArgs,
+  glob: (obj) => {
+    const pat = asNonEmptyStr(obj.pattern);
+    const scope = asNonEmptyStr(obj.path);
+    return pat ? (scope ? `${pat} in ${scope}` : pat) : "";
+  },
+  git_info: (obj) => asNonEmptyStr(obj.action) || asNonEmptyStr(obj.command),
+  web_fetch: (obj) => clipSingleLine(asNonEmptyStr(obj.url), 80),
+  web_search: (obj) => {
+    const q = asNonEmptyStr(obj.query);
+    return q ? `"${clipSingleLine(q, 72)}"` : "";
+  },
+  code_outline: (obj) => asNonEmptyStr(obj.path),
+  find_symbol: (obj) => asNonEmptyStr(obj.name) || asNonEmptyStr(obj.query),
+  find_references: (obj) => asNonEmptyStr(obj.symbol) || asNonEmptyStr(obj.name),
+  memory_search: (obj) => {
+    const q = asNonEmptyStr(obj.query);
+    return q ? `"${clipSingleLine(q, 68)}"` : "";
+  },
+  memory_save: (obj) => clipSingleLine(asNonEmptyStr(obj.content), 68),
+  run_goal: (obj) =>
+    asNonEmptyStr(obj.spec_file) || clipSingleLine(asNonEmptyStr(obj.goal), 68),
+  run_workflow: (obj) =>
+    asNonEmptyStr(obj.workflow) || asNonEmptyStr(obj.name) || asNonEmptyStr(obj.path),
+  subagent_run: (obj) => {
+    const agent = asNonEmptyStr(obj.agent) || asNonEmptyStr(obj.name);
+    const task = clipSingleLine(asNonEmptyStr(obj.task), 54);
+    return agent && task ? `${agent} · ${task}` : agent || task;
+  },
+};
+
+/** 终端展示辅助：把工具参数压缩为语义化可读的一行摘要（支持按 toolName 智能提炼） */
+export function formatToolArgsPreview(rawArgs: string, toolName?: string): string {
+  if (toolName) {
+    try {
+      const parsed = JSON.parse(rawArgs) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const fmt = TOOL_ARG_FORMATTERS[toolName];
+        const semantic = fmt?.(parsed);
+        if (semantic) return clipSingleLine(semantic, 92);
+        // 未知工具的轻量通用提炼：优先取 path / query / name / url 等常见键
+        const fallbackKey = ["path", "file", "command", "query", "url", "name", "action"].find(
+          (k) => typeof parsed[k] === "string" && (parsed[k] as string).trim().length > 0,
+        );
+        if (fallbackKey) {
+          return clipSingleLine(String(parsed[fallbackKey]), 92);
+        }
+      }
+    } catch {
+      // 非 JSON 参数回退原文压缩
+    }
+  }
   const singleLine = rawArgs.replace(/\s+/g, " ").trim();
   return singleLine.length > 100
     ? `${singleLine.slice(0, 100)}...`
@@ -106,7 +210,7 @@ export function printSessionReplay(
       if (m.toolCalls && m.toolCalls.length > 0) {
         for (const call of m.toolCalls) {
           console.log(
-            `${c.tool}${icons.tool} [${call.name}]${c.reset} ${c.muted}${formatToolArgsPreview(call.arguments)}${c.reset}`,
+            `${c.tool}${icons.tool} ${call.name}${c.reset} ${c.muted}${formatToolArgsPreview(call.arguments, call.name)}${c.reset}`,
           );
         }
       }
@@ -178,6 +282,7 @@ export async function runAgentTurn(options: {
   stopReason?: AgentStopReason;
 }> {
   let inReasoning = false;
+  let reasoningStartMs = 0;
   let wroteTextInStep = false;
   let totalPrompt = 0;
   let totalCompletion = 0;
@@ -252,6 +357,13 @@ export async function runAgentTurn(options: {
     }
   };
 
+  const closeReasoningBlock = (extraNewline = false) => {
+    if (!inReasoning) return;
+    inReasoning = false;
+    const elapsed = formatDurationHuman(Math.max(0, performance.now() - reasoningStartMs));
+    output.write(`${ANSI.reset}\n${ANSI.dim}┆ 思考完成 · ${elapsed}${ANSI.reset}${extraNewline ? "\n\n" : "\n"}`);
+  };
+
   try {
     emitActivity("思考中");
     const externalStream = Boolean(options.eventStream);
@@ -266,10 +378,7 @@ export async function runAgentTurn(options: {
         case "pattern_phase": {
           stopSpinner();
           emitActivity(`[${event.pattern}] ${event.phase}`);
-          if (inReasoning) {
-            inReasoning = false;
-            output.write(`${ANSI.reset}\n`);
-          }
+          closeReasoningBlock(false);
           if (wroteTextInStep) {
             flushMarkdownIfOpen();
             wroteTextInStep = false;
@@ -295,9 +404,10 @@ export async function runAgentTurn(options: {
           markFirstByte();
           if (!inReasoning) {
             inReasoning = true;
-            output.write(`${ANSI.dim}[思考] `);
+            reasoningStartMs = performance.now();
+            output.write(`${ANSI.dim}┆ 思考\n┆ `);
           }
-          output.write(event.text);
+          output.write(event.text.replace(/\n/g, `\n${ANSI.dim}┆ `));
           break;
 
         case "text_delta":
@@ -305,10 +415,7 @@ export async function runAgentTurn(options: {
           emitActivity("生成回复中");
           markFirstByte();
           assistantText += event.text;
-          if (inReasoning) {
-            inReasoning = false;
-            output.write(`${ANSI.reset}\n\n`);
-          }
+          closeReasoningBlock(true);
           if (!wroteTextInStep) {
             wroteTextInStep = true;
             const { colors: c, icons } = T();
@@ -325,16 +432,13 @@ export async function runAgentTurn(options: {
           stopSpinner();
           emitActivity(`工具 [${event.call.name}]`);
           markFirstByte();
-          if (inReasoning) {
-            inReasoning = false;
-            output.write(`${ANSI.reset}\n`);
-          }
+          closeReasoningBlock(false);
           if (wroteTextInStep) {
             flushMarkdownIfOpen();
             wroteTextInStep = false;
           }
           output.write(
-            `${ANSI.magenta}${T().icons.tool} [${event.call.name}]${ANSI.reset} ${ANSI.dim}${formatToolArgsPreview(event.call.arguments)}${ANSI.reset}\n`,
+            `${ANSI.magenta}${T().icons.tool} ${ANSI.bold}${event.call.name}${ANSI.reset} ${ANSI.dim}${formatToolArgsPreview(event.call.arguments, event.call.name)}${ANSI.reset}\n`,
           );
           const preDiff = renderToolDiffPreview(
             event.call.name,
@@ -348,6 +452,7 @@ export async function runAgentTurn(options: {
           toolCalls++;
           emitActivity("整理工具结果");
           if (event.result.isError) hadToolError = true;
+          const durStr = formatDurationHuman(event.durationMs);
           const isRejected =
             event.result.isError &&
             /^\[(?:权限规则拒绝|Plan 只读模式|用户已拒绝|用户选择跳过|用户已结束|Ask 审批模式|安全护栏|高危命令拦截)\]/.test(
@@ -355,15 +460,15 @@ export async function runAgentTurn(options: {
             );
           if (isRejected) {
             output.write(
-              `  ${ANSI.red}⛔ [REJECT]${ANSI.reset} ${ANSI.dim}(${event.durationMs}ms)${ANSI.reset} ${ANSI.red}${event.result.output.trim()}${ANSI.reset}\n`,
+              `  ${ANSI.red}╰ ⛔ 拦截${ANSI.reset} ${ANSI.dim}${durStr}${ANSI.reset} ${ANSI.red}${event.result.output.trim()}${ANSI.reset}\n`,
             );
           } else {
             const badge = event.result.isError
-              ? `${ANSI.red}✗${ANSI.reset}`
-              : `${ANSI.green}✓${ANSI.reset}`;
+              ? `${ANSI.red}╰ ✗${ANSI.reset}`
+              : `${ANSI.green}╰ ✓${ANSI.reset}`;
             const preview = formatToolOutputPreview(event.result.output);
             output.write(
-              `  ${badge} ${ANSI.dim}(${event.durationMs}ms) ${preview}${ANSI.reset}\n`,
+              `  ${badge} ${ANSI.dim}${durStr} · ${preview}${ANSI.reset}\n`,
             );
           }
           const diffBlock = pendingToolDiffs.get(event.call.id);
@@ -404,7 +509,7 @@ export async function runAgentTurn(options: {
           stopReason = event.stopReason;
           steps = event.steps;
           if (inReasoning) {
-            output.write(ANSI.reset);
+            closeReasoningBlock(false);
           }
           if (wroteTextInStep) {
             flushMarkdownIfOpen();
@@ -425,33 +530,44 @@ export async function runAgentTurn(options: {
                 ? (event.stopReason as keyof typeof stopHintTable)
                 : "max_steps";
             output.write(
-              `${ANSI.yellow}[提示] ${stopHintTable[stopKey]}${ANSI.reset}\n`,
+              `${ANSI.yellow}▲ ${stopHintTable[stopKey]}${ANSI.reset}\n`,
             );
           }
           if (options.showMeta) {
-            const totalSec = ((performance.now() - turnStart) / 1000).toFixed(1);
-            const laneInfo = options.lane ? `lane=${options.lane} | ` : "";
-            const ttftInfo =
-              ttftMs !== null ? ` | ttft=${(ttftMs / 1000).toFixed(1)}s` : "";
-            const costUsd = hasUsage
-              ? estimateTokenCostUsd(
-                  options.model,
-                  totalPrompt,
-                  totalCompletion,
-                  options.pricingOverrides,
-                  {
-                    cachedInputTokens: totalCachedInput,
-                    cacheCreationInputTokens: totalCacheCreationInput,
-                  },
-                )
-              : 0;
-            const cacheTag =
-              totalCachedInput > 0 ? ` cached=${totalCachedInput}` : "";
-            const tokenInfo = hasUsage
-              ? ` | tokens: in=${totalPrompt}${cacheTag} out=${totalCompletion} | cost=${formatUsd(costUsd)}`
-              : "";
+            const totalHuman = formatDurationHuman(performance.now() - turnStart);
+            const parts: string[] = [];
+            if (options.lane) {
+              parts.push(options.lane === "fast" ? "⚡快车道" : "慢车道");
+            }
+            parts.push(`${event.steps} 步`);
+            if (ttftMs !== null) {
+              parts.push(`首字 ${formatDurationHuman(ttftMs)}`);
+            }
+            parts.push(`共 ${totalHuman}`);
+            if (hasUsage) {
+              const costUsd = estimateTokenCostUsd(
+                options.model,
+                totalPrompt,
+                totalCompletion,
+                options.pricingOverrides,
+                {
+                  cachedInputTokens: totalCachedInput,
+                  cacheCreationInputTokens: totalCacheCreationInput,
+                },
+              );
+              const cachePct =
+                totalPrompt > 0 && totalCachedInput > 0
+                  ? ` · 缓存 ${Math.round((totalCachedInput / totalPrompt) * 100)}%`
+                  : "";
+              parts.push(
+                `${formatTokenCompact(totalPrompt)}→${formatTokenCompact(totalCompletion)} tok${cachePct}`,
+              );
+              if (costUsd > 0) {
+                parts.push(formatUsd(costUsd));
+              }
+            }
             output.write(
-              `${ANSI.dim}[${laneInfo}steps=${event.steps}${ttftInfo} | total=${totalSec}s${tokenInfo}]${ANSI.reset}\n`,
+              `${ANSI.dim}─ ${parts.join(" · ")}${ANSI.reset}\n`,
             );
           }
           break;

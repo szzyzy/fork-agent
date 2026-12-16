@@ -1,0 +1,35 @@
+name: github-light
+description: GitHub Light 清爽浅色主题（专为浅色终端优化的高对比度靛蓝 + 墨绿配色）
+
+colors:
+  primary: "#0969da"
+  secondary: "#8250df"
+  user: "#1a7f37"
+  assistant: "#0550ae"
+  tool: "#8250df"
+  success: "#1a7f37"
+  warning: "#9a6700"
+  error: "#cf222e"
+  muted: "#656d76"
+  code: "#0a3069"
+  heading: "#0969da"
+  subheading: "#9a6700"
+  link: "#0969da"
+  code_bg: "#f6f8fa"
+  highlight_bg: "#ddf4ff"
+  status_bg: "#eaeef2"
+  status_fg: "#24292f"
+  status_accent: "#0969da"
+
+icons:
+  user: "❯"
+  assistant: "✦"
+  tool: "⚙"
+  code: "📋"
+  table: "📊"
+  bullet: "•"
+  h1: "◆"
+  h2: "▸"
+  selected: "❯"
+  model: "◈"
+  context: "◔"

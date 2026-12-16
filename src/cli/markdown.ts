@@ -1,5 +1,5 @@
 import { highlightCodeLine, type HighlightState } from "./highlight.ts";
-import { terminalWidth } from "./prompt-input.ts";
+import { clipByTerminalWidth, terminalWidth } from "./prompt-input.ts";
 import { getActiveTheme } from "./theme.ts";
 
 export interface CopyableBlock {
@@ -112,6 +112,12 @@ export function renderInlineMarkdown(text: string): string {
       `${c.underline}${c.link}${label}${c.reset} ${c.muted}(${url})${c.reset}`,
   );
 
+  // 删除线 ~~text~~
+  out = out.replace(
+    /~~([^~\n]+)~~/g,
+    (_m, inner: string) => `${c.muted}\x1b[9m${inner}${c.reset}`,
+  );
+
   // 粗体 **text**
   out = out.replace(
     /\*\*([^*]+)\*\*/g,
@@ -194,12 +200,44 @@ export function splitTableCells(line: string): string[] {
   return cells;
 }
 
+function fitTableColumnWidths(
+  rawWidths: number[],
+  maxTableWidth: number,
+): number[] {
+  const colCount = rawWidths.length;
+  if (colCount === 0) return [];
+  // 边框与内边距开销: 左 "│ " (2) + 每列间 " │ " (3*(n-1)) + 右 " │" (2) = 3*n + 1
+  const chrome = colCount * 3 + 1;
+  const totalWidth = rawWidths.reduce((s, w) => s + w, 0) + chrome;
+  if (totalWidth <= maxTableWidth) return rawWidths;
+
+  const available = Math.max(colCount * 4, maxTableWidth - chrome);
+  const widths = [...rawWidths];
+  const minColW = Math.max(3, Math.min(8, Math.floor(available / colCount)));
+
+  // 优先从最宽的列逐步收缩，保留窄列（如状态/数字/命令）完整性
+  while (widths.reduce((s, w) => s + w, 0) > available) {
+    let widestIdx = -1;
+    let widestVal = minColW;
+    for (let i = 0; i < widths.length; i++) {
+      if (widths[i]! > widestVal) {
+        widestVal = widths[i]!;
+        widestIdx = i;
+      }
+    }
+    if (widestIdx === -1) break;
+    widths[widestIdx] = widths[widestIdx]! - 1;
+  }
+  return widths;
+}
+
 /**
- * 渲染对齐良好的 Unicode 边框表格（兼容中文宽字符），并附带 📊 icon 与 /copy 编号提示
+ * 渲染对齐良好的 Unicode 边框表格（兼容中文宽字符与终端列宽自适应），并附带 📊 icon 与 /copy 编号提示
  */
 export function renderMarkdownTable(
   rawLines: string[],
   blockId?: number,
+  maxWidth?: number,
 ): string {
   const parsedRows: string[][] = [];
   let hasHeaderSeparator = false;
@@ -225,12 +263,18 @@ export function renderMarkdownTable(
   const renderedRows = normalizedRows.map((row) =>
     row.map((cell) => renderInlineMarkdown(cell)),
   );
-  const colWidths = Array.from({ length: colCount }, (_, colIdx) =>
+  const naturalWidths = Array.from({ length: colCount }, (_, colIdx) =>
     Math.max(
       3,
       ...renderedRows.map((row) => terminalWidth(row[colIdx] ?? "")),
     ),
   );
+  const termCols =
+    maxWidth ??
+    (typeof process.stdout.columns === "number" && process.stdout.columns > 0
+      ? Math.max(48, process.stdout.columns - 2)
+      : 120);
+  const colWidths = fitTableColumnWidths(naturalWidths, termCols);
 
   const theme = getActiveTheme();
   const c = theme.colors;
@@ -250,7 +294,12 @@ export function renderMarkdownTable(
   renderedRows.forEach((row, rowIdx) => {
     const isHeader = hasHeaderSeparator && rowIdx === 0;
     const cells = row.map((cell, colIdx) => {
-      const padded = padRightDisplay(cell, colWidths[colIdx]!);
+      const targetW = colWidths[colIdx]!;
+      const fitted =
+        terminalWidth(cell) > targetW
+          ? `${clipByTerminalWidth(cell, targetW)}${c.reset}`
+          : cell;
+      const padded = padRightDisplay(fitted, targetW);
       return isHeader ? `${c.bold}${c.heading}${padded}${c.reset}` : padded;
     });
     out.push(
@@ -265,6 +314,17 @@ export function renderMarkdownTable(
   return out.join("\n");
 }
 
+const CALLOUT_STYLE: Record<
+  string,
+  { icon: string; label: string; colorKey: "primary" | "success" | "warning" | "error" | "secondary" }
+> = {
+  NOTE: { icon: "ℹ", label: "说明", colorKey: "primary" },
+  TIP: { icon: "✦", label: "提示", colorKey: "success" },
+  IMPORTANT: { icon: "◆", label: "重要", colorKey: "secondary" },
+  WARNING: { icon: "▲", label: "注意", colorKey: "warning" },
+  CAUTION: { icon: "⛔", label: "警告", colorKey: "error" },
+};
+
 function renderNormalLine(line: string): string {
   const trimmed = line.trim();
   if (!trimmed) return "";
@@ -273,9 +333,14 @@ function renderNormalLine(line: string): string {
   const c = theme.colors;
   const icons = theme.icons;
 
-  // 分隔线
+  // 分隔线（随终端宽度自适应）
   if (/^([-*_])\1{2,}$/.test(trimmed)) {
-    return `${c.muted}${"─".repeat(44)}${c.reset}`;
+    const cols =
+      typeof process.stdout.columns === "number" && process.stdout.columns > 0
+        ? process.stdout.columns - 4
+        : 64;
+    const hrWidth = Math.min(56, Math.max(32, cols - 6));
+    return `${c.muted}${"─".repeat(hrWidth)}${c.reset}`;
   }
 
   // 标题 # / ## / ###
@@ -292,10 +357,35 @@ function renderNormalLine(line: string): string {
     return `${c.bold}${title}${c.reset}`;
   }
 
+  // GitHub 风格 Callout 引用块 > [!NOTE] / > [!WARNING]
+  const calloutMatch = line.match(/^\s*>\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i);
+  if (calloutMatch) {
+    const key = calloutMatch[1]!.toUpperCase();
+    const spec = CALLOUT_STYLE[key] ?? CALLOUT_STYLE.NOTE!;
+    const tone = c[spec.colorKey];
+    const body = calloutMatch[2]?.trim()
+      ? ` ${renderInlineMarkdown(calloutMatch[2]!.trim())}`
+      : "";
+    return `${tone}┃ ${c.bold}${spec.icon} ${spec.label}${c.reset}${body}`;
+  }
+
   // 引用 >
   const quoteMatch = line.match(/^\s*>\s?(.*)$/);
   if (quoteMatch) {
     return `${c.muted}│ ${c.italic}${renderInlineMarkdown(quoteMatch[1]!)}${c.reset}`;
+  }
+
+  // GFM 任务列表 - [x] / - [ ]
+  const taskMatch = line.match(/^(\s*)[-*]\s+\[([ xX])\]\s+(.+)$/);
+  if (taskMatch) {
+    const checked = taskMatch[2]!.toLowerCase() === "x";
+    const box = checked
+      ? `${c.success}☑${c.reset}`
+      : `${c.muted}☐${c.reset}`;
+    const body = checked
+      ? `${c.muted}${renderInlineMarkdown(taskMatch[3]!)}${c.reset}`
+      : renderInlineMarkdown(taskMatch[3]!);
+    return `${taskMatch[1]}${box} ${body}`;
   }
 
   // 无序列表 - / *
@@ -388,8 +478,8 @@ export class StreamingMarkdownRenderer {
     const tail = this.lineBuffer.slice(this.streamedPrefixLen);
     if (!tail) return;
 
-    // 遇到行内语法起始符（` / * / [）时停止提前刷出，等待闭合或换行后走 renderInlineMarkdown
-    const specialIdx = tail.search(/[`*[]/);
+    // 遇到行内语法起始符（` / * / [ / ~）时停止提前刷出，等待闭合或换行后走 renderInlineMarkdown
+    const specialIdx = tail.search(/[`*[~]/);
     const safeChunk = specialIdx >= 0 ? tail.slice(0, specialIdx) : tail;
     if (safeChunk.length > 0) {
       this.writeOut(safeChunk);
@@ -479,10 +569,11 @@ export class StreamingMarkdownRenderer {
   private flushCodeBlock(): void {
     const c = getActiveTheme().colors;
     const rawCode = this.codeLines.join("\n");
+    const lineCount = this.codeLines.length;
     const saved = this.copyBuffer?.add("code", rawCode, this.codeLang);
     const footer = saved
-      ? `╰─ ${c.muted}✓ 已缓存，输入 /copy ${saved.id} 复制到剪贴板${c.reset}\n`
-      : `╰${"─".repeat(36)}\n`;
+      ? `╰─ ${c.muted}${lineCount} 行 · /copy ${saved.id} 复制${c.reset}\n`
+      : `╰─ ${c.muted}${lineCount} 行${c.reset}\n`;
     this.writeOut(`${c.primary}${footer}${c.reset}`);
     this.mode = "normal";
     this.codeLang = "";

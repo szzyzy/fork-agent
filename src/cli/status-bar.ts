@@ -123,10 +123,11 @@ export function formatTokenCompact(tokens: number): string {
   return k % 1 === 0 ? `${k.toFixed(0)}k` : `${k.toFixed(1)}k`;
 }
 
-function makeMiniBar(ratio: number, width = 8): string {
+function makeMiniBar(ratio: number, width = 8, filledColor = "", trackColor = ""): string {
   const clamped = Math.max(0, Math.min(1, ratio));
   const filled = Math.round(clamped * width);
-  return `${"▓".repeat(filled)}${"░".repeat(width - filled)}`;
+  const empty = width - filled;
+  return `${filledColor}${"━".repeat(filled)}${trackColor}${"─".repeat(empty)}`;
 }
 
 /**
@@ -193,11 +194,11 @@ export function renderStatusBar(info: StatusBarInfo, maxCols = 100): string {
     segments.push(`${bg}${c.warning}Ctrl+C 中断${fg}`);
   }
 
-  // 3. 上下文用量 / 最大上下文 + 进度条 + 百分比
+  // 3. 上下文用量 / 最大上下文 + 细实线进度条 + 百分比
   const usedStr = formatTokenCompact(info.contextUsedTokens);
   const maxStr = formatTokenCompact(info.contextMaxTokens);
   segments.push(
-    `${bg}${ctxColor}${ic.context} ${usedStr}/${maxStr} [${makeMiniBar(ratio)}] ${pct}%${fg}`,
+    `${bg}${ctxColor}${ic.context} ${usedStr}/${maxStr} ${makeMiniBar(ratio, 8, ctxColor, c.muted)}${ctxColor} ${pct}%${fg}`,
   );
 
   // 3.5 当前会话 Token 用量（最后一次 输入>输出 | 总:输入>输出）
@@ -249,7 +250,7 @@ export function renderStatusBar(info: StatusBarInfo, maxCols = 100): string {
 
   // 7. 宽屏快捷键微提示（仅空闲输入态展示，AI 运行态已由高优先级 Ctrl+C 中断替代）
   if (!info.aiActivity) {
-    segments.push(`${bg}${c.muted}Shift+Enter 换行 · Ctrl+V 贴图${fg}`);
+    segments.push(`${bg}${c.muted}Shift+Enter 换行 · Ctrl+R 搜历史 · Ctrl+V 贴图${fg}`);
   }
 
   // 按终端列宽逐段拼接，确保绝对不超过 1 行（防止折行破坏终端光标定位）

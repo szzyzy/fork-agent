@@ -107,6 +107,16 @@ function lcsDiff(a: string[], b: string[]): DiffOp[] {
   return out;
 }
 
+function renderMiniDiffBar(added: number, removed: number, width = 8): string {
+  const total = added + removed;
+  if (total <= 0) return "";
+  const addCells = added > 0 ? Math.max(1, Math.round((added / total) * width)) : 0;
+  const delCells = removed > 0 ? Math.max(1, width - addCells) : 0;
+  const clampedAdd = Math.min(width, addCells);
+  const clampedDel = Math.min(width - clampedAdd, delCells);
+  return `${ANSI.green}${"━".repeat(clampedAdd)}${ANSI.red}${"━".repeat(clampedDel)}${ANSI.reset}`;
+}
+
 function formatDiffLines(
   filePath: string,
   ops: DiffOp[],
@@ -115,14 +125,22 @@ function formatDiffLines(
   let added = 0;
   let removed = 0;
   const changedIndices: number[] = [];
+  // 预计算每条 op 的旧/新行号，便于渲染 IDE 风格双栏行号 gutter
+  const lineNums: Array<{ oldNo: number | null; newNo: number | null }> = [];
+  let oldLine = 1;
+  let newLine = 1;
   for (let i = 0; i < ops.length; i++) {
     const k = ops[i]!.kind;
     if (k === "add") {
       added++;
       changedIndices.push(i);
+      lineNums.push({ oldNo: null, newNo: newLine++ });
     } else if (k === "del") {
       removed++;
       changedIndices.push(i);
+      lineNums.push({ oldNo: oldLine++, newNo: null });
+    } else {
+      lineNums.push({ oldNo: oldLine++, newNo: newLine++ });
     }
   }
   if (added === 0 && removed === 0) return null;
@@ -135,8 +153,14 @@ function formatDiffLines(
   }
   const sorted = [...visible].sort((x, y) => x - y);
 
+  const maxLineNo = Math.max(oldLine, newLine, 1);
+  const numWidth = Math.max(2, String(maxLineNo).length);
+  const fmtNo = (n: number | null) =>
+    n === null ? " ".repeat(numWidth) : String(n).padStart(numWidth);
+
   const tag = opts.isNewFile ? " (新文件)" : "";
-  const header = `  ${ANSI.cyan}--- ${filePath}${tag}${ANSI.reset} ${ANSI.green}+${added}${ANSI.reset} ${ANSI.red}-${removed}${ANSI.reset}`;
+  const miniBar = renderMiniDiffBar(added, removed);
+  const header = `  ${ANSI.cyan}╭─ ${filePath}${tag}${ANSI.reset}  ${ANSI.green}+${added}${ANSI.reset} ${ANSI.red}-${removed}${ANSI.reset}  ${miniBar}`;
   const rendered: string[] = [header];
   let shown = 0;
   let prevIdx = -1;
@@ -144,15 +168,17 @@ function formatDiffLines(
   for (const idx of sorted) {
     if (shown >= opts.maxLines) break;
     if (prevIdx !== -1 && idx > prevIdx + 1) {
-      rendered.push(`  ${ANSI.dim}  ···${ANSI.reset}`);
+      rendered.push(`  ${ANSI.dim}│ ${" ".repeat(numWidth * 2 + 1)} ···${ANSI.reset}`);
     }
     const op = ops[idx]!;
+    const ln = lineNums[idx]!;
+    const gutter = `${ANSI.dim}│ ${fmtNo(ln.oldNo)} ${fmtNo(ln.newNo)} │${ANSI.reset}`;
     const trimmedLine =
-      op.line.length > 160 ? `${op.line.slice(0, 157)}...` : op.line;
+      op.line.length > 152 ? `${op.line.slice(0, 149)}...` : op.line;
     const formatByKind: Record<DiffOp["kind"], () => string> = {
-      add: () => `  ${ANSI.green}+ ${trimmedLine}${ANSI.reset}`,
-      del: () => `  ${ANSI.red}- ${trimmedLine}${ANSI.reset}`,
-      same: () => `  ${ANSI.dim}  ${trimmedLine}${ANSI.reset}`,
+      add: () => `  ${gutter} ${ANSI.green}+ ${trimmedLine}${ANSI.reset}`,
+      del: () => `  ${gutter} ${ANSI.red}- ${trimmedLine}${ANSI.reset}`,
+      same: () => `  ${gutter} ${ANSI.dim}  ${trimmedLine}${ANSI.reset}`,
     };
     rendered.push(formatByKind[op.kind]());
     shown++;
@@ -162,8 +188,10 @@ function formatDiffLines(
   const omitted = sorted.length - shown;
   if (omitted > 0) {
     rendered.push(
-      `  ${ANSI.dim}... 省略 ${omitted} 行（共 +${added}/-${removed}，可用 /diff 查看完整变更）${ANSI.reset}`,
+      `  ${ANSI.dim}╰─ ... 省略 ${omitted} 行（共 +${added}/-${removed}，可用 /diff 查看完整变更）${ANSI.reset}`,
     );
+  } else {
+    rendered.push(`  ${ANSI.dim}╰─${ANSI.reset}`);
   }
   return rendered.join("\n");
 }

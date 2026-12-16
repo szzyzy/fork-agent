@@ -117,6 +117,15 @@ function withApprovalActivity<T>(
   });
 }
 
+function formatKeyCaps(items: Array<{ key: string; label: string; color?: string }>): string {
+  return items
+    .map(
+      (it) =>
+        `${it.color ?? ANSI.cyan}${ANSI.bold}[${it.key}]${ANSI.reset} ${ANSI.dim}${it.label}${ANSI.reset}`,
+    )
+    .join("  ");
+}
+
 /**
  * 创建交互式工具执行审批提示函数（/mode ask 时使用；支持 同意/自定义范围放行/本会话放行/跳过/结束本轮）
  */
@@ -131,28 +140,34 @@ export function createToolApprovalPrompter(
     return withApprovalActivity(cb, `等待审批 [${call.name}]`, async () => {
       if (ctx?.guardTriggered && ctx.reason) {
         output.write(
-          `\n${ANSI.cyan}🛡 ${ctx.reason}${ANSI.reset}\n`,
+          `\n  ${ANSI.cyan}┃ 🛡 ${ctx.reason}${ANSI.reset}\n`,
         );
       }
       const diffPreview = renderToolDiffPreview(call.name, call.arguments, {
         cwd: cb.getCwd?.(),
         maxLines: 24,
       });
+      const actions = formatKeyCaps([
+        { key: "Y", label: "同意一次", color: ANSI.green },
+        { key: "P", label: "改范围放行", color: ANSI.cyan },
+        { key: "A", label: "本会话放行", color: ANSI.yellow },
+        { key: "S", label: "跳过" },
+        { key: "Q", label: "结束本轮", color: ANSI.red },
+      ]);
       if (diffPreview) {
         output.write(`\n${diffPreview}\n`);
         await maybeRenderSafetySummary(cb, call, ctx?.matchedRule);
         output.write(
-          `${ANSI.yellow}🛡 [审批] 允许执行 [${call.name}] 应用上述变更 ?${ANSI.reset} ` +
-            `${ANSI.dim}(y 同意一次 / p 改范围放行 / a 本会话放行 / s 跳过 / q 结束本轮)${ANSI.reset} `,
+          `  ${ANSI.yellow}┃ 🛡 审批 · ${ANSI.bold}${call.name}${ANSI.reset} ${ANSI.dim}应用上述变更？${ANSI.reset}\n` +
+            `  ${ANSI.yellow}┃${ANSI.reset} ${actions} `,
         );
       } else {
-        const preview = formatToolArgsPreview(call.arguments);
-        output.write(`\n`);
-        await maybeRenderSafetySummary(cb, call, ctx?.matchedRule);
+        const preview = formatToolArgsPreview(call.arguments, call.name);
         output.write(
-          `${ANSI.yellow}🛡 [审批] 允许执行 [${call.name}] ${preview} ?${ANSI.reset} ` +
-            `${ANSI.dim}(y 同意一次 / p 改范围放行 / a 本会话放行 / s 跳过 / q 结束本轮)${ANSI.reset} `,
+          `\n  ${ANSI.yellow}┃ 🛡 审批 · ${ANSI.bold}${call.name}${ANSI.reset} ${ANSI.dim}${preview}${ANSI.reset}\n`,
         );
+        await maybeRenderSafetySummary(cb, call, ctx?.matchedRule);
+        output.write(`  ${ANSI.yellow}┃${ANSI.reset} ${actions} `);
       }
 
       const key = await readSingleDecisionKey();
@@ -219,7 +234,7 @@ export function createDeniedOverridePrompter(
       const scopeTag =
         ctx.pathRelation === "outside_project" ? " [项目外路径]" : "";
       output.write(
-        `\n${ANSI.red}⛔ [权限拦截] 工具 [${call.name}] 命中拒绝规则${ruleTag}${scopeTag}${ANSI.reset}\n`,
+        `\n  ${ANSI.red}┃ ⛔ 权限拦截 · ${ANSI.bold}${call.name}${ANSI.reset}${ANSI.dim}${ruleTag}${scopeTag}${ANSI.reset}\n`,
       );
       const diffPreview = renderToolDiffPreview(call.name, call.arguments, {
         cwd: cb.getCwd?.(),
@@ -228,14 +243,17 @@ export function createDeniedOverridePrompter(
       if (diffPreview) {
         output.write(`${diffPreview}\n`);
       } else {
-        const preview = formatToolArgsPreview(call.arguments);
-        output.write(`  ${ANSI.dim}参数: ${preview}${ANSI.reset}\n`);
+        const preview = formatToolArgsPreview(call.arguments, call.name);
+        output.write(`  ${ANSI.red}┃${ANSI.reset} ${ANSI.dim}目标: ${preview}${ANSI.reset}\n`);
       }
       await maybeRenderSafetySummary(cb, call, ctx.matchedRule);
-      output.write(
-        `${ANSI.yellow}请人工判定:${ANSI.reset} ` +
-          `${ANSI.dim}(y 同意一次 / p 改范围放行 / s 跳过 / q 结束本轮)${ANSI.reset} `,
-      );
+      const denyActions = formatKeyCaps([
+        { key: "Y", label: "同意一次", color: ANSI.green },
+        { key: "P", label: "改范围放行", color: ANSI.cyan },
+        { key: "S", label: "跳过" },
+        { key: "Q", label: "结束本轮", color: ANSI.red },
+      ]);
+      output.write(`  ${ANSI.red}┃${ANSI.reset} ${denyActions} `);
 
       const key = await readSingleDecisionKey();
       if (key === "p" || key === "m") {
@@ -288,10 +306,15 @@ export async function promptAtRefOverride(
 ): Promise<DeniedOverrideDecision> {
   if (!input.isTTY) return "skip";
   const ruleTag = matchedRule ? ` (${matchedRule})` : "";
+  const refActions = formatKeyCaps([
+    { key: "Y", label: "同意本次", color: ANSI.green },
+    { key: "P", label: "改范围放行", color: ANSI.cyan },
+    { key: "S", label: "跳过" },
+    { key: "Q", label: "取消发送", color: ANSI.red },
+  ]);
   output.write(
-    `${ANSI.red}⛔ [权限拦截] @${displayPath} 命中拒绝规则${ruleTag}${ANSI.reset}\n` +
-      `${ANSI.yellow}请人工判定:${ANSI.reset} ` +
-      `${ANSI.dim}(y 同意本次 / p 改范围放行 / s 跳过 / q 结束取消发送)${ANSI.reset} `,
+    `  ${ANSI.red}┃ ⛔ 权限拦截 · @${displayPath}${ANSI.reset}${ANSI.dim}${ruleTag}${ANSI.reset}\n` +
+      `  ${ANSI.red}┃${ANSI.reset} ${refActions} `,
   );
   const key = await readSingleDecisionKey();
   if (key === "p" || key === "m") {

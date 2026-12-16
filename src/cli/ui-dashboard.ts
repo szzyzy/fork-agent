@@ -159,13 +159,16 @@ const TASK_DISPLAY_NAME: Record<string, string> = {
   "memory.consolidate": "记忆整理",
 };
 
-const SOURCE_BADGE: Record<CerebellumResultSource, { label: string; color: string }> = {
-  rule: { label: "规则", color: ANSI.cyan },
-  cache: { label: "缓存", color: ANSI.green },
-  "fast-model": { label: "小脑", color: ANSI.magenta },
-  "fallback-main": { label: "回退", color: ANSI.yellow },
-  queued: { label: "排队", color: ANSI.yellow },
-  degraded: { label: "降级", color: ANSI.red },
+const SOURCE_BADGE: Record<
+  CerebellumResultSource,
+  { label: string; colorKey: "cyan" | "green" | "magenta" | "yellow" | "red" }
+> = {
+  rule: { label: "规则", colorKey: "cyan" },
+  cache: { label: "缓存", colorKey: "green" },
+  "fast-model": { label: "小脑", colorKey: "magenta" },
+  "fallback-main": { label: "回退", colorKey: "yellow" },
+  queued: { label: "排队", colorKey: "yellow" },
+  degraded: { label: "降级", colorKey: "red" },
 };
 
 export function getReadableTaskName(taskId: string): string {
@@ -289,7 +292,7 @@ export function renderCerebellumDashboard(
     for (const run of report.recentRuns) {
       const clock = `${ANSI.dim}${formatClockHHMM(run.ts)}${ANSI.reset}`;
       const badge = SOURCE_BADGE[run.source];
-      const tag = `${badge.color}${badge.label}${ANSI.reset}`;
+      const tag = `${ANSI[badge.colorKey]}${badge.label}${ANSI.reset}`;
       const name = padEndDisplay(getReadableTaskName(run.taskId), 12);
       const ms = padStartDisplay(`${ANSI.dim}${run.latencyMs}ms${ANSI.reset}`, 6);
       const saved = padStartDisplay(

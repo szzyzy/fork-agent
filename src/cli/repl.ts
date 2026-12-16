@@ -18,6 +18,7 @@ import { ReplSessionState, type StartReplOptions } from "./repl-state.ts";
 import { executeReplUserTurn } from "./repl-turn-pipeline.ts";
 import { getActiveTheme as T, listThemes } from "./theme.ts";
 import { ANSI, printSessionReplay } from "./turn-runner.ts";
+import { renderDashboardHeader, resolveDashboardWidth } from "./ui-dashboard.ts";
 import { getUpdateNoticeAndScheduleCheck } from "./updater.ts";
 
 export { runAgentTurn } from "./turn-runner.ts";
@@ -25,22 +26,34 @@ export type { StartReplOptions } from "./repl-state.ts";
 
 function printStartupBanner(state: ReplSessionState): void {
   const { colors: bc, icons: bi, name: activeThemeName } = T();
+  const width = resolveDashboardWidth();
+  const titleLeft = `${bc.primary}${bc.bold}${bi.assistant} ForkAgent${bc.reset} ${bc.muted}v${EMBEDDED_VERSION}${bc.reset}`;
+  const rightMeta = [
+    state.cachedGitBranch ? `${bc.secondary}⎇ ${state.cachedGitBranch}${bc.reset}` : "",
+    `${bc.muted}${activeThemeName}${bc.reset}`,
+    `${bc.muted}${state.config.promptName}${bc.reset}`,
+  ]
+    .filter(Boolean)
+    .join(` ${bc.muted}·${bc.reset} `);
+
+  console.log("");
+  console.log(renderDashboardHeader(titleLeft, rightMeta, width));
+  console.log(`  ${bc.muted}${"─".repeat(width)}${bc.reset}`);
+
   const modelStatusLine = state.config.llmConfigured
-    ? `Brain: ${state.currentModel} | Fast: ${state.currentFastModel}`
+    ? `${bc.primary}${bi.model} ${state.currentModel}${bc.reset} ${bc.muted}· 小脑 ${state.currentFastModel}${bc.reset}`
     : `${bc.warning}⚠ 尚未配置模型（${state.config.llmMissingReason ?? "请运行 /init"}）${bc.reset}`;
+  const sessionTitle = state.session.title ? ` · ${state.session.title}` : "";
+  const sessionMeta = `${bc.muted}会话 ${state.session.sessionId}${sessionTitle} · ${state.session.getNodeCount()} 节点 · ${state.session.headId ?? "root"}${bc.reset}`;
+
+  console.log(`  ${modelStatusLine}`);
+  console.log(`  ${sessionMeta}`);
   console.log(
-    `${bc.primary}╭─ ${bc.bold}${bi.assistant} ForkAgent v${EMBEDDED_VERSION}${bc.reset} ${bc.muted}· Theme: ${activeThemeName} · Prompt: ${state.config.promptName}${bc.reset}`,
-  );
-  console.log(`${bc.primary}│${bc.reset} ${bc.muted}${modelStatusLine}${bc.reset}`);
-  console.log(
-    `${bc.primary}│${bc.reset} ${bc.muted}Session: ${state.session.sessionId}${state.session.title ? ` (${state.session.title})` : ""} | Nodes: ${state.session.getNodeCount()} | HEAD: ${state.session.headId ?? "root"}${bc.reset}`,
-  );
-  console.log(
-    `${bc.primary}╰─${bc.reset} ${bc.muted}输入 / 或 $ 按 Tab 上下选命令与技能 · /theme 换主题 · Ctrl+C 保存退出${bc.reset}`,
+    `  ${bc.muted}/ 命令 · $ 技能 · @ 文件 · Ctrl+R 搜历史 · /theme 换肤 · Ctrl+C 退出${bc.reset}`,
   );
   const updateNotice = getUpdateNoticeAndScheduleCheck();
   if (updateNotice) {
-    console.log(`${bc.warning}${updateNotice}${bc.reset}`);
+    console.log(`  ${bc.warning}${updateNotice}${bc.reset}`);
   }
   console.log();
 }
@@ -129,6 +142,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
         const displayUser = state.config.userName || DEFAULT_USER_NAME;
         const inputResult = await readInteractiveInput({
           prompt: `${debugTag}${pc.user}${pi.user} ${displayUser}${headTag}${pc.user}>${pc.reset} `,
+          placeholder: "输入消息 · / 命令 · @ 文件 · Ctrl+R 搜历史 · Shift+Enter 换行",
           history: state.inputHistory,
           readClipboard: async () => {
             const clip = await readSystemClipboard(state.config.cwd);
