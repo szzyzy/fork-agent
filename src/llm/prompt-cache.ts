@@ -156,6 +156,7 @@ export const DEFAULT_PROMPT_CACHE_CONFIG: PromptCacheConfig = {
 const MAX_TRACKED_ROUTES = 16;
 const ADAPTIVE_UPGRADE_GAP_MS = 5 * 60 * 1000;
 const REAL_MISSES_TO_DISABLE_WARMING = 2;
+const WARM_MAIN_MISSES_TO_WARN = 3;
 const WARM_REQUEST_TIMEOUT_MS = 45_000;
 const MIN_CALIBRATION_GAP_MS = 30_000;
 const MAX_CALIBRATION_GAP_MS = 2 * 60 * 60 * 1000;
@@ -273,6 +274,8 @@ interface RouteCacheState {
   adaptiveUpgraded: boolean;
   keepaliveUsed: number;
   consecutiveMisses: number;
+  mainConsecutiveMisses: number;
+  anomalyWarning: string | null;
   disabledReason: string | null;
   lastReplayClient: LLMClient | null;
   lastReplayOptions: StreamChatOptions | null;
@@ -303,6 +306,7 @@ export interface PromptCacheSnapshot {
   keepaliveUsed: number;
   keepaliveBudget: number;
   keepaliveDisabledReason: string | null;
+  anomalyWarning: string | null;
   trackedRoutes: number;
 }
 
@@ -438,6 +442,8 @@ export class PromptCacheManager {
       slot.supportsPromptCacheKey = true;
       slot.adaptiveUpgraded = false;
       slot.consecutiveMisses = 0;
+      slot.mainConsecutiveMisses = 0;
+      slot.anomalyWarning = null;
       slot.disabledReason = null;
       slot.policy = resolveCachePolicy(slot.route);
       slot.effectiveTtlMs =
@@ -508,6 +514,8 @@ export class PromptCacheManager {
       adaptiveUpgraded: false,
       keepaliveUsed: 0,
       consecutiveMisses: 0,
+      mainConsecutiveMisses: 0,
+      anomalyWarning: null,
       disabledReason: null,
       lastReplayClient: null,
       lastReplayOptions: null,
@@ -697,6 +705,7 @@ export class PromptCacheManager {
     }
 
     const prevTouchedAt = slot.lastTouchedAt;
+    const prevGuaranteedUntil = slot.guaranteedUntil;
     const hadPriorCache = slot.hadCacheActivity;
     const touchedCache = cachedInputTokens > 0 || cacheCreationInputTokens > 0;
     if (slot.policy.kind === "local_vram") {
@@ -706,6 +715,30 @@ export class PromptCacheManager {
       slot.lastTouchedAt = now;
       this.cancelKeepalive();
       return;
+    }
+
+    // 主对话热窗异常自诊断：在 warm 窗口内且前缀足够大时，连续 3 轮主对话返回 0 命中给出排查告警
+    if (
+      !isKeepalive &&
+      promptTokens >= this.config.minWarmTokens &&
+      prevGuaranteedUntil !== null &&
+      now < prevGuaranteedUntil
+    ) {
+      if (cachedInputTokens > 0) {
+        slot.mainConsecutiveMisses = 0;
+        slot.anomalyWarning = null;
+      } else {
+        slot.mainConsecutiveMisses++;
+        if (slot.mainConsecutiveMisses >= WARM_MAIN_MISSES_TO_WARN) {
+          slot.anomalyWarning =
+            `warm 窗口内连续 ${slot.mainConsecutiveMisses} 轮主对话未命中缓存（请检查工具集抖动、前缀改写或网关是否透传缓存）`;
+          log.warn("Prompt Cache 热窗异常未命中告警", {
+            provider: slot.route.provider,
+            model: slot.route.model,
+            consecutiveMisses: slot.mainConsecutiveMisses,
+          });
+        }
+      }
     }
 
     // 零成本被动实测校准：仅对隐式 auto_prefix 路由依据真实 (Δt, hit/miss) 自动收敛有效 TTL
@@ -819,6 +852,8 @@ export class PromptCacheManager {
       slot.lastCacheWriteTokens = 0;
       slot.lastPromptTokens = 0;
       slot.keepaliveUsed = 0;
+      slot.mainConsecutiveMisses = 0;
+      slot.anomalyWarning = null;
       slot.lastReplayOptions = null;
       if (options?.resetAdaptiveTier) {
         slot.adaptiveUpgraded = false;
@@ -1008,6 +1043,7 @@ export class PromptCacheManager {
         keepaliveUsed: 0,
         keepaliveBudget: this.config.maxIdleWarms,
         keepaliveDisabledReason: null,
+        anomalyWarning: null,
         trackedRoutes: this.routes.size,
       };
     }
@@ -1055,6 +1091,7 @@ export class PromptCacheManager {
       keepaliveUsed: slot.keepaliveUsed,
       keepaliveBudget: this.config.maxIdleWarms,
       keepaliveDisabledReason: slot.disabledReason,
+      anomalyWarning: slot.anomalyWarning,
       trackedRoutes: this.routes.size,
     };
   }
@@ -1110,6 +1147,9 @@ export function formatPromptCacheStatusLine(snap: PromptCacheSnapshot): string {
     parts.push(`保活=已停用(${snap.keepaliveDisabledReason})`);
   } else if (snap.keepaliveEnabled) {
     parts.push(`保活=${snap.keepaliveUsed}/${snap.keepaliveBudget}`);
+  }
+  if (snap.anomalyWarning) {
+    parts.push(`⚠ ${snap.anomalyWarning}`);
   }
   return parts.join(" · ");
 }

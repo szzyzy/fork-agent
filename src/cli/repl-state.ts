@@ -42,6 +42,7 @@ import {
   saveModelContextCache,
   type CachedModelCapabilities,
 } from "../config/preferences.ts";
+import { SystemPromptFreezeTracker } from "../agent/system-delta.ts";
 import { getModelProfile } from "../config/model-profiles.ts";
 import {
   mergeCapabilityWithProfile,
@@ -143,6 +144,7 @@ export class ReplSessionState {
     "inline" | "router" | "manual" | "slash"
   >();
   public readonly copyBuffer = new CopyBuffer();
+  public readonly systemPromptFreeze = new SystemPromptFreezeTracker();
   public readonly recentImages: ImageAttachment[] = [];
   public recentCommands: string[];
   public commandStats: Record<string, CommandUsageEntry>;
@@ -554,6 +556,7 @@ export class ReplSessionState {
       }
     }
     this.config = nextConfig;
+    this.systemPromptFreeze.reset(nextConfig.systemPrompt);
   }
 
   switchSession(next: SessionTree): void {

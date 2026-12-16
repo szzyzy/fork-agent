@@ -2,6 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runContextPipeline, shouldPreserveWarmPrefix } from "../src/agent/context-pipeline.ts";
+import { DEFAULT_ROUTING_CONFIG } from "../src/agent/model-router.ts";
+import { prepareRoutedTurn } from "../src/agent/routed-turn.ts";
+import { resolveEffectiveCompactThreshold } from "../src/agent/session-runtime.ts";
+import { SystemPromptFreezeTracker } from "../src/agent/system-delta.ts";
 import { createFilePromptCacheProfileStore } from "../src/config/prompt-cache-profiles.ts";
 import { buildOpenAIMessagesWithCacheControl } from "../src/llm/openai-client.ts";
 import {
@@ -764,5 +769,223 @@ describe("Prompt Cache 自动探测、被动 TTL 自校准、400 降级与跨会
       "1h",
     );
     expect(netSaved).toBe(2.1);
+  });
+});
+
+describe("Agent 端 6 项 Prompt Cache 架构级优化回归测试", () => {
+  test("Arch 1: 热态低压力时 runContextPipeline 跳过历史回溯折叠保 Append-Only 前缀；冷态/高压力正常折叠", () => {
+    expect(shouldPreserveWarmPrefix({ cacheWarm: true, contextPressureRatio: 0.45 })).toBe(true);
+    expect(shouldPreserveWarmPrefix({ cacheWarm: true, contextPressureRatio: 0.75 })).toBe(false);
+    expect(shouldPreserveWarmPrefix({ cacheWarm: false, contextPressureRatio: 0.2 })).toBe(false);
+
+    const bigBody = "const line = 1;\n".repeat(40);
+    const msgs: Message[] = [
+      { role: "system", content: "sys" },
+      { role: "user", content: "read a.ts" },
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: "c1", name: "read", arguments: JSON.stringify({ path: "src/a.ts" }) }],
+      },
+      { role: "tool", toolCallId: "c1", content: bigBody },
+      { role: "user", content: "read a.ts again" },
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: "c2", name: "read", arguments: JSON.stringify({ path: "src/a.ts" }) }],
+      },
+      { role: "tool", toolCallId: "c2", content: bigBody },
+    ];
+
+    const warmRes = runContextPipeline({
+      messages: msgs,
+      cacheWarm: true,
+      contextPressureRatio: 0.4,
+    });
+    expect(warmRes.prefixPreservedForCache).toBe(true);
+    expect(warmRes.foldedReadCount).toBe(0);
+    expect(warmRes.messages[3]!.content).toBe(bigBody);
+
+    const coldRes = runContextPipeline({
+      messages: msgs,
+      cacheWarm: false,
+      contextPressureRatio: 0.4,
+    });
+    expect(coldRes.prefixPreservedForCache).toBe(false);
+    expect(coldRes.foldedReadCount).toBe(1);
+    expect(coldRes.messages[3]!.content).toContain("已折叠旧版 read");
+  });
+
+  test("Arch 2: preserveToolSchemaForCache=true 时讨论态保持完整 tools Schema 不抖动前缀，写安全交由 permission-guard", async () => {
+    const reg = new ToolRegistry();
+    for (const [name, readOnly] of [
+      ["read", true],
+      ["write", false],
+      ["edit", false],
+    ] as const) {
+      reg.register({
+        definition: { name, description: name, parameters: { type: "object" } },
+        readOnly,
+        execute: async () => ({ output: "ok" }),
+      });
+    }
+    const { client } = createStubClient(() => ({ promptTokens: 100 }));
+    const prepared = await prepareRoutedTurn({
+      userQuery: "讨论一下架构方案利弊，先别改代码",
+      rulesOnly: true,
+      client,
+      mainModel: "claude-sonnet-4",
+      fastModel: "claude-haiku",
+      routing: { ...DEFAULT_ROUTING_CONFIG, mode: "off" },
+      tools: reg,
+      writeGuardMode: "auto",
+      permissionMode: "auto",
+      preserveToolSchemaForCache: true,
+    });
+    expect(prepared.writeGuard.action).toBe("strip_write_tools");
+    expect(prepared.writeGuard.turnPermissionModeOverride).toBe("plan");
+    expect(prepared.toolSchemaPreservedForCache).toBe(true);
+    expect(prepared.turnTools.definitions().map((d) => d.name)).toEqual([
+      "edit",
+      "read",
+      "write",
+    ]);
+  });
+
+  test("Arch 3: Anthropic 与 OpenAI-Claude 双滑动断点吃满 4 断点且严格不越界", () => {
+    const payload = toAnthropicPayload({
+      model: "claude-sonnet-4",
+      messages: MULTI_TURN_MESSAGES,
+      tools: [SAMPLE_TOOL],
+      cacheTtl: "1h",
+    }) as Record<string, unknown>;
+    const msgs = payload.messages as Array<{ role: string; content: unknown }>;
+    // MULTI_TURN_MESSAGES 有 2 条 user（索引 0 与 2），两条均应打上 1h 断点
+    const u0 = msgs[0]!.content as Array<Record<string, unknown>>;
+    const u2 = msgs[2]!.content as Array<Record<string, unknown>>;
+    expect(u0[0]!.cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+    expect(u2[0]!.cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+
+    // 统计整个 payload 的 cache_control 断点总数 <= 4
+    const jsonStr = JSON.stringify(payload);
+    const matches = jsonStr.match(/"cache_control"/g) ?? [];
+    expect(matches.length).toBe(4);
+
+    // OpenAI 兼容协议同样支持双滑动 user 断点
+    const oaWire = buildOpenAIMessagesWithCacheControl(MULTI_TURN_MESSAGES, "5m");
+    const oaMatches = JSON.stringify(oaWire).match(/"cache_control"/g) ?? [];
+    expect(oaMatches.length).toBe(3); // system + 2 users
+  });
+
+  test("Arch 4: 缓存感知自动压缩阈值策略（cold 提前 8%，warm+1h 延后 4%）", () => {
+    expect(
+      resolveEffectiveCompactThreshold({
+        baseThreshold: 0.75,
+        cacheState: "cold",
+        cacheTier: "5m",
+      }),
+    ).toBe(0.67);
+    expect(
+      resolveEffectiveCompactThreshold({
+        baseThreshold: 0.75,
+        cacheState: "warm",
+        cacheTier: "1h",
+      }),
+    ).toBe(0.79);
+    expect(
+      resolveEffectiveCompactThreshold({
+        baseThreshold: 0.75,
+        cacheState: "warm",
+        cacheTier: "5m",
+      }),
+    ).toBe(0.75);
+  });
+
+  test("Arch 5: SystemPromptFreezeTracker 冻结基线并通过 <context_delta> 增量透传中途变更", () => {
+    const tracker = new SystemPromptFreezeTracker();
+    const base = "Line A\nLine B";
+    const r1 = tracker.resolveForTurn(base);
+    expect(r1.systemPrompt).toBe(base);
+    expect(r1.deltaBlock).toBeUndefined();
+
+    // 中途 USER.md 更新了新偏好：保持 messages[0] 冻结基线不变，产出一次 <context_delta>
+    const updated = "Line A\nLine B\n用户偏好: 回答尽量简洁";
+    const r2 = tracker.resolveForTurn(updated);
+    expect(r2.systemPrompt).toBe(base);
+    expect(r2.deltaBlock).toContain("<context_delta");
+    expect(r2.deltaBlock).toContain("用户偏好: 回答尽量简洁");
+
+    // 同一版本不重复下发 delta
+    const r3 = tracker.resolveForTurn(updated);
+    expect(r3.systemPrompt).toBe(base);
+    expect(r3.deltaBlock).toBeUndefined();
+
+    // reset 后合入最新基线
+    tracker.reset(updated);
+    const r4 = tracker.resolveForTurn(updated);
+    expect(r4.systemPrompt).toBe(updated);
+    expect(r4.deltaBlock).toBeUndefined();
+  });
+
+  test("Arch 6: warm 窗口内主对话连续 3 轮 0 命中触发异常自诊断告警，命中后自动消除", async () => {
+    let now = 80_000_000;
+    let nextCached = 0;
+    let nextCreate = 6000;
+    const { client } = createStubClient(() => ({
+      promptTokens: 8000,
+      cachedInputTokens: nextCached,
+      cacheCreationInputTokens: nextCreate,
+    }));
+    const mgr = new PromptCacheManager({
+      config: { ttl: "1h", keepalive: false, minWarmTokens: 4096 },
+      resolveRoute: (model) => ({
+        routeKey: `anth|anthropic|https://api.anthropic.com|${model}`,
+        provider: "anthropic",
+        api: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+        model,
+      }),
+      nowFn: () => now,
+    });
+    const observed = new PromptCacheObservingLLMClient(client, mgr);
+
+    // 首轮写入激活 warm 窗口
+    await drain(
+      observed.streamChat({
+        model: "claude-sonnet-4",
+        messages: MULTI_TURN_MESSAGES,
+        tools: [SAMPLE_TOOL],
+      }),
+    );
+    expect(mgr.getSnapshot().anomalyWarning).toBeNull();
+
+    // 在 warm 窗口内连续 3 轮主对话均返回 cachedInputTokens=0
+    nextCreate = 8000;
+    for (let i = 0; i < 3; i++) {
+      now += 15_000;
+      await drain(
+        observed.streamChat({
+          model: "claude-sonnet-4",
+          messages: MULTI_TURN_MESSAGES,
+          tools: [SAMPLE_TOOL],
+        }),
+      );
+    }
+    expect(mgr.getSnapshot().anomalyWarning).toContain("连续 3 轮");
+    expect(formatPromptCacheStatusLine(mgr.getSnapshot())).toContain("⚠");
+
+    // 恢复命中后告警自动消除
+    nextCached = 7000;
+    nextCreate = 0;
+    now += 15_000;
+    await drain(
+      observed.streamChat({
+        model: "claude-sonnet-4",
+        messages: MULTI_TURN_MESSAGES,
+        tools: [SAMPLE_TOOL],
+      }),
+    );
+    expect(mgr.getSnapshot().anomalyWarning).toBeNull();
+    mgr.dispose();
   });
 });

@@ -23,6 +23,9 @@ function renderCacheStatus(mgr: PromptCacheManager): void {
 
   console.log(`${ANSI.cyan}Prompt Cache 生命周期状态 (/cache)${ANSI.reset}`);
   console.log(`  当前活跃: ${formatPromptCacheStatusLine(snap)}`);
+  if (snap.anomalyWarning) {
+    console.log(`  ${ANSI.yellow}⚠ 命中异常诊断: ${snap.anomalyWarning}${ANSI.reset}`);
+  }
   console.log(
     `  运行配置: ttl=${cfg.ttl} · keepalive=${cfg.keepalive ? "on" : "off"} · 上限=${cfg.maxIdleWarms}次/轮 · 最小保活前缀=${cfg.minWarmTokens} tokens`,
   );

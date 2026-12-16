@@ -204,20 +204,22 @@ export function buildOpenAIMessagesWithCacheControl(
     break;
   }
 
-  // 2. 多轮对话最后一条 user 消息打断点
+  // 2. 多轮对话采用双滑动断点：倒数第 2 条 + 最后 1 条 user 消息打断点（与 system 合计 ≤ 3 个，符合 Anthropic 4 断点上限）
   if (wire.length >= 2) {
-    for (let i = wire.length - 1; i >= 0; i--) {
+    let markedUsers = 0;
+    for (let i = wire.length - 1; i >= 0 && markedUsers < 2; i--) {
       const m = wire[i]!;
       if (m.role !== "user") continue;
       if (typeof m.content === "string" && m.content.length > 0) {
         m.content = [{ type: "text", text: m.content, cache_control: cacheControl }];
+        markedUsers++;
       } else if (Array.isArray(m.content) && m.content.length > 0) {
         const last = m.content[m.content.length - 1] as Record<string, unknown>;
         if (last && typeof last === "object") {
           last.cache_control = cacheControl;
+          markedUsers++;
         }
       }
-      break;
     }
   }
   return wire;

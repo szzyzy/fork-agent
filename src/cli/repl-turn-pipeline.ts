@@ -17,6 +17,7 @@ import {
 } from "../agent/routed-turn.ts";
 import { resolveModelTuning } from "../agent/model-adapter.ts";
 import { getModelProfile } from "../config/model-profiles.ts";
+import { getPromptCacheManager } from "../llm/prompt-cache.ts";
 import {
   appendTurnMessagesWithWindowTokens,
   maybeAutoCompact,
@@ -376,13 +377,16 @@ export async function executeReplUserTurn(
     return;
   }
 
+  // 解析会话级冻结 System Prompt（中途 USER.md / AGENTS.md 变更转走 <context_delta>，不打穿 System Prompt Cache）
+  const frozenSys = state.systemPromptFreeze.resolveForTurn(state.config.systemPrompt);
+
   // 自动上下文压缩
   const mainCompact = await maybeAutoCompact({
     session: state.session,
     client: state.client,
     fastModel: state.currentFastModel,
-    systemPrompt: state.config.systemPrompt,
-    toolDefinitions: state.opts.tools.list().map((t) => t.definition),
+    systemPrompt: frozenSys.systemPrompt,
+    toolDefinitions: state.opts.tools.definitions(),
     lastReportedWindowTokens: state.lastReportedWindowTokens ?? undefined,
     maxTokens: state.getEffectiveContextMaxTokens(),
     compactThreshold: state.getEffectiveCompactThreshold(),
@@ -399,8 +403,16 @@ export async function executeReplUserTurn(
       );
     },
   });
-  if (mainCompact.compacted) state.syncWindowTokensFromSession();
-  const activeMessages = mainCompact.activeMessages;
+  let effectiveDeltaBlock = frozenSys.deltaBlock;
+  if (mainCompact.compacted) {
+    state.syncWindowTokensFromSession();
+    // 压缩已重建前缀，顺势合入最新 System Prompt 并解冻刷新基线
+    state.systemPromptFreeze.reset(state.config.systemPrompt);
+    effectiveDeltaBlock = undefined;
+  }
+  const activeMessages = mainCompact.compacted
+    ? state.session.getActiveMessages(state.config.systemPrompt)
+    : mainCompact.activeMessages;
   const historyOnly = activeMessages.filter((m) => m.role !== "system");
   const checkpointLen = activeMessages.length;
 
@@ -558,10 +570,19 @@ export async function executeReplUserTurn(
     ...(turnImages.length > 0 ? { images: turnImages } : {}),
   });
 
+  const cacheSnap = getPromptCacheManager(state.client)?.getSnapshot();
+  const cacheWarm = cacheSnap?.state === "warm";
+  const winNow = state.getContextWindowInfo();
+  const effMaxNow = state.getEffectiveContextMaxTokens();
+  const pressureRatio = effMaxNow > 0 ? winNow.tokens / effMaxNow : 0;
+
   const pipelineRes = runContextPipeline({
     messages: activeMessages,
     toolDefinitions: state.opts.tools.definitions(),
     foldDuplicateReads: true,
+    cacheWarm,
+    contextPressureRatio: pressureRatio,
+    contextDeltaText: effectiveDeltaBlock,
   });
   const turnMessages = pipelineRes.messages;
 
@@ -606,6 +627,7 @@ export async function executeReplUserTurn(
     adaptiveLearner: state.adaptiveLearner,
     writeGuardMode: state.config.writeGuardMode,
     permissionMode: state.permissionMode,
+    preserveToolSchemaForCache: cacheWarm,
   });
   const { decision: routeDecision, turnTools, writeGuard } = preparedRoute;
 

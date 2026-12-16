@@ -7,6 +7,7 @@ import {
   type CachedModelCapabilities,
 } from "../config/preferences.ts";
 import type { ModelPricing } from "../llm/pricing.ts";
+import { getPromptCacheManager } from "../llm/prompt-cache.ts";
 import {
   getModelSupportedReasoningLevels,
   type ImageAttachment,
@@ -337,10 +338,14 @@ export class AgentRuntime {
         ? { images: params.images }
         : {}),
     };
+    const cacheSnap = getPromptCacheManager(this.opts.client)?.getSnapshot();
+    const ctxSnap = this.getContextSnapshot();
     const pipe = runContextPipeline({
       messages: [...compactRes.activeMessages, userMsg],
       toolDefinitions: toolDefs,
       foldDuplicateReads: this.foldDuplicateReads,
+      cacheWarm: cacheSnap?.state === "warm",
+      contextPressureRatio: ctxSnap.ratio,
       injectedSkillsText: params.injectedSkillsText,
     });
     const activeMessages = pipe.messages;

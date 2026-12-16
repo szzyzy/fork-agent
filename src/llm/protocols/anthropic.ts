@@ -115,22 +115,25 @@ export function toAnthropicPayload(req: ChatRequest) {
         }))
       : undefined;
 
-  // 多轮对话中在最后一条 user 消息的最后一个内容块打 ephemeral 缓存断点（总计 ≤ 3 个断点，符合 Anthropic 4 断点上限）
+  // 多轮/多步工具链中采用双滑动缓存断点（倒数第 2 条 + 最后 1 条 user/tool_result），
+  // 连同 system(1) + tools(1) 总计严格 ≤ 4 个断点（吃满 Anthropic 4 断点上限且不越界）
   if (cacheControl && messages.length >= 2) {
-    for (let i = messages.length - 1; i >= 0; i--) {
+    let markedUsers = 0;
+    for (let i = messages.length - 1; i >= 0 && markedUsers < 2; i--) {
       const m = messages[i]!;
       if (m.role !== "user") continue;
       if (typeof m.content === "string" && m.content.length > 0) {
         m.content = [
           { type: "text", text: m.content, cache_control: cacheControl },
         ];
+        markedUsers++;
       } else if (Array.isArray(m.content) && m.content.length > 0) {
         const last = m.content[m.content.length - 1] as Record<string, unknown>;
         if (last && typeof last === "object") {
           last.cache_control = cacheControl;
+          markedUsers++;
         }
       }
-      break;
     }
   }
 

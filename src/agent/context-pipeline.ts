@@ -28,8 +28,14 @@ export interface ContextPipelineOptions {
   maxTokens?: number;
   /** 冗余缓冲保留比例（默认 0.15，即 15% 思考缓冲带） */
   slackRatio?: number;
+  /** 可选：当前路由 Prompt Cache 是否处于热态（warm 时自动跳过回溯改写历史消息，保护 Append-Only 前缀） */
+  cacheWarm?: boolean;
+  /** 可选：当前上下文窗口占用比例（0~1），达到 0.70 时即便热态也优先释放窗口空间 */
+  contextPressureRatio?: number;
   /** 可选：本轮动态注入的粘性技能指令块（后置到末尾 user 消息，严格保护 System Prompt Cache 前缀） */
   injectedSkillsText?: string;
+  /** 可选：会话中途增量变更（如 USER.md / AGENTS.md 刷新）以 <context_delta> 后置到末尾 user 消息，绝不改写 system */
+  contextDeltaText?: string;
 }
 
 export interface ContextSlackStatus {
@@ -52,6 +58,8 @@ export interface ContextPipelineResult {
   throttledToolCount: number;
   /** 通过折叠重复 read、衰减与入口节流累计节省的估算 Token 数 */
   savedTokens: number;
+  /** 是否因 Prompt Cache 处于热态而跳过历史回溯折叠/衰减（保护 Append-Only KV Cache 前缀） */
+  prefixPreservedForCache: boolean;
   /** 可选：上下文冗余缓冲（Slack）状态（传入 maxTokens 时提供） */
   slack?: ContextSlackStatus;
   /** 按文件归因的 read 占用排行（降序，供 /context detail 与 Web UI 观测） */
@@ -95,17 +103,35 @@ function parseReadToolArgs(rawArgs: string): ParsedReadKey | null {
 }
 
 /**
+ * 判定是否应为保护 Prompt Cache 热前缀而跳过回溯改写历史消息（Append-Only Prefix 策略）：
+ * 仅当缓存处于 warm 状态且窗口压力低于阈值（默认 70%）时跳过；冷态或高压力时正常折叠释压。
+ */
+export function shouldPreserveWarmPrefix(options: {
+  cacheWarm?: boolean;
+  contextPressureRatio?: number;
+  preserveThreshold?: number;
+}): boolean {
+  if (!options.cacheWarm) return false;
+  const threshold = options.preserveThreshold ?? 0.7;
+  return (options.contextPressureRatio ?? 0) < threshold;
+}
+
+/**
  * 可观测上下文装配管线（ContextPipeline）：
- * 1. 严格保护 Prompt Cache 静态前缀（不改动 index 0 的 system 消息）；
- * 2. 自动折叠同一文件同一范围（或被后续整文件读取覆盖）的陈旧 `read` 工具输出，零损落盘历史；
+ * 1. 严格保护 Prompt Cache 静态前缀（不改动 index 0 的 system 消息，热态且低压力时跳过回溯改写历史消息）；
+ * 2. 冷态或高压力时自动折叠陈旧重复 `read` 与衰减早期大工具输出，零损落盘历史；
  * 3. 输出按类别与按文件的 Token 归因，供 `/context detail` 与 RPC/Web UI 消费。
  */
 export function runContextPipeline(
   options: ContextPipelineOptions,
 ): ContextPipelineResult {
-  const foldEnabled = options.foldDuplicateReads ?? true;
-  const decayEnabled = options.decayStaleToolOutputs ?? true;
-  const throttleEnabled = options.throttleNoisyToolOutputs ?? true;
+  const prefixPreservedForCache = shouldPreserveWarmPrefix({
+    cacheWarm: options.cacheWarm,
+    contextPressureRatio: options.contextPressureRatio,
+  });
+  const foldEnabled = !prefixPreservedForCache && (options.foldDuplicateReads ?? true);
+  const decayEnabled = !prefixPreservedForCache && (options.decayStaleToolOutputs ?? true);
+  const throttleEnabled = !prefixPreservedForCache && (options.throttleNoisyToolOutputs ?? true);
   const keepRecentTools = options.keepRecentToolMessages ?? 6;
 
   // 1. 建立 toolCallId -> read 参数映射，并定位需要保留原文的最近 N 条 tool 消息下标
@@ -220,13 +246,21 @@ export function runContextPipeline(
     return m;
   });
 
-  // 4. 可选：动态粘性技能后置到末尾 user 消息（保持 System Prompt Cache 前缀不变）
+  // 4. 可选：动态粘性技能与中途系统增量 (<context_delta>) 后置到末尾 user 消息（保持 System Prompt Cache 前缀不变）
+  const tailAdditions: string[] = [];
+  if (options.contextDeltaText && options.contextDeltaText.trim()) {
+    tailAdditions.push(options.contextDeltaText.trim());
+  }
   if (options.injectedSkillsText && options.injectedSkillsText.trim()) {
+    tailAdditions.push(options.injectedSkillsText.trim());
+  }
+  if (tailAdditions.length > 0) {
+    const joined = tailAdditions.join("\n\n");
     for (let i = assembled.length - 1; i >= 0; i--) {
       if (assembled[i]!.role === "user") {
         assembled[i] = {
           ...assembled[i]!,
-          content: `${assembled[i]!.content}\n\n${options.injectedSkillsText.trim()}`,
+          content: `${assembled[i]!.content}\n\n${joined}`,
         };
         break;
       }
@@ -262,6 +296,7 @@ export function runContextPipeline(
     decayedToolCount,
     throttledToolCount,
     savedTokens,
+    prefixPreservedForCache,
     ...(slack ? { slack } : {}),
     topReadFiles,
   };

@@ -69,6 +69,11 @@ export interface PrepareRoutedTurnOptions {
   writeGuardMode?: WriteGuardMode;
   /** 可选：当前全局权限模式（auto / plan / ask） */
   permissionMode?: PermissionMode;
+  /**
+   * 可选：是否保持 tools Schema 列表恒定以保护 Prompt Cache（需上游已挂载 permission-guard 运行时硬拦截）；
+   * 为 true 时讨论态不物理增删写工具，避免打穿 tools->system->messages 最前段缓存。
+   */
+  preserveToolSchemaForCache?: boolean;
 }
 
 export interface PreparedRoutedTurn {
@@ -77,6 +82,8 @@ export interface PreparedRoutedTurn {
   turnTools: ToolRegistry;
   /** 本轮防越权护栏判定结果 */
   writeGuard: WriteGuardDecision;
+  /** 是否因保缓存而保留了完整 tools Schema（写操作由运行时 permission-guard 拦截） */
+  toolSchemaPreservedForCache?: boolean;
 }
 
 /**
@@ -132,14 +139,19 @@ export async function prepareRoutedTurn(
   });
 
   let turnTools = options.tools;
+  let toolSchemaPreservedForCache = false;
   if (options.skillAllowedTools && options.skillAllowedTools.length > 0) {
     const subset = turnTools.subset(options.skillAllowedTools);
     if (subset.list().length > 0) turnTools = subset;
   }
   if (writeGuard.trimWriteTools) {
-    turnTools = turnTools.filter(
-      (t) => !DIRECT_WRITE_TOOL_NAMES.has(t.definition.name),
-    );
+    if (options.preserveToolSchemaForCache) {
+      toolSchemaPreservedForCache = true;
+    } else {
+      turnTools = turnTools.filter(
+        (t) => !DIRECT_WRITE_TOOL_NAMES.has(t.definition.name),
+      );
+    }
   }
   if (decision.toolFilter === "none") {
     turnTools = turnTools.filter(() => false);
@@ -148,7 +160,12 @@ export async function prepareRoutedTurn(
     if (ro.list().length > 0) turnTools = ro;
   }
 
-  return { decision, turnTools, writeGuard };
+  return {
+    decision,
+    turnTools,
+    writeGuard,
+    ...(toolSchemaPreservedForCache ? { toolSchemaPreservedForCache: true } : {}),
+  };
 }
 
 export interface ExecuteRoutedTurnOptions {
