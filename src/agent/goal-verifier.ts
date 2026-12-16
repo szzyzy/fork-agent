@@ -1,4 +1,6 @@
 import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 
 export interface VerifyCommandResult {
   command: string;
@@ -46,25 +48,44 @@ export function classifyChangedFileKind(filePath: string): ChangedFileEntry["kin
 }
 
 /**
- * 从常见测试运行器输出（bun test / vitest / jest / pytest）中提取通过/失败/跳过计数
+ * 从常见测试运行器输出（bun test / vitest / jest / pytest / node --test / cargo test / go test）中提取通过/失败/跳过计数
  */
 export function parseTestCountsFromOutput(
   output: string,
 ): VerifyCommandResult["testCounts"] | undefined {
   const clean = output.replace(/\x1b\[[0-9;]*m/g, "");
-  const passedMatch = clean.match(/\b(\d+)\s+pass(?:ed)?\b/i);
-  const failedMatch = clean.match(/\b(\d+)\s+fail(?:ed)?\b/i);
-  const skippedMatch = clean.match(/\b(\d+)\s+(?:skip(?:ped)?|todo)\b/i);
-  if (!passedMatch && !failedMatch && !skippedMatch) return undefined;
-  return {
-    ...(passedMatch ? { passed: Number(passedMatch[1]) } : {}),
-    ...(failedMatch ? { failed: Number(failedMatch[1]) } : {}),
-    ...(skippedMatch ? { skipped: Number(skippedMatch[1]) } : {}),
-  };
+  const passedMatch =
+    clean.match(/\b(\d+)\s+pass(?:ed)?\b/i) ??
+    clean.match(/(?:^|\s)ℹ?\s*pass\s+(\d+)\b/im);
+  const failedMatch =
+    clean.match(/\b(\d+)\s+fail(?:ed)?\b/i) ??
+    clean.match(/(?:^|\s)ℹ?\s*fail\s+(\d+)\b/im);
+  const skippedMatch =
+    clean.match(/\b(\d+)\s+(?:skip(?:ped)?|todo|ignored)\b/i) ??
+    clean.match(/(?:^|\s)ℹ?\s*(?:skipped|todo)\s+(\d+)\b/im);
+
+  if (passedMatch || failedMatch || skippedMatch) {
+    return {
+      ...(passedMatch ? { passed: Number(passedMatch[1]) } : {}),
+      ...(failedMatch ? { failed: Number(failedMatch[1]) } : {}),
+      ...(skippedMatch ? { skipped: Number(skippedMatch[1]) } : {}),
+    };
+  }
+
+  // Go `go test` 包级汇总回退（`ok   pkg/foo 0.01s` / `FAIL pkg/bar 0.02s`）
+  const goOk = clean.match(/^ok\s+\S+/gm);
+  const goFail = clean.match(/^FAIL\s+\S+/gm);
+  if (goOk || goFail) {
+    return {
+      passed: goOk?.length ?? 0,
+      failed: goFail?.length ?? 0,
+    };
+  }
+  return undefined;
 }
 
 /**
- * 解析 `git status --porcelain` 输出为结构化变更清单
+ * 解析 `git status --porcelain` 输出为结构化变更清单（自动过滤 `.forkagent/` 内部运行态台账/快照产物）
  */
 export function parseGitPorcelainStatus(raw: string): ChangedFileEntry[] {
   const entries: ChangedFileEntry[] = [];
@@ -73,13 +94,18 @@ export function parseGitPorcelainStatus(raw: string): ChangedFileEntry[] {
     const status = line.slice(0, 2).trim() || "M";
     const rawPath = line.slice(3).trim();
     if (!rawPath) continue;
-    const finalPath = rawPath.includes(" -> ")
-      ? rawPath.split(" -> ").pop()!.trim()
-      : rawPath;
+    const unquoted = (
+      rawPath.includes(" -> ")
+        ? rawPath.split(" -> ").pop()!.trim()
+        : rawPath
+    ).replace(/^"|"$/g, "");
+    if (unquoted === ".forkagent" || unquoted.startsWith(".forkagent/")) {
+      continue;
+    }
     entries.push({
       status,
-      path: finalPath,
-      kind: classifyChangedFileKind(finalPath),
+      path: unquoted,
+      kind: classifyChangedFileKind(unquoted),
     });
   }
   return entries;
@@ -172,20 +198,44 @@ export function captureWorkspaceEvidence(
     };
   }
 
-  const statusRes = runGitCapture(cwd, ["status", "--porcelain"]);
+  const statusRes = runGitCapture(cwd, ["status", "--porcelain", "-uall"]);
   const allChanged = parseGitPorcelainStatus(statusRes.stdout);
   const changedFiles = baselinePaths
     ? allChanged.filter((f) => !baselinePaths.has(`${f.status}:${f.path}`))
     : allChanged;
 
   const diffStatRes = runGitCapture(cwd, ["diff", "--stat"]);
-  const testPaths = changedFiles
+  const trackedTestPaths = changedFiles
     .filter((f) => f.kind === "test" && !f.status.includes("?"))
     .map((f) => f.path);
-  const testDiffText =
-    testPaths.length > 0
-      ? runGitCapture(cwd, ["diff", "--unified=0", "--", ...testPaths]).stdout
+  const untrackedTestPaths = changedFiles
+    .filter((f) => f.kind === "test" && f.status.includes("?"))
+    .map((f) => f.path);
+  const trackedDiff =
+    trackedTestPaths.length > 0
+      ? runGitCapture(cwd, ["diff", "--unified=0", "--", ...trackedTestPaths]).stdout
       : "";
+  const untrackedDiffChunks: string[] = [];
+  for (const rel of untrackedTestPaths.slice(0, 20)) {
+    const abs = join(cwd, rel);
+    try {
+      if (!existsSync(abs)) continue;
+      const st = statSync(abs);
+      if (!st.isFile() || st.size > 512_000) continue;
+      const text = readFileSync(abs, "utf-8");
+      untrackedDiffChunks.push(
+        text
+          .split(/\r?\n/)
+          .map((l) => `+${l}`)
+          .join("\n"),
+      );
+    } catch {
+      // 忽略不可读文件
+    }
+  }
+  const testDiffText = [trackedDiff, ...untrackedDiffChunks]
+    .filter(Boolean)
+    .join("\n");
   const tamperWarnings = detectVerifyTampering({ changedFiles, testDiffText });
 
   return {
@@ -203,7 +253,7 @@ export function captureWorkspaceEvidence(
 export function captureWorkspaceBaseline(cwd: string): Set<string> {
   const check = runGitCapture(cwd, ["rev-parse", "--is-inside-work-tree"]);
   if (!check.ok || check.stdout.trim() !== "true") return new Set();
-  const statusRes = runGitCapture(cwd, ["status", "--porcelain"]);
+  const statusRes = runGitCapture(cwd, ["status", "--porcelain", "-uall"]);
   return new Set(
     parseGitPorcelainStatus(statusRes.stdout).map((f) => `${f.status}:${f.path}`),
   );

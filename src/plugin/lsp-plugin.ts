@@ -25,6 +25,7 @@ import { runQuickSyntaxCheck } from "../tools/diagnostics.ts";
 import {
   resolveToolPath,
   truncateOutput,
+  tryParseToolArgsObject,
   type Tool,
   type ToolContext,
 } from "../tools/types.ts";
@@ -172,12 +173,11 @@ function formatFallbackNotice(reason: string, installHint?: string): string {
 }
 
 function extractWriteEditPath(rawArgs: string): string | null {
-  try {
-    const parsed = JSON.parse(rawArgs) as { path?: unknown };
-    return typeof parsed.path === "string" && parsed.path.trim() ? parsed.path.trim() : null;
-  } catch {
-    return null;
-  }
+  const parsed = tryParseToolArgsObject(rawArgs);
+  if (!parsed) return null;
+  return typeof parsed.path === "string" && parsed.path.trim()
+    ? parsed.path.trim()
+    : null;
 }
 
 /**
@@ -771,7 +771,12 @@ export function createLspPlugin(options?: LspPluginOptions): ForkPlugin {
       // 启动时仅当本机存在可用 LSP（或显式开启 alwaysRegisterTools）才挂载工具，做到 0 可用 LSP 时 0 Token 浪费
       mountToolsIfNeeded();
 
-      // Layer B 插件自声明感知 Hook：首步幂等声明本机可用的真实 LSP 语言，避免模型盲猜
+      // Layer B 插件自声明感知 Hook（冻结首轮前缀保护 Prompt Cache，中途新启 LSP 走尾部 <lsp_delta>）
+      const frozenLspByCwd = new Map<
+        string,
+        { block: string; langs: Set<string> }
+      >();
+
       ctx.registerHook({
         name: "lsp-bridge-guidance",
         description: "按需注入本机可用 LSP 语言清单，指导模型在跨文件类型/调用链分析时优先使用 lsp_*",
@@ -787,13 +792,43 @@ export function createLspPlugin(options?: LspPluginOptions): ForkPlugin {
 
           const sysMsg = hookCtx.messages[0];
           if (!sysMsg || sysMsg.role !== "system") return;
-          if (sysMsg.content.includes("<lsp_guidance>")) return;
 
-          sysMsg.content =
-            `${sysMsg.content}\n\n<lsp_guidance>\n` +
-            `- **本地 LSP 语义增强已就绪**：可用语言 ${availableLangs.join("、")}。\n` +
-            `- 对上述语言进行跨文件跳转定义、精准引用、类型推导（Hover）、上下游调用链或实时类型诊断时，优先调用 \`lsp_definition\` / \`lsp_references\` / \`lsp_hover\` / \`lsp_call_hierarchy\` / \`lsp_diagnostics\`；其他语言仍使用轻量内置工具。\n` +
-            `</lsp_guidance>`;
+          const hasPriorTurns = hookCtx.messages.some(
+            (m) => m.role === "assistant" || m.role === "tool",
+          );
+          if (!hasPriorTurns || !frozenLspByCwd.has(hookCtx.cwd)) {
+            const block =
+              `\n\n<lsp_guidance>\n` +
+              `- **本地 LSP 语义增强已就绪**：可用语言 ${availableLangs.join("、")}。\n` +
+              `- 对上述语言进行跨文件跳转定义、精准引用、类型推导（Hover）、上下游调用链或实时类型诊断时，优先调用 \`lsp_definition\` / \`lsp_references\` / \`lsp_hover\` / \`lsp_call_hierarchy\` / \`lsp_diagnostics\`；其他语言仍使用轻量内置工具。\n` +
+              `</lsp_guidance>`;
+            frozenLspByCwd.set(hookCtx.cwd, {
+              block,
+              langs: new Set(availableLangs),
+            });
+          }
+
+          const baseline = frozenLspByCwd.get(hookCtx.cwd)!;
+          if (!sysMsg.content.includes("<lsp_guidance>")) {
+            sysMsg.content = `${sysMsg.content}${baseline.block}`;
+          }
+
+          if (hasPriorTurns) {
+            const newlyAdded = availableLangs.filter((l) => !baseline.langs.has(l));
+            const tailMsg = hookCtx.messages[hookCtx.messages.length - 1];
+            if (newlyAdded.length > 0 && tailMsg?.role === "user") {
+              const deltaBlock = `<lsp_delta>\n会话中途新增可用 LSP 语言：${newlyAdded.join("、")}。\n</lsp_delta>`;
+              const alreadyInHistory = hookCtx.messages.some(
+                (m) => m.role === "user" && m.content.includes(deltaBlock),
+              );
+              if (!alreadyInHistory && !tailMsg.content.includes("<lsp_delta>")) {
+                hookCtx.messages[hookCtx.messages.length - 1] = {
+                  ...tailMsg,
+                  content: `${tailMsg.content}\n\n${deltaBlock}`,
+                };
+              }
+            }
+          }
         },
       });
 

@@ -2,6 +2,7 @@ import { completeText } from "../llm/complete.ts";
 import { isFastModelFatallyUnhealthy } from "../llm/health.ts";
 import type { LLMClient, Message } from "../llm/types.ts";
 import { formatCompactionBoundaryMessage } from "../session/compaction-format.ts";
+import { tryParseToolArgsObject } from "../tools/types.ts";
 import { analyzeContextBudget } from "./context.ts";
 
 export { formatCompactionBoundaryMessage };
@@ -77,86 +78,205 @@ export function splitForCompaction(
   };
 }
 
-function formatMessagesForCompactor(messages: Message[]): string {
-  const chunks: string[] = [];
-  for (const m of messages) {
-    if (m.role === "user") {
-      chunks.push(`[USER]\n${m.content.slice(0, 1200)}`);
-    } else if (m.role === "assistant") {
-      const calls =
-        m.toolCalls && m.toolCalls.length > 0
-          ? ` (calls: ${m.toolCalls.map((c) => `${c.name}(${c.arguments.slice(0, 120)})`).join(", ")})`
-          : "";
-      chunks.push(`[ASSISTANT${calls}]\n${m.content.slice(0, 1200)}`);
-    } else if (m.role === "tool") {
-      chunks.push(`[TOOL:${m.name}]\n${m.content.slice(0, 600)}`);
-    }
-  }
-  return chunks.join("\n\n").slice(-16_000);
+const MAX_TRANSCRIPT_CHARS = 16_000;
+const HEAD_ANCHOR_CHARS = 4_000;
+const TAIL_TRAJECTORY_CHARS = 10_500;
+
+interface CompactionLedger {
+  priorCompactions: string[];
+  modifiedFiles: string[];
+  readOnlyFiles: string[];
+  recentCommands: string[];
+  unresolvedErrors: string[];
+  toolStats: string;
 }
 
-export function buildFallbackSummary(messages: Message[]): string {
-  const userPoints = messages
-    .filter((m) => m.role === "user")
-    .slice(-6)
-    .map((m) => `- 用户曾提出: ${m.content.replace(/\s+/g, " ").slice(0, 120)}`);
-
+function extractCompactionLedger(messages: Message[]): CompactionLedger {
+  const priorCompactions: string[] = [];
   const touchedFiles = new Set<string>();
   const modifiedFiles = new Set<string>();
+  const recentCommands: string[] = [];
   const toolCounts = new Map<string, number>();
+  const callNameById = new Map<string, string>();
+  const latestErrorByTool = new Map<string, string>();
 
   for (const m of messages) {
-    if (m.role !== "assistant" || !m.toolCalls) continue;
-    for (const tc of m.toolCalls) {
-      toolCounts.set(tc.name, (toolCounts.get(tc.name) ?? 0) + 1);
-      try {
-        const parsed = JSON.parse(tc.arguments || "{}") as {
-          path?: string;
-          files?: Array<{ path?: string }>;
-        };
-        if (typeof parsed.path === "string" && parsed.path.trim()) {
-          touchedFiles.add(parsed.path.trim());
-          if (tc.name === "write" || tc.name === "edit") {
-            modifiedFiles.add(parsed.path.trim());
-          }
-        }
-        if (Array.isArray(parsed.files)) {
-          for (const f of parsed.files) {
-            if (typeof f?.path === "string" && f.path.trim()) {
-              touchedFiles.add(f.path.trim());
+    if (m.role === "user" && m.content.includes("<context_compaction")) {
+      const cleaned = m.content
+        .replace(/<\/?context_compaction[^>]*>/g, "")
+        .trim();
+      if (cleaned) priorCompactions.push(cleaned.slice(0, 1800));
+      continue;
+    }
+    if (m.role === "assistant" && m.toolCalls) {
+      for (const tc of m.toolCalls) {
+        callNameById.set(tc.id, tc.name);
+        toolCounts.set(tc.name, (toolCounts.get(tc.name) ?? 0) + 1);
+        const parsed = tryParseToolArgsObject(tc.arguments);
+        if (parsed) {
+          const rawP =
+            typeof parsed.path === "string"
+              ? parsed.path
+              : typeof parsed.file_path === "string"
+                ? parsed.file_path
+                : "";
+          const p = rawP.trim();
+          if (p) {
+            touchedFiles.add(p);
+            if (tc.name === "write" || tc.name === "edit") {
+              modifiedFiles.add(p);
             }
           }
+          if (Array.isArray(parsed.files)) {
+            for (const f of parsed.files) {
+              if (f && typeof f === "object" && typeof (f as { path?: unknown }).path === "string") {
+                const fp = (f as { path: string }).path.trim();
+                if (fp) touchedFiles.add(fp);
+              }
+            }
+          }
+          if (tc.name === "bash" && typeof parsed.command === "string" && parsed.command.trim()) {
+            recentCommands.push(parsed.command.trim().slice(0, 100));
+          }
         }
-      } catch {
-        // 忽略非 JSON 参数
+      }
+      continue;
+    }
+    if (m.role === "tool") {
+      const toolName = (m.toolCallId && callNameById.get(m.toolCallId)) || m.name || "tool";
+      const trimmed = m.content.trim();
+      const isErr =
+        trimmed.startsWith("Error:") ||
+        trimmed.startsWith("错误:") ||
+        trimmed.startsWith("⛔") ||
+        /^exit_code=(?!0\b)\d+/.test(trimmed);
+      if (isErr) {
+        latestErrorByTool.set(
+          toolName,
+          `${toolName}: ${trimmed.replace(/\s+/g, " ").slice(0, 160)}`,
+        );
+      } else {
+        latestErrorByTool.delete(toolName);
       }
     }
   }
 
-  const lines: string[] = [
-    "### 已压缩早期对话要点（离线降级摘要）",
-    ...userPoints,
-  ];
-  if (modifiedFiles.size > 0) {
-    lines.push(
-      `- 已修改文件: ${[...modifiedFiles].slice(0, 12).join(", ")}`,
-    );
-  }
-  if (touchedFiles.size > 0) {
-    const readOnlyFiles = [...touchedFiles].filter((f) => !modifiedFiles.has(f));
-    if (readOnlyFiles.length > 0) {
-      lines.push(
-        `- 已查阅文件: ${readOnlyFiles.slice(0, 12).join(", ")}`,
-      );
+  const readOnlyFiles = [...touchedFiles].filter((f) => !modifiedFiles.has(f));
+  const toolStats = [...toolCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 8)
+    .map(([name, cnt]) => `${name}×${cnt}`)
+    .join(", ");
+
+  return {
+    priorCompactions,
+    modifiedFiles: [...modifiedFiles],
+    readOnlyFiles,
+    recentCommands: recentCommands.slice(-5),
+    unresolvedErrors: [...latestErrorByTool.values()],
+    toolStats,
+  };
+}
+
+/**
+ * 构造喂给小脑压缩器的高保真转录稿（首尾双锚点 + 确定性文件/报错账本）：
+ * 解决原先单纯 `.slice(-16_000)` 在超长会话中直接切丢首轮用户原始需求与上一轮 `<context_compaction>` 摘要的“二次压缩失忆”缺陷。
+ */
+export function formatMessagesForCompactor(messages: Message[]): string {
+  const ledger = extractCompactionLedger(messages);
+  const chunks: string[] = [];
+  for (const m of messages) {
+    switch (m.role) {
+      case "user":
+        chunks.push(`[USER]\n${m.content.slice(0, 1400)}`);
+        break;
+      case "assistant": {
+        const calls =
+          m.toolCalls && m.toolCalls.length > 0
+            ? ` (calls: ${m.toolCalls.map((c) => `${c.name}(${c.arguments.slice(0, 120)})`).join(", ")})`
+            : "";
+        chunks.push(`[ASSISTANT${calls}]\n${m.content.slice(0, 1200)}`);
+        break;
+      }
+      case "tool":
+        chunks.push(`[TOOL:${m.name}]\n${m.content.slice(0, 600)}`);
+        break;
     }
   }
-  if (toolCounts.size > 0) {
-    const stats = [...toolCounts.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 8)
-      .map(([name, cnt]) => `${name}×${cnt}`)
-      .join(", ");
-    lines.push(`- 历史工具调用: ${stats}`);
+
+  const ledgerLines: string[] = [];
+  if (ledger.modifiedFiles.length > 0) {
+    ledgerLines.push(`已修改文件: ${ledger.modifiedFiles.slice(0, 15).join(", ")}`);
+  }
+  if (ledger.recentCommands.length > 0) {
+    ledgerLines.push(`近期执行命令: ${ledger.recentCommands.join(" | ")}`);
+  }
+  if (ledger.unresolvedErrors.length > 0) {
+    ledgerLines.push(`尚未消除报错: ${ledger.unresolvedErrors.join(" ; ")}`);
+  }
+  const ledgerBlock =
+    ledgerLines.length > 0
+      ? `[客观执行账本]\n${ledgerLines.join("\n")}\n\n`
+      : "";
+
+  const fullText = chunks.join("\n\n");
+  if (ledgerBlock.length + fullText.length <= MAX_TRANSCRIPT_CHARS) {
+    return `${ledgerBlock}${fullText}`;
+  }
+
+  const headPart = fullText.slice(0, HEAD_ANCHOR_CHARS);
+  const tailPart = fullText.slice(-TAIL_TRAJECTORY_CHARS);
+  return `${ledgerBlock}${headPart}\n\n... [中段对话已由上方客观账本归纳] ...\n\n${tailPart}`;
+}
+
+export function buildFallbackSummary(messages: Message[]): string {
+  const ledger = extractCompactionLedger(messages);
+  const realUserMessages = messages.filter(
+    (m) => m.role === "user" && !m.content.includes("<context_compaction"),
+  );
+  const firstUser = realUserMessages[0];
+  const recentUsers = realUserMessages.slice(firstUser ? 1 : 0).slice(-5);
+  const userPoints: string[] = [];
+  if (firstUser) {
+    userPoints.push(
+      `- 初始核心目标: ${firstUser.content.replace(/\s+/g, " ").slice(0, 180)}`,
+    );
+  }
+  for (const m of recentUsers) {
+    userPoints.push(
+      `- 后续用户指令: ${m.content.replace(/\s+/g, " ").slice(0, 140)}`,
+    );
+  }
+
+  const recentConclusions = messages
+    .filter((m) => m.role === "assistant" && m.content.trim().length > 0)
+    .slice(-3)
+    .map((m) => `- 阶段进展: ${m.content.replace(/\s+/g, " ").slice(0, 160)}`);
+
+  const lines: string[] = ["### 已压缩早期对话要点（离线降级摘要）"];
+  if (ledger.priorCompactions.length > 0) {
+    lines.push(
+      `- 继承前序压缩记忆: ${ledger.priorCompactions[ledger.priorCompactions.length - 1]!.replace(/\s+/g, " ").slice(0, 420)}`,
+    );
+  }
+  lines.push(...userPoints);
+  if (recentConclusions.length > 0) {
+    lines.push(...recentConclusions);
+  }
+  if (ledger.modifiedFiles.length > 0) {
+    lines.push(`- 已修改文件: ${ledger.modifiedFiles.slice(0, 12).join(", ")}`);
+  }
+  if (ledger.readOnlyFiles.length > 0) {
+    lines.push(`- 已查阅文件: ${ledger.readOnlyFiles.slice(0, 12).join(", ")}`);
+  }
+  if (ledger.recentCommands.length > 0) {
+    lines.push(`- 已执行命令: ${ledger.recentCommands.join(" | ")}`);
+  }
+  if (ledger.unresolvedErrors.length > 0) {
+    lines.push(`- 待修复报错: ${ledger.unresolvedErrors.join(" ; ")}`);
+  }
+  if (ledger.toolStats) {
+    lines.push(`- 历史工具调用: ${ledger.toolStats}`);
   }
   lines.push(`- 共压缩 ${messages.length} 条历史消息。`);
   return lines.join("\n");

@@ -63,9 +63,10 @@ const RULE_DIAGNOSIS_TABLE: RuleDiagnosisSpec[] = [
   },
   {
     category: "rate_limit",
-    pattern: /\b429\b|rate[_\s-]?limit|too many requests|throttl|限流/i,
+    pattern:
+      /\b(429|529)\b|rate[_\s-]?limit|too many requests|throttl|overloaded_error|server is overloaded|限流/i,
     skipFastModel: true,
-    rootCause: "触发模型服务商速率/并发限流（HTTP 429）。",
+    rootCause: "触发模型服务商速率限流或集群过载保护（HTTP 429 / 529）。",
     suggestions: [
       "稍候数秒重试，或在 `forkagent.yml` 配置 `routing.fallback_models` 自动容灾切换",
     ],
@@ -84,9 +85,9 @@ const RULE_DIAGNOSIS_TABLE: RuleDiagnosisSpec[] = [
   {
     category: "context_overflow",
     pattern:
-      /context[_\s-]?length|maximum context|too many tokens|token limit|exceeds.*context|prompt is too long/i,
+      /context[_\s-]?length|maximum context|too many tokens|token limit|exceeds.*(?:context|maximum number of tokens)|prompt is too long|input length.*exceed|request_too_large|\b413\b.*(?:too large|entity|payload)|payload too large/i,
     skipFastModel: false,
-    rootCause: "当前对话上下文 Token 数超出模型窗口上限。",
+    rootCause: "当前对话上下文或请求体超出模型窗口上限。",
     suggestions: [
       "输入 `/compact` 立即无损压缩历史上下文后重试",
       "或输入 `/fork` / `/new` 开启更轻量的分支",

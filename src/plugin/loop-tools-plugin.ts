@@ -121,12 +121,17 @@ export function createLoopToolsPlugin(
 
       ctx.provide("loopTools", service);
 
-      // Layer B：插件自声明感知层（Co-location）
-      // 仅在首步、非 Goal 内部、且本轮工具集包含 run_goal 时幂等注入极简能力指引与工作区 Spec 清单
-      // （chat_only 无工具极速档、Goal 内部、或禁用本插件时严格 0 token 注入）
+      // Layer B：插件自声明感知层（Co-location + Prompt Cache 热前缀冻结）
+      // - 会话首轮锁定基线 <loop_tools_guidance> 写入 system，保证后续多轮 messages[0] 字节级恒定不破缓存；
+      // - 会话中途新创建的 specs/*.md 契约以 <specs_delta> 仅追加至当轮末尾 user 消息。
+      const frozenGuidanceByCwd = new Map<
+        string,
+        { block: string; specPaths: Set<string> }
+      >();
+
       ctx.registerHook({
         name: "loop-tools-guidance",
-        description: "按需注入 Goal/Spec/Eval 能力声明与工作区 specs/*.md 渐进索引",
+        description: "按需注入 Goal/Spec/Eval 能力声明与工作区 specs/*.md 渐进索引（冻结前缀保缓存）",
         source: "builtin",
         beforeModel(hookCtx) {
           if (hookCtx.step !== 1) return;
@@ -136,20 +141,57 @@ export function createLoopToolsPlugin(
           }
           const sysMsg = hookCtx.messages[0];
           if (!sysMsg || sysMsg.role !== "system") return;
-          if (sysMsg.content.includes("<loop_tools_guidance>")) return;
 
-          const specs = discoverGoalSpecs(hookCtx.cwd);
-          const specLines =
-            specs.length > 0
-              ? `\n当前工作区可用 Spec 契约：\n${specs.map((s) => `- \`${s.relPath}\` — ${s.title} (verify:${s.verifyCount}, forbidden:${s.forbiddenCount})`).join("\n")}`
-              : "";
+          const hasPriorTurns = hookCtx.messages.some(
+            (m) => m.role === "assistant" || m.role === "tool",
+          );
+          const currentSpecs = discoverGoalSpecs(hookCtx.cwd);
 
-          const block =
-            "\n\n<loop_tools_guidance>\n" +
-            "- **自治闭环 (`run_goal`)**：当用户提供 Spec 契约文件，或明确要求“多轮迭代直到验收全绿 / 强制禁改边界”时调用；普通问答与简单小改动直接处理，勿滥用。\n" +
-            "- **评测与沉淀 (`run_eval` / `capture_eval_case`)**：需要跑隔离沙箱基准或对比报告时调 `run_eval`；排查完典型坑或被用户纠偏时可调 `capture_eval_case` 沉淀回归样本。" +
-            `${specLines}\n</loop_tools_guidance>`;
-          sysMsg.content = `${sysMsg.content}${block}`;
+          if (!hasPriorTurns || !frozenGuidanceByCwd.has(hookCtx.cwd)) {
+            const specLines =
+              currentSpecs.length > 0
+                ? `\n当前工作区可用 Spec 契约：\n${currentSpecs.map((s) => `- \`${s.relPath}\` — ${s.title} (verify:${s.verifyCount}, forbidden:${s.forbiddenCount})`).join("\n")}`
+                : "";
+            const block =
+              "\n\n<loop_tools_guidance>\n" +
+              "- **自治闭环 (`run_goal`)**：当用户提供 Spec 契约文件，或明确要求“多轮迭代直到验收全绿 / 强制禁改边界”时调用；普通问答与简单小改动直接处理，勿滥用。\n" +
+              "- **评测与沉淀 (`run_eval` / `capture_eval_case`)**：需要跑隔离沙箱基准或对比报告时调 `run_eval`；排查完典型坑或被用户纠偏时可调 `capture_eval_case` 沉淀回归样本。" +
+              `${specLines}\n</loop_tools_guidance>`;
+            frozenGuidanceByCwd.set(hookCtx.cwd, {
+              block,
+              specPaths: new Set(currentSpecs.map((s) => s.relPath)),
+            });
+          }
+
+          const baseline = frozenGuidanceByCwd.get(hookCtx.cwd)!;
+          if (!sysMsg.content.includes("<loop_tools_guidance>")) {
+            sysMsg.content = `${sysMsg.content}${baseline.block}`;
+          }
+
+          if (hasPriorTurns) {
+            const addedSpecs = currentSpecs.filter(
+              (s) => !baseline.specPaths.has(s.relPath),
+            );
+            const tailMsg = hookCtx.messages[hookCtx.messages.length - 1];
+            if (addedSpecs.length > 0 && tailMsg?.role === "user") {
+              const deltaLines = addedSpecs
+                .map(
+                  (s) =>
+                    `- \`${s.relPath}\` — ${s.title} (verify:${s.verifyCount}, forbidden:${s.forbiddenCount})`,
+                )
+                .join("\n");
+              const deltaBlock = `<specs_delta>\n会话中途新发现的 Spec 契约：\n${deltaLines}\n</specs_delta>`;
+              const alreadyInHistory = hookCtx.messages.some(
+                (m) => m.role === "user" && m.content.includes(deltaBlock),
+              );
+              if (!alreadyInHistory && !tailMsg.content.includes("<specs_delta>")) {
+                hookCtx.messages[hookCtx.messages.length - 1] = {
+                  ...tailMsg,
+                  content: `${tailMsg.content}\n\n${deltaBlock}`,
+                };
+              }
+            }
+          }
         },
       });
 

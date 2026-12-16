@@ -1,7 +1,9 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { parseYaml } from "../config/yaml.ts";
+import { tryParseToolArgsObject } from "../tools/types.ts";
 import type { ChangedFileEntry } from "./goal-verifier.ts";
+import { defineHook, type ContextHook } from "./hooks.ts";
 
 export interface GoalSpecContract {
   title: string;
@@ -190,32 +192,88 @@ function globToRegExp(pattern: string): RegExp {
   }
   const escaped = normalized
     .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*\*\//g, "__DOUBLE_STAR_SLASH__")
     .replace(/\*\*/g, "__DOUBLE_STAR__")
     .replace(/\*/g, "[^/]*")
+    .replace(/\?/g, "[^/]")
+    .replace(/__DOUBLE_STAR_SLASH__/g, "(?:.*/)?")
     .replace(/__DOUBLE_STAR__/g, ".*");
   return new RegExp(`^${escaped}(?:/|$)`);
 }
 
 /**
- * 检查工作区实际变更文件是否越界触碰了 Spec 声明的 forbidden_paths
+ * 判断相对/绝对路径是否命中 Spec `forbidden_paths` 禁改规则；命中时返回规则名，否则返回 null
+ */
+export function matchForbiddenPath(
+  targetPath: string,
+  forbiddenPaths: string[],
+  cwd?: string,
+): string | null {
+  if (forbiddenPaths.length === 0 || !targetPath.trim()) return null;
+  let cleanPath = targetPath.trim().replace(/\\/g, "/");
+  if (cwd) {
+    const abs = isAbsolute(cleanPath) ? resolve(cleanPath) : resolve(cwd, cleanPath);
+    cleanPath = relative(resolve(cwd), abs).replace(/\\/g, "/");
+  }
+  cleanPath = cleanPath.replace(/^\.\//, "");
+  for (const rawPattern of forbiddenPaths) {
+    const pattern = rawPattern.trim();
+    if (!pattern) continue;
+    if (globToRegExp(pattern).test(cleanPath)) {
+      return pattern;
+    }
+  }
+  return null;
+}
+
+/**
+ * GoalEngine 前置禁改护栏 Hook（L1 防线）：
+ * 在 write / edit 真正写盘前 0ms 拦截对 Spec `forbidden_paths` 的修改，避免污染禁区文件后再浪费一整轮回退。
+ */
+export function createForbiddenPathsGuardHook(
+  forbiddenPaths: string[],
+  cwd: string,
+): ContextHook {
+  return defineHook({
+    name: "goal-forbidden-paths-guard",
+    description: "Spec forbidden_paths 写前实时硬拦截护栏",
+    source: "runtime",
+    beforeTool({ call }) {
+      if (call.name !== "write" && call.name !== "edit") return;
+      const parsed = tryParseToolArgsObject(call.arguments);
+      if (!parsed) return;
+      const rawPath =
+        typeof parsed.path === "string"
+          ? parsed.path
+          : typeof parsed.file_path === "string"
+            ? parsed.file_path
+            : "";
+      const hitRule = matchForbiddenPath(rawPath, forbiddenPaths, cwd);
+      if (hitRule) {
+        return {
+          block: true,
+          reason: `⛔ [Spec 禁改边界拦截] 契约禁止修改路径 "${rawPath}"（命中 forbidden_paths 规则 "${hitRule}"）。请保持该文件不变，仅在允许范围内完成目标。`,
+        };
+      }
+    },
+  });
+}
+
+/**
+ * 检查工作区实际变更文件是否越界触碰了 Spec 声明的 forbidden_paths（L2 兜底防线，覆盖 bash 间接改动）
  */
 export function findForbiddenPathViolations(
   changedFiles: ChangedFileEntry[],
   forbiddenPaths: string[],
 ): string[] {
   if (forbiddenPaths.length === 0 || changedFiles.length === 0) return [];
-  const matchers = forbiddenPaths
-    .map((p) => p.trim())
-    .filter(Boolean)
-    .map((pattern) => ({ pattern, re: globToRegExp(pattern) }));
-
   const violations: string[] = [];
   for (const f of changedFiles) {
     const cleanPath = f.path.replace(/^\.\//, "");
-    const hit = matchers.find((m) => m.re.test(cleanPath));
+    const hit = matchForbiddenPath(cleanPath, forbiddenPaths);
     if (hit) {
       violations.push(
-        `越界修改了 Spec 禁止路径 \`${cleanPath}\`（命中规则 \`${hit.pattern}\`）`,
+        `越界修改了 Spec 禁止路径 \`${cleanPath}\`（命中规则 \`${hit}\`）`,
       );
     }
   }

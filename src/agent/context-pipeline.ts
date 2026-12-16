@@ -1,5 +1,6 @@
 import type { Message, ToolDefinition } from "../llm/types.ts";
 import { compressToolOutputNoise } from "../tools/output-spill.ts";
+import { tryParseToolArgsObject } from "../tools/types.ts";
 import {
   analyzeContextBudget,
   estimateTokens,
@@ -118,76 +119,67 @@ function isErrorToolOutput(content: string): boolean {
 }
 
 function parseReadToolArgs(rawArgs: string, cwd?: string): ParsedReadKey | null {
-  try {
-    const parsed = JSON.parse(rawArgs) as Record<string, unknown>;
-    const rawPath =
-      typeof parsed.path === "string"
-        ? parsed.path
-        : typeof parsed.file_path === "string"
-          ? parsed.file_path
-          : "";
-    const path = normalizeContextPath(rawPath, cwd);
-    if (!path) return null;
-    const offset =
-      typeof parsed.offset === "number"
-        ? parsed.offset
-        : typeof parsed.start_line === "number"
-          ? parsed.start_line
-          : undefined;
-    const limit =
-      typeof parsed.limit === "number"
-        ? parsed.limit
-        : typeof parsed.end_line === "number"
-          ? parsed.end_line
-          : undefined;
-    const isFullFile = offset === undefined && limit === undefined;
-    const rangeKey = isFullFile ? "*" : `${offset ?? 1}:${limit ?? "*"}`;
-    return { path, rangeKey, isFullFile };
-  } catch {
-    return null;
-  }
+  const parsed = tryParseToolArgsObject(rawArgs);
+  if (!parsed) return null;
+  const rawPath =
+    typeof parsed.path === "string"
+      ? parsed.path
+      : typeof parsed.file_path === "string"
+        ? parsed.file_path
+        : "";
+  const path = normalizeContextPath(rawPath, cwd);
+  if (!path) return null;
+  const offset =
+    typeof parsed.offset === "number"
+      ? parsed.offset
+      : typeof parsed.start_line === "number"
+        ? parsed.start_line
+        : undefined;
+  const limit =
+    typeof parsed.limit === "number"
+      ? parsed.limit
+      : typeof parsed.end_line === "number"
+        ? parsed.end_line
+        : undefined;
+  const isFullFile = offset === undefined && limit === undefined;
+  const rangeKey = isFullFile ? "*" : `${offset ?? 1}:${limit ?? "*"}`;
+  return { path, rangeKey, isFullFile };
 }
 
 function parseMutatingToolPath(rawArgs: string, cwd?: string): string | null {
-  try {
-    const parsed = JSON.parse(rawArgs) as Record<string, unknown>;
-    const rawPath =
-      typeof parsed.path === "string"
-        ? parsed.path
-        : typeof parsed.file_path === "string"
-          ? parsed.file_path
-          : "";
-    const norm = normalizeContextPath(rawPath, cwd);
-    return norm || null;
-  } catch {
-    return null;
-  }
+  const parsed = tryParseToolArgsObject(rawArgs);
+  if (!parsed) return null;
+  const rawPath =
+    typeof parsed.path === "string"
+      ? parsed.path
+      : typeof parsed.file_path === "string"
+        ? parsed.file_path
+        : "";
+  const norm = normalizeContextPath(rawPath, cwd);
+  return norm || null;
 }
 
 function parseBatchReadPaths(rawArgs: string, cwd?: string): string[] {
-  try {
-    const parsed = JSON.parse(rawArgs) as Record<string, unknown>;
-    const out: string[] = [];
-    if (Array.isArray(parsed.paths)) {
-      for (const item of parsed.paths) {
-        if (typeof item === "string") {
-          const norm = normalizeContextPath(item, cwd);
-          if (norm) out.push(norm);
-        }
+  const parsed = tryParseToolArgsObject(rawArgs);
+  if (!parsed) return [];
+  const out: string[] = [];
+  if (Array.isArray(parsed.paths)) {
+    for (const item of parsed.paths) {
+      if (typeof item === "string") {
+        const norm = normalizeContextPath(item, cwd);
+        if (norm) out.push(norm);
       }
     }
-    if (Array.isArray(parsed.files)) {
-      for (const item of parsed.files) {
-        if (item && typeof item === "object" && typeof (item as { path?: unknown }).path === "string") {
-          const norm = normalizeContextPath((item as { path: string }).path, cwd);
-          if (norm) out.push(norm);
-        }
-      }
-    }
-    return out;
-  } catch {
-    return [];
   }
+  if (Array.isArray(parsed.files)) {
+    for (const item of parsed.files) {
+      if (item && typeof item === "object" && typeof (item as { path?: unknown }).path === "string") {
+        const norm = normalizeContextPath((item as { path: string }).path, cwd);
+        if (norm) out.push(norm);
+      }
+    }
+  }
+  return out;
 }
 
 /**

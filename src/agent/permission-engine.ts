@@ -2,6 +2,10 @@ import { readdirSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import type { ToolCall } from "../llm/types.ts";
 import {
+  parseResilientToolArguments,
+  tryParseToolArgsObject,
+} from "../tools/types.ts";
+import {
   isReadOnlyBashCommand,
   type PermissionCheckAction,
   type PermissionCheckResult,
@@ -205,60 +209,60 @@ interface ExtractedTargetItem {
   isPathTool: boolean;
 }
 
+function unpackMaybeJsonArray(raw: unknown): unknown[] {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === "string" && raw.trim().startsWith("[")) {
+    try {
+      const parsed = parseResilientToolArguments(raw.trim());
+      if (Array.isArray(parsed)) return parsed;
+    } catch {
+      // 非合法数组字符串交由下游处理
+    }
+  }
+  return [];
+}
+
 function extractRawTargets(call: ToolCall): ExtractedTargetItem[] {
   const argsText = call.arguments || "";
   if (call.name === "bash") {
-    try {
-      const parsed = JSON.parse(argsText || "{}") as Record<string, unknown>;
-      return [
-        {
-          raw: typeof parsed.command === "string" ? parsed.command.trim() : "",
-          isPathTool: false,
-        },
-      ];
-    } catch {
-      return [{ raw: argsText, isPathTool: false }];
-    }
+    const parsed = tryParseToolArgsObject(argsText);
+    if (!parsed) return [{ raw: argsText, isPathTool: false }];
+    return [
+      {
+        raw: typeof parsed.command === "string" ? parsed.command.trim() : "",
+        isPathTool: false,
+      },
+    ];
   }
   if (call.name === "batch_read") {
-    try {
-      const parsed = JSON.parse(argsText || "{}") as Record<string, unknown>;
-      const items: ExtractedTargetItem[] = [];
-      if (Array.isArray(parsed.files)) {
-        for (const entry of parsed.files) {
-          if (entry && typeof entry === "object") {
-            const p = (entry as Record<string, unknown>).path;
-            if (typeof p === "string" && p.trim()) {
-              items.push({ raw: p.trim(), isPathTool: true });
-            }
-          }
+    const parsed = tryParseToolArgsObject(argsText);
+    if (!parsed) return [{ raw: argsText.trim(), isPathTool: true }];
+    const items: ExtractedTargetItem[] = [];
+    for (const entry of unpackMaybeJsonArray(parsed.files)) {
+      if (entry && typeof entry === "object") {
+        const p = (entry as Record<string, unknown>).path;
+        if (typeof p === "string" && p.trim()) {
+          items.push({ raw: p.trim(), isPathTool: true });
         }
       }
-      if (Array.isArray(parsed.paths)) {
-        for (const p of parsed.paths) {
-          if (typeof p === "string" && p.trim()) {
-            items.push({ raw: p.trim(), isPathTool: true });
-          }
-        }
-      }
-      return items.length > 0 ? items : [{ raw: "", isPathTool: true }];
-    } catch {
-      return [{ raw: argsText.trim(), isPathTool: true }];
     }
+    for (const p of unpackMaybeJsonArray(parsed.paths)) {
+      if (typeof p === "string" && p.trim()) {
+        items.push({ raw: p.trim(), isPathTool: true });
+      }
+    }
+    return items.length > 0 ? items : [{ raw: "", isPathTool: true }];
   }
   if (PATH_TOOL_NAMES.has(call.name)) {
-    try {
-      const parsed = JSON.parse(argsText || "{}") as Record<string, unknown>;
-      const p =
-        typeof parsed.path === "string"
-          ? parsed.path
-          : typeof parsed.file_path === "string"
-            ? parsed.file_path
-            : "";
-      return [{ raw: p.trim(), isPathTool: true }];
-    } catch {
-      return [{ raw: argsText.trim(), isPathTool: true }];
-    }
+    const parsed = tryParseToolArgsObject(argsText);
+    if (!parsed) return [{ raw: argsText.trim(), isPathTool: true }];
+    const p =
+      typeof parsed.path === "string"
+        ? parsed.path
+        : typeof parsed.file_path === "string"
+          ? parsed.file_path
+          : "";
+    return [{ raw: p.trim(), isPathTool: true }];
   }
   return [{ raw: argsText, isPathTool: false }];
 }

@@ -1,5 +1,6 @@
 import { join, resolve } from "node:path";
 import { getActiveSnapshotManager } from "../snapshot/manager.ts";
+import { tryParseToolArgsObject } from "../tools/types.ts";
 import { spillLargeToolOutput } from "./context.ts";
 import { defineHook, HookManager, type ContextHook } from "./hooks.ts";
 import { isReadOnlyBashCommand } from "./permission.ts";
@@ -45,13 +46,9 @@ export const bashGuardHook: ContextHook = defineHook({
   source: "builtin",
   beforeTool({ call }) {
     if (call.name !== "bash") return;
-    let command = "";
-    try {
-      const parsed = JSON.parse(call.arguments) as { command?: string };
-      command = String(parsed.command ?? "");
-    } catch {
-      return;
-    }
+    const parsed = tryParseToolArgsObject(call.arguments);
+    if (!parsed) return;
+    const command = String(parsed.command ?? "");
 
     for (const rule of DANGEROUS_BASH_PATTERNS) {
       if (rule.pattern.test(command)) {
@@ -166,16 +163,14 @@ export const toolOutputSpillerHook: ContextHook = defineHook({
 const SNAPSHOT_TRIGGER_TOOLS = new Set(["write", "edit", "bash"]);
 
 function extractSnapshotLabel(toolName: string, rawArgs: string): string | undefined {
-  try {
-    const parsed = JSON.parse(rawArgs) as Record<string, unknown>;
+  const parsed = tryParseToolArgsObject(rawArgs);
+  if (parsed) {
     if (typeof parsed.path === "string" && parsed.path.trim()) {
       return `${toolName} ${parsed.path.trim()}`;
     }
     if (typeof parsed.command === "string" && parsed.command.trim()) {
       return `bash: ${parsed.command.trim().slice(0, 48)}`;
     }
-  } catch {
-    // 忽略
   }
   return toolName;
 }
@@ -190,16 +185,13 @@ function shouldTriggerWorkspaceSnapshot(
   // 隔离 git worktree 子代理在独立目录运行，不应触发主工作区快照扫描
   if (resolve(hookCwd) !== resolve(managerCwd)) return false;
   if (toolName === "bash") {
-    try {
-      const parsed = JSON.parse(rawArgs) as { command?: unknown };
-      if (
-        typeof parsed.command === "string" &&
-        isReadOnlyBashCommand(parsed.command)
-      ) {
-        return false;
-      }
-    } catch {
-      // 参数异常时保守保留快照检查
+    const parsed = tryParseToolArgsObject(rawArgs);
+    if (
+      parsed &&
+      typeof parsed.command === "string" &&
+      isReadOnlyBashCommand(parsed.command)
+    ) {
+      return false;
     }
   }
   return true;

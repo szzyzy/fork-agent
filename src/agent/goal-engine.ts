@@ -35,7 +35,10 @@ import {
   type VerifyCommandResult,
   type WorkspaceEvidence,
 } from "./goal-verifier.ts";
-import { findForbiddenPathViolations } from "./goal-spec.ts";
+import {
+  createForbiddenPathsGuardHook,
+  findForbiddenPathViolations,
+} from "./goal-spec.ts";
 import type { HookManager } from "./hooks.ts";
 import {
   appendTurnMessagesWithWindowTokens,
@@ -317,6 +320,67 @@ async function runGoalEngineInternal(
   const forbiddenPaths = (opts.forbiddenPaths ?? [])
     .map((p) => p.trim())
     .filter(Boolean);
+  const hasForbiddenGuard = forbiddenPaths.length > 0;
+  if (hasForbiddenGuard) {
+    opts.hooks.use(createForbiddenPathsGuardHook(forbiddenPaths, opts.cwd));
+  }
+
+  try {
+    return await executeGoalRoundsWithGuard({
+      opts,
+      goalStart,
+      baseline,
+      verifyRunner,
+      snapshots,
+      autoRollback,
+      initialCleanCheckpointId: cleanCheckpointId,
+      primarySkill,
+      skillSopBody,
+      effectiveVerifyCmds,
+      primaryVerifyLabel,
+      effectiveMaxRounds,
+      effectiveDoneCriteria,
+      forbiddenPaths,
+    });
+  } finally {
+    if (hasForbiddenGuard) {
+      opts.hooks.unregister("goal-forbidden-paths-guard");
+    }
+  }
+}
+
+async function executeGoalRoundsWithGuard(ctx: {
+  opts: GoalEngineOptions;
+  goalStart: number;
+  baseline: Set<string>;
+  verifyRunner: typeof runGoalVerifyCommand;
+  snapshots: SnapshotManager | null | undefined;
+  autoRollback: boolean;
+  initialCleanCheckpointId: string | null;
+  primarySkill: SkillMeta | undefined;
+  skillSopBody: string | undefined;
+  effectiveVerifyCmds: string[];
+  primaryVerifyLabel: string | undefined;
+  effectiveMaxRounds: number;
+  effectiveDoneCriteria: string[];
+  forbiddenPaths: string[];
+}): Promise<GoalDeliveryBrief> {
+  const {
+    opts,
+    goalStart,
+    baseline,
+    verifyRunner,
+    snapshots,
+    autoRollback,
+    primarySkill,
+    skillSopBody,
+    effectiveVerifyCmds,
+    primaryVerifyLabel,
+    effectiveMaxRounds,
+    effectiveDoneCriteria,
+    forbiddenPaths,
+  } = ctx;
+  let cleanCheckpointId = ctx.initialCleanCheckpointId;
 
   const goalRec = createGoalRecord(opts.goalsDir, {
     sessionId: opts.session.sessionId,

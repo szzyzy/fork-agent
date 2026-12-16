@@ -6,7 +6,7 @@ import type {
   TokenUsage,
   ToolCall,
 } from "../llm/types.ts";
-import type { ToolRegistry, ToolResult } from "../tools/types.ts";
+import { tryParseToolArgsObject, type ToolRegistry, type ToolResult } from "../tools/types.ts";
 import type { HookManager } from "./hooks.ts";
 import { isReadOnlyBashCommand } from "./permission.ts";
 
@@ -57,15 +57,12 @@ export function isToolCallReadOnly(
   const tool = tools.get(call.name);
   if (tool?.readOnly) return true;
   if (call.name === "bash") {
-    try {
-      const parsed = JSON.parse(call.arguments) as { command?: unknown };
-      return (
+    const parsed = tryParseToolArgsObject(call.arguments);
+    return Boolean(
+      parsed &&
         typeof parsed.command === "string" &&
-        isReadOnlyBashCommand(parsed.command)
-      );
-    } catch {
-      return false;
-    }
+        isReadOnlyBashCommand(parsed.command),
+    );
   }
   return false;
 }

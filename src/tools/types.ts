@@ -45,6 +45,234 @@ export function resolveToolPath(cwd: string, targetPath: string): string {
 }
 
 /**
+ * 零依赖字符串感知 JSON 修复（仅修复模型输出工具调用参数时的常见语法微瑕，绝不篡改字符串内部代码）：
+ * 1. 剥离首尾误包的 ```json ... ``` Markdown 代码块围栏；
+ * 2. 转义字符串字面量内部未转义的裸控制字符（\n / \r / \t 等 0x00..0x1F）；
+ * 3. 移除字符串外部紧邻 `}` 或 `]` 的尾随逗号（如 `{"a": 1,}`）；
+ * 4. 兼容部分流式代理偶发重复拼接同一 JSON 对象（`{"a":1}{"a":1}`）。
+ */
+function sanitizeMalformedJsonText(input: string): string {
+  let s = input.trim();
+  const fenceMatch = s.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  if (fenceMatch) {
+    s = fenceMatch[1]!.trim();
+  }
+
+  let out = "";
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!;
+    const code = ch.charCodeAt(0);
+
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        out += ch;
+        inString = false;
+        continue;
+      }
+      if (code < 0x20) {
+        const ctrlMap: Record<number, string> = {
+          0x08: "\\b",
+          0x09: "\\t",
+          0x0a: "\\n",
+          0x0c: "\\f",
+          0x0d: "\\r",
+        };
+        out += ctrlMap[code] ?? `\\u${code.toString(16).padStart(4, "0")}`;
+        continue;
+      }
+      out += ch;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+
+    // 跳过字符串外部的尾随逗号（后续非空白首字符为 `}` 或 `]`）
+    if (ch === ",") {
+      let look = i + 1;
+      while (look < s.length && /\s/.test(s[look]!)) look++;
+      const nextNonWs = s[look];
+      if (nextNonWs === "}" || nextNonWs === "]") {
+        continue;
+      }
+    }
+
+    out += ch;
+  }
+
+  return out;
+}
+
+function extractFirstBalancedObjectIfDuplicated(s: string): string | null {
+  if (!s.startsWith("{")) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let endIdx = -1;
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) {
+        endIdx = i;
+        break;
+      }
+    }
+  }
+
+  if (endIdx <= 0 || endIdx >= s.length - 1) return null;
+  const firstObj = s.slice(0, endIdx + 1);
+  const rest = s.slice(endIdx + 1).trim();
+  // 仅当尾部是空白或完全相同的重复块时才安全截取首对象，防止吞掉真实不同内容
+  if (!rest || rest === firstObj) {
+    return firstObj;
+  }
+  return null;
+}
+
+export function parseResilientToolArguments(rawArguments: string): unknown {
+  const trimmed = rawArguments.trim();
+  if (!trimmed) return {};
+  try {
+    return JSON.parse(trimmed);
+  } catch (firstErr) {
+    const sanitized = sanitizeMalformedJsonText(trimmed);
+    try {
+      return JSON.parse(sanitized);
+    } catch {
+      const deduped = extractFirstBalancedObjectIfDuplicated(sanitized);
+      if (deduped) {
+        return JSON.parse(deduped);
+      }
+      throw firstErr;
+    }
+  }
+}
+
+/**
+ * 安全解析工具调用参数为普通 JSON 对象（供 beforeTool 安全护栏、权限引擎、快照与上下文管线与 ToolRegistry 保持 100% 解析一致）
+ */
+export function tryParseToolArgsObject(
+  rawArguments: string | undefined | null,
+): Record<string, unknown> | null {
+  try {
+    const parsed = parseResilientToolArguments(rawArguments ?? "");
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 按工具 JSON Schema 对顶层及嵌套数组项参数执行安全类型对齐：
+ * 关键修复：将字符串 `"false"` / `"true"` 精确还原为布尔值（彻底消灭 JS `Boolean("false") === true` 隐患），
+ * 并将数字字符串与字符串化 JSON 数组按 Schema 还原。
+ */
+export function coerceToolArgsBySchema(
+  args: Record<string, unknown>,
+  schema: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  if (!schema || typeof schema !== "object") return args;
+  const props = schema.properties;
+  if (!props || typeof props !== "object" || Array.isArray(props)) return args;
+
+  const out: Record<string, unknown> = { ...args };
+  for (const [key, propSpec] of Object.entries(props as Record<string, unknown>)) {
+    if (!(key in out) || !propSpec || typeof propSpec !== "object") continue;
+    const spec = propSpec as Record<string, unknown>;
+    const declaredType = spec.type;
+    const val = out[key];
+
+    if (declaredType === "boolean" && typeof val === "string") {
+      const norm = val.trim().toLowerCase();
+      if (norm === "true") out[key] = true;
+      else if (norm === "false") out[key] = false;
+      continue;
+    }
+
+    if (
+      (declaredType === "integer" || declaredType === "number") &&
+      typeof val === "string" &&
+      val.trim() !== ""
+    ) {
+      const num = Number(val.trim());
+      if (Number.isFinite(num)) {
+        out[key] = declaredType === "integer" ? Math.trunc(num) : num;
+      }
+      continue;
+    }
+
+    if (declaredType === "object" && val && typeof val === "object" && !Array.isArray(val)) {
+      out[key] = coerceToolArgsBySchema(val as Record<string, unknown>, spec);
+      continue;
+    }
+
+    if (declaredType === "array") {
+      let arrVal: unknown = val;
+      if (typeof val === "string" && val.trim().startsWith("[")) {
+        try {
+          const parsed = parseResilientToolArguments(val.trim());
+          if (Array.isArray(parsed)) arrVal = parsed;
+        } catch {
+          // 保持原值交由具体工具报错
+        }
+      }
+      const itemSpec = spec.items;
+      if (
+        Array.isArray(arrVal) &&
+        itemSpec &&
+        typeof itemSpec === "object" &&
+        (itemSpec as Record<string, unknown>).type === "object"
+      ) {
+        out[key] = arrVal.map((item) =>
+          item && typeof item === "object" && !Array.isArray(item)
+            ? coerceToolArgsBySchema(
+                item as Record<string, unknown>,
+                itemSpec as Record<string, unknown>,
+              )
+            : item,
+        );
+      } else {
+        out[key] = arrVal;
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
  * 工具注册表：负责管理工具定义导出与安全调度执行。
  * 关键设计原则：工具执行失败绝不抛异常炸掉整个 Agent Loop，而是把错误信息包装成 ToolResult 喂回给模型自纠。
  */
@@ -109,15 +337,17 @@ export class ToolRegistry {
 
     let parsedArgs: Record<string, unknown>;
     try {
-      const trimmed = rawArguments.trim();
-      const raw = trimmed ? JSON.parse(trimmed) : {};
+      const raw = parseResilientToolArguments(rawArguments);
       if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
         return {
           output: `Error: 工具 "${name}" 的参数必须是 JSON 对象，实际收到: ${rawArguments}`,
           isError: true,
         };
       }
-      parsedArgs = raw as Record<string, unknown>;
+      parsedArgs = coerceToolArgsBySchema(
+        raw as Record<string, unknown>,
+        tool.definition.parameters,
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return {

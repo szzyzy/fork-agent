@@ -232,10 +232,12 @@ non_goals:
 ### 4.3 内置四重防线与决策级交付卡（Delivery Brief）
 
 1. **证据驱动验收 + 防作弊扫描（Anti Reward Hacking）**：
-   - 大脑输出 `<GOAL_DONE>` 后，先顺序执行全部 `--verify` 硬门禁并提取测试通过/失败计数；
-   - 自动采集 `git status`、`git diff --stat` 与测试 diff，检测可疑作弊信号：**删除测试文件**、**新增 `.skip`/`test.skip`/`xtest`**、**净删 ≥3 处 `expect()` 且无新增断言**；
+   - 大脑输出 `<GOAL_DONE>` 后，先顺序执行全部 `--verify` 硬门禁并自动提取多语言测试运行器（`bun test` / `vitest` / `jest` / `pytest` / `node --test` / `cargo test` / `go test`）的通过/失败/跳过计数；
+   - 自动采集 `git status --porcelain -uall`（自动剔除 `.forkagent/` 内部运行态产物）、`git diff --stat` 与全量测试 diff（含**新建未跟踪的 `?? tests/**` 文件**），检测可疑作弊信号：**删除测试文件**、**新增 `.skip`/`test.skip`/`xtest`**、**净删 ≥3 处 `expect()` 且无新增断言**；
    - 小脑 DoD 软验收裁判会强制拿到上述客观证据与工具调用次数，杜绝“口头汇报已通过”；若小脑异常/解析失败，会明确标记 `degraded: true` 并在交付卡标黄提醒人工复核，绝不伪装绿灯。
-2. **禁改路径硬拦截**：若变更文件命中 `forbidden_paths`，系统直接驳回本轮完工并要求撤销越界改动。
+2. **禁改路径 L1+L2 双重硬拦截（`forbidden_paths`）**：
+   - **L1 写前实时护栏**：Goal 运行期间自动挂载 `goal-forbidden-paths-guard`，在 `write` / `edit` 落盘前 0ms 拦截对 `forbidden_paths`（支持 `**/` 零层或多层目录 Glob）的修改（结束后 `finally` 自动卸载不污染后续对话）；
+   - **L2 验收兜底核查**：验收阶段再次扫描 Git 实际变更文件（覆盖通过 `bash` 产生的间接改动），一旦越界立即驳回本轮完工。
 3. **同错 ≥2 次自动真 Checkpoint 回滚**：
    - Goal 启动前与每次硬验收通过后，自动联动 `SnapshotManager` 打下干净检查点；
    - 若连续 2 轮命中同类硬验收失败（按去噪后的错误指纹判定），系统会**先备份当前失败尝试**（随时可 `/restore` 救回），再自动把工作区还原回干净检查点，并在下一轮提示大脑彻底换思路，打断“脏补丁死循环”。
@@ -316,9 +318,10 @@ ForkAgent 内置只读并发语义工具（支持 TS/JS/Vue/Svelte/Python/Go/Rus
 | 切换到完全不相关的新任务 | **`/new [标题]`** | **不会**（旧会话已落盘保存） | 切到新会话文件，窗口与累计 `/usage` 全部归零重算 | `/sessions` → `/resume <旧ID>` |
 | 对话很长、窗口快满，但想带着前文结论继续做 | **`/compact [重点]`** | **不会**（追加压缩节点，旧历史仍在 `/tree`） | 窗口立即回落为压缩后估算，下一轮对齐 API 实测 | `/tree` 找到压缩前节点 → `/checkout <ID>` |
 
-> **上下文窗口读数说明（底栏 / `/context` / `/usage`）**：
+> **上下文窗口读数与抗失忆压缩说明（底栏 / `/context` / `/usage` / `/compact`）**：
 > - **执行中与轮末**：直接采用模型 API 真实回传的最近一步窗口占用（`prompt_tokens + completion_tokens`，含 System Prompt、历史对话与 Tool Schema），多步 Tool Loop 不会跨步虚高。
 > - **退出恢复与切分支**：每轮最终回复节点会自动持久化真实 `windowTokens`，下次 `-s` / `/resume` / `/checkout` / `/fork` 回来直接还原精确值（标记为 `API 实测`）；旧会话或刚执行 `/clear` / `/compact` / `/new` 时自动回退为本地明细估算，发一轮消息后即刻对齐真实值。
+> - **首尾双锚点 + 客观账本抗失忆压缩**：自动压缩、窗口溢出（含 HTTP 413 / 多厂商 Token 超限）自愈压缩与手动 `/compact` 均采用“首轮核心目标锚点 + 确定性执行账本（已改文件/近期命令/未消除报错/前序压缩摘要）+ 近期轨迹锚点”，即使经历多轮二次压缩也不会遗忘最初需求与已改代码。
 
 ### 7.3 典型实战场景示例
 
