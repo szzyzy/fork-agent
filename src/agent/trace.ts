@@ -4,6 +4,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  statSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import {
@@ -27,6 +28,7 @@ export type TraceRecord =
       type: "turn_start";
       ts: string;
       sessionId: string;
+      actorId?: string;
       model: string;
       pattern: string;
       lane?: RouteLane;
@@ -47,6 +49,7 @@ export type TraceRecord =
       type: "tool_call";
       ts: string;
       sessionId: string;
+      actorId?: string;
       tool: string;
       durationMs: number;
       isError: boolean;
@@ -176,21 +179,29 @@ export class TraceRecorder {
   private turnCostUsd = 0;
   private readonly turnSeenCalls = new Set<string>();
   private readonly pricingOverrides?: Record<string, ModelPricing>;
+  private readonly actorId: string;
+  private dirEnsured = false;
 
   constructor(
     private readonly sessionId: string,
     tracesDir: string,
     pricingOverrides?: Record<string, ModelPricing>,
+    actorId = "main",
   ) {
     this.filePath = join(tracesDir, `${sessionId}.jsonl`);
     this.pricingOverrides = pricingOverrides;
+    this.actorId = actorId.trim() || "main";
   }
 
   private write(record: TraceRecord): void {
     try {
-      mkdirSync(dirname(this.filePath), { recursive: true });
+      if (!this.dirEnsured) {
+        mkdirSync(dirname(this.filePath), { recursive: true });
+        this.dirEnsured = true;
+      }
       appendFileSync(this.filePath, `${JSON.stringify(record)}\n`, "utf-8");
     } catch {
+      this.dirEnsured = false;
       // Trace 写入异常绝不影响主对话执行
     }
   }
@@ -227,6 +238,7 @@ export class TraceRecorder {
       type: "turn_start",
       ts: new Date().toISOString(),
       sessionId: this.sessionId,
+      ...(this.actorId !== "main" ? { actorId: this.actorId } : {}),
       model: meta.model,
       pattern: meta.pattern,
       ...(meta.lane ? { lane: meta.lane } : {}),
@@ -288,6 +300,7 @@ export class TraceRecorder {
           type: "tool_call",
           ts: new Date().toISOString(),
           sessionId: this.sessionId,
+          ...(this.actorId !== "main" ? { actorId: this.actorId } : {}),
           tool: event.call.name,
           durationMs: event.durationMs,
           isError,
@@ -606,9 +619,121 @@ export function summarizeTrace(
   return summary;
 }
 
+interface DailyTraceFileBucket {
+  turns: number;
+  fastTurns: number;
+  slowTurns: number;
+  escalatedTurns: number;
+  degradedTurns: number;
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  totalCachedInputTokens: number;
+  cacheSavedUsd: number;
+  estimatedCostUsd: number;
+  ttftSamples: number[];
+}
+
+interface CachedTraceFileEntry {
+  mtimeMs: number;
+  size: number;
+  pricingSig: string;
+  byDate: Map<string, DailyTraceFileBucket>;
+}
+
+const MAX_TRACE_FILE_CACHE = 512;
+const dailyTraceFileCache = new Map<string, CachedTraceFileEntry>();
+
+function computePricingSignature(
+  pricingOverrides?: Record<string, ModelPricing>,
+): string {
+  if (!pricingOverrides) return "";
+  try {
+    return JSON.stringify(pricingOverrides);
+  } catch {
+    return "custom";
+  }
+}
+
+function parseTraceFileByDate(
+  fullPath: string,
+  pricingOverrides?: Record<string, ModelPricing>,
+): Map<string, DailyTraceFileBucket> {
+  const byDate = new Map<string, DailyTraceFileBucket>();
+  let content = "";
+  try {
+    content = readFileSync(fullPath, "utf-8");
+  } catch {
+    return byDate;
+  }
+
+  let lastModel = "";
+  for (const line of content.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    // 轻量字符串预筛：只解析 turn_start 与 turn_end，跳过占 80%+ 的 step_start/tool_call/usage 行
+    if (!line.includes('"turn_start"') && !line.includes('"turn_end"')) continue;
+    try {
+      const rec = JSON.parse(line) as TraceRecord;
+      if (rec.type === "turn_start") {
+        lastModel = rec.model;
+        continue;
+      }
+      if (rec.type !== "turn_end") continue;
+      const day = rec.ts.slice(0, 10);
+      if (day.length !== 10) continue;
+
+      let bucket = byDate.get(day);
+      if (!bucket) {
+        bucket = {
+          turns: 0,
+          fastTurns: 0,
+          slowTurns: 0,
+          escalatedTurns: 0,
+          degradedTurns: 0,
+          totalPromptTokens: 0,
+          totalCompletionTokens: 0,
+          totalCachedInputTokens: 0,
+          cacheSavedUsd: 0,
+          estimatedCostUsd: 0,
+          ttftSamples: [],
+        };
+        byDate.set(day, bucket);
+      }
+
+      bucket.turns++;
+      if (rec.lane === "fast") bucket.fastTurns++;
+      if (rec.lane === "slow") bucket.slowTurns++;
+      if (rec.escalated) bucket.escalatedTurns++;
+      if (rec.degraded) bucket.degradedTurns++;
+      const inTok = rec.promptTokens ?? 0;
+      const outTok = rec.completionTokens ?? 0;
+      const cachedIn = rec.cachedInputTokens ?? 0;
+      bucket.totalPromptTokens += inTok;
+      bucket.totalCompletionTokens += outTok;
+      bucket.totalCachedInputTokens += cachedIn;
+      if (typeof rec.cacheSavedUsd === "number") {
+        bucket.cacheSavedUsd += rec.cacheSavedUsd;
+      }
+      const cost =
+        typeof rec.estimatedCostUsd === "number"
+          ? rec.estimatedCostUsd
+          : estimateTokenCostUsd(rec.model ?? lastModel, inTok, outTok, pricingOverrides, {
+              cachedInputTokens: cachedIn,
+            });
+      bucket.estimatedCostUsd += cost;
+      if (typeof rec.ttftMs === "number") {
+        bucket.ttftSamples.push(rec.ttftMs);
+      }
+    } catch {
+      // 忽略损坏行
+    }
+  }
+  return byDate;
+}
+
 /**
  * 扫描 .forkagent/traces/*.jsonl 聚合指定日期（默认今日 YYYY-MM-DD）的用量与成本。
- * T5 预算熔断直接复用 T0 Trace 底座，不另建计量系统。
+ * T5 预算熔断直接复用 T0 Trace 底座，不另建计量系统；
+ * 通过 mtime 预过滤历史旧文件 + (mtimeMs, size) LRU 缓存，消除每轮重复全量读盘。
  */
 export function summarizeDailyTraces(
   tracesDir: string,
@@ -641,53 +766,60 @@ export function summarizeDailyTraces(
     return result;
   }
 
+  const parsedDayStart = Date.parse(`${dateStr}T00:00:00.000Z`);
+  // 若目标日期为有效 ISO 日期，则 mtimeMs 严格早于该日 UTC 零点前 1 秒的文件绝不可能含当日记录，0 读盘跳过
+  const minRelevantMtimeMs = Number.isFinite(parsedDayStart)
+    ? parsedDayStart - 1_000
+    : -Infinity;
+  const pricingSig = computePricingSignature(pricingOverrides);
+
   for (const file of files) {
-    let content = "";
+    const fullPath = join(tracesDir, file);
+    let st: ReturnType<typeof statSync>;
     try {
-      content = readFileSync(join(tracesDir, file), "utf-8");
+      st = statSync(fullPath);
     } catch {
       continue;
     }
-    let lastModel = "";
-    for (const line of content.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      try {
-        const rec = JSON.parse(line) as TraceRecord;
-        if (rec.type === "turn_start") {
-          lastModel = rec.model;
-          continue;
-        }
-        if (rec.type !== "turn_end") continue;
-        if (!rec.ts.startsWith(dateStr)) continue;
+    if (!st.isFile() || st.mtimeMs < minRelevantMtimeMs) continue;
 
-        result.turns++;
-        if (rec.lane === "fast") result.fastTurns++;
-        if (rec.lane === "slow") result.slowTurns++;
-        if (rec.escalated) result.escalatedTurns++;
-        if (rec.degraded) result.degradedTurns++;
-        const inTok = rec.promptTokens ?? 0;
-        const outTok = rec.completionTokens ?? 0;
-        const cachedIn = rec.cachedInputTokens ?? 0;
-        result.totalPromptTokens += inTok;
-        result.totalCompletionTokens += outTok;
-        result.totalCachedInputTokens += cachedIn;
-        if (typeof rec.cacheSavedUsd === "number") {
-          result.cacheSavedUsd += rec.cacheSavedUsd;
-        }
-        const cost =
-          typeof rec.estimatedCostUsd === "number"
-            ? rec.estimatedCostUsd
-            : estimateTokenCostUsd(rec.model ?? lastModel, inTok, outTok, pricingOverrides, {
-                cachedInputTokens: cachedIn,
-              });
-        result.estimatedCostUsd += cost;
-        if (typeof rec.ttftMs === "number") {
-          ttftSamples.push(rec.ttftMs);
-        }
-      } catch {
-        // 忽略损坏行
+    let cached = dailyTraceFileCache.get(fullPath);
+    if (
+      cached &&
+      cached.mtimeMs === st.mtimeMs &&
+      cached.size === st.size &&
+      cached.pricingSig === pricingSig
+    ) {
+      dailyTraceFileCache.delete(fullPath);
+      dailyTraceFileCache.set(fullPath, cached);
+    } else {
+      const byDate = parseTraceFileByDate(fullPath, pricingOverrides);
+      cached = {
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        pricingSig,
+        byDate,
+      };
+      if (dailyTraceFileCache.size >= MAX_TRACE_FILE_CACHE) {
+        const oldestKey = dailyTraceFileCache.keys().next().value;
+        if (oldestKey !== undefined) dailyTraceFileCache.delete(oldestKey);
       }
+      dailyTraceFileCache.set(fullPath, cached);
     }
+
+    const bucket = cached.byDate.get(dateStr);
+    if (!bucket) continue;
+    result.turns += bucket.turns;
+    result.fastTurns += bucket.fastTurns;
+    result.slowTurns += bucket.slowTurns;
+    result.escalatedTurns += bucket.escalatedTurns;
+    result.degradedTurns += bucket.degradedTurns;
+    result.totalPromptTokens += bucket.totalPromptTokens;
+    result.totalCompletionTokens += bucket.totalCompletionTokens;
+    result.totalCachedInputTokens += bucket.totalCachedInputTokens;
+    result.cacheSavedUsd += bucket.cacheSavedUsd;
+    result.estimatedCostUsd += bucket.estimatedCostUsd;
+    for (const s of bucket.ttftSamples) ttftSamples.push(s);
   }
 
   result.estimatedCostUsd =

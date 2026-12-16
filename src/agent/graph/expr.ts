@@ -147,7 +147,8 @@ export function interpolateGraphArgs(
 }
 
 interface BinaryOpSpec {
-  pattern: RegExp;
+  token: string;
+  requireSpaces?: boolean;
   eval: (left: string, right: string) => boolean;
 }
 
@@ -163,36 +164,118 @@ function compareNumbers(
 }
 
 /**
- * 表驱动二元比较运算符（零 eval，按优先级排列）
+ * 表驱动二元比较运算符（零 eval，按最长 token 优先匹配）
  */
 const BINARY_OP_SPECS: BinaryOpSpec[] = [
-  { pattern: /^([\s\S]*?)\s*==\s*([\s\S]*)$/, eval: (l, r) => l === r },
-  { pattern: /^([\s\S]*?)\s*!=\s*([\s\S]*)$/, eval: (l, r) => l !== r },
-  {
-    pattern: /^([\s\S]*?)\s*>=\s*([\s\S]*)$/,
-    eval: (l, r) => compareNumbers(l, r, (a, b) => a >= b),
-  },
-  {
-    pattern: /^([\s\S]*?)\s*<=\s*([\s\S]*)$/,
-    eval: (l, r) => compareNumbers(l, r, (a, b) => a <= b),
-  },
-  {
-    pattern: /^([\s\S]*?)\s*>\s*([\s\S]*)$/,
-    eval: (l, r) => compareNumbers(l, r, (a, b) => a > b),
-  },
-  {
-    pattern: /^([\s\S]*?)\s*<\s*([\s\S]*)$/,
-    eval: (l, r) => compareNumbers(l, r, (a, b) => a < b),
-  },
-  {
-    pattern: /^([\s\S]*?)\s+!contains\s+([\s\S]*)$/,
-    eval: (l, r) => !l.includes(r),
-  },
-  {
-    pattern: /^([\s\S]*?)\s+contains\s+([\s\S]*)$/,
-    eval: (l, r) => l.includes(r),
-  },
+  { token: "==", eval: (l, r) => l === r },
+  { token: "!=", eval: (l, r) => l !== r },
+  { token: ">=", eval: (l, r) => compareNumbers(l, r, (a, b) => a >= b) },
+  { token: "<=", eval: (l, r) => compareNumbers(l, r, (a, b) => a <= b) },
+  { token: ">", eval: (l, r) => compareNumbers(l, r, (a, b) => a > b) },
+  { token: "<", eval: (l, r) => compareNumbers(l, r, (a, b) => a < b) },
+  { token: "!contains", requireSpaces: true, eval: (l, r) => !l.includes(r) },
+  { token: "contains", requireSpaces: true, eval: (l, r) => l.includes(r) },
 ];
+
+/**
+ * 引号与 `{{ ... }}` 模板边界感知的切分器：
+ * 确保 `state.output contains "a || b"` 或 `"foo && bar"` 不会被裸 split 劈断。
+ */
+function splitOutsideQuotes(expr: string, delimiter: string): string[] {
+  const parts: string[] = [];
+  let quote: '"' | "'" | null = null;
+  let inTemplate = false;
+  let start = 0;
+
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i]!;
+    if (quote) {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (inTemplate) {
+      if (ch === "}" && expr[i + 1] === "}") {
+        inTemplate = false;
+        i++;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "{" && expr[i + 1] === "{") {
+      inTemplate = true;
+      i++;
+      continue;
+    }
+    if (expr.startsWith(delimiter, i)) {
+      parts.push(expr.slice(start, i));
+      i += delimiter.length - 1;
+      start = i + 1;
+    }
+  }
+  parts.push(expr.slice(start));
+  return parts;
+}
+
+/**
+ * 在引号与 `{{ }}` 模板外部查找二元运算符（先解析 AST 结构、再分别插值左右操作数，
+ * 彻底杜绝动态变量值中包含 `==` / `>` / `contains` 时引发的条件逻辑注入）。
+ */
+function findBinaryOpOutsideQuotes(
+  clause: string,
+): { leftRaw: string; rightRaw: string; spec: BinaryOpSpec } | null {
+  let quote: '"' | "'" | null = null;
+  let inTemplate = false;
+
+  for (let i = 0; i < clause.length; i++) {
+    const ch = clause[i]!;
+    if (quote) {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (inTemplate) {
+      if (ch === "}" && clause[i + 1] === "}") {
+        inTemplate = false;
+        i++;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "{" && clause[i + 1] === "{") {
+      inTemplate = true;
+      i++;
+      continue;
+    }
+
+    for (const spec of BINARY_OP_SPECS) {
+      if (!clause.startsWith(spec.token, i)) continue;
+      if (spec.requireSpaces) {
+        const before = i > 0 ? clause[i - 1]! : "";
+        const after = clause[i + spec.token.length] ?? "";
+        if (!/\s/.test(before) || !/\s/.test(after)) continue;
+      }
+      return {
+        leftRaw: clause.slice(0, i),
+        rightRaw: clause.slice(i + spec.token.length),
+        spec,
+      };
+    }
+  }
+  return null;
+}
 
 function stripQuotes(s: string): string {
   const t = s.trim();
@@ -205,14 +288,23 @@ function stripQuotes(s: string): string {
   return t;
 }
 
+function renderOperand(raw: string, state: GraphState): string {
+  const trimmed = raw.trim();
+  const isQuoted =
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"));
+  const inner = isQuoted ? trimmed.slice(1, -1) : trimmed;
+  return interpolateGraphTemplate(inner, state);
+}
+
 function evaluateAtomicCondition(clause: string, state: GraphState): boolean {
-  const rendered = interpolateGraphTemplate(clause, state).trim();
-  for (const spec of BINARY_OP_SPECS) {
-    const m = rendered.match(spec.pattern);
-    if (m) {
-      return spec.eval(stripQuotes(m[1]!), stripQuotes(m[2]!));
-    }
+  const parsedOp = findBinaryOpOutsideQuotes(clause);
+  if (parsedOp) {
+    const leftVal = renderOperand(parsedOp.leftRaw, state);
+    const rightVal = renderOperand(parsedOp.rightRaw, state);
+    return parsedOp.spec.eval(leftVal, rightVal);
   }
+  const rendered = stripQuotes(interpolateGraphTemplate(clause, state));
   return (
     rendered.length > 0 &&
     rendered.toLowerCase() !== "false" &&
@@ -221,17 +313,21 @@ function evaluateAtomicCondition(clause: string, state: GraphState): boolean {
 }
 
 /**
- * 纯函数：零依赖安全条件求值器
+ * 纯函数：零依赖安全条件求值器（引号感知 + 先解析结构后插值防数据注入）
  * 支持 `||`、`&&` 逻辑组合、`==`、`!=`、`>=`、`<=`、`>`、`<`、`contains`、`!contains` 与布尔真值。
  */
 export function evaluateGraphCondition(
   expr: string,
   state: GraphState,
 ): boolean {
-  const orClauses = expr.split("||").map((c) => c.trim()).filter(Boolean);
+  const orClauses = splitOutsideQuotes(expr, "||")
+    .map((c) => c.trim())
+    .filter(Boolean);
   if (orClauses.length === 0) return false;
   return orClauses.some((orClause) => {
-    const andClauses = orClause.split("&&").map((c) => c.trim()).filter(Boolean);
+    const andClauses = splitOutsideQuotes(orClause, "&&")
+      .map((c) => c.trim())
+      .filter(Boolean);
     return andClauses.every((atom) => evaluateAtomicCondition(atom, state));
   });
 }

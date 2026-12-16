@@ -28,6 +28,8 @@ export interface PathAnalysis {
 
 export interface PermissionDecisionRecord {
   ts: number;
+  /** 独立智能体身份标识（主代理 "main" 或子代理 "subagent:<role>"），用于全链路追溯 */
+  actorId?: string;
   tool: string;
   target: string;
   pathRelation: PathRelation;
@@ -513,7 +515,7 @@ export class PermissionEngine {
    */
   evaluate(
     call: ToolCall,
-    opts?: { modeOverride?: PermissionMode; recordAudit?: boolean },
+    opts?: { modeOverride?: PermissionMode; recordAudit?: boolean; actorId?: string },
   ): PermissionCheckResult {
     const t0 = performance.now();
     const { allowIndex, denyIndex, overrideIndex } = this.ensureCompiled();
@@ -556,6 +558,7 @@ export class PermissionEngine {
         this.decisionCounts[counterKey[action]]++;
         this.auditLog.push({
           ts: Date.now(),
+          actorId: opts.actorId?.trim() || "main",
           tool: call.name,
           target: pathInfo.normalized || extracted.raw,
           pathRelation: pathInfo.relation,

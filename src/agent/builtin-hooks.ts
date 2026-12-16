@@ -3,6 +3,7 @@ import { getActiveSnapshotManager } from "../snapshot/manager.ts";
 import { tryParseToolArgsObject } from "../tools/types.ts";
 import { spillLargeToolOutput } from "./context.ts";
 import { defineHook, HookManager, type ContextHook } from "./hooks.ts";
+import { outboundDlpBrokerHook } from "./outbound-dlp.ts";
 import { isReadOnlyBashCommand } from "./permission.ts";
 
 /** 常见高危破坏性 Shell 命令模式 */
@@ -247,6 +248,7 @@ export function createDefaultHookManager(options?: {
 
   const allHooks: ContextHook[] = [
     bashGuardHook,
+    outboundDlpBrokerHook,
     secretRedactorHook,
     toolOutputSpillerHook,
     workspaceSnapshotHook,

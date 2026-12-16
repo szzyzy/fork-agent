@@ -9,6 +9,14 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
+import {
+  resolveEnvOsSandboxMode,
+  wrapCommandWithOsSandbox,
+  type OsSandboxMode,
+  type OsSandboxPolicy,
+} from "./os-sandbox.ts";
+
+export type { OsSandboxMode, OsSandboxPolicy };
 
 export interface ShellExecOptions {
   cwd: string;
@@ -19,6 +27,8 @@ export interface ShellExecOptions {
   env?: NodeJS.ProcessEnv;
   /** 可选写入子进程 stdin 的文本（写入后自动关闭 EOF） */
   stdinText?: string;
+  /** 可选 OS 级内核沙箱策略（未传时自动读取 FORKAGENT_OS_SANDBOX=off|workspace|strict） */
+  sandbox?: OsSandboxMode | OsSandboxPolicy;
 }
 
 export interface ShellExecResult {
@@ -71,8 +81,20 @@ export function runExecProcess(
     });
   }
 
+  const sandboxPolicy: OsSandboxPolicy | undefined = (() => {
+    if (typeof options.sandbox === "object" && options.sandbox) {
+      return options.sandbox;
+    }
+    const mode =
+      typeof options.sandbox === "string"
+        ? options.sandbox
+        : resolveEnvOsSandboxMode(options.env ?? process.env);
+    return mode === "off" ? undefined : { mode, cwd: options.cwd };
+  })();
+  const wrapped = wrapCommandWithOsSandbox(command, args, sandboxPolicy);
+
   return new Promise<ShellExecResult>((resolve) => {
-    const child = spawn(command, args, {
+    const child = spawn(wrapped.command, wrapped.args, {
       cwd: options.cwd,
       env: options.env ?? process.env,
       detached: process.platform !== "win32",

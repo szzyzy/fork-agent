@@ -79,16 +79,34 @@ function tokenizeLine(line: string): Set<string> {
   );
 }
 
+const BOILERPLATE_LINE_RE =
+  /^(?:return\s*[{(\[]?|try\s*\{?|catch\b.*\{?|finally\s*\{?|\}?\s*else\s*\{?|if\s*\([^)]{0,12}\)\s*\{?|break;?|continue;?|\},?;?|\);?)$/;
+
+function pickMostDistinctiveAnchor(oldLines: string[]): { line: string; offset: number } | null {
+  let best: { line: string; offset: number; score: number } | null = null;
+  for (let i = 0; i < oldLines.length; i++) {
+    const trimmed = oldLines[i]!.trim();
+    if (trimmed.length < 4) continue;
+    const isBoilerplate = BOILERPLATE_LINE_RE.test(trimmed);
+    const tokenCount = tokenizeLine(trimmed).size;
+    // 兼顾词元丰富度与长度，显著压低 `return {` / `try {` 等高频样板行权重
+    const score = (isBoilerplate ? 0.2 : 1.0) * (tokenCount * 8 + Math.min(80, trimmed.length));
+    if (!best || score > best.score) {
+      best = { line: trimmed, offset: i, score };
+    }
+  }
+  return best ? { line: best.line, offset: best.offset } : null;
+}
+
 /**
- * 当 edit 的 oldText 未命中时，按空白归一 + 词元重合度定位文件中最接近的代码片段（带行号），
- * 省去模型额外 1~2 轮盲目重读。
+ * 当 edit 的 oldText 未命中时，选取 oldText 中最具区分度的锚点行（避免 `return {`/`try {` 等样板首行误导），
+ * 按空白归一 + 词元重合度定位文件中最接近的代码片段（带行号），省去模型额外 1~2 轮盲目重读。
  */
 export function findNearestEditHint(content: string, oldText: string): string {
-  const anchor = oldText
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .find((l) => l.length >= 4);
-  if (!anchor) return "";
+  const oldLines = oldText.split(/\r?\n/);
+  const picked = pickMostDistinctiveAnchor(oldLines);
+  if (!picked) return "";
+  const anchor = picked.line;
 
   const lines = content.split(/\r?\n/);
   const anchorTokens = tokenizeLine(anchor);
@@ -114,11 +132,16 @@ export function findNearestEditHint(content: string, oldText: string): string {
     if (anchorTokens.size === 0) continue;
     const lineTokens = tokenizeLine(trimmed);
     let overlap = 0;
+    let hasLongIdentifierHit = false;
     for (const tok of anchorTokens) {
-      if (lineTokens.has(tok)) overlap++;
+      if (lineTokens.has(tok)) {
+        overlap++;
+        if (tok.length >= 8) hasLongIdentifierHit = true;
+      }
     }
     const union = anchorTokens.size + lineTokens.size - overlap;
-    const score = union > 0 ? overlap / union : 0;
+    const baseScore = union > 0 ? overlap / union : 0;
+    const score = hasLongIdentifierHit ? Math.min(0.95, baseScore + 0.2) : baseScore;
     if (score > bestScore) {
       bestScore = score;
       bestIdx = i;
@@ -127,8 +150,8 @@ export function findNearestEditHint(content: string, oldText: string): string {
 
   if (bestIdx === -1 || bestScore < 0.35) return "";
 
-  const start = Math.max(0, bestIdx - 2);
-  const end = Math.min(lines.length - 1, bestIdx + 4);
+  const start = Math.max(0, bestIdx - Math.max(2, picked.offset));
+  const end = Math.min(lines.length - 1, Math.max(bestIdx + 4, start + Math.min(10, oldLines.length + 2)));
   const snippet = lines
     .slice(start, end + 1)
     .map((l, offset) => `  ${start + offset + 1}: ${l}`)
@@ -409,14 +432,21 @@ function tryLineBlockMatch(
   }
 
   const span = buildLineSpanInfo(content);
+  const fileTrimRight = span.lines.map((l) => l.replace(/[ \t]+$/g, ""));
+  const fileTrim =
+    mode === "indent_shifted" ? fileTrimRight.map((l) => l.trim()) : [];
 
   for (const cand of candidates) {
     const oldLines = cand.oldStr.split(/\r?\n/);
-    if (oldLines.length === 0 || oldLines.every((l) => l.trim().length === 0)) {
+    const firstNonEmptyIdx = oldLines.findIndex((l) => l.trim().length > 0);
+    if (oldLines.length === 0 || firstNonEmptyIdx === -1) {
       continue;
     }
     if (oldLines.length > span.lines.length) continue;
     const rawNewLines = cand.newStr.split(/\r?\n/);
+    const oldTrimRight = oldLines.map((l) => l.replace(/[ \t]+$/g, ""));
+    const oldTrim =
+      mode === "indent_shifted" ? oldTrimRight.map((l) => l.trim()) : [];
 
     const hits: Array<{
       startLineIdx: number;
@@ -425,13 +455,21 @@ function tryLineBlockMatch(
     }> = [];
 
     let i = 0;
-    while (i <= span.lines.length - oldLines.length) {
-      const slice = span.lines.slice(i, i + oldLines.length);
+    const maxStart = span.lines.length - oldLines.length;
+    while (i <= maxStart) {
       if (mode === "trailing_ws") {
-        const allEqual = slice.every(
-          (fLine, k) =>
-            fLine.replace(/[ \t]+$/g, "") === oldLines[k]!.replace(/[ \t]+$/g, ""),
-        );
+        // 首行快速剪枝：O(1) 排除绝大多数不匹配位置，0 slice 数组分配
+        if (fileTrimRight[i + firstNonEmptyIdx] !== oldTrimRight[firstNonEmptyIdx]) {
+          i++;
+          continue;
+        }
+        let allEqual = true;
+        for (let k = 0; k < oldLines.length; k++) {
+          if (fileTrimRight[i + k] !== oldTrimRight[k]) {
+            allEqual = false;
+            break;
+          }
+        }
         if (allEqual) {
           hits.push({
             startLineIdx: i,
@@ -442,21 +480,35 @@ function tryLineBlockMatch(
           continue;
         }
       } else {
-        const shift = computeUniformIndentShift(slice, oldLines);
-        if (shift) {
-          const shiftedNew = applyIndentShiftToNewLines(
-            rawNewLines,
-            slice,
-            oldLines,
-            shift,
-          );
-          hits.push({
-            startLineIdx: i,
-            endLineIdx: i + oldLines.length - 1,
-            replacement: shiftedNew.join(span.eol),
-          });
-          i += oldLines.length;
+        if (fileTrim[i + firstNonEmptyIdx] !== oldTrim[firstNonEmptyIdx]) {
+          i++;
           continue;
+        }
+        let allTrimEqual = true;
+        for (let k = 0; k < oldLines.length; k++) {
+          if (fileTrim[i + k] !== oldTrim[k]) {
+            allTrimEqual = false;
+            break;
+          }
+        }
+        if (allTrimEqual) {
+          const slice = span.lines.slice(i, i + oldLines.length);
+          const shift = computeUniformIndentShift(slice, oldLines);
+          if (shift) {
+            const shiftedNew = applyIndentShiftToNewLines(
+              rawNewLines,
+              slice,
+              oldLines,
+              shift,
+            );
+            hits.push({
+              startLineIdx: i,
+              endLineIdx: i + oldLines.length - 1,
+              replacement: shiftedNew.join(span.eol),
+            });
+            i += oldLines.length;
+            continue;
+          }
         }
       }
       i++;

@@ -1360,12 +1360,14 @@ const GENERAL_COMMANDS: CommandNode[] = [
   },
   {
     name: "/eval",
-    usage: '/eval [list | capture [--type task|routing] [--verify "<cmd>"] [--save-repo] [说明]]',
-    desc: "Bad-Case 一键脱敏沉淀为 Eval 回归样本（打通 Loop 3 → Loop 1 闭环）",
+    usage: '/eval [list | capture [--type task|routing] [--verify "<cmd>"] [--save-repo] [说明] | harvest | optimize]',
+    desc: "Bad-Case 沉淀、Trace 自动挖掘与 Harness 帕累托寻优闭环",
     group: "general",
     takesArgs: true,
     subcommands: [
       { name: "list", desc: "查看所有已沉淀的 Bad-Case 回归样本" },
+      { name: "harvest", desc: "从线上 Trace 自动挖掘异常熔断/高重试损耗 Bad-Case 候选" },
+      { name: "optimize", desc: "在黄金路由基准集上运行多组 Harness 策略帕累托对比寻优" },
       {
         name: "capture",
         usage: 'capture [--type task|routing] [--tier simple|complex] [--readonly] [--verify "<cmd>"] [--save-repo] [说明]',

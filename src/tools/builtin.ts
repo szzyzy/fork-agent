@@ -483,10 +483,12 @@ export const grepTool: Tool = {
     const maxResults = Math.min(200, Math.max(1, Number(args.maxResults) || 60));
 
     let matcher: (line: string) => boolean;
+    let quickFileMatch: (text: string) => boolean;
     if (useRegex) {
       try {
         const re = new RegExp(pattern, caseSensitive ? "" : "i");
         matcher = (line) => re.test(line);
+        quickFileMatch = (text) => re.test(text);
       } catch (err) {
         return {
           output: `Error: 非法正则表达式: ${err instanceof Error ? err.message : String(err)}`,
@@ -497,6 +499,8 @@ export const grepTool: Tool = {
       const needle = caseSensitive ? pattern : pattern.toLowerCase();
       matcher = (line) =>
         (caseSensitive ? line : line.toLowerCase()).includes(needle);
+      quickFileMatch = (text) =>
+        (caseSensitive ? text : text.toLowerCase()).includes(needle);
     }
 
     let matchCount = 0;
@@ -517,31 +521,40 @@ export const grepTool: Tool = {
       return `${displayPath}${sep}${idx + 1}${sep} ${clipped}`;
     };
 
-    const searchOneFile = async (abs: string, displayPath: string) => {
+    const searchOneFile = async (
+      abs: string,
+      displayPath: string,
+      budget: number,
+    ): Promise<{ matched: number; lines: string[] }> => {
+      if (budget <= 0) return { matched: 0, lines: [] };
       const file = Bun.file(abs);
-      if (file.size > 1_500_000) return;
+      if (file.size > 1_500_000) return { matched: 0, lines: [] };
       let text: string;
       try {
         text = await file.text();
       } catch {
-        return;
+        return { matched: 0, lines: [] };
       }
-      if (text.includes("\x00")) return;
+      if (text.slice(0, 8192).includes("\x00")) return { matched: 0, lines: [] };
+      // 整文件快速预筛：未命中时跳过 split(/\r?\n/) 大数组分配
+      if (!quickFileMatch(text)) return { matched: 0, lines: [] };
+
       const lines = text.split(/\r?\n/);
       const matchedIndices: number[] = [];
       for (let i = 0; i < lines.length; i++) {
         if (matcher(lines[i]!)) {
           matchedIndices.push(i);
-          matchCount++;
-          if (matchCount >= maxResults) break;
+          if (matchedIndices.length >= budget) break;
         }
       }
-      if (matchedIndices.length === 0) return;
+      if (matchedIndices.length === 0) return { matched: 0, lines: [] };
+
+      const outLines: string[] = [];
       if (contextLines === 0) {
         for (const idx of matchedIndices) {
-          hits.push(formatLine(displayPath, idx, lines[idx]!, true));
+          outLines.push(formatLine(displayPath, idx, lines[idx]!, true));
         }
-        return;
+        return { matched: matchedIndices.length, lines: outLines };
       }
       // 带上下文行模式：自动合并相邻/重叠区间，命中行用 `:`、上下文行用 `-` 区分
       const matchSet = new Set(matchedIndices);
@@ -558,17 +571,42 @@ export const grepTool: Tool = {
       }
       for (let r = 0; r < ranges.length; r++) {
         const [start, end] = ranges[r]!;
-        if (hits.length > 0) hits.push("--");
+        if (r > 0) outLines.push("--");
         for (let k = start; k <= end; k++) {
-          hits.push(formatLine(displayPath, k, lines[k]!, matchSet.has(k)));
+          outLines.push(formatLine(displayPath, k, lines[k]!, matchSet.has(k)));
         }
       }
+      return { matched: matchedIndices.length, lines: outLines };
     };
 
     if (targetIsFile) {
-      await searchOneFile(baseDir, String(args.path ?? baseDir));
+      const res = await searchOneFile(baseDir, String(args.path ?? baseDir), maxResults);
+      matchCount += res.matched;
+      hits.push(...res.lines);
     } else {
       const glob = new Bun.Glob(fileGlob);
+      const BATCH_SIZE = 8;
+      let batch: Array<{ abs: string; rel: string }> = [];
+
+      const flushBatch = async () => {
+        if (batch.length === 0 || matchCount >= maxResults) {
+          batch = [];
+          return;
+        }
+        const remaining = maxResults - matchCount;
+        const settled = await Promise.all(
+          batch.map((item) => searchOneFile(item.abs, item.rel, remaining)),
+        );
+        batch = [];
+        for (const res of settled) {
+          if (res.matched === 0) continue;
+          if (contextLines > 0 && hits.length > 0) hits.push("--");
+          hits.push(...res.lines);
+          matchCount += res.matched;
+          if (matchCount >= maxResults) break;
+        }
+      };
+
       for await (const rel of glob.scan({ cwd: baseDir, onlyFiles: true })) {
         if (ctx.signal?.aborted) break;
         if (shouldSkipRelPath(rel)) continue;
@@ -577,9 +615,13 @@ export const grepTool: Tool = {
         ) {
           continue;
         }
-        await searchOneFile(join(baseDir, rel), rel);
-        if (matchCount >= maxResults) break;
+        batch.push({ abs: join(baseDir, rel), rel });
+        if (batch.length >= BATCH_SIZE) {
+          await flushBatch();
+          if (matchCount >= maxResults) break;
+        }
       }
+      await flushBatch();
     }
 
     if (matchCount === 0) {

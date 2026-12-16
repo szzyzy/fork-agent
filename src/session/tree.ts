@@ -116,6 +116,100 @@ export interface SessionSearchHit {
   snippet: string;
 }
 
+interface CachedSessionSummaryEntry {
+  mtimeMs: number;
+  size: number;
+  summary: SessionSummary | null;
+}
+
+const MAX_SESSION_SUMMARY_CACHE = 512;
+const sessionSummaryCache = new Map<string, CachedSessionSummaryEntry>();
+
+function parseSessionSummaryFromLines(
+  filePath: string,
+  mtimeMs: number,
+  lines: string[],
+): SessionSummary | null {
+  let sessionId = "";
+  let createdAt = "";
+  let title = "";
+  const nodeIds = new Set<string>();
+  const parentIds = new Set<string>();
+
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    let rec: Record<string, unknown>;
+    try {
+      rec = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (!rec || typeof rec !== "object") continue;
+    const type = rec.type;
+    if (type === "session_meta") {
+      if (!sessionId && typeof rec.sessionId === "string") {
+        sessionId = rec.sessionId;
+        createdAt = typeof rec.createdAt === "string" ? rec.createdAt : "";
+      }
+      if (typeof rec.title === "string" && rec.title.trim()) {
+        title = rec.title.trim();
+      }
+      continue;
+    }
+    if ((type === "message" || type === "compaction") && typeof rec.id === "string") {
+      nodeIds.add(rec.id);
+      if (typeof rec.parentId === "string" && rec.parentId) {
+        parentIds.add(rec.parentId);
+      }
+    }
+  }
+
+  if (!sessionId || nodeIds.size === 0) return null;
+  let leafCount = 0;
+  for (const id of nodeIds) {
+    if (!parentIds.has(id)) leafCount++;
+  }
+
+  return {
+    sessionId,
+    filePath,
+    createdAt,
+    updatedAt: mtimeMs,
+    title: title || "(未命名会话)",
+    nodeCount: nodeIds.size,
+    branchCount: leafCount,
+  };
+}
+
+function getOrLoadSessionSummary(
+  filePath: string,
+  st: ReturnType<typeof statSync>,
+): SessionSummary | null {
+  const cached = sessionSummaryCache.get(filePath);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    sessionSummaryCache.delete(filePath);
+    sessionSummaryCache.set(filePath, cached);
+    return cached.summary;
+  }
+
+  const raw = readFileSync(filePath, "utf-8");
+  const summary = parseSessionSummaryFromLines(
+    filePath,
+    st.mtimeMs,
+    raw.split(/\r?\n/),
+  );
+  if (sessionSummaryCache.size >= MAX_SESSION_SUMMARY_CACHE) {
+    const oldestKey = sessionSummaryCache.keys().next().value;
+    if (oldestKey !== undefined) sessionSummaryCache.delete(oldestKey);
+  }
+  sessionSummaryCache.set(filePath, {
+    mtimeMs: st.mtimeMs,
+    size: st.size,
+    summary,
+  });
+  return summary;
+}
+
 export class SessionTree {
   public readonly sessionId: string;
   public readonly filePath: string;
@@ -264,7 +358,7 @@ export class SessionTree {
   }
 
   /**
-   * 列出目录下全部历史会话（按最后活跃时间倒序，跳过 0 节点空会话）
+   * 列出目录下全部历史会话（按最后活跃时间倒序，跳过 0 节点空会话；基于 mtime+size 轻量缓存免重复全量建树）
    */
   static listSessions(sessionsDir: string): SessionSummary[] {
     if (!existsSync(sessionsDir)) return [];
@@ -275,17 +369,8 @@ export class SessionTree {
       const filePath = join(sessionsDir, file);
       try {
         const st = statSync(filePath);
-        const tree = SessionTree.load(filePath);
-        if (tree.nodes.size === 0) continue;
-        summaries.push({
-          sessionId: tree.sessionId,
-          filePath,
-          createdAt: tree.createdAt,
-          updatedAt: st.mtimeMs,
-          title: tree.title || "(未命名会话)",
-          nodeCount: tree.nodes.size,
-          branchCount: tree.countLeaves(),
-        });
+        const summary = getOrLoadSessionSummary(filePath, st);
+        if (summary) summaries.push(summary);
       } catch {
         // 忽略损坏文件
       }
@@ -339,7 +424,7 @@ export class SessionTree {
   }
 
   /**
-   * 跨历史会话全文检索（同时匹配标题与用户/助手消息正文，零依赖流式扫描 JSONL）
+   * 跨历史会话全文检索（单遍扫描：原始行 0 成本预过滤 + 按需 JSON.parse，消除双重全量读盘）
    */
   static searchSessions(
     sessionsDir: string,
@@ -347,44 +432,61 @@ export class SessionTree {
     limit = 15,
   ): SessionSearchHit[] {
     const q = query.trim().toLowerCase();
-    if (!q) return [];
-    const all = SessionTree.listSessions(sessionsDir);
+    if (!q || !existsSync(sessionsDir)) return [];
+    const files = readdirSync(sessionsDir).filter((f) => f.endsWith(".jsonl"));
     const hits: SessionSearchHit[] = [];
 
-    for (const summary of all) {
+    for (const file of files) {
+      const filePath = join(sessionsDir, file);
+      let st: ReturnType<typeof statSync>;
+      let raw: string;
+      try {
+        st = statSync(filePath);
+        raw = readFileSync(filePath, "utf-8");
+      } catch {
+        continue;
+      }
+
+      // 整文件快速预筛：若原文不含目标词且不含 \u 转义，直接跳过解析
+      const rawLower = raw.toLowerCase();
+      if (!rawLower.includes(q) && !raw.includes("\\u")) continue;
+
+      const lines = raw.split(/\r?\n/);
+      const summary = getOrLoadSessionSummary(filePath, st);
+      if (!summary) continue;
+
       let matchCount = 0;
       let snippet = "";
       if (summary.title && summary.title.toLowerCase().includes(q)) {
         matchCount++;
         snippet = `[标题] ${summary.title}`;
       }
-      try {
-        const raw = readFileSync(summary.filePath, "utf-8");
-        for (const line of raw.split(/\r?\n/)) {
-          if (!line.trim()) continue;
-          let rec: Record<string, unknown>;
-          try {
-            rec = JSON.parse(line) as Record<string, unknown>;
-          } catch {
-            continue;
-          }
-          if (rec.type !== "message") continue;
-          const msg = rec.message as { role?: string; content?: string } | undefined;
-          if (!msg || (msg.role !== "user" && msg.role !== "assistant")) continue;
-          const text = typeof msg.content === "string" ? msg.content : "";
-          const idx = text.toLowerCase().indexOf(q);
-          if (idx === -1) continue;
-          matchCount++;
-          if (!snippet) {
-            const start = Math.max(0, idx - 24);
-            const end = Math.min(text.length, idx + q.length + 56);
-            const rawSlice = text.slice(start, end).replace(/\s+/g, " ").trim();
-            snippet = `${start > 0 ? "..." : ""}${rawSlice}${end < text.length ? "..." : ""}`;
-          }
+
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        if (!line.includes('"message"')) continue;
+        if (!line.toLowerCase().includes(q) && !line.includes("\\u")) continue;
+        let rec: Record<string, unknown>;
+        try {
+          rec = JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          continue;
         }
-      } catch {
-        // 忽略单个损坏文件
+        if (rec.type !== "message") continue;
+        const msg = rec.message as { role?: string; content?: string } | undefined;
+        if (!msg || (msg.role !== "user" && msg.role !== "assistant")) continue;
+        const text = typeof msg.content === "string" ? msg.content : "";
+        const idx = text.toLowerCase().indexOf(q);
+        if (idx === -1) continue;
+        matchCount++;
+        if (!snippet) {
+          const start = Math.max(0, idx - 24);
+          const end = Math.min(text.length, idx + q.length + 56);
+          const rawSlice = text.slice(start, end).replace(/\s+/g, " ").trim();
+          snippet = `${start > 0 ? "..." : ""}${rawSlice}${end < text.length ? "..." : ""}`;
+        }
       }
+
       if (matchCount > 0) {
         hits.push({ summary, matchCount, snippet });
       }

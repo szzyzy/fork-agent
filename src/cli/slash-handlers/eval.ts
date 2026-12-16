@@ -4,6 +4,11 @@ import {
   listCapturedBadCases,
   parseEvalCaptureArgs,
 } from "../../eval/bad-case-capture.ts";
+import {
+  harvestBadCasesFromTraces,
+  loadGoldenRoutingCases,
+  optimizeRoutingHarness,
+} from "../../eval/optimizer.ts";
 import { ANSI } from "../turn-runner.ts";
 import type { ParsedSlashInput, SlashCommandContext } from "./types.ts";
 
@@ -62,8 +67,52 @@ export async function handleEvalSlashCommand(
     return false;
   }
 
+  if (trimmed === "harvest") {
+    const tracesDir = join(config.cwd, ".forkagent", "traces");
+    const items = harvestBadCasesFromTraces(tracesDir, { limit: 15 });
+    if (items.length === 0) {
+      console.log(
+        `${ANSI.dim}近期 Trace 中未发现异常熔断、被迫升档或高重试损耗（≥30%）的 Bad-Case 候选。${ANSI.reset}\n`,
+      );
+      return false;
+    }
+    console.log(`\n从 Trace 自动挖掘出 ${items.length} 条高价值 Bad-Case 候选：`);
+    for (const item of items) {
+      const wastePct = Math.round(item.retryWasteRatio * 100);
+      console.log(
+        `  - [${item.ts.slice(0, 16)}] ${ANSI.cyan}${item.sessionId}${ANSI.reset} (${item.model}/${item.lane}) · 信号: ${ANSI.yellow}${item.reasons.join(",")}${ANSI.reset} · 步数=${item.steps} · 重试损耗=${wastePct}%`,
+      );
+    }
+    console.log(
+      `${ANSI.dim}提示: 可用 /resume <id> 复现后执行 /eval capture 沉淀进黄金回归集。${ANSI.reset}\n`,
+    );
+    return false;
+  }
+
+  if (trimmed === "optimize") {
+    const cases = loadGoldenRoutingCases(config.cwd);
+    if (cases.length === 0) {
+      console.log(
+        `${ANSI.yellow}⚠ 未找到黄金路由样本（eval/routing-cases.json 或 .forkagent/eval-captured/routing-captured.json）。${ANSI.reset}\n`,
+      );
+      return false;
+    }
+    const ranked = optimizeRoutingHarness(cases);
+    console.log(`\nHarness 路由策略帕累托寻优报告（黄金样本 ${cases.length} 条）：`);
+    for (let i = 0; i < ranked.length; i++) {
+      const r = ranked[i]!;
+      const crown = i === 0 ? `${ANSI.green}★ 推荐${ANSI.reset} ` : "       ";
+      console.log(
+        `  ${crown}${ANSI.cyan}${r.name.padEnd(18)}${ANSI.reset} 综合=${(r.paretoScore * 100).toFixed(1)}% · 写安全=${(r.writeSafety * 100).toFixed(1)}% · 准确=${(r.accuracy * 100).toFixed(1)}% · 快车道=${(r.fastLaneRate * 100).toFixed(1)}%`,
+      );
+      console.log(`           ${ANSI.dim}${r.description}${ANSI.reset}`);
+    }
+    console.log();
+    return false;
+  }
+
   console.log(
-    `${ANSI.yellow}用法: /eval [list | capture [--type task|routing] [--verify "<cmd>"] [--save-repo] [说明]]${ANSI.reset}\n`,
+    `${ANSI.yellow}用法: /eval [list | capture [--type task|routing] [--verify "<cmd>"] [--save-repo] [说明] | harvest | optimize]${ANSI.reset}\n`,
   );
   return false;
 }
