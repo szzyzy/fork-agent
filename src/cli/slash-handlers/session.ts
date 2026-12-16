@@ -16,6 +16,10 @@ import {
 } from "../../agent/trace.ts";
 import { BudgetGuard } from "../../agent/budget-guard.ts";
 import { formatUsd } from "../../llm/pricing.ts";
+import {
+  formatPromptCacheStatusLine,
+  getPromptCacheManager,
+} from "../../llm/prompt-cache.ts";
 import type { McpService } from "../../plugin/mcp-plugin.ts";
 import { SessionTree } from "../../session/tree.ts";
 import { runCommandSelector } from "../selector-engine.ts";
@@ -41,6 +45,7 @@ export async function handleSessionSlashCommand(
     case "/clear":
       session.checkout("root");
       ctx.syncWindowTokensFromSession();
+      getPromptCacheManager(ctx.getClient())?.invalidate("clear");
       ctx.deactivateSkill();
       await ctx.plugins.getService<McpService>("mcp")?.resetToDefaults();
       ctx.clearCurrentPlanFile();
@@ -52,6 +57,9 @@ export async function handleSessionSlashCommand(
       return false;
 
     case "/new": {
+      getPromptCacheManager(ctx.getClient())?.invalidate("new_session", {
+        resetAdaptiveTier: true,
+      });
       const prevSession = session;
       const wasEmpty = prevSession.getNodeCount() === 0;
       if (wasEmpty) {
@@ -631,6 +639,10 @@ export async function handleSessionSlashCommand(
         );
       }
 
+      const cacheMgr = getPromptCacheManager(ctx.getClient());
+      if (cacheMgr) {
+        lines.push(`${ANSI.dim}${formatPromptCacheStatusLine(cacheMgr.getSnapshot())}${ANSI.reset}`);
+      }
       const hookList = ctx.getHooks().list();
       const enabledHooks = hookList.filter((h) => h.enabled).length;
       const enabledPlugins = ctx.plugins.list().filter((p) => p.enabled).length;
@@ -664,6 +676,7 @@ export async function handleSessionSlashCommand(
           compactedCount: res.compactedCount,
           keptMessages: res.keptMessages,
         });
+        getPromptCacheManager(ctx.getClient())?.invalidate("compact");
         ctx.syncWindowTokensFromSession();
         console.log(
           `${ANSI.green}✓ 无损压缩完成 [${node.id}]${ANSI.reset} ${ANSI.dim}(${res.durationMs}ms，浓缩 ${res.compactedCount} 条，保留 ${res.keptMessages.length} 条，~${res.tokensBefore} -> ~${res.tokensAfter} tokens)${ANSI.reset}`,

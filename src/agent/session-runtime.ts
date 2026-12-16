@@ -1,4 +1,5 @@
 import type { LLMClient, Message, ToolDefinition } from "../llm/types.ts";
+import { getPromptCacheManager } from "../llm/prompt-cache.ts";
 import type { SessionTree } from "../session/tree.ts";
 import { compactHistoryWithFastModel, type CompactResult } from "./compactor.ts";
 import { analyzeContextBudget } from "./context.ts";
@@ -114,6 +115,7 @@ export async function maybeAutoCompact(options: {
       compactedCount: result.compactedCount,
       keptMessages: result.keptMessages,
     });
+    getPromptCacheManager(options.client)?.invalidate("compact");
     activeMessages = options.session.getActiveMessages(options.systemPrompt);
     options.onCompacted?.(result);
     return { compacted: true, activeMessages, result };

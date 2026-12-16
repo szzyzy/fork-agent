@@ -146,6 +146,10 @@ export interface StreamChatOptions {
   reasoningEffort?: ReasoningEffort;
   /** 可选调用用途标记（供健康监测精准区分大脑/小脑归属，避免同模错报） */
   purpose?: "main" | "fast";
+  /** 可选 Prompt Cache TTL 提示（由 PromptCacheManager 解析并透传给支持显式 TTL 的协议层） */
+  cacheTtl?: "5m" | "1h" | "off";
+  /** 内部标记：本次请求属于后台轻量保活重放 */
+  isKeepalive?: boolean;
   signal?: AbortSignal;
 }
 

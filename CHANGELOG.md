@@ -1,5 +1,12 @@
 # Changelog
 
+## [2026-12-16]
+### 新增
+- **零依赖多模型 Prompt Cache 生命周期管理与有界保活内核**（`src/llm/prompt-cache.ts`、`src/llm/protocols/anthropic.ts`、`src/llm/types.ts`、`src/config.ts`、`src/cli/bootstrap.ts`、`src/cli/slash-handlers/session.ts`、`src/agent/session-runtime.ts`、`forkagent.yml`、`tests/prompt-cache.test.ts`）：
+  - **表驱动多模型策略 + 按路由 LRU 隔离**：内置 `anthropic_explicit`（5m/1h 显式断点 + 命中重置时钟）、`auto_prefix`（OpenAI/DeepSeek/GLM 等 30m 自动前缀续期）与 `local_vram`（本地 Ollama/vLLM/内网免时钟）策略，多模型按 `provider|api|baseUrl|model` 独立追踪（LRU=16），切换模型再切回无缝保留热态不串台；
+  - **One-shot 零浪费与自适应 `5m → 1h` 升档（`ttl: "auto"`）**：自动识别无工具单轮辅助请求（起标题、压缩、错误诊断）强制 `cacheTtl: "off"` 避免白付写缓存费；机器节奏（`-p`/`--goal`）固定 `5m`，人机交互（REPL/Web UI）`5m` 起步并在首次停顿 `>= 5m` 后自动升档 `1h`；
+  - **有界低成本保活与全生命周期联动**：5/6 TTL 触发 `maxTokens: 1` 轻量重放（默认每轮上限 3 次、最小前缀阈值 4096 tokens、连续 2 次真实未命中自动熔断、`timer.unref()` 不阻塞退出），`/clear`、`/new`、自动/手动 `/compact` 自动失效旧缓存，`/context` 实时展示缓存热态/剩余倒计时/档位/保活计数。
+
 ## [2026-12-15]
 ### 新增
 - **零依赖统一结构化日志内核 `src/logger.ts` 与核心层裸 `console.*` 自动门禁**（`src/logger.ts`、`src/agent/hooks.ts`、`src/plugin/kernel.ts`、`src/cli/bootstrap.ts`、`src/index.ts`、`tests/{logger,code-quality}.test.ts`、`AGENTS.md`）：

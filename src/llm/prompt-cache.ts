@@ -1,0 +1,819 @@
+/**
+ * 零第三方依赖、多模型原生的 Prompt Cache 生命周期管理内核
+ * （借鉴 Hermes prompt_cache_clock / tier / warmer 架构，按 ForkAgent 分层与表驱动规范精简设计）
+ *
+ * 架构分层（表驱动 + 路由隔离 + 零侵入装饰器）：
+ * 1. 协议策略表（PROMPT_CACHE_POLICIES）：按路由协议类型（anthropic_explicit / auto_prefix / local_vram）
+ *    统一声明 TTL 档位、续期语义（restart vs extend）与是否发送显式 cache_control，零 if/else 厂商硬编码；
+ * 2. 多模型按路由隔离状态（Map<routeKey, RouteCacheState>，有界 LRU=16）：
+ *    - 不同厂商/模型（如 Claude 5m/1h、DeepSeek/OpenAI/GLM 30m 自动前缀、本地 Ollama 显存）各自维护独立时钟、
+ *      自适应升档记录与保活熔断状态，切模型再切回（若未过期）无缝保留热态，互不串台；
+ * 3. One-shot 零浪费 + 自适应 5m→1h 升档（ttl: "auto"）：
+ *    - 辅助单轮无工具请求（起标题、压缩、错误诊断）强制 cacheTtl="off"，杜绝白付 1.25x~2x 写缓存费；
+ *    - 机器节奏（-p / --goal / subagent）固定 5m；人机交互（REPL / Web UI）5m 起步，仅在首次停顿 >=5m
+ *      （原 5m 缓存已自然过期、绝不破坏热前缀）后自动升档 1h；
+ * 4. 有界低成本定时保活（每轮最多 3 次、仅对活跃路由生效、5/6 TTL 触发、maxTokens=1、连续 2 次未命中自动熔断、timer.unref()）。
+ */
+
+import { createLogger } from "../logger.ts";
+import type {
+  LLMClient,
+  Message,
+  ModelInfo,
+  StreamChatOptions,
+  StreamEvent,
+  ToolDefinition,
+} from "./types.ts";
+
+const log = createLogger("prompt-cache");
+
+export type PromptCacheTtlSetting = "auto" | "5m" | "1h" | "off";
+export type PromptCacheWireTier = "5m" | "30m" | "1h";
+export type PromptCachePolicyKind = "anthropic_explicit" | "auto_prefix" | "local_vram";
+export type PromptCacheState = "warm" | "cold" | "local" | "unknown";
+
+export interface PromptCacheRouteDescriptor {
+  /** 归一化路由键，如 "anthropic|https://api.anthropic.com|claude-sonnet-4" */
+  routeKey: string;
+  provider: string;
+  api: string;
+  baseUrl?: string;
+  model: string;
+}
+
+export interface PromptCachePolicy {
+  readonly kind: PromptCachePolicyKind;
+  readonly supportsExplicitTtl: boolean;
+  readonly defaultTier: PromptCacheWireTier | null;
+  readonly allowKeepalive: boolean;
+  /** 读取命中时如何推进截止时间：restart = at + ttl；extend = max(prev, at + floor) */
+  readonly refreshDeadline: (prevDeadline: number | null, tierMs: number, at: number) => number;
+}
+
+export const TTL_MS: Record<PromptCacheWireTier, number> = {
+  "5m": 5 * 60 * 1000,
+  "30m": 30 * 60 * 1000,
+  "1h": 60 * 60 * 1000,
+};
+
+/** 表驱动协议缓存策略注册表（新增协议/模型族只需声明一条策略，无分散 if/else） */
+export const PROMPT_CACHE_POLICIES: Record<PromptCachePolicyKind, PromptCachePolicy> = {
+  anthropic_explicit: {
+    kind: "anthropic_explicit",
+    supportsExplicitTtl: true,
+    defaultTier: "5m",
+    allowKeepalive: true,
+    refreshDeadline: (_prev, tierMs, at) => at + tierMs,
+  },
+  auto_prefix: {
+    kind: "auto_prefix",
+    supportsExplicitTtl: false,
+    defaultTier: "30m",
+    allowKeepalive: true,
+    refreshDeadline: (prev, tierMs, at) =>
+      prev !== null ? Math.max(prev, at + tierMs) : at + tierMs,
+  },
+  local_vram: {
+    kind: "local_vram",
+    supportsExplicitTtl: false,
+    defaultTier: null,
+    allowKeepalive: false,
+    refreshDeadline: () => 0,
+  },
+};
+
+export interface PromptCacheConfig {
+  /** auto（默认：人机交互 5m 起步、首次停顿 >5m 升 1h；机器节奏固定 5m）| 5m | 1h | off */
+  ttl: PromptCacheTtlSetting;
+  /** 是否在空闲/长工具等待期启用 5/6 TTL 轻量保活（默认 true，无头/子代理自动禁用） */
+  keepalive: boolean;
+  /** 每轮用户消息最多触发空闲保活次数（默认 3，新用户消息重置） */
+  maxIdleWarms: number;
+  /** 仅当缓存前缀达到该 Token 阈值才值得保活（默认 4096） */
+  minWarmTokens: number;
+}
+
+export const DEFAULT_PROMPT_CACHE_CONFIG: PromptCacheConfig = {
+  ttl: "auto",
+  keepalive: true,
+  maxIdleWarms: 3,
+  minWarmTokens: 4096,
+};
+
+const MAX_TRACKED_ROUTES = 16;
+const ADAPTIVE_UPGRADE_GAP_MS = 5 * 60 * 1000;
+const REAL_MISSES_TO_DISABLE_WARMING = 2;
+const WARM_REQUEST_TIMEOUT_MS = 45_000;
+
+export function parsePromptCacheTtlSetting(
+  raw: unknown,
+  fallback: PromptCacheTtlSetting = "auto",
+): PromptCacheTtlSetting {
+  if (typeof raw !== "string") return fallback;
+  const v = raw.trim().toLowerCase();
+  if (v === "auto" || v === "5m" || v === "1h") return v;
+  if (v === "off" || v === "none" || v === "false") return "off";
+  return fallback;
+}
+
+/**
+ * 判定是否为一次性单轮辅助请求（无工具、无历史 assistant/tool 轮次、至多 1 条 user 消息）：
+ * 这类请求永远不会被后续对话命中，写 cache_control 只会白付 1.25x/2x 缓存写费。
+ */
+export function isOneShotRequest(
+  messages: Message[] | undefined,
+  tools: ToolDefinition[] | undefined,
+): boolean {
+  if (tools && tools.length > 0) return false;
+  if (!messages || messages.length === 0) return true;
+  let userCount = 0;
+  for (const m of messages) {
+    if (m.role === "assistant" || m.role === "tool") return false;
+    if (m.role === "user") userCount++;
+  }
+  return userCount <= 1;
+}
+
+/**
+ * 判定端点是否为本地或内网推理服务（Ollama / vLLM / llama.cpp 等按显存压力而非 TTL 时钟淘汰）
+ */
+export function isLocalBaseUrl(baseUrl: string | undefined): boolean {
+  if (!baseUrl) return false;
+  try {
+    const host = new URL(baseUrl).hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+    if (
+      host === "localhost" ||
+      host === "::1" ||
+      host.endsWith(".local") ||
+      host.endsWith(".localhost")
+    ) {
+      return true;
+    }
+    const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (ipv4) {
+      const a = Number(ipv4[1]);
+      const b = Number(ipv4[2]);
+      if (a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31)) {
+        return true;
+      }
+    }
+  } catch {
+    // 非法 URL 忽略
+  }
+  return false;
+}
+
+/**
+ * 根据路由描述符解析缓存策略（支持多厂商、多协议、本地推理节点自动识别）
+ */
+export function resolveCachePolicy(route: PromptCacheRouteDescriptor): PromptCachePolicy {
+  if (isLocalBaseUrl(route.baseUrl)) {
+    return PROMPT_CACHE_POLICIES.local_vram;
+  }
+  if (route.api.trim().toLowerCase() === "anthropic") {
+    return PROMPT_CACHE_POLICIES.anthropic_explicit;
+  }
+  return PROMPT_CACHE_POLICIES.auto_prefix;
+}
+
+/**
+ * 计算定时保活延迟：在 5/6 TTL 处触发（5m->250s、30m->25m、1h->50m），至少预留 10s 安全余量
+ */
+export function computeKeepaliveDelayMs(ttlMs: number): number | null {
+  if (!Number.isFinite(ttlMs) || ttlMs <= 10_000) return null;
+  return Math.max(1_000, Math.min(Math.floor((ttlMs * 5) / 6), ttlMs - 10_000));
+}
+
+interface RouteCacheState {
+  route: PromptCacheRouteDescriptor;
+  policy: PromptCachePolicy;
+  tier: PromptCacheWireTier | null;
+  guaranteedUntil: number | null;
+  lastTouchedAt: number | null;
+  lastCachedTokens: number;
+  lastCacheWriteTokens: number;
+  lastPromptTokens: number;
+  adaptiveUpgraded: boolean;
+  keepaliveUsed: number;
+  consecutiveMisses: number;
+  disabledReason: string | null;
+  lastReplayClient: LLMClient | null;
+  lastReplayOptions: StreamChatOptions | null;
+}
+
+export interface PromptCacheSnapshot {
+  state: PromptCacheState;
+  routeKey: string;
+  provider: string;
+  model: string;
+  policyKind: PromptCachePolicyKind | null;
+  tier: PromptCacheWireTier | null;
+  ttlSetting: PromptCacheTtlSetting;
+  adaptiveUpgraded: boolean;
+  guaranteedUntil: number | null;
+  remainingMs: number;
+  lastTouchedAt: number | null;
+  lastCachedTokens: number;
+  lastCacheWriteTokens: number;
+  lastPromptTokens: number;
+  keepaliveEnabled: boolean;
+  keepaliveScheduledAt: number | null;
+  keepaliveUsed: number;
+  keepaliveBudget: number;
+  keepaliveDisabledReason: string | null;
+  trackedRoutes: number;
+}
+
+export interface PromptCacheManagerOptions {
+  config?: Partial<PromptCacheConfig>;
+  /** 是否为人机交互节奏（REPL/Web UI 为 true；无头 -p/--goal/subagent 为 false） */
+  humanPaced?: boolean;
+  /** 多模型路由解析器：将 model 字符串映射为 (provider, api, baseUrl, model) */
+  resolveRoute?: (model: string) => PromptCacheRouteDescriptor;
+  /** 可选自定义时钟（便于单测确定性推进时间） */
+  nowFn?: () => number;
+}
+
+function defaultResolveRoute(model: string): PromptCacheRouteDescriptor {
+  const clean = model.trim();
+  const low = clean.toLowerCase();
+  const isAnthropic = low.includes("claude") || low.startsWith("anthropic/");
+  const api = isAnthropic ? "anthropic" : "openai";
+  return {
+    routeKey: `default|${api}|${clean}`,
+    provider: "default",
+    api,
+    model: clean,
+  };
+}
+
+/**
+ * 多模型会话级 Prompt Cache 生命周期管理器（按路由隔离时钟 + 自适应升档 + 有界单活跃定时保活）
+ */
+export class PromptCacheManager {
+  private config: PromptCacheConfig;
+  private humanPaced: boolean;
+  private readonly resolveRoute: (model: string) => PromptCacheRouteDescriptor;
+  private readonly nowFn: () => number;
+
+  private readonly routes = new Map<string, RouteCacheState>();
+  private activeRouteKey: string | null = null;
+
+  // 全局仅维护 1 个活跃路由的保活定时器（切模型时自动取消旧定时器）
+  private warmTimer: ReturnType<typeof setTimeout> | null = null;
+  private warmAbort: AbortController | null = null;
+  private keepaliveScheduledAt: number | null = null;
+
+  constructor(opts?: PromptCacheManagerOptions) {
+    this.config = { ...DEFAULT_PROMPT_CACHE_CONFIG, ...(opts?.config ?? {}) };
+    this.humanPaced = opts?.humanPaced ?? true;
+    this.resolveRoute = opts?.resolveRoute ?? defaultResolveRoute;
+    this.nowFn = opts?.nowFn ?? (() => Date.now());
+  }
+
+  private getOrCreateRoute(model: string): RouteCacheState {
+    const desc = this.resolveRoute(model);
+    const existing = this.routes.get(desc.routeKey);
+    if (existing) {
+      // 刷新 LRU 位置
+      this.routes.delete(desc.routeKey);
+      this.routes.set(desc.routeKey, existing);
+      return existing;
+    }
+    const created: RouteCacheState = {
+      route: desc,
+      policy: resolveCachePolicy(desc),
+      tier: null,
+      guaranteedUntil: null,
+      lastTouchedAt: null,
+      lastCachedTokens: 0,
+      lastCacheWriteTokens: 0,
+      lastPromptTokens: 0,
+      adaptiveUpgraded: false,
+      keepaliveUsed: 0,
+      consecutiveMisses: 0,
+      disabledReason: null,
+      lastReplayClient: null,
+      lastReplayOptions: null,
+    };
+    this.routes.set(desc.routeKey, created);
+    while (this.routes.size > MAX_TRACKED_ROUTES) {
+      const oldestKey = this.routes.keys().next().value;
+      if (!oldestKey || oldestKey === this.activeRouteKey) break;
+      this.routes.delete(oldestKey);
+    }
+    return created;
+  }
+
+  setHumanPaced(humanPaced: boolean): void {
+    this.humanPaced = humanPaced;
+    if (!humanPaced) {
+      this.cancelKeepalive();
+    }
+  }
+
+  updateConfig(patch: Partial<PromptCacheConfig>): void {
+    this.config = { ...this.config, ...patch };
+    if (!this.config.keepalive || this.config.ttl === "off") {
+      this.cancelKeepalive();
+    }
+  }
+
+  /**
+   * 为即将发出的请求解析应携带的 cacheTtl（one-shot 跳过 + 按路由自适应 5m→1h 升档）
+   */
+  resolveRequestCacheTtl(options: StreamChatOptions): "5m" | "1h" | "off" {
+    if (options.cacheTtl) return options.cacheTtl;
+    if (this.config.ttl === "off") return "off";
+    if (options.purpose === "fast" || isOneShotRequest(options.messages, options.tools)) {
+      return "off";
+    }
+
+    const slot = this.getOrCreateRoute(options.model);
+    if (!slot.policy.supportsExplicitTtl) {
+      return "5m";
+    }
+    if (this.config.ttl === "5m" || this.config.ttl === "1h") {
+      return this.config.ttl;
+    }
+
+    // ttl === "auto"
+    if (!this.humanPaced) return "5m";
+    if (slot.adaptiveUpgraded) return "1h";
+
+    const now = this.nowFn();
+    if (
+      slot.lastTouchedAt !== null &&
+      (slot.guaranteedUntil === null || now >= slot.guaranteedUntil) &&
+      now - slot.lastTouchedAt >= ADAPTIVE_UPGRADE_GAP_MS
+    ) {
+      slot.adaptiveUpgraded = true;
+      log.info("检测到人机交互首次 >5m 空闲停顿，路由 Prompt Cache 自适应升档 5m -> 1h", {
+        provider: slot.route.provider,
+        model: slot.route.model,
+      });
+      return "1h";
+    }
+    return "5m";
+  }
+
+  /**
+   * 新用户轮次开始前调用：取消在途保活、切换活跃路由并重置该路由本轮保活预算
+   */
+  onMainRequestStart(model: string, isKeepalive = false): void {
+    if (isKeepalive) return;
+    this.cancelKeepalive();
+    const slot = this.getOrCreateRoute(model);
+    this.activeRouteKey = slot.route.routeKey;
+    slot.keepaliveUsed = 0;
+  }
+
+  /**
+   * 折叠一次成功响应的缓存用量，按策略表推进该路由时钟并排程下次保活
+   */
+  recordResponseUsage(params: {
+    client: LLMClient;
+    options: StreamChatOptions;
+    resolvedTtl: "5m" | "1h" | "off";
+    promptTokens: number;
+    cachedInputTokens: number;
+    cacheCreationInputTokens: number;
+    isKeepalive?: boolean;
+  }): void {
+    const now = this.nowFn();
+    const { options, resolvedTtl, promptTokens, cachedInputTokens, cacheCreationInputTokens } = params;
+    const isKeepalive = Boolean(params.isKeepalive);
+    const slot = this.getOrCreateRoute(options.model);
+
+    if (!isKeepalive) {
+      this.activeRouteKey = slot.route.routeKey;
+    }
+
+    slot.lastPromptTokens = promptTokens;
+    slot.lastCachedTokens = cachedInputTokens;
+    slot.lastCacheWriteTokens = cacheCreationInputTokens;
+
+    if (isKeepalive) {
+      if (cachedInputTokens > 0) {
+        slot.consecutiveMisses = 0;
+      } else {
+        slot.consecutiveMisses++;
+        if (slot.consecutiveMisses >= REAL_MISSES_TO_DISABLE_WARMING) {
+          slot.disabledReason = `连续 ${slot.consecutiveMisses} 次保活未命中，该路由已自动停用保活`;
+          log.warn("Prompt Cache 保活连续未命中，已对该路由自动熔断停用", {
+            provider: slot.route.provider,
+            model: slot.route.model,
+            misses: slot.consecutiveMisses,
+          });
+          this.cancelKeepalive();
+          return;
+        }
+      }
+    }
+
+    const touchedCache = cachedInputTokens > 0 || cacheCreationInputTokens > 0;
+    if (slot.policy.kind === "local_vram") {
+      slot.tier = null;
+      slot.guaranteedUntil = null;
+      slot.lastTouchedAt = now;
+      this.cancelKeepalive();
+      return;
+    }
+
+    if (slot.policy.kind === "anthropic_explicit" && resolvedTtl !== "off") {
+      const wireTier: PromptCacheWireTier = resolvedTtl === "1h" ? "1h" : "5m";
+      if (touchedCache || promptTokens >= 1024) {
+        slot.tier = wireTier;
+        slot.lastTouchedAt = now;
+        slot.guaranteedUntil = slot.policy.refreshDeadline(
+          slot.guaranteedUntil,
+          TTL_MS[wireTier],
+          now,
+        );
+      }
+    } else if (touchedCache && slot.policy.defaultTier) {
+      const wireTier = slot.policy.defaultTier;
+      slot.tier = wireTier;
+      slot.lastTouchedAt = now;
+      slot.guaranteedUntil = slot.policy.refreshDeadline(
+        slot.guaranteedUntil,
+        TTL_MS[wireTier],
+        now,
+      );
+    }
+
+    if (!isKeepalive) {
+      slot.lastReplayClient = params.client;
+      slot.lastReplayOptions = {
+        model: options.model,
+        messages: options.messages.map((m) => ({ ...m })),
+        tools: options.tools,
+        reasoningEffort: options.reasoningEffort,
+        cacheTtl: resolvedTtl,
+        purpose: "main",
+      };
+    }
+
+    if (this.activeRouteKey === slot.route.routeKey) {
+      this.scheduleNextKeepalive(slot);
+    }
+  }
+
+  /**
+   * 会话重置（/clear / /new / /compact）时立即失效所有路由前缀时钟并取消保活
+   */
+  invalidate(reason: string, options?: { resetAdaptiveTier?: boolean }): void {
+    this.cancelKeepalive();
+    for (const slot of this.routes.values()) {
+      slot.guaranteedUntil = null;
+      slot.lastTouchedAt = null;
+      slot.lastCachedTokens = 0;
+      slot.lastCacheWriteTokens = 0;
+      slot.lastPromptTokens = 0;
+      slot.keepaliveUsed = 0;
+      slot.lastReplayOptions = null;
+      if (options?.resetAdaptiveTier) {
+        slot.adaptiveUpgraded = false;
+        slot.consecutiveMisses = 0;
+        slot.disabledReason = null;
+      }
+    }
+    log.debug("Prompt Cache 时钟已失效", { reason, routes: this.routes.size });
+  }
+
+  cancelKeepalive(): void {
+    if (this.warmTimer) {
+      clearTimeout(this.warmTimer);
+      this.warmTimer = null;
+    }
+    this.keepaliveScheduledAt = null;
+    if (this.warmAbort) {
+      this.warmAbort.abort();
+      this.warmAbort = null;
+    }
+  }
+
+  dispose(): void {
+    this.cancelKeepalive();
+    for (const slot of this.routes.values()) {
+      slot.lastReplayClient = null;
+      slot.lastReplayOptions = null;
+    }
+  }
+
+  private canScheduleKeepalive(slot: RouteCacheState): boolean {
+    if (!this.config.keepalive || this.config.ttl === "off") return false;
+    if (!this.humanPaced || !slot.policy.allowKeepalive) return false;
+    if (slot.disabledReason) return false;
+    if (slot.keepaliveUsed >= this.config.maxIdleWarms) return false;
+    if (!slot.tier || !slot.guaranteedUntil) return false;
+    if (!slot.lastReplayClient || !slot.lastReplayOptions) return false;
+    // auto 自适应模式对 Anthropic 路由在首次停顿前静默（先观察用户是否真的停顿 >5m），升 1h 后或 auto_prefix(30m) 才发空闲保活
+    if (
+      this.config.ttl === "auto" &&
+      slot.policy.supportsExplicitTtl &&
+      !slot.adaptiveUpgraded
+    ) {
+      return false;
+    }
+    const effectiveCached = Math.max(
+      slot.lastCachedTokens,
+      slot.lastCacheWriteTokens,
+      slot.lastPromptTokens,
+    );
+    return effectiveCached >= this.config.minWarmTokens;
+  }
+
+  private scheduleNextKeepalive(slot: RouteCacheState): void {
+    if (this.warmTimer) {
+      clearTimeout(this.warmTimer);
+      this.warmTimer = null;
+      this.keepaliveScheduledAt = null;
+    }
+    if (!this.canScheduleKeepalive(slot) || !slot.tier || !slot.guaranteedUntil) return;
+
+    const delayMs = computeKeepaliveDelayMs(TTL_MS[slot.tier]);
+    if (delayMs === null) return;
+
+    const now = this.nowFn();
+    const targetAt = Math.min(now + delayMs, slot.guaranteedUntil - 10_000);
+    const waitMs = Math.max(1_000, targetAt - now);
+    this.keepaliveScheduledAt = now + waitMs;
+
+    this.warmTimer = setTimeout(() => {
+      this.warmTimer = null;
+      this.keepaliveScheduledAt = null;
+      void this.runKeepaliveOnce();
+    }, waitMs);
+    const timerHandle = this.warmTimer as unknown as { unref?: () => void };
+    timerHandle.unref?.();
+  }
+
+  /**
+   * 对当前活跃路由执行单次低成本保活重放（maxTokens: 1），供定时器或单测调用
+   */
+  async runKeepaliveOnce(): Promise<boolean> {
+    if (!this.activeRouteKey) return false;
+    const slot = this.routes.get(this.activeRouteKey);
+    if (!slot || !this.canScheduleKeepalive(slot) || !slot.lastReplayClient || !slot.lastReplayOptions) {
+      return false;
+    }
+    const client = slot.lastReplayClient;
+    const baseOpts = slot.lastReplayOptions;
+    slot.keepaliveUsed++;
+
+    const ac = new AbortController();
+    this.warmAbort = ac;
+    const timeout = setTimeout(() => ac.abort(), WARM_REQUEST_TIMEOUT_MS);
+    let promptTokens = 0;
+    let cachedInputTokens = 0;
+    let cacheCreationInputTokens = 0;
+
+    try {
+      for await (const ev of client.streamChat({
+        ...baseOpts,
+        maxTokens: 1,
+        temperature: 0,
+        isKeepalive: true,
+        signal: ac.signal,
+      })) {
+        if (ev.type === "usage") {
+          promptTokens = ev.usage.promptTokens;
+          cachedInputTokens = ev.usage.cachedInputTokens ?? 0;
+          cacheCreationInputTokens = ev.usage.cacheCreationInputTokens ?? 0;
+        }
+      }
+      if (ac.signal.aborted) return false;
+      this.recordResponseUsage({
+        client,
+        options: baseOpts,
+        resolvedTtl: baseOpts.cacheTtl ?? "5m",
+        promptTokens,
+        cachedInputTokens,
+        cacheCreationInputTokens,
+        isKeepalive: true,
+      });
+      log.debug("Prompt Cache 保活完成", {
+        provider: slot.route.provider,
+        model: baseOpts.model,
+        cachedInputTokens,
+        used: slot.keepaliveUsed,
+        budget: this.config.maxIdleWarms,
+      });
+      return cachedInputTokens > 0;
+    } catch (err) {
+      if (!ac.signal.aborted) {
+        log.debug("Prompt Cache 保活请求失败（静默忽略）", {
+          provider: slot.route.provider,
+          model: baseOpts.model,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return false;
+    } finally {
+      clearTimeout(timeout);
+      if (this.warmAbort === ac) {
+        this.warmAbort = null;
+      }
+    }
+  }
+
+  /**
+   * 获取指定模型（或当前活跃路由）的缓存快照
+   */
+  getSnapshot(modelOrNow?: string | number, maybeNow?: number): PromptCacheSnapshot {
+    const modelArg = typeof modelOrNow === "string" ? modelOrNow : undefined;
+    const now = typeof modelOrNow === "number" ? modelOrNow : (maybeNow ?? this.nowFn());
+    const slot = modelArg
+      ? this.routes.get(this.resolveRoute(modelArg).routeKey)
+      : this.activeRouteKey
+        ? this.routes.get(this.activeRouteKey)
+        : undefined;
+
+    if (!slot) {
+      return {
+        state: "unknown",
+        routeKey: "",
+        provider: "",
+        model: modelArg ?? "",
+        policyKind: null,
+        tier: null,
+        ttlSetting: this.config.ttl,
+        adaptiveUpgraded: false,
+        guaranteedUntil: null,
+        remainingMs: 0,
+        lastTouchedAt: null,
+        lastCachedTokens: 0,
+        lastCacheWriteTokens: 0,
+        lastPromptTokens: 0,
+        keepaliveEnabled: this.config.keepalive && this.humanPaced && this.config.ttl !== "off",
+        keepaliveScheduledAt: null,
+        keepaliveUsed: 0,
+        keepaliveBudget: this.config.maxIdleWarms,
+        keepaliveDisabledReason: null,
+        trackedRoutes: this.routes.size,
+      };
+    }
+
+    let state: PromptCacheState = "unknown";
+    let remainingMs = 0;
+    if (slot.policy.kind === "local_vram") {
+      state = "local";
+    } else if (slot.guaranteedUntil !== null) {
+      if (now < slot.guaranteedUntil) {
+        state = "warm";
+        remainingMs = slot.guaranteedUntil - now;
+      } else {
+        state = "cold";
+      }
+    }
+
+    const isActive = this.activeRouteKey === slot.route.routeKey;
+    return {
+      state,
+      routeKey: slot.route.routeKey,
+      provider: slot.route.provider,
+      model: slot.route.model,
+      policyKind: slot.policy.kind,
+      tier: slot.tier,
+      ttlSetting: this.config.ttl,
+      adaptiveUpgraded: slot.adaptiveUpgraded,
+      guaranteedUntil: slot.guaranteedUntil,
+      remainingMs,
+      lastTouchedAt: slot.lastTouchedAt,
+      lastCachedTokens: slot.lastCachedTokens,
+      lastCacheWriteTokens: slot.lastCacheWriteTokens,
+      lastPromptTokens: slot.lastPromptTokens,
+      keepaliveEnabled:
+        this.config.keepalive &&
+        this.humanPaced &&
+        this.config.ttl !== "off" &&
+        slot.policy.allowKeepalive,
+      keepaliveScheduledAt: isActive ? this.keepaliveScheduledAt : null,
+      keepaliveUsed: slot.keepaliveUsed,
+      keepaliveBudget: this.config.maxIdleWarms,
+      keepaliveDisabledReason: slot.disabledReason,
+      trackedRoutes: this.routes.size,
+    };
+  }
+}
+
+/**
+ * 格式化 Prompt Cache 状态摘要（供 /context 展示）
+ */
+export function formatPromptCacheStatusLine(snap: PromptCacheSnapshot): string {
+  const fmtDur = (ms: number): string => {
+    const sec = Math.max(0, Math.round(ms / 1000));
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return m > 0 ? `${m}m${String(s).padStart(2, "0")}s` : `${s}s`;
+  };
+  const fmtTok = (n: number): string =>
+    n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+
+  if (snap.ttlSetting === "off") {
+    return "Prompt Cache: OFF（已在配置中关闭）";
+  }
+  if (snap.state === "local") {
+    return "Prompt Cache: LOCAL（本地推理节点按显存淘汰，无需时钟保活）";
+  }
+  if (snap.state === "unknown") {
+    return `Prompt Cache: 待激活（策略=${snap.ttlSetting}${snap.keepaliveEnabled ? ` · 保活上限 ${snap.keepaliveBudget}次/轮` : ""}）`;
+  }
+
+  const stateLabel =
+    snap.state === "warm"
+      ? `WARM（剩余 ${fmtDur(snap.remainingMs)}）`
+      : "COLD（已过期，下轮将重建前缀）";
+  const tierHint =
+    snap.policyKind === "anthropic_explicit" && snap.ttlSetting === "auto"
+      ? snap.adaptiveUpgraded
+        ? "(auto→1h)"
+        : "(auto:5m起步)"
+      : "";
+  const parts = [
+    `Prompt Cache: ${stateLabel}`,
+    `档位=${snap.tier ?? "?"}${tierHint}`,
+  ];
+  if (snap.lastCachedTokens > 0) {
+    parts.push(`上步命中=${fmtTok(snap.lastCachedTokens)}`);
+  } else if (snap.lastCacheWriteTokens > 0) {
+    parts.push(`上步写入=${fmtTok(snap.lastCacheWriteTokens)}`);
+  }
+  if (snap.keepaliveDisabledReason) {
+    parts.push(`保活=已停用(${snap.keepaliveDisabledReason})`);
+  } else if (snap.keepaliveEnabled) {
+    parts.push(`保活=${snap.keepaliveUsed}/${snap.keepaliveBudget}`);
+  }
+  return parts.join(" · ");
+}
+
+/**
+ * 零侵入 Prompt Cache 生命周期装饰器（与 HealthObservingLLMClient / FallbackLLMClient 同构）
+ */
+export class PromptCacheObservingLLMClient implements LLMClient {
+  constructor(
+    public readonly inner: LLMClient,
+    public readonly cacheManager: PromptCacheManager,
+  ) {}
+
+  listModels(): Promise<ModelInfo[]> {
+    return this.inner.listModels ? this.inner.listModels() : Promise.resolve([]);
+  }
+
+  async *streamChat(options: StreamChatOptions): AsyncGenerator<StreamEvent> {
+    const isKeepalive = Boolean(options.isKeepalive);
+    const isMain = options.purpose !== "fast" && !isOneShotRequest(options.messages, options.tools);
+    const resolvedTtl = this.cacheManager.resolveRequestCacheTtl(options);
+
+    if (isMain && !isKeepalive) {
+      this.cacheManager.onMainRequestStart(options.model, false);
+    }
+
+    let promptTokens = 0;
+    let cachedInputTokens = 0;
+    let cacheCreationInputTokens = 0;
+    let sawUsage = false;
+
+    for await (const ev of this.inner.streamChat({
+      ...options,
+      cacheTtl: resolvedTtl,
+    })) {
+      if (ev.type === "usage") {
+        sawUsage = true;
+        promptTokens = ev.usage.promptTokens;
+        cachedInputTokens = ev.usage.cachedInputTokens ?? 0;
+        cacheCreationInputTokens = ev.usage.cacheCreationInputTokens ?? 0;
+      }
+      yield ev;
+    }
+
+    if (isMain && !isKeepalive && sawUsage && !options.signal?.aborted) {
+      this.cacheManager.recordResponseUsage({
+        client: this.inner,
+        options,
+        resolvedTtl,
+        promptTokens,
+        cachedInputTokens,
+        cacheCreationInputTokens,
+        isKeepalive: false,
+      });
+    }
+  }
+}
+
+/** 沿装饰器链递归提取 PromptCacheManager */
+export function getPromptCacheManager(
+  client: LLMClient | undefined,
+): PromptCacheManager | undefined {
+  let cursor: unknown = client;
+  const seen = new Set<unknown>();
+  while (cursor && typeof cursor === "object" && !seen.has(cursor)) {
+    seen.add(cursor);
+    if (cursor instanceof PromptCacheObservingLLMClient) {
+      return cursor.cacheManager;
+    }
+    cursor = "inner" in cursor ? (cursor as { inner?: unknown }).inner : undefined;
+  }
+  return undefined;
+}

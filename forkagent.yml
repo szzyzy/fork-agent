@@ -52,6 +52,14 @@ context:
   # 压缩时原样保留的最近消息条数（自动对齐到干净的 user 边界）
   keep_recent_messages: 6
 
+prompt_cache:
+  # auto（默认：人机交互 5m 起步、首次空闲停顿 >5m 自动升 1h；无头/子代理固定 5m）| 5m | 1h | off
+  ttl: auto
+  # 空闲/长工具执行期在 5/6 TTL 自动低成本保活（maxTokens=1，每轮最多 3 次，连续 2 次未命中自动停用）
+  keepalive: true
+  max_idle_warms: 3
+  min_warm_tokens: 4096
+
 hooks:
   # 内置 Hook 默认全开：bash-guard / secret-redactor / tool-output-spiller
   # 自定义扩展可放 hooks/*.ts（export default defineHook({...})），如需禁用可填名称列表：

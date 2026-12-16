@@ -1,0 +1,430 @@
+import { describe, expect, test } from "bun:test";
+import {
+  PromptCacheManager,
+  PromptCacheObservingLLMClient,
+  computeKeepaliveDelayMs,
+  formatPromptCacheStatusLine,
+  getPromptCacheManager,
+  isLocalBaseUrl,
+  isOneShotRequest,
+  parsePromptCacheTtlSetting,
+  resolveCachePolicy,
+  TTL_MS,
+  type PromptCacheRouteDescriptor,
+} from "../src/llm/prompt-cache.ts";
+import { toAnthropicPayload } from "../src/llm/protocols/anthropic.ts";
+import type {
+  LLMClient,
+  Message,
+  StreamChatOptions,
+  StreamEvent,
+  ToolDefinition,
+} from "../src/llm/types.ts";
+
+const SAMPLE_TOOL: ToolDefinition = {
+  name: "read",
+  description: "read a file",
+  parameters: { type: "object", properties: { path: { type: "string" } } },
+};
+
+const MULTI_TURN_MESSAGES: Message[] = [
+  { role: "system", content: "You are a helpful coding assistant." },
+  { role: "user", content: "List files" },
+  { role: "assistant", content: "Sure, reading..." },
+  { role: "user", content: "Now explain main.ts" },
+];
+
+function createStubClient(
+  handler: (opts: StreamChatOptions) => {
+    promptTokens: number;
+    cachedInputTokens?: number;
+    cacheCreationInputTokens?: number;
+  },
+): { client: LLMClient; calls: StreamChatOptions[] } {
+  const calls: StreamChatOptions[] = [];
+  const client: LLMClient = {
+    async *streamChat(options: StreamChatOptions): AsyncGenerator<StreamEvent> {
+      calls.push(options);
+      const usage = handler(options);
+      yield { type: "text_delta", delta: "ok" };
+      yield {
+        type: "usage",
+        usage: {
+          promptTokens: usage.promptTokens,
+          completionTokens: 1,
+          totalTokens: usage.promptTokens + 1,
+          cachedInputTokens: usage.cachedInputTokens ?? 0,
+          cacheCreationInputTokens: usage.cacheCreationInputTokens ?? 0,
+        },
+      };
+      yield { type: "done", finishReason: "stop" };
+    },
+  };
+  return { client, calls };
+}
+
+async function drain(gen: AsyncGenerator<StreamEvent>): Promise<void> {
+  for await (const _ev of gen) {
+    // consume
+  }
+}
+
+describe("Prompt Cache 策略与基础判定", () => {
+  test("isOneShotRequest 准确区分单轮辅助请求与主对话", () => {
+    expect(isOneShotRequest([{ role: "user", content: "summarize" }], undefined)).toBe(true);
+    expect(
+      isOneShotRequest(
+        [
+          { role: "system", content: "sys" },
+          { role: "user", content: "title" },
+        ],
+        [],
+      ),
+    ).toBe(true);
+    // 有工具定义视为多轮 Agent 主会话
+    expect(isOneShotRequest([{ role: "user", content: "hi" }], [SAMPLE_TOOL])).toBe(false);
+    // 包含 assistant 历史视为多轮会话
+    expect(isOneShotRequest(MULTI_TURN_MESSAGES, undefined)).toBe(false);
+  });
+
+  test("isLocalBaseUrl 与 resolveCachePolicy 识别 Anthropic / 自动前缀 / 本地推理节点", () => {
+    expect(isLocalBaseUrl("http://127.0.0.1:11434/v1")).toBe(true);
+    expect(isLocalBaseUrl("http://localhost:8000/v1")).toBe(true);
+    expect(isLocalBaseUrl("http://192.168.1.20:11434/v1")).toBe(true);
+    expect(isLocalBaseUrl("https://api.anthropic.com")).toBe(false);
+
+    expect(
+      resolveCachePolicy({
+        routeKey: "anth|anthropic|claude-sonnet-4",
+        provider: "anthropic",
+        api: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+        model: "claude-sonnet-4",
+      }).kind,
+    ).toBe("anthropic_explicit");
+
+    expect(
+      resolveCachePolicy({
+        routeKey: "ds|openai|deepseek-chat",
+        provider: "deepseek",
+        api: "openai",
+        baseUrl: "https://api.deepseek.com",
+        model: "deepseek-chat",
+      }).kind,
+    ).toBe("auto_prefix");
+
+    expect(
+      resolveCachePolicy({
+        routeKey: "ollama|openai|qwen3:32b",
+        provider: "ollama",
+        api: "openai",
+        baseUrl: "http://127.0.0.1:11434/v1",
+        model: "qwen3:32b",
+      }).kind,
+    ).toBe("local_vram");
+  });
+
+  test("computeKeepaliveDelayMs 与 parsePromptCacheTtlSetting 边界正确", () => {
+    expect(computeKeepaliveDelayMs(TTL_MS["5m"])).toBe(250_000);
+    expect(computeKeepaliveDelayMs(TTL_MS["30m"])).toBe(25 * 60 * 1000);
+    expect(computeKeepaliveDelayMs(TTL_MS["1h"])).toBe(50 * 60 * 1000);
+    expect(computeKeepaliveDelayMs(5_000)).toBeNull();
+
+    expect(parsePromptCacheTtlSetting("1H")).toBe("1h");
+    expect(parsePromptCacheTtlSetting("none")).toBe("off");
+    expect(parsePromptCacheTtlSetting("invalid", "5m")).toBe("5m");
+  });
+
+  test("Anthropic 线格式 toAnthropicPayload 严格遵循 cacheTtl (off / 5m / 1h)", () => {
+    const baseReq = {
+      model: "claude-sonnet-4",
+      messages: MULTI_TURN_MESSAGES,
+      tools: [SAMPLE_TOOL],
+    };
+
+    const offPayload = toAnthropicPayload({ ...baseReq, cacheTtl: "off" }) as Record<string, unknown>;
+    const offSystem = offPayload.system as Array<Record<string, unknown>>;
+    const offTools = offPayload.tools as Array<Record<string, unknown>>;
+    expect(offSystem[0]!.cache_control).toBeUndefined();
+    expect(offTools[0]!.cache_control).toBeUndefined();
+
+    const m5Payload = toAnthropicPayload({ ...baseReq, cacheTtl: "5m" }) as Record<string, unknown>;
+    const m5System = m5Payload.system as Array<Record<string, unknown>>;
+    expect(m5System[0]!.cache_control).toEqual({ type: "ephemeral" });
+
+    const h1Payload = toAnthropicPayload({ ...baseReq, cacheTtl: "1h" }) as Record<string, unknown>;
+    const h1System = h1Payload.system as Array<Record<string, unknown>>;
+    const h1Tools = h1Payload.tools as Array<Record<string, unknown>>;
+    expect(h1System[0]!.cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+    expect(h1Tools[0]!.cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+  });
+});
+
+describe("PromptCacheManager 多模型隔离、自适应升档与有界保活", () => {
+  const multiRouteResolver = (model: string): PromptCacheRouteDescriptor => {
+    if (model.startsWith("claude")) {
+      return {
+        routeKey: `anth|anthropic|https://api.anthropic.com|${model}`,
+        provider: "anthropic",
+        api: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+        model,
+      };
+    }
+    if (model.startsWith("ollama/")) {
+      return {
+        routeKey: `local|openai|http://127.0.0.1:11434/v1|${model}`,
+        provider: "ollama",
+        api: "openai",
+        baseUrl: "http://127.0.0.1:11434/v1",
+        model,
+      };
+    }
+    return {
+      routeKey: `ds|openai|https://api.deepseek.com|${model}`,
+      provider: "deepseek",
+      api: "openai",
+      baseUrl: "https://api.deepseek.com",
+      model,
+    };
+  };
+
+  test("One-shot 与 fast 辅助请求强制 cacheTtl=off，不污染主路由时钟", async () => {
+    let now = 1_000_000;
+    const { client, calls } = createStubClient(() => ({
+      promptTokens: 6000,
+      cacheCreationInputTokens: 6000,
+    }));
+    const mgr = new PromptCacheManager({
+      humanPaced: true,
+      resolveRoute: multiRouteResolver,
+      nowFn: () => now,
+    });
+    const observed = new PromptCacheObservingLLMClient(client, mgr);
+
+    await drain(
+      observed.streamChat({
+        model: "claude-sonnet-4",
+        messages: [{ role: "user", content: "生成标题" }],
+      }),
+    );
+    await drain(
+      observed.streamChat({
+        model: "claude-sonnet-4",
+        messages: MULTI_TURN_MESSAGES,
+        tools: [SAMPLE_TOOL],
+        purpose: "fast",
+      }),
+    );
+
+    expect(calls[0]!.cacheTtl).toBe("off");
+    expect(calls[1]!.cacheTtl).toBe("off");
+    expect(mgr.getSnapshot().state).toBe("unknown");
+    mgr.dispose();
+  });
+
+  test("ttl=auto 人机交互在首次停顿 >=5m 后自动从 5m 升档 1h；机器节奏始终保持 5m", async () => {
+    let now = 10_000_000;
+    const humanStub = createStubClient(() => ({
+      promptTokens: 8000,
+      cacheCreationInputTokens: 8000,
+    }));
+    const humanMgr = new PromptCacheManager({
+      config: { ttl: "auto", keepalive: true },
+      humanPaced: true,
+      resolveRoute: multiRouteResolver,
+      nowFn: () => now,
+    });
+    const humanClient = new PromptCacheObservingLLMClient(humanStub.client, humanMgr);
+
+    // 第 1 轮：5m 起步
+    await drain(
+      humanClient.streamChat({
+        model: "claude-sonnet-4",
+        messages: MULTI_TURN_MESSAGES,
+        tools: [SAMPLE_TOOL],
+      }),
+    );
+    expect(humanStub.calls[0]!.cacheTtl).toBe("5m");
+    expect(humanMgr.getSnapshot().adaptiveUpgraded).toBe(false);
+
+    // 停顿 2 分钟（<5m）：保持 5m，不破坏热前缀
+    now += 2 * 60 * 1000;
+    await drain(
+      humanClient.streamChat({
+        model: "claude-sonnet-4",
+        messages: MULTI_TURN_MESSAGES,
+        tools: [SAMPLE_TOOL],
+      }),
+    );
+    expect(humanStub.calls[1]!.cacheTtl).toBe("5m");
+    expect(humanMgr.getSnapshot().adaptiveUpgraded).toBe(false);
+
+    // 停顿 6 分钟（>=5m，旧 5m 已自然过期）：自动升档 1h
+    now += 6 * 60 * 1000;
+    await drain(
+      humanClient.streamChat({
+        model: "claude-sonnet-4",
+        messages: MULTI_TURN_MESSAGES,
+        tools: [SAMPLE_TOOL],
+      }),
+    );
+    expect(humanStub.calls[2]!.cacheTtl).toBe("1h");
+    expect(humanMgr.getSnapshot().adaptiveUpgraded).toBe(true);
+    expect(humanMgr.getSnapshot().tier).toBe("1h");
+    humanMgr.dispose();
+
+    // 机器节奏（humanPaced=false）：即使停顿 10 分钟仍保持 5m
+    let botNow = 20_000_000;
+    const botStub = createStubClient(() => ({
+      promptTokens: 8000,
+      cacheCreationInputTokens: 8000,
+    }));
+    const botMgr = new PromptCacheManager({
+      config: { ttl: "auto", keepalive: true },
+      humanPaced: false,
+      resolveRoute: multiRouteResolver,
+      nowFn: () => botNow,
+    });
+    const botClient = new PromptCacheObservingLLMClient(botStub.client, botMgr);
+    await drain(
+      botClient.streamChat({
+        model: "claude-sonnet-4",
+        messages: MULTI_TURN_MESSAGES,
+        tools: [SAMPLE_TOOL],
+      }),
+    );
+    botNow += 10 * 60 * 1000;
+    await drain(
+      botClient.streamChat({
+        model: "claude-sonnet-4",
+        messages: MULTI_TURN_MESSAGES,
+        tools: [SAMPLE_TOOL],
+      }),
+    );
+    expect(botStub.calls[1]!.cacheTtl).toBe("5m");
+    botMgr.dispose();
+  });
+
+  test("多模型切换（Claude -> DeepSeek -> Ollama -> Claude）按路由隔离热态与策略", async () => {
+    let now = 30_000_000;
+    const { client } = createStubClient(() => ({
+      promptTokens: 7000,
+      cachedInputTokens: 5000,
+    }));
+    const mgr = new PromptCacheManager({
+      config: { ttl: "1h", keepalive: false },
+      humanPaced: true,
+      resolveRoute: multiRouteResolver,
+      nowFn: () => now,
+    });
+    const observed = new PromptCacheObservingLLMClient(client, mgr);
+
+    // 1. Claude (1h)
+    await drain(
+      observed.streamChat({
+        model: "claude-sonnet-4",
+        messages: MULTI_TURN_MESSAGES,
+        tools: [SAMPLE_TOOL],
+      }),
+    );
+    expect(mgr.getSnapshot("claude-sonnet-4").tier).toBe("1h");
+    expect(mgr.getSnapshot("claude-sonnet-4").state).toBe("warm");
+
+    // 2. 切到 DeepSeek (auto_prefix 30m)
+    now += 60_000;
+    await drain(
+      observed.streamChat({
+        model: "deepseek-chat",
+        messages: MULTI_TURN_MESSAGES,
+        tools: [SAMPLE_TOOL],
+      }),
+    );
+    expect(mgr.getSnapshot().model).toBe("deepseek-chat");
+    expect(mgr.getSnapshot().policyKind).toBe("auto_prefix");
+    expect(mgr.getSnapshot().tier).toBe("30m");
+
+    // 3. 切到本地 Ollama (local_vram)
+    now += 60_000;
+    await drain(
+      observed.streamChat({
+        model: "ollama/qwen3:32b",
+        messages: MULTI_TURN_MESSAGES,
+        tools: [SAMPLE_TOOL],
+      }),
+    );
+    expect(mgr.getSnapshot().state).toBe("local");
+    expect(formatPromptCacheStatusLine(mgr.getSnapshot())).toContain("LOCAL");
+
+    // 4. 此时检查 Claude 路由仍在 1h 热窗内且完全隔离
+    const claudeSnap = mgr.getSnapshot("claude-sonnet-4");
+    expect(claudeSnap.state).toBe("warm");
+    expect(claudeSnap.remainingMs).toBe(TTL_MS["1h"] - 120_000);
+    expect(claudeSnap.trackedRoutes).toBe(3);
+    mgr.dispose();
+  });
+
+  test("有界保活（maxTokens=1、次数上限、连续 2 次未命中自动熔断、invalidate 清理）", async () => {
+    let now = 40_000_000;
+    let nextCachedTokens = 6000;
+    const { client, calls } = createStubClient(() => ({
+      promptTokens: 8000,
+      cachedInputTokens: nextCachedTokens,
+      cacheCreationInputTokens: nextCachedTokens > 0 ? 0 : 8000,
+    }));
+    const mgr = new PromptCacheManager({
+      config: { ttl: "1h", keepalive: true, maxIdleWarms: 3, minWarmTokens: 4096 },
+      humanPaced: true,
+      resolveRoute: multiRouteResolver,
+      nowFn: () => now,
+    });
+    const observed = new PromptCacheObservingLLMClient(client, mgr);
+
+    // 初始主请求激活缓存
+    await drain(
+      observed.streamChat({
+        model: "claude-sonnet-4",
+        messages: MULTI_TURN_MESSAGES,
+        tools: [SAMPLE_TOOL],
+      }),
+    );
+
+    // 第 1 次保活命中：maxTokens=1 & isKeepalive=true
+    now += 10_000;
+    const hit1 = await mgr.runKeepaliveOnce();
+    expect(hit1).toBe(true);
+    expect(calls[calls.length - 1]!.maxTokens).toBe(1);
+    expect(calls[calls.length - 1]!.isKeepalive).toBe(true);
+    expect(mgr.getSnapshot().keepaliveUsed).toBe(1);
+
+    // 第 2、3 次保活返回 0 命中 -> 触发连续 2 次真实未命中自动熔断
+    nextCachedTokens = 0;
+    now += 10_000;
+    expect(await mgr.runKeepaliveOnce()).toBe(false);
+    now += 10_000;
+    expect(await mgr.runKeepaliveOnce()).toBe(false);
+    expect(mgr.getSnapshot().keepaliveDisabledReason).toContain("连续 2 次");
+    expect(formatPromptCacheStatusLine(mgr.getSnapshot())).toContain("已停用");
+
+    // 熔断后不再触发保活
+    expect(await mgr.runKeepaliveOnce()).toBe(false);
+
+    // compact / clear 失效后重置热态
+    mgr.invalidate("compact");
+    expect(mgr.getSnapshot().state).toBe("unknown");
+    mgr.dispose();
+  });
+
+  test("getPromptCacheManager 沿多层装饰器链递归提取实例", () => {
+    const { client } = createStubClient(() => ({ promptTokens: 100 }));
+    const mgr = new PromptCacheManager();
+    const wrapped = new PromptCacheObservingLLMClient(client, mgr);
+    const outerWrapper: LLMClient & { inner: LLMClient } = {
+      inner: wrapped,
+      streamChat: (opts) => wrapped.streamChat(opts),
+    };
+    expect(getPromptCacheManager(outerWrapper)).toBe(mgr);
+    expect(getPromptCacheManager(client)).toBeUndefined();
+    mgr.dispose();
+  });
+});

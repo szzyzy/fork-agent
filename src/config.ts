@@ -38,6 +38,12 @@ import {
 } from "./config/preferences.ts";
 import { parseYaml, type YamlValue } from "./config/yaml.ts";
 import { MultiProviderLLMClient } from "./llm/multi-client.ts";
+import {
+  DEFAULT_PROMPT_CACHE_CONFIG,
+  parsePromptCacheTtlSetting,
+  type PromptCacheConfig,
+  type PromptCacheTtlSetting,
+} from "./llm/prompt-cache.ts";
 import type { ModelPricing } from "./llm/pricing.ts";
 import type { ProviderConfig } from "./llm/protocols/types.ts";
 import {
@@ -120,6 +126,8 @@ export interface AppConfig {
   contextCompactThreshold: number;
   /** 压缩时原样保留的最近消息条数（默认 6） */
   contextKeepRecent: number;
+  /** Prompt Cache 生命周期与多模型保活配置（forkagent.yml 的 prompt_cache） */
+  promptCache: PromptCacheConfig;
   /** 被禁用的上下文 Hook 名称列表 */
   disabledHooks: string[];
   /** 声明式工具权限规则（forkagent.yml 的 permissions.allow / permissions.deny） */
@@ -239,6 +247,12 @@ interface YamlConfigShape {
     max_tokens?: number;
     compact_threshold?: number;
     keep_recent_messages?: number;
+  };
+  prompt_cache?: {
+    ttl?: PromptCacheTtlSetting;
+    keepalive?: boolean;
+    max_idle_warms?: number;
+    min_warm_tokens?: number;
   };
   hooks?: {
     disabled?: string[];
@@ -382,6 +396,7 @@ function readYamlFile(filePath: string): YamlConfigShape {
   const skillsObj = asObject(parsed.skills);
   const sessionObj = asObject(parsed.session);
   const contextObj = asObject(parsed.context);
+  const promptCacheObj = asObject(parsed.prompt_cache);
   const hooksObj = asObject(parsed.hooks);
   const pluginsObj = asObject(parsed.plugins);
   const mcpObj = asObject(parsed.mcp);
@@ -537,6 +552,18 @@ function readYamlFile(filePath: string): YamlConfigShape {
       compact_threshold: asNumber(contextObj.compact_threshold),
       keep_recent_messages: asNumber(contextObj.keep_recent_messages),
     },
+    prompt_cache: {
+      ttl:
+        promptCacheObj.ttl !== undefined
+          ? parsePromptCacheTtlSetting(promptCacheObj.ttl)
+          : undefined,
+      keepalive:
+        typeof promptCacheObj.keepalive === "boolean"
+          ? promptCacheObj.keepalive
+          : undefined,
+      max_idle_warms: asNumber(promptCacheObj.max_idle_warms),
+      min_warm_tokens: asNumber(promptCacheObj.min_warm_tokens),
+    },
     hooks: {
       disabled: asStringArray(hooksObj.disabled),
     },
@@ -665,6 +692,14 @@ function mergeYamlConfigs(
       keep_recent_messages:
         override.context?.keep_recent_messages ??
         base.context?.keep_recent_messages,
+    },
+    prompt_cache: {
+      ttl: override.prompt_cache?.ttl ?? base.prompt_cache?.ttl,
+      keepalive: override.prompt_cache?.keepalive ?? base.prompt_cache?.keepalive,
+      max_idle_warms:
+        override.prompt_cache?.max_idle_warms ?? base.prompt_cache?.max_idle_warms,
+      min_warm_tokens:
+        override.prompt_cache?.min_warm_tokens ?? base.prompt_cache?.min_warm_tokens,
     },
     hooks: {
       disabled: override.hooks?.disabled ?? base.hooks?.disabled,
@@ -995,6 +1030,25 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     yamlCfg.context?.compact_threshold ?? DEFAULT_CONTEXT_COMPACT_THRESHOLD;
   const contextKeepRecent =
     yamlCfg.context?.keep_recent_messages ?? DEFAULT_CONTEXT_KEEP_RECENT;
+  const promptCache: PromptCacheConfig = {
+    ttl: yamlCfg.prompt_cache?.ttl ?? DEFAULT_PROMPT_CACHE_CONFIG.ttl,
+    keepalive:
+      yamlCfg.prompt_cache?.keepalive ?? DEFAULT_PROMPT_CACHE_CONFIG.keepalive,
+    maxIdleWarms: Math.max(
+      0,
+      Math.floor(
+        yamlCfg.prompt_cache?.max_idle_warms ??
+          DEFAULT_PROMPT_CACHE_CONFIG.maxIdleWarms,
+      ),
+    ),
+    minWarmTokens: Math.max(
+      0,
+      Math.floor(
+        yamlCfg.prompt_cache?.min_warm_tokens ??
+          DEFAULT_PROMPT_CACHE_CONFIG.minWarmTokens,
+      ),
+    ),
+  };
   const disabledHooks = yamlCfg.hooks?.disabled ?? [];
   const disabledPlugins = yamlCfg.plugins?.disabled ?? [];
   const pluginConfigs = yamlCfg.plugins?.configs ?? {};
@@ -1158,6 +1212,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     contextMaxTokens,
     contextCompactThreshold,
     contextKeepRecent,
+    promptCache,
     disabledHooks,
     permissions: {
       allow: Array.isArray(yamlCfg.permissions?.allow)

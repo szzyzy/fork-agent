@@ -19,7 +19,12 @@ const ANTHROPIC_THINKING_BUDGETS: Record<string, number> = {
   max: 32768,
 };
 
-const EPHEMERAL_CACHE_CONTROL = { type: "ephemeral" } as const;
+function buildCacheControl(
+  ttl: "5m" | "1h" | "off" | undefined,
+): { type: "ephemeral"; ttl?: "1h" } | undefined {
+  if (ttl === "off") return undefined;
+  return ttl === "1h" ? { type: "ephemeral", ttl: "1h" } : { type: "ephemeral" };
+}
 
 export function toAnthropicPayload(req: ChatRequest) {
   const systemParts: string[] = [];
@@ -96,31 +101,33 @@ export function toAnthropicPayload(req: ChatRequest) {
     }
   }
 
+  const cacheControl = buildCacheControl(req.cacheTtl);
+
   const tools =
     req.tools && req.tools.length > 0
       ? req.tools.map((t, idx, arr) => ({
           name: t.name,
           description: t.description,
           input_schema: t.parameters,
-          ...(idx === arr.length - 1
-            ? { cache_control: EPHEMERAL_CACHE_CONTROL }
+          ...(cacheControl && idx === arr.length - 1
+            ? { cache_control: cacheControl }
             : {}),
         }))
       : undefined;
 
   // 多轮对话中在最后一条 user 消息的最后一个内容块打 ephemeral 缓存断点（总计 ≤ 3 个断点，符合 Anthropic 4 断点上限）
-  if (messages.length >= 2) {
+  if (cacheControl && messages.length >= 2) {
     for (let i = messages.length - 1; i >= 0; i--) {
       const m = messages[i]!;
       if (m.role !== "user") continue;
       if (typeof m.content === "string" && m.content.length > 0) {
         m.content = [
-          { type: "text", text: m.content, cache_control: EPHEMERAL_CACHE_CONTROL },
+          { type: "text", text: m.content, cache_control: cacheControl },
         ];
       } else if (Array.isArray(m.content) && m.content.length > 0) {
         const last = m.content[m.content.length - 1] as Record<string, unknown>;
         if (last && typeof last === "object") {
-          last.cache_control = EPHEMERAL_CACHE_CONTROL;
+          last.cache_control = cacheControl;
         }
       }
       break;
@@ -133,7 +140,7 @@ export function toAnthropicPayload(req: ChatRequest) {
           {
             type: "text",
             text: systemParts.join("\n\n"),
-            cache_control: EPHEMERAL_CACHE_CONTROL,
+            ...(cacheControl ? { cache_control: cacheControl } : {}),
           },
         ]
       : undefined;

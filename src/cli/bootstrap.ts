@@ -16,6 +16,11 @@ import {
   FastModelHealthTracker,
   HealthObservingLLMClient,
 } from "../llm/health.ts";
+import {
+  getPromptCacheManager,
+  PromptCacheManager,
+  PromptCacheObservingLLMClient,
+} from "../llm/prompt-cache.ts";
 import type { LLMClient } from "../llm/types.ts";
 import { createLogger } from "../logger.ts";
 
@@ -68,9 +73,40 @@ export async function bootstrapRuntime(
   const fastHealthTracker = new FastModelHealthTracker({
     getFastModel: () => config.fastModel,
   });
-  const client = new HealthObservingLLMClient(
+  const promptCacheManager = new PromptCacheManager({
+    config: config.promptCache,
+    humanPaced: true,
+    resolveRoute: (model) => {
+      const trimmed = model.trim();
+      const slash = trimmed.indexOf("/");
+      let providerName = config.defaultProvider;
+      let bareModel = trimmed;
+      if (slash > 0) {
+        const prefix = trimmed.slice(0, slash).toLowerCase();
+        if (config.providers[prefix]) {
+          providerName = prefix;
+          bareModel = trimmed.slice(slash + 1);
+        }
+      }
+      const prov = config.providers[providerName];
+      const api = prov?.api ?? "openai";
+      const baseUrl = prov?.baseUrl ?? config.baseUrl;
+      return {
+        routeKey: `${providerName}|${api}|${baseUrl}|${bareModel}`,
+        provider: providerName,
+        api,
+        baseUrl,
+        model: bareModel,
+      };
+    },
+  });
+  const healthClient = new HealthObservingLLMClient(
     createLLMClientFromConfig(config),
     fastHealthTracker,
+  );
+  const client = new PromptCacheObservingLLMClient(
+    healthClient,
+    promptCacheManager,
   );
   const tools = createBuiltinRegistry();
   const hooks = new HookManager();
@@ -220,6 +256,7 @@ async function runRpcMode(
     uninstallGuards();
     process.off("SIGINT", onStop);
     process.off("SIGTERM", onStop);
+    getPromptCacheManager(rt.client)?.dispose();
     await rt.plugins.disposeAll();
   }
 }
@@ -264,6 +301,7 @@ async function runServeMode(
     });
   } finally {
     uninstallGuards();
+    getPromptCacheManager(rt.client)?.dispose();
     await rt.plugins.disposeAll();
   }
 }
@@ -272,14 +310,24 @@ async function runPrintMode(
   args: CliArgs,
   rt: BootstrappedRuntime,
 ): Promise<void> {
-  await runHeadlessPrintMode(args, rt);
+  getPromptCacheManager(rt.client)?.setHumanPaced(false);
+  try {
+    await runHeadlessPrintMode(args, rt);
+  } finally {
+    getPromptCacheManager(rt.client)?.dispose();
+  }
 }
 
 async function runGoalMode(
   args: CliArgs,
   rt: BootstrappedRuntime,
 ): Promise<void> {
-  await runHeadlessGoalMode(args, rt);
+  getPromptCacheManager(rt.client)?.setHumanPaced(false);
+  try {
+    await runHeadlessGoalMode(args, rt);
+  } finally {
+    getPromptCacheManager(rt.client)?.dispose();
+  }
 }
 
 async function runReplMode(
@@ -318,28 +366,32 @@ async function runReplMode(
     session = SessionTree.create(rt.sessionsDir, rt.config.cwd);
   }
 
-  await startRepl({
-    client: rt.client,
-    config: rt.config,
-    tools: rt.tools,
-    hooks: rt.hooks,
-    patterns: rt.patterns,
-    snapshots: rt.snapshots,
-    plugins: rt.plugins,
-    customHooks: rt.customHooks,
-    session,
-    sessionsDir: rt.sessionsDir,
-    debugMode: args.debugMode,
-    initialPattern: args.pattern,
-    initialMode: args.mode,
-    reloadOverrides: {
-      configPath: args.configPath,
-      prompt: args.promptProfile,
-      theme: args.noTheme ? NO_THEME_NAME : args.theme,
-      model: args.model,
-      fastModel: args.fastModel,
-    },
-  });
+  try {
+    await startRepl({
+      client: rt.client,
+      config: rt.config,
+      tools: rt.tools,
+      hooks: rt.hooks,
+      patterns: rt.patterns,
+      snapshots: rt.snapshots,
+      plugins: rt.plugins,
+      customHooks: rt.customHooks,
+      session,
+      sessionsDir: rt.sessionsDir,
+      debugMode: args.debugMode,
+      initialPattern: args.pattern,
+      initialMode: args.mode,
+      reloadOverrides: {
+        configPath: args.configPath,
+        prompt: args.promptProfile,
+        theme: args.noTheme ? NO_THEME_NAME : args.theme,
+        model: args.model,
+        fastModel: args.fastModel,
+      },
+    });
+  } finally {
+    getPromptCacheManager(rt.client)?.dispose();
+  }
 }
 
 const MODE_RUNNERS: Array<{
