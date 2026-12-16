@@ -12,6 +12,7 @@ import {
   createCodeOutlineTool,
   createFindReferencesTool,
   createFindSymbolTool,
+  invalidateCodeIndexFile,
 } from "./code-index.ts";
 import { createBatchReadTool } from "./batch-read.ts";
 import { createGitInfoTool } from "./git-info.ts";
@@ -150,6 +151,7 @@ export const writeTool: Tool = {
     }
     await mkdir(dirname(absPath), { recursive: true });
     const bytes = await Bun.write(absPath, args.content);
+    invalidateCodeIndexFile(absPath);
     const lineCount = args.content.split(/\r?\n/).length;
     const diag = runQuickSyntaxCheck(absPath, args.content);
 
@@ -298,6 +300,7 @@ export const editTool: Tool = {
     }
 
     await Bun.write(absPath, content);
+    invalidateCodeIndexFile(absPath);
     const diag = runQuickSyntaxCheck(absPath, content);
     return {
       output: diag
@@ -459,6 +462,10 @@ export const grepTool: Tool = {
         glob: { type: "string", description: "可选文件过滤模式（默认 **/*）" },
         regex: { type: "boolean", description: "是否按正则表达式匹配（默认 false）" },
         caseSensitive: { type: "boolean", description: "是否区分大小写（默认 true）" },
+        contextLines: {
+          type: "integer",
+          description: "可选：附带匹配行上下各 N 行上下文（0~5，默认 0），减少二次 read 往返",
+        },
         maxResults: { type: "integer", description: "最多返回匹配行数（默认 60）" },
       },
       required: ["pattern"],
@@ -472,6 +479,7 @@ export const grepTool: Tool = {
     const fileGlob = String(args.glob ?? "**/*").trim() || "**/*";
     const useRegex = Boolean(args.regex);
     const caseSensitive = args.caseSensitive !== false;
+    const contextLines = Math.min(5, Math.max(0, Math.floor(Number(args.contextLines) || 0)));
     const maxResults = Math.min(200, Math.max(1, Number(args.maxResults) || 60));
 
     let matcher: (line: string) => boolean;
@@ -491,6 +499,7 @@ export const grepTool: Tool = {
         (caseSensitive ? line : line.toLowerCase()).includes(needle);
     }
 
+    let matchCount = 0;
     const hits: string[] = [];
 
     // 兼容 path 直接指向单个文件（避免传给 Bun.Glob.scan 报 ENOTDIR）
@@ -501,6 +510,12 @@ export const grepTool: Tool = {
     } catch {
       return { output: `Error: 路径不存在: ${baseDir}`, isError: true };
     }
+
+    const formatLine = (displayPath: string, idx: number, raw: string, isMatch: boolean) => {
+      const clipped = raw.length > 220 ? `${raw.slice(0, 220)}…` : raw;
+      const sep = isMatch ? ":" : "-";
+      return `${displayPath}${sep}${idx + 1}${sep} ${clipped}`;
+    };
 
     const searchOneFile = async (abs: string, displayPath: string) => {
       const file = Bun.file(abs);
@@ -513,12 +528,39 @@ export const grepTool: Tool = {
       }
       if (text.includes("\x00")) return;
       const lines = text.split(/\r?\n/);
+      const matchedIndices: number[] = [];
       for (let i = 0; i < lines.length; i++) {
-        const line = lines[i]!;
-        if (matcher(line)) {
-          const clipped = line.length > 220 ? `${line.slice(0, 220)}…` : line;
-          hits.push(`${displayPath}:${i + 1}: ${clipped}`);
-          if (hits.length >= maxResults) return;
+        if (matcher(lines[i]!)) {
+          matchedIndices.push(i);
+          matchCount++;
+          if (matchCount >= maxResults) break;
+        }
+      }
+      if (matchedIndices.length === 0) return;
+      if (contextLines === 0) {
+        for (const idx of matchedIndices) {
+          hits.push(formatLine(displayPath, idx, lines[idx]!, true));
+        }
+        return;
+      }
+      // 带上下文行模式：自动合并相邻/重叠区间，命中行用 `:`、上下文行用 `-` 区分
+      const matchSet = new Set(matchedIndices);
+      const ranges: Array<[number, number]> = [];
+      for (const idx of matchedIndices) {
+        const start = Math.max(0, idx - contextLines);
+        const end = Math.min(lines.length - 1, idx + contextLines);
+        const prev = ranges[ranges.length - 1];
+        if (prev && start <= prev[1] + 1) {
+          prev[1] = Math.max(prev[1], end);
+        } else {
+          ranges.push([start, end]);
+        }
+      }
+      for (let r = 0; r < ranges.length; r++) {
+        const [start, end] = ranges[r]!;
+        if (hits.length > 0) hits.push("--");
+        for (let k = start; k <= end; k++) {
+          hits.push(formatLine(displayPath, k, lines[k]!, matchSet.has(k)));
         }
       }
     };
@@ -536,16 +578,20 @@ export const grepTool: Tool = {
           continue;
         }
         await searchOneFile(join(baseDir, rel), rel);
-        if (hits.length >= maxResults) break;
+        if (matchCount >= maxResults) break;
       }
     }
 
-    if (hits.length === 0) {
+    if (matchCount === 0) {
       return { output: `未找到包含 "${pattern}" 的匹配项。` };
     }
     const suffix =
-      hits.length >= maxResults ? `\n...（已达上限 ${maxResults} 条）` : "";
-    return { output: `${hits.join("\n")}${suffix}` };
+      matchCount >= maxResults ? `\n...（已达上限 ${maxResults} 条）` : "";
+    const { output } = spillLargeToolOutput(`${hits.join("\n")}${suffix}`, {
+      spillDir: join(ctx.cwd, ".forkagent", "tool-outputs"),
+      toolName: "grep",
+    });
+    return { output };
   },
 };
 

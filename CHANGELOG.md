@@ -2,6 +2,12 @@
 
 ## [2026-12-16]
 ### 新增
+- **权限多路径联防、连续状态多范式（`plan-execute` / `reflexion`）、溢出日志生命周期 GC 与语义检索增强**（`src/agent/permission-engine.ts`、`src/agent/patterns/{plan-execute,reflexion}.ts`、`src/tools/{output-spill,code-index,builtin}.ts`、`src/cli/entry-commands.ts`、`README.md`、`docs/{USER_GUIDE,SUBAGENT_GUIDE,ARCHITECTURE_AND_DESIGN}.md`、`tests/pattern-security-and-tools.test.ts`）：
+  - **`PermissionEngine` 多路径逐项校验与派生读工具等效联防**：补齐 `batch_read` 多文件逐项权限检查（精确归因违规目标与项目外标记及 `user_override` 审计记录），并将 `read(...)` 规则自动等效覆盖 `batch_read`、`code_outline`、`find_symbol`、`find_references`、`grep`、`glob` 与 `lsp_*`，彻底封堵换工具读取受保护文件（如 `.env*` / `secrets/*`）的绕过漏洞；
+  - **上下文连续与缓存友好的 `plan-execute` 范式升级**：Planner 自动吸收前序多轮对话背景；Executor 改为在共享递增消息链上推进（直接复用前序步骤已读文件内容与 Prompt Cache 前缀，消除跨步重复 `read`），遇错时携带真实报错工具证据触发 Re-planner，并在落盘时剥离内部合成步骤导航消息保持 `SessionTree` 干净；
+  - **证据驱动与磁盘状态一致的 `reflexion` 范式升级**：自动从工具轨迹提炼客观执行证据（修改文件、执行命令、未消除报错）提交 Critic 审查防“口头虚报完工”；当前序轮次发生真实磁盘写入时保持跨轮工具轨迹连续增量修复（消除“磁盘已改但上下文回退失忆”的分裂缺陷），同时保护中途取消时不丢失上一轮有效回复；
+  - **防碰撞幂等工具输出溢出与过期日志自动 GC**：`spillLargeToolOutput` 采用 `时间戳+PID+递增序号` 消除并发只读波次同毫秒文件名覆盖，并增加已落盘幂等检测杜绝 `afterTool` 二次重复截断；新增 `pruneExpiredToolOutputs` 接入启动清理（按保留天数 + 最多 200 文件双上界回收 `.forkagent/tool-outputs/`）；
+  - **语义索引写后即时刷新与 `grep` 上下文行增强**：`write`/`edit` 落盘后主动失效 `code-index` 对应缓存（修复同毫秒同字节长度改写返回陈旧符号及跨子目录 `relPath` 漂移问题，并支持 `AbortSignal` 即时中断）；`grep` 新增 `contextLines`（`0~5`）自动合并重叠上下文区间并接入溢出保护；同步更新全套用户与架构文档。
 - **Agent 核心执行力五大架构升级（写后陈旧 `read` 感知失效、四级抗漂移确定性 `edit`、波次屏障并发调度、子代理只读/计费闭环与 RPC 权限对齐）**（`src/agent/{context-pipeline,loop,builtin-hooks,runtime}.ts`、`src/tools/{builtin,diagnostics}.ts`、`src/subagent/{types,runner,worktree}.ts`、`src/plugin/subagent-plugin.ts`、`src/rpc/engine.ts`、`src/cli/{bootstrap,headless,repl-turn-pipeline}.ts`、`src/config.ts`、`docs/RPC_GUIDE.md`、`tests/agent-execution-upgrades.test.ts`）：
   - **写后陈旧 `read` 感知折叠与热缓存安全提醒（`ContextPipeline`）**：新增统一路径归一化 `normalizeContextPath`（对齐 `./`、`\\`、重复 `/` 与 `<cwd>/`），自动追踪每次成功 `write`/`edit`；冷态/高压力时自动折叠早于文件修改的过期 `read` 输出释放旧行号噪声，热态低压力时保持历史消息 100% 不改写保护 Append-Only KV Cache，同时仅在末尾新 `user` 消息挂载 `<stale_reads_notice>` 防止模型盲拷旧行号二次编辑失败；
   - **表驱动四级确定性抗漂移 `edit` 匹配引擎（`matchAndApplyEdit`）**：前置拦截 `oldText === newText` 无实质修改写盘；依次执行 L1 精确匹配 → L2 CRLF 换行自适应 → L3 行尾不可见空白归一与块级恒定缩进偏移对齐（基于公共前导空白重定基线自动同幅补偿 `newText`，防二次叠缩进与内层嵌套坍塌）→ L4 `read` 连续行号前缀（`12:   ...`）安全自剥离（严格校验连续递增行号，绝不误剥 `200: "OK"` 等对象/YAML 数字键）；全层级遵循多处命中零猜测铁律并报精确行号；

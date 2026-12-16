@@ -81,7 +81,43 @@ interface CompiledRuleIndex {
 }
 
 const WRITE_TOOL_NAMES = new Set(["write", "edit", "bash"]);
-const PATH_TOOL_NAMES = new Set(["write", "edit", "read", "glob", "grep"]);
+const PATH_TOOL_NAMES = new Set([
+  "write",
+  "edit",
+  "read",
+  "batch_read",
+  "glob",
+  "grep",
+  "code_outline",
+  "find_symbol",
+  "find_references",
+  "lsp_definition",
+  "lsp_references",
+  "lsp_hover",
+  "lsp_symbols",
+  "lsp_call_hierarchy",
+  "lsp_diagnostics",
+]);
+
+/**
+ * 具备读文件/读源码语义的派生只读工具集：
+ * 用户配置 `deny: ["read(.env*)", "read(secrets/*)"]`（或人工 override `read(...)`）时，
+ * 自动等效覆盖 `batch_read`、`code_outline`、`grep(path=...)`、`lsp_*` 等路径工具，彻底封堵换工具绕过。
+ */
+const READ_EQUIVALENT_TOOLS = new Set([
+  "batch_read",
+  "glob",
+  "grep",
+  "code_outline",
+  "find_symbol",
+  "find_references",
+  "lsp_definition",
+  "lsp_references",
+  "lsp_hover",
+  "lsp_symbols",
+  "lsp_call_hierarchy",
+  "lsp_diagnostics",
+]);
 const IGNORED_SCAN_DIRS = new Set([
   "node_modules",
   ".git",
@@ -164,17 +200,50 @@ export function analyzeProjectPath(rawPath: string, cwd: string): PathAnalysis {
   };
 }
 
-function extractRawTarget(call: ToolCall): { raw: string; isPathTool: boolean } {
+interface ExtractedTargetItem {
+  raw: string;
+  isPathTool: boolean;
+}
+
+function extractRawTargets(call: ToolCall): ExtractedTargetItem[] {
   const argsText = call.arguments || "";
   if (call.name === "bash") {
     try {
       const parsed = JSON.parse(argsText || "{}") as Record<string, unknown>;
-      return {
-        raw: typeof parsed.command === "string" ? parsed.command.trim() : "",
-        isPathTool: false,
-      };
+      return [
+        {
+          raw: typeof parsed.command === "string" ? parsed.command.trim() : "",
+          isPathTool: false,
+        },
+      ];
     } catch {
-      return { raw: argsText, isPathTool: false };
+      return [{ raw: argsText, isPathTool: false }];
+    }
+  }
+  if (call.name === "batch_read") {
+    try {
+      const parsed = JSON.parse(argsText || "{}") as Record<string, unknown>;
+      const items: ExtractedTargetItem[] = [];
+      if (Array.isArray(parsed.files)) {
+        for (const entry of parsed.files) {
+          if (entry && typeof entry === "object") {
+            const p = (entry as Record<string, unknown>).path;
+            if (typeof p === "string" && p.trim()) {
+              items.push({ raw: p.trim(), isPathTool: true });
+            }
+          }
+        }
+      }
+      if (Array.isArray(parsed.paths)) {
+        for (const p of parsed.paths) {
+          if (typeof p === "string" && p.trim()) {
+            items.push({ raw: p.trim(), isPathTool: true });
+          }
+        }
+      }
+      return items.length > 0 ? items : [{ raw: "", isPathTool: true }];
+    } catch {
+      return [{ raw: argsText.trim(), isPathTool: true }];
     }
   }
   if (PATH_TOOL_NAMES.has(call.name)) {
@@ -186,12 +255,12 @@ function extractRawTarget(call: ToolCall): { raw: string; isPathTool: boolean } 
           : typeof parsed.file_path === "string"
             ? parsed.file_path
             : "";
-      return { raw: p.trim(), isPathTool: true };
+      return [{ raw: p.trim(), isPathTool: true }];
     } catch {
-      return { raw: argsText.trim(), isPathTool: true };
+      return [{ raw: argsText.trim(), isPathTool: true }];
     }
   }
-  return { raw: argsText, isPathTool: false };
+  return [{ raw: argsText, isPathTool: false }];
 }
 
 function findMatchedRule(
@@ -209,7 +278,13 @@ function findMatchedRule(
     }
     return null;
   };
-  return testList(index.byTool.get(toolName)) ?? testList(index.wildcard);
+  const direct = testList(index.byTool.get(toolName));
+  if (direct) return direct;
+  if (READ_EQUIVALENT_TOOLS.has(toolName)) {
+    const readEquiv = testList(index.byTool.get("read"));
+    if (readEquiv) return readEquiv;
+  }
+  return testList(index.wildcard);
 }
 
 export interface PermissionEngineOptions {
@@ -438,17 +513,25 @@ export class PermissionEngine {
   ): PermissionCheckResult {
     const t0 = performance.now();
     const { allowIndex, denyIndex, overrideIndex } = this.ensureCompiled();
-    const extracted = extractRawTarget(call);
-    const pathInfo = extracted.isPathTool
-      ? analyzeProjectPath(extracted.raw, this.cwd)
-      : { relation: "non_path" as PathRelation, normalized: extracted.raw, isSensitive: false };
+    const extractedList = extractRawTargets(call);
+    const evaluatedTargets = extractedList.map((extracted) => {
+      const pathInfo = extracted.isPathTool
+        ? analyzeProjectPath(extracted.raw, this.cwd)
+        : {
+            relation: "non_path" as PathRelation,
+            normalized: extracted.raw,
+            isSensitive: false,
+          };
+      const matchTargets: string[] = [];
+      if (pathInfo.normalized) matchTargets.push(pathInfo.normalized);
+      if (extracted.raw && extracted.raw !== pathInfo.normalized) {
+        matchTargets.push(extracted.raw.replace(/^\.\//, ""));
+      }
+      if (matchTargets.length === 0) matchTargets.push("");
+      return { extracted, pathInfo, matchTargets };
+    });
 
-    const matchTargets: string[] = [];
-    if (pathInfo.normalized) matchTargets.push(pathInfo.normalized);
-    if (extracted.raw && extracted.raw !== pathInfo.normalized) {
-      matchTargets.push(extracted.raw.replace(/^\.\//, ""));
-    }
-    if (matchTargets.length === 0) matchTargets.push("");
+    let activeTarget = evaluatedTargets[0]!;
 
     const finalize = (
       action: PermissionCheckAction,
@@ -458,6 +541,7 @@ export class PermissionEngine {
       guardTriggered?: boolean,
     ): PermissionCheckResult => {
       const elapsedMs = Number((performance.now() - t0).toFixed(3));
+      const { extracted, pathInfo } = activeTarget;
       if (opts?.recordAudit) {
         this.decisionCounts.total++;
         const counterKey: Record<PermissionCheckAction, "accepted" | "rejected" | "asked"> = {
@@ -492,25 +576,48 @@ export class PermissionEngine {
       };
     };
 
-    const matchedOverride = findMatchedRule(overrideIndex, call.name, matchTargets);
-    if (matchedOverride) {
+    // 逐项目标检查：任一未获人工 override 覆盖的目标命中 deny 规则即硬拦截（精确指向违规目标）
+    let rescuedOverrideRule: string | null = null;
+    let rescuedOverrideTarget: (typeof evaluatedTargets)[number] | null = null;
+    for (const item of evaluatedTargets) {
+      const ov = findMatchedRule(overrideIndex, call.name, item.matchTargets);
+      if (ov) {
+        if (!rescuedOverrideRule) {
+          rescuedOverrideRule = ov;
+          rescuedOverrideTarget = item;
+        }
+        continue;
+      }
+      const matchedDeny = findMatchedRule(denyIndex, call.name, item.matchTargets);
+      if (matchedDeny) {
+        activeTarget = item;
+        return finalize(
+          "deny",
+          "deny_rule",
+          `[权限规则拒绝] 工具 "${call.name}" 的目标 "${item.pathInfo.normalized || item.extracted.raw}" 命中了 deny 规则 "${matchedDeny}"，已拦截。`,
+          matchedDeny,
+        );
+      }
+    }
+
+    if (rescuedOverrideRule && rescuedOverrideTarget) {
+      activeTarget = rescuedOverrideTarget;
       return finalize(
         "allow",
         "user_override",
-        `命中本会话人工授权范围 "${matchedOverride}"，覆盖拦截直接放行。`,
-        matchedOverride,
+        `命中本会话人工授权范围 "${rescuedOverrideRule}"，覆盖拦截直接放行。`,
+        rescuedOverrideRule,
       );
     }
 
-    const matchedDeny = findMatchedRule(denyIndex, call.name, matchTargets);
-    if (matchedDeny) {
-      return finalize(
-        "deny",
-        "deny_rule",
-        `[权限规则拒绝] 工具 "${call.name}" 命中了 deny 规则 "${matchedDeny}"，已拦截。`,
-        matchedDeny,
-      );
+    const outsideTarget = evaluatedTargets.find(
+      (t) => t.pathInfo.relation === "outside_project",
+    );
+    if (outsideTarget) {
+      activeTarget = outsideTarget;
     }
+
+    const { extracted, pathInfo } = activeTarget;
 
     const baseMode = this.getModeFn();
     const isTurnGuarded = opts?.modeOverride === undefined && this.turnModeOverride !== null;
@@ -559,13 +666,19 @@ export class PermissionEngine {
       );
     }
 
-    const matchedAllow = findMatchedRule(allowIndex, call.name, matchTargets);
-    if (matchedAllow) {
+    // 多目标工具（如 batch_read）要求所有目标均命中 allow 规则才在 ask 模式下免审批
+    let firstAllowRule: string | null = null;
+    const allAllowedByRule = evaluatedTargets.every((item) => {
+      const hit = findMatchedRule(allowIndex, call.name, item.matchTargets);
+      if (hit && !firstAllowRule) firstAllowRule = hit;
+      return Boolean(hit);
+    });
+    if (allAllowedByRule && firstAllowRule) {
       return finalize(
         "allow",
         "allow_rule",
-        `命中 allow 规则 "${matchedAllow}"，ask 模式下免审批放行。`,
-        matchedAllow,
+        `命中 allow 规则 "${firstAllowRule}"，ask 模式下免审批放行。`,
+        firstAllowRule,
       );
     }
 

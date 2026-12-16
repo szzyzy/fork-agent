@@ -15,9 +15,9 @@ ForkAgent 的 Subagent 系统以标准插件 `subagent`（`src/plugin/subagent-p
 
 | 角色名 | Backend | 默认模型 / 命令 | 定位 |
 | :--- | :--- | :--- | :--- |
-| `researcher` | `native` | `fast`（小脑模型） | 只读代码库调研（仅授权 `read` + `bash`） |
+| `researcher` | `native` | `fast`（小脑模型） | 只读代码库调研（默认 `readOnly: true` 硬隔离，自动拦截非只读 `bash`） |
 | `coder` | `native` | `main`（主模型） | 全功能代码编写与测试（推荐搭配 `worktree: true`） |
-| `reviewer` | `native` | `main`（主模型） | 只读代码审查专家（找 bug、架构风险、边界条件） |
+| `reviewer` | `native` | `main`（主模型） | 只读代码审查专家（默认 `readOnly: true` 硬隔离，找 bug、架构风险、边界条件） |
 | `claude` | `cli` | `claude -p "{{task}}" --output-format json` | Claude Code 无头模式（自动解析 JSON `result` 字段） |
 | `codex` | `cli` | `codex exec "{{task}}"` | OpenAI Codex CLI |
 | `gemini` | `cli` | `gemini -p "{{task}}"` | Gemini CLI |
@@ -36,7 +36,8 @@ subagents:
     description: 专注认证鉴权、注入漏洞与密钥泄露的只读审计子代理
     prompt: review          # 复用 prompts/review.md；也可用 system_prompt 内联写死
     model: main             # 支持 "main" / "fast" / 具体模型名（如 auto/deepseek-v4-pro）
-    tools: [read, bash]     # 工具白名单
+    readOnly: true          # 强制只读隔离：自动剔除写工具并拦截非只读 bash 命令
+    tools: [read, grep, glob, code_outline, bash]
     max_steps: 8
     timeout_ms: 90000
 
@@ -90,8 +91,9 @@ subagents:
 1. 自动在 `.forkagent/worktrees/<agent>-<ts>` 基于当前 `HEAD` 创建独立工作目录和分支 `subagent/<agent>-<ts>`。
 2. 无论是 `native` 还是外部 `cli` 子代理，其 `cwd` 都会自动切到该隔离目录，**不会污染主工作区，也不会与并发子代理互相覆盖文件**。
 3. 执行结束后：
-   - **无文件改动**（如纯只读调研）：自动销毁 worktree 和临时分支，零残留。
+   - **无文件改动**（如纯只读调研；内部 `.forkagent/tool-outputs/` 溢出日志会自动忽略）：自动销毁 worktree 和临时分支，零残留。
    - **有代码改动**：保留分支和目录，并在返回结果中附上分支名、`git status --short` / `git diff --stat` 与 `git diff HEAD..<branch>` 审查提示。
+4. **独立缓存通道与费用统一入账**：原生子代理使用独立 `purpose: "subagent"` 缓存粘性槽位（绝不干扰主会话 Prompt Cache 时钟），同时每步 Token 与预估 USD 成本会自动汇总至返回卡片并落盘 `.forkagent/traces/subagents.jsonl`，纳入 `/usage` 与 `BudgetGuard` 每日预算熔断保护。
 
 ---
 

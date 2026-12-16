@@ -32,9 +32,9 @@ ForkAgent 将**思考与执行拓扑**抽象为可插拔的 `AgentPattern`，与
 | `/pattern <name> <任务>` | 单次以指定范式运行任务，不改变会话默认范式 |
 
 ### 内置 4 大范式
-1. **`react`（默认）**：标准 `Reason → Tool → Observe` 单循环，响应最快，适合日常问答与快速修改。
-2. **`plan-execute`**：Planner 先生成结构化步骤清单 → Executor 逐项推进 → 某步工具报错时自动触发 Re-planner 修订剩余步骤。
-3. **`reflexion`**：Actor 产出初版 → Critic（小脑）按 1~10 打分挑刺 → 未达阈值将根因浓缩为反思记忆喂给下一轮 Actor 重写。支持参数：
+1. **`react`（默认）**：事件驱动 `Reason → Wave-Barrier Parallel Tools → Observe` 循环，连续只读工具（含经校验的只读 `bash`）自动按有界并发波次提速，写工具严格独占屏障保序，适合日常问答与高效改码。
+2. **`plan-execute`**：Planner 结合前序多轮对话背景拆解结构化步骤清单 → Executor 在**共享递增消息链**上逐项推进（自动复用前序步骤已 `read` 的源码与 Prompt Cache 前缀，零重复读文件）→ 遇阻时携带真实失败工具与报错证据触发 Re-planner 动态修订剩余步骤。
+3. **`reflexion`**：Actor 产出方案与代码 → Critic（小脑）结合**客观工具执行证据**（实际修改文件、验证命令与未消除报错）按 1~10 打分挑刺 → 未达阈值时：若已发生磁盘写入则保持工具状态连续增量修复（防“磁盘已改、上下文失忆”），纯文本/只读任务则携带反思记忆干净重写。支持参数：
    ```text
    /pattern reflexion --max-iters 3 --threshold 8 重构错误处理与边界校验
    ```
@@ -82,12 +82,12 @@ steps:
 
 ### 3.2 声明式权限引擎（`PermissionEngine` · `/permissions`）
 
-ForkAgent 内置预编译分桶权限引擎（按工具名 `Map` 分桶，热路径零正则编译），统一覆盖 **REPL、Headless `-p` 与 `@file` 预装载** 三端：
+ForkAgent 内置预编译分桶权限引擎（按工具名 `Map` 分桶，热路径零正则编译），统一覆盖 **REPL、Headless `-p`、Web UI / JSON-RPC（`--serve` / `--rpc`）与 `@file` 预装载** 四端：
 
-#### 规则语法与路径归一化
+#### 规则语法、路径归一化与派生读工具联防
 - 支持 `工具名`（如 `write`、`edit`）或 `工具名(glob模式)`（如 `bash(bun test*)`、`write(docs/*)`、`read(.env*)`、`*(.env*)`）。
 - **目录自动识别**：规则以 `/` 结尾（如 `write(docs/)`）自动等价于 `write(docs/*)`，匹配该目录下所有文件与子目录。
-- **项目路径边界与防绕过**：文件类工具（`write`/`edit`/`read`/`glob`/`grep`）自动识别路径与当前项目根目录的关系（`inside_project` / `outside_project`），并将项目内的绝对路径（如 `/abs/path/.env.local`）或 `./` 前缀统一归一化为 POSIX 相对路径（`.env.local`）参与匹配，彻底防止绝对路径或 `./` 绕过 `deny` 规则。
+- **项目路径边界与多路径联防**：全部路径类工具（`write`/`edit`/`read`/`batch_read`/`glob`/`grep`/`code_outline`/`find_symbol`/`find_references`/`lsp_*`）自动识别路径与当前项目根目录的关系（`inside_project` / `outside_project`），并将项目内的绝对路径或 `./` 前缀归一化为 POSIX 相对路径；`batch_read` 逐项校验全部文件，且 **`read(...)` 的 `deny` / `override` / `allow` 规则自动等效覆盖 `batch_read`、`code_outline`、`grep(path=...)`、`lsp_*` 等派生读工具**，彻底封堵换工具或绝对路径绕过。
 
 #### 判定优先级（从高到低）
 1. **本会话人工范围覆盖（`user_override`）**：拦截弹窗中按 `p` 键临时放宽的目录/范围（最高优先级，仅当前会话生效，`/permissions remove` 或 `/permissions reset --all` 可随时撤销）。
@@ -268,13 +268,15 @@ non_goals:
 
 ---
 
-## 6. 零依赖语义代码导航
+## 6. 零依赖语义代码导航与四级抗漂移编辑
 
-ForkAgent 内置 3 个只读并发语义工具（支持 TS/JS/Python/Go/Rust/Java，带 `mtime+size` 增量缓存，在 `/mode plan` 下天然可用）：
+ForkAgent 内置只读并发语义工具（支持 TS/JS/Vue/Svelte/Python/Go/Rust/Java，`write`/`edit` 落盘后即时自动刷新符号缓存，在 `/mode plan` 下天然可用）：
 
 - **`code_outline`**：提取文件/目录的类、函数、方法、接口、类型及精确起止行号，读大文件前先看大纲。
 - **`find_symbol`**：跨仓库定位符号定义，精确匹配优先排序。
 - **`find_references`**：跨文件区分 **Definitions / Imports / References**，自动跳过注释与字符串，并标注每处调用所在的外层函数/类。
+- **增强 `grep`（支持 `contextLines: 0..5`）**：一次检索直接附带匹配行上下各 N 行上下文并自动合并相邻区间，省去二次 `read` 往返。
+- **四级确定性抗漂移 `edit` 引擎**：前置拦截无实质空改；依次执行 L1 精确匹配 → L2 CRLF 换行保留适配 → L3 行尾不可见空白归一与块级整体缩进基线自动补偿 → L4 `read` 连续行号前缀自剥离（严格校验连续递增行号，不误伤 `200: "OK"` 数字键）；多处命中一律零猜测拒绝并报精确行号，写盘后 `<1ms` 执行语法快检。
 
 ---
 
@@ -297,8 +299,10 @@ ForkAgent 内置 3 个只读并发语义工具（支持 TS/JS/Python/Go/Rust/Jav
 | `/sessions [rm <id>]` | 列出历史会话或删除废弃会话（禁止误删当前会话） |
 | `/resume [id]`（`/s`） | 切换到指定历史会话并自动回放对话（退出后也可用 `bun start -- -s [id]` 恢复） |
 | `/export [路径.md]` | 将当前活跃分支导出为干净的 Markdown 文档 |
-| `/context [detail]` | 查看当前会话上下文窗口占用（优先显示 API 实测值 + 本地明细估算）、15% Slack 健康度与已挂载 Skill / MCP / 工具 Schema 占用 |
-| `/usage [reset]` | 查看当前会话累计 Token 消耗、TTFT/耗时瓶颈三段剖析、今日费用聚合与当前窗口占用（`reset` 仅清零累计计数器，不破坏窗口占用） |
+| `/context [detail]` | 查看当前会话上下文窗口占用（优先显示 API 实测值 + 本地明细估算）、Prompt Cache 热态倒计时、写后过期 `read` 折叠统计、15% Slack 健康度与 Skill / MCP / 工具 Schema 占用 |
+| `/cache [status\|ttl\|keepalive\|reset]` | 查看或热调多模型 Prompt Cache 策略（`ttl auto\|5m\|1h\|off`、有界空闲/长工具保活开关、重置路由实测画像） |
+| `/guard [status\|auto\|ask\|off]` | 查看或切换单轮防越权写护栏模式（防止方案讨论轮模型擅自改写代码） |
+| `/usage [reset]` | 查看当前会话累计 Token 消耗、TTFT/耗时瓶颈三段剖析、今日费用聚合（含原生 Subagent 消耗）与当前窗口占用（`reset` 仅清零累计计数器，不破坏窗口占用） |
 | `/think [-s] [level]` | 查看或切换当前模型的思考级别层次（按模型 ID 维度全局记忆，`-s` 仅本会话生效；别名 `/reasoning`） |
 | `/compact [保留重点]` | 由小脑无损浓缩早期对话并保留最近几轮（原完整历史保留在 `/tree`，随时可 `/checkout` 回溯） |
 | `/mcp [use <名>\|off [名]]` | 查看 MCP 状态，或按会话按需挂载/卸载指定 MCP Server（支持配置 `lazy: true`） |

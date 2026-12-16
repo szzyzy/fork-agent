@@ -1,9 +1,21 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 const SIGNAL_LINE_RE =
   /\b(error|failed|fail|exception|panic|fatal|assert|ts\d{4}|syntaxerror|referenceerror|typeerror)\b|✗|❌|错误:/i;
+const ALREADY_SPILLED_MARKER_RE =
+  /(?:完整输出已落盘|完整原文已落盘):\s+\S+\.log/;
+const DEFAULT_MAX_SPILLED_FILES = 200;
+
+let spillSequence = 0;
 
 /**
  * 入口噪声节流（浴缸模型 · 控流入）：
@@ -93,6 +105,10 @@ export function spillLargeToolOutput(
   },
 ): { output: string; spilledPath?: string; savedChars?: number } {
   const maxChars = options.maxInlineChars ?? 12_000;
+  // 幂等保护：工具内部已执行过 spillLargeToolOutput 后，afterTool Hook 不再重复落盘或二次折叠
+  if (ALREADY_SPILLED_MARKER_RE.test(text)) {
+    return { output: text };
+  }
   const compressed = compressToolOutputNoise(text, {
     stripAnsi: options.stripAnsi ?? true,
     dedupeRepeatedLines: options.dedupeRepeatedLines ?? true,
@@ -107,13 +123,17 @@ export function spillLargeToolOutput(
     };
   }
 
-  // 原始文本超过阈值：无损落盘完整原文，确保随时可按路径回查
+  // 原始文本超过阈值：采用“时间戳 + 进程 PID + 递增序号”无碰撞落盘完整原文（支持同毫秒并发只读波次）
   let spilledPath: string | undefined;
   try {
     mkdirSync(options.spillDir, { recursive: true });
     const stamp = Date.now().toString(36);
-    const safeTool = options.toolName.replace(/[^a-zA-Z0-9_-]/g, "");
-    spilledPath = join(options.spillDir, `${stamp}-${safeTool}.log`);
+    const seq = (++spillSequence).toString(36);
+    const safeTool = options.toolName.replace(/[^a-zA-Z0-9_-]/g, "") || "tool";
+    spilledPath = join(
+      options.spillDir,
+      `${stamp}-${process.pid.toString(36)}-${seq}-${safeTool}.log`,
+    );
     writeFileSync(spilledPath, text, "utf-8");
   } catch {
     spilledPath = undefined;
@@ -153,4 +173,57 @@ export function spillLargeToolOutput(
     spilledPath,
     savedChars: Math.max(0, text.length - finalOutput.length),
   };
+}
+
+/**
+ * 自动回收过期的 `.forkagent/tool-outputs/*.log` 溢出日志（按保留天数 + 最大文件数双上界保护磁盘）
+ */
+export function pruneExpiredToolOutputs(
+  spillDir: string,
+  retentionDays = 3,
+  maxFiles = DEFAULT_MAX_SPILLED_FILES,
+  nowMs = Date.now(),
+): number {
+  if (!existsSync(spillDir)) return 0;
+  const maxAgeMs = Math.max(1, retentionDays) * 24 * 60 * 60 * 1000;
+  const survivors: Array<{ absPath: string; mtimeMs: number }> = [];
+  let removed = 0;
+
+  let names: string[];
+  try {
+    names = readdirSync(spillDir);
+  } catch {
+    return 0;
+  }
+
+  for (const name of names) {
+    if (!name.endsWith(".log") && !name.endsWith(".txt")) continue;
+    const absPath = join(spillDir, name);
+    try {
+      const st = statSync(absPath);
+      if (!st.isFile()) continue;
+      if (nowMs - st.mtimeMs > maxAgeMs) {
+        rmSync(absPath, { force: true });
+        removed++;
+      } else {
+        survivors.push({ absPath, mtimeMs: st.mtimeMs });
+      }
+    } catch {
+      // 忽略并发删除
+    }
+  }
+
+  if (survivors.length > maxFiles) {
+    survivors.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const stale of survivors.slice(maxFiles)) {
+      try {
+        rmSync(stale.absPath, { force: true });
+        removed++;
+      } catch {
+        // 忽略并发删除
+      }
+    }
+  }
+
+  return removed;
 }

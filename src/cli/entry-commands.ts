@@ -9,6 +9,7 @@ import {
 import { listPromptProfiles } from "../agent/prompt.ts";
 import { createLLMClientFromConfig, type AppConfig } from "../config.ts";
 import { SessionTree } from "../session/tree.ts";
+import { pruneExpiredToolOutputs } from "../tools/output-spill.ts";
 import type { CliArgs } from "./args.ts";
 import { startDocsServer } from "./doc-server.ts";
 import { formatDoctorReport, runDoctorChecks } from "./doctor.ts";
@@ -267,9 +268,11 @@ export function pruneWorkspaceArtifacts(config: AppConfig): string {
   const sessionsDir = join(config.cwd, ".forkagent", "sessions");
   const plansDir = join(config.cwd, ".forkagent", "plans");
   const goalsDir = join(config.cwd, ".forkagent", "goals");
+  const toolOutputsDir = join(config.cwd, ".forkagent", "tool-outputs");
   SessionTree.pruneExpired(sessionsDir, config.sessionRetentionDays);
   pruneExpiredPlans(plansDir, config.planRetentionDays);
   pruneExpiredGoals(goalsDir);
+  pruneExpiredToolOutputs(toolOutputsDir, config.sessionRetentionDays);
   startPlanCleanupTimer(plansDir, config.planRetentionDays);
   return sessionsDir;
 }

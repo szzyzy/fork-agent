@@ -47,9 +47,9 @@
 
 | 架构层次 | 核心职责 | 关键实现与工程亮点 | 代表源码模块 |
 | :--- | :--- | :--- | :--- |
-| **协议与模型层** | 多厂商直连、流式解析、探测与容灾 | 手写 SSE 分片解析；OpenAI/Anthropic/Gemini 协议注册表；模型主动能力探测、健康观测、故障转移链与日预算熔断 | `src/llm/multi-client.ts`<br>`src/llm/sse.ts`<br>`src/llm/model-probe.ts`<br>`src/llm/fallback-client.ts` |
-| **基础能力层** | 工具原语、语义索引、树形会话、快照、记忆 | 核心 4 工具 + AST-lite 语义索引 + 可选本地 LSP 增强 + 防 SSRF 联网；树形 JSONL；Git 隐藏 ref / 文件双后端快照；SQLite FTS5 自动召回 | `src/tools/code-index.ts`<br>`src/lsp/client.ts`<br>`src/session/tree.ts`<br>`src/snapshot/manager.ts`<br>`src/memory/sqlite-provider.ts` |
-| **引擎与编排层** | AgentLoop、多范式、权限、自治与评测 | 事件驱动 Loop（按信息增益判定停滞，防误杀只读调研）；4 大可插拔 Pattern；预编译分桶 `PermissionEngine`；Spec 契约 `GoalEngine` + `GoalVerifier`；Task Eval 沙箱基准 | `src/agent/loop.ts`<br>`src/agent/patterns/`<br>`src/agent/permission-engine.ts`<br>`src/agent/goal-engine.ts`<br>`src/eval/task-harness.ts` |
+| **协议与模型层** | 多厂商直连、流式解析、探测、缓存与容灾 | 手写 SSE 空闲超时分片解析；OpenAI/Anthropic/Gemini 协议注册表；按路由隔离的多模型 Prompt Cache（自适应 `5m→1h`、有界保活、被动 TTL 校准与 400 自动降级）；模型主动能力探测、故障转移链与日预算熔断 | `src/llm/multi-client.ts`<br>`src/llm/prompt-cache.ts`<br>`src/llm/model-probe.ts`<br>`src/llm/fallback-client.ts` |
+| **基础能力层** | 抗漂移编辑、语义索引、树形会话、快照、记忆 | 四级确定性抗漂移 `edit` + AST-lite 实时失效刷新语义索引 + 可选本地 LSP 增强 + 带上下文 `grep` + 防碰撞幂等输出溢出与自动 GC；树形 JSONL；Git 隐藏 ref / 文件双后端快照；SQLite FTS5 自动召回 | `src/tools/diagnostics.ts`<br>`src/tools/code-index.ts`<br>`src/lsp/client.ts`<br>`src/session/tree.ts`<br>`src/snapshot/manager.ts`<br>`src/memory/sqlite-provider.ts` |
+| **引擎与编排层** | 波次并发 Loop、连续状态多范式、权限、自治与评测 | 波次屏障并发 `AgentLoop`（连续只读并发、写独占屏障、无损缓存收尾）；写后旧 `read` 感知 `ContextPipeline`；共享状态 `plan-execute` 与证据驱动 `reflexion`；四端统一多路径联防 `PermissionEngine` + `TurnPosture` 防越权护栏；Spec 契约 `GoalEngine` 与 Task Eval 沙箱 | `src/agent/loop.ts`<br>`src/agent/context-pipeline.ts`<br>`src/agent/patterns/`<br>`src/agent/permission-engine.ts`<br>`src/agent/goal-engine.ts`<br>`src/eval/task-harness.ts` |
 | **扩展与生态层** | 插件微内核、MCP、LSP、多子代理 | Mini-Cordis 热插拔微内核（可逆副作用、原子回滚、依赖拓扑排序、`/plugin reload` 真热重载）；stdio/Streamable HTTP MCP；按需懒启动 LSP 桥接；统一编排原生引擎与外部 CLI Subagent + `worktree` 隔离 | `src/plugin/kernel.ts`<br>`src/plugin/mcp-plugin.ts`<br>`src/plugin/lsp-plugin.ts`<br>`src/plugin/loop-tools-plugin.ts`<br>`src/subagent/runner.ts` |
 | **多端接入层** | 终端 REPL、CI 无头、Web UI、RPC | 同内核多形态复用：终端 REPL（流式 Markdown、底栏、交互选择器、`@file` 逐层钻取）、`-p`/`--goal` 无头管道、`--serve` 内嵌 Web UI、`--rpc` stdio JSON-RPC 2.0 | `src/cli/repl.ts`<br>`src/cli/headless-goal.ts`<br>`src/rpc/engine.ts`<br>`src/rpc/http-server.ts` |
 

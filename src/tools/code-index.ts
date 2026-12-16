@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { extname, relative } from "node:path";
+import { extname, relative, resolve } from "node:path";
 import { resolveToolPath, type Tool, truncateOutput } from "./types.ts";
 
 export type SymbolKind =
@@ -62,6 +62,15 @@ const SKIP_DIRS = new Set([
 
 const MAX_INDEX_CACHE_ENTRIES = 2000;
 const fileIndexCache = new Map<string, FileIndexEntry>();
+
+/**
+ * 在 write / edit 工具落盘后主动失效对应文件的 AST-lite 符号缓存，
+ * 避免同毫秒同字节长度改写命中陈旧符号定义或行号。
+ */
+export function invalidateCodeIndexFile(absOrRelPath: string, cwd?: string): void {
+  const key = cwd ? resolveToolPath(cwd, absOrRelPath) : resolve(absOrRelPath);
+  fileIndexCache.delete(key);
+}
 
 /**
  * 提取 .vue / .svelte 单文件组件中的 <script> 块，非脚本行置空以严格保持 1-based 原始行号
@@ -501,21 +510,22 @@ export function indexFileContent(
 function getOrIndexFile(absPath: string, rootCwd: string): FileIndexEntry | null {
   const ext = extname(absPath).toLowerCase();
   if (!SUPPORTED_EXTS.has(ext)) return null;
+  const normalizedAbs = resolve(absPath);
+  const relPath = relative(rootCwd, normalizedAbs).replace(/\\/g, "/");
   try {
-    const st = statSync(absPath);
+    const st = statSync(normalizedAbs);
     if (!st.isFile() || st.size > 1024 * 1024) return null;
-    const cached = fileIndexCache.get(absPath);
+    const cached = fileIndexCache.get(normalizedAbs);
     if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-      return cached;
+      return cached.relPath === relPath ? cached : { ...cached, relPath };
     }
-    const content = readFileSync(absPath, "utf-8");
-    const relPath = relative(rootCwd, absPath).replace(/\\/g, "/");
+    const content = readFileSync(normalizedAbs, "utf-8");
     const entry = indexFileContent(relPath, content, st.mtimeMs, st.size);
     if (fileIndexCache.size >= MAX_INDEX_CACHE_ENTRIES) {
       const oldestKey = fileIndexCache.keys().next().value;
       if (oldestKey !== undefined) fileIndexCache.delete(oldestKey);
     }
-    fileIndexCache.set(absPath, entry);
+    fileIndexCache.set(normalizedAbs, entry);
     return entry;
   } catch {
     return null;
@@ -526,7 +536,9 @@ async function scanIndexedFiles(
   cwd: string,
   subPath?: string,
   maxFiles = 600,
+  signal?: AbortSignal,
 ): Promise<FileIndexEntry[]> {
+  if (signal?.aborted) return [];
   const targetAbs = subPath ? resolveToolPath(cwd, subPath) : cwd;
   if (!existsSync(targetAbs)) return [];
   const st = statSync(targetAbs);
@@ -538,7 +550,7 @@ async function scanIndexedFiles(
   const glob = new Bun.Glob("**/*");
   const results: FileIndexEntry[] = [];
   for await (const rel of glob.scan({ cwd: targetAbs, onlyFiles: true })) {
-    if (results.length >= maxFiles) break;
+    if (signal?.aborted || results.length >= maxFiles) break;
     const parts = rel.split(/[\\/]/);
     if (parts.some((p) => SKIP_DIRS.has(p))) continue;
     const abs = resolveToolPath(targetAbs, rel);
@@ -597,7 +609,7 @@ export function createCodeOutlineTool(): Tool {
       const target = String(args.path ?? "").trim();
       if (!target) return { output: "Error: path 不能为空", isError: true };
       const includeImports = Boolean(args.includeImports);
-      const entries = await scanIndexedFiles(ctx.cwd, target, 40);
+      const entries = await scanIndexedFiles(ctx.cwd, target, 40, ctx.signal);
       if (entries.length === 0) {
         return {
           output: `未在 "${target}" 中找到支持解析的源码文件（支持 TS/JS/Py/Go/Rust/Java）。`,
@@ -669,6 +681,8 @@ export function createFindSymbolTool(): Tool {
       const entries = await scanIndexedFiles(
         ctx.cwd,
         typeof args.path === "string" ? args.path : undefined,
+        600,
+        ctx.signal,
       );
 
       let regex: RegExp;
@@ -754,6 +768,8 @@ export function createFindReferencesTool(): Tool {
       const entries = await scanIndexedFiles(
         ctx.cwd,
         typeof args.path === "string" ? args.path : undefined,
+        600,
+        ctx.signal,
       );
 
       const wordRe = new RegExp(`\\b${escapeRegExp(sym)}\\b`);

@@ -77,6 +77,8 @@ export function parsePlanSteps(raw: string, maxItems = 8): PlanStep[] {
   return steps;
 }
 
+const PLAN_STEP_NAV_TAG = "[Plan-and-Execute · 当前执行第 ";
+
 function extractLastUserGoal(messages: Message[]): string {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]!;
@@ -85,6 +87,48 @@ function extractLastUserGoal(messages: Message[]): string {
     }
   }
   return "";
+}
+
+/**
+ * 提取多轮历史关键上下文摘要（不含最后一条当前 user 目标），确保 Planner 知晓前序讨论共识与已确认方案
+ */
+function buildPriorConversationDigest(messages: Message[]): string {
+  let lastUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]!.role === "user" && messages[i]!.content.trim()) {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  if (lastUserIdx <= 0) return "";
+  const prior = messages
+    .slice(0, lastUserIdx)
+    .filter((m) => (m.role === "user" || m.role === "assistant") && m.content.trim())
+    .slice(-6)
+    .map((m) => `- [${m.role}]: ${m.content.replace(/\s+/g, " ").slice(0, 220)}`);
+  return prior.length > 0 ? `\n前序对话背景：\n${prior.join("\n")}\n` : "";
+}
+
+/**
+ * 将共享递增执行链中的真实工具调用轨迹（assistant+tool）与最终总结收敛回主会话历史，
+ * 过滤掉内部步骤导航 user 消息，保持 SessionTree / /tree / /export 干净且不断裂 tool_call_id 配对。
+ */
+function commitSharedExecutionMessages(
+  targetMessages: Message[],
+  addedMessages: Message[],
+  finalSummary: string,
+): void {
+  for (const msg of addedMessages) {
+    if (msg.role === "user" && msg.content.startsWith(PLAN_STEP_NAV_TAG)) {
+      continue;
+    }
+    if (msg.role === "assistant" && (!msg.toolCalls || msg.toolCalls.length === 0)) {
+      // 中间步骤的纯文本小结统一收敛进末尾 finalSummary，避免连续多条纯文本 assistant 堆叠
+      continue;
+    }
+    targetMessages.push(msg);
+  }
+  targetMessages.push({ role: "assistant", content: finalSummary });
 }
 
 /**
@@ -100,7 +144,7 @@ export const planExecutePattern: AgentPattern = {
   source: "builtin",
   async *run(ctx: PatternRunContext): AsyncGenerator<PatternEvent> {
     const userGoal = extractLastUserGoal(ctx.messages);
-    const systemMsg = ctx.messages.find((m) => m.role === "system");
+    const priorDigest = buildPriorConversationDigest(ctx.messages);
     const totalBudget = ctx.maxSteps ?? 50;
     let totalSteps = 0;
 
@@ -117,6 +161,7 @@ export const planExecutePattern: AgentPattern = {
       '仅输出合法 JSON 数组（不要 markdown 代码块或多余文字）：[{"title":"步骤简述","objective":"具体要做的检查/修改/验证"}]',
       "",
       `工作目录：${ctx.cwd}`,
+      ...(priorDigest ? [priorDigest.trim()] : []),
       `用户目标：${userGoal}`,
     ].join("\n");
 
@@ -154,8 +199,11 @@ export const planExecutePattern: AgentPattern = {
       detail: `\n${planSummaryLines}`,
     };
 
-    // ── Phase 2: Executor 逐项执行 + 必要时 Re-plan ──
+    // ── Phase 2: Executor 共享递增上下文逐项执行（保前序已读源码 + 复用 Prompt Cache 前缀）+ 证据感知 Re-plan ──
+    const workMessages: Message[] = [...ctx.messages];
+    const initialWorkLen = workMessages.length;
     const completedNotes: string[] = [];
+    let lastStepReply = "";
     let replanned = false;
     let idx = 0;
 
@@ -174,28 +222,23 @@ export const planExecutePattern: AgentPattern = {
         3,
         Math.min(8, Math.ceil((totalBudget - totalSteps) / Math.max(1, steps.length - idx)) + 1),
       );
-      const stepMessages: Message[] = [];
-      if (systemMsg) stepMessages.push(systemMsg);
-      const priorSummary =
-        completedNotes.length > 0
-          ? `\n已完成前置步骤：\n${completedNotes.join("\n")}\n`
-          : "";
-      stepMessages.push({
+      workMessages.push({
         role: "user",
         content:
-          `[Plan-and-Execute · 当前执行第 ${stepNo}/${steps.length} 步]\n` +
-          `总目标：${userGoal}${priorSummary}\n` +
+          `${PLAN_STEP_NAV_TAG}${stepNo}/${steps.length} 步]\n` +
+          `总目标：${userGoal}\n` +
           `本步任务：${step.title}\n` +
           `执行要求：${step.objective}\n` +
-          `请专注完成本步并简明汇报本步结果（无需重复未开始的后续步骤）。`,
+          `请直接复用上方已获取的历史上下文与工具读取结果推进本步（切勿重复读取已读文件），完成后简明汇报本步结果。`,
       });
 
       let stepHadError = false;
+      const stepErrors: string[] = [];
       let stepReply = "";
 
       for await (const ev of runAgentLoop({
         ...ctx,
-        messages: stepMessages,
+        messages: workMessages,
         maxSteps: perStepMax,
       })) {
         if (ev.type === "done") {
@@ -204,6 +247,9 @@ export const planExecutePattern: AgentPattern = {
         }
         if (ev.type === "tool_call_end" && ev.result.isError) {
           stepHadError = true;
+          stepErrors.push(
+            `${ev.call.name}: ${ev.result.output.replace(/\s+/g, " ").slice(0, 180)}`,
+          );
         }
         if (ev.type === "text_delta") {
           stepReply += ev.text;
@@ -211,10 +257,11 @@ export const planExecutePattern: AgentPattern = {
         yield ev;
       }
 
+      if (stepReply.trim()) lastStepReply = stepReply.trim();
       const clippedReply = stepReply.trim().slice(0, 400) || "(已完成)";
       completedNotes.push(`- [第${stepNo}步 ${stepHadError ? "⚠含异常" : "✓"}] ${step.title}: ${clippedReply}`);
 
-      // 若本步出现工具错误且还有剩余步骤且尚未重规划，触发一次轻量 Re-planner
+      // 若本步出现工具错误且还有剩余步骤且尚未重规划，携带真实报错证据触发一次轻量 Re-planner
       if (stepHadError && !replanned && idx < steps.length - 1 && !ctx.signal?.aborted) {
         replanned = true;
         yield {
@@ -229,10 +276,13 @@ export const planExecutePattern: AgentPattern = {
             client: ctx.client,
             model: resolveHealthyFastModel(ctx.client, ctx.fastModel, ctx.model),
             prompt: [
-              "你是任务重规划器（Re-planner）。刚才的步骤出现工具异常，请根据已完成进度修订剩余步骤。",
+              "你是任务重规划器（Re-planner）。刚才的步骤出现工具异常，请结合真实报错证据与已完成进度修订剩余步骤。",
               '仅输出修订后的剩余步骤 JSON 数组：[{"title":"...","objective":"..."}]',
               `总目标：${userGoal}`,
               `已完成进度：\n${completedNotes.join("\n")}`,
+              ...(stepErrors.length > 0
+                ? [`本步工具报错证据：\n${stepErrors.slice(0, 4).map((e) => `- ${e}`).join("\n")}`]
+                : []),
               `原剩余步骤：${JSON.stringify(remaining)}`,
             ].join("\n"),
             temperature: 0.1,
@@ -257,12 +307,17 @@ export const planExecutePattern: AgentPattern = {
       idx++;
     }
 
-    // ── Phase 3: 写入简洁的汇总 assistant 消息到会话历史 ──
+    // ── Phase 3: 保留完整真实工具轨迹并写入汇总 assistant 消息到会话历史 ──
     const finalSummary = [
+      ...(lastStepReply ? [lastStepReply, ""] : []),
       `已完成 Plan-and-Execute（共 ${completedNotes.length} 步）：`,
       ...completedNotes,
     ].join("\n");
-    ctx.messages.push({ role: "assistant", content: finalSummary });
+    commitSharedExecutionMessages(
+      ctx.messages,
+      workMessages.slice(initialWorkLen),
+      finalSummary,
+    );
 
     yield {
       type: "done",
