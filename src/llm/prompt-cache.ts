@@ -617,7 +617,11 @@ export class PromptCacheManager {
   resolveRequestPromptCacheKey(options: StreamChatOptions): string | undefined {
     if (options.promptCacheKey) return options.promptCacheKey;
     if (this.config.ttl === "off") return undefined;
-    if (options.purpose === "fast" || isOneShotRequest(options.messages, options.tools)) {
+    if (
+      options.purpose === "fast" ||
+      options.purpose === "wrapup" ||
+      isOneShotRequest(options.messages, options.tools)
+    ) {
       return undefined;
     }
     const slot = this.getOrCreateRoute(options.model);
@@ -651,7 +655,11 @@ export class PromptCacheManager {
   resolveRequestCacheTtl(options: StreamChatOptions): "5m" | "1h" | "off" {
     if (options.cacheTtl) return options.cacheTtl;
     if (this.config.ttl === "off") return "off";
-    if (options.purpose === "fast" || isOneShotRequest(options.messages, options.tools)) {
+    if (
+      options.purpose === "fast" ||
+      options.purpose === "wrapup" ||
+      isOneShotRequest(options.messages, options.tools)
+    ) {
       return "off";
     }
 
@@ -1226,11 +1234,12 @@ export class PromptCacheObservingLLMClient implements LLMClient {
 
   async *streamChat(options: StreamChatOptions): AsyncGenerator<StreamEvent> {
     const isKeepalive = Boolean(options.isKeepalive);
-    const isSubagent = options.purpose === "subagent";
+    const isIsolated =
+      options.purpose === "subagent" ||
+      options.purpose === "fast" ||
+      options.purpose === "wrapup";
     const isMain =
-      !isSubagent &&
-      options.purpose !== "fast" &&
-      !isOneShotRequest(options.messages, options.tools);
+      !isIsolated && !isOneShotRequest(options.messages, options.tools);
     const resolvedTtl = this.cacheManager.resolveRequestCacheTtl(options);
     const resolvedPromptCacheKey = this.cacheManager.resolveRequestPromptCacheKey(options);
 

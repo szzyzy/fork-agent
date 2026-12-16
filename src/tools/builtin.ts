@@ -4,8 +4,9 @@ import { spillLargeToolOutput } from "./output-spill.ts";
 import { runShellCommand } from "./shell-exec.ts";
 import {
   findNearestEditHint,
-  findOccurrenceLines,
+  matchAndApplyEdit,
   runQuickSyntaxCheck,
+  stripReadLineNumberPrefixes,
 } from "./diagnostics.ts";
 import {
   createCodeOutlineTool,
@@ -257,48 +258,43 @@ export const editTool: Tool = {
     }
 
     let content = await file.text();
-    const fileHasCrlf = content.includes("\r\n");
     let totalReplaced = 0;
 
     // 原子批量校验并按序应用，任意一处失败则整文件不写入
     for (let i = 0; i < editItems.length; i++) {
       const item = editItems[i]!;
-      let targetOld = item.oldText;
-      let targetNew = item.newText;
-      let occurrences = content.split(targetOld).length - 1;
-      // 兼容 CRLF 源码文件：模型基于 read 输出的 LF 片段自动适配 \r\n 并保持原文件换行风格
-      if (occurrences === 0 && fileHasCrlf && !targetOld.includes("\r\n") && targetOld.includes("\n")) {
-        const crlfOld = targetOld.replace(/\n/g, "\r\n");
-        const crlfOcc = content.split(crlfOld).length - 1;
-        if (crlfOcc > 0) {
-          targetOld = crlfOld;
-          targetNew = targetNew.replace(/\r?\n/g, "\r\n");
-          occurrences = crlfOcc;
-        }
+      if (item.oldText === item.newText) {
+        return {
+          output: `Error: 第 ${i + 1} 处修改的 oldText 与 newText 完全相同（无实质修改），已中止写入。`,
+          isError: true,
+        };
       }
-      if (occurrences === 0) {
-        const hint = findNearestEditHint(content, item.oldText);
+      const matched = matchAndApplyEdit(
+        content,
+        item.oldText,
+        item.newText,
+        item.replaceAll,
+      );
+      if (!matched.ok) {
+        if (matched.reason === "ambiguous") {
+          const lineHint =
+            matched.hitLines.length > 0
+              ? `（位于行号: ${matched.hitLines.map((n) => `L${n}`).join(", ")}）`
+              : "";
+          return {
+            output: `Error: 第 ${i + 1} 处 oldText 在 ${absPath} 中出现了 ${matched.occurrences} 次${lineHint}，无法唯一确定位置。请包含更多上下文行，或传 replaceAll: true。`,
+            isError: true,
+          };
+        }
+        const strippedForHint = stripReadLineNumberPrefixes(item.oldText).stripped;
+        const hint = findNearestEditHint(content, strippedForHint);
         return {
           output: `Error: 第 ${i + 1} 处修改在 ${absPath} 中未找到匹配的 oldText，已中止写入，请确认原文与缩进。${hint}`,
           isError: true,
         };
       }
-      if (occurrences > 1 && !item.replaceAll) {
-        const hitLines = findOccurrenceLines(content, targetOld);
-        const lineHint =
-          hitLines.length > 0
-            ? `（位于行号: ${hitLines.map((n) => `L${n}`).join(", ")}）`
-            : "";
-        return {
-          output: `Error: 第 ${i + 1} 处 oldText 在 ${absPath} 中出现了 ${occurrences} 次${lineHint}，无法唯一确定位置。请包含更多上下文行，或传 replaceAll: true。`,
-          isError: true,
-        };
-      }
-      // 使用回调 () => targetNew 避免 String.replace 将 newText 中的 $& / $$ / $' 误解析为特殊替换模式
-      content = item.replaceAll
-        ? content.replaceAll(targetOld, () => targetNew)
-        : content.replace(targetOld, () => targetNew);
-      totalReplaced += item.replaceAll ? occurrences : 1;
+      content = matched.nextContent;
+      totalReplaced += matched.replacedCount;
     }
 
     await Bun.write(absPath, content);

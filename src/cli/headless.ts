@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { BudgetGuard } from "../agent/budget-guard.ts";
+import { runContextPipeline } from "../agent/context-pipeline.ts";
 import {
   analyzeErrorWithFastModel,
   formatErrorDiagnosisLines,
@@ -15,7 +16,10 @@ import {
   executeRoutedTurnStream,
   prepareRoutedTurn,
 } from "../agent/routed-turn.ts";
-import { appendTurnMessagesWithWindowTokens } from "../agent/session-runtime.ts";
+import {
+  appendTurnMessagesWithWindowTokens,
+  maybeAutoCompact,
+} from "../agent/session-runtime.ts";
 import {
   extractInlineSkillMentions,
   formatAssembledSkillsForTurn,
@@ -424,14 +428,31 @@ export async function runHeadlessPrintMode(
         }
       : rt.config.routing;
 
-    const baseMessages: Message[] = resumedSession
-      ? resumedSession.getActiveMessages(effectiveSystemPrompt)
-      : [{ role: "system", content: effectiveSystemPrompt }];
+    let baseMessages: Message[];
+    if (resumedSession) {
+      const compactRes = await maybeAutoCompact({
+        session: resumedSession,
+        client: rt.client,
+        fastModel: effectiveFastModel,
+        systemPrompt: effectiveSystemPrompt,
+        toolDefinitions: rt.tools.definitions(),
+        lastReportedWindowTokens: resumedSession.getHeadWindowTokens(),
+        maxTokens: rt.config.contextMaxTokens,
+        compactThreshold: rt.config.contextCompactThreshold,
+        keepRecentMessages: rt.config.contextKeepRecent,
+      });
+      baseMessages = compactRes.activeMessages;
+    } else {
+      baseMessages = [{ role: "system", content: effectiveSystemPrompt }];
+    }
     const checkpointLen = baseMessages.length;
-    const messages: Message[] = [
-      ...baseMessages,
-      { role: "user", content: userContent },
-    ];
+    const pipeRes = runContextPipeline({
+      messages: [...baseMessages, { role: "user", content: userContent }],
+      toolDefinitions: rt.tools.definitions(),
+      cwd: rt.config.cwd,
+      foldDuplicateReads: true,
+    });
+    const messages: Message[] = pipeRes.messages;
     const tracer = new TraceRecorder(
       resumedSession ? resumedSession.sessionId : `oneshot-${Date.now()}`,
       tracesDir,
@@ -445,6 +466,8 @@ export async function runHeadlessPrintMode(
       routerFallback: preparedRoute.decision.routerFallback,
       degraded: preparedRoute.decision.degraded,
       toolCount: preparedRoute.turnTools.list().length,
+      foldedReadCount: pipeRes.foldedReadCount,
+      savedTokens: pipeRes.savedTokens,
     });
 
     let activeModel = preparedRoute.decision.model;
@@ -498,17 +521,23 @@ export async function runHeadlessPrintMode(
         eventStream: routedStream,
         trace: tracer,
       });
+      const newMsgs = messages.slice(checkpointLen);
+      if (newMsgs[0]?.role === "user") {
+        newMsgs[0] = { role: "user", content: effectivePrompt };
+      }
       if (resumedSession) {
-        const newMsgs = messages.slice(checkpointLen);
-        if (newMsgs[0]?.role === "user") {
-          newMsgs[0] = { role: "user", content: effectivePrompt };
-        }
         appendTurnMessagesWithWindowTokens(
           resumedSession,
           newMsgs,
           turnRes.lastWindowTokens,
         );
       }
+      await rt.hooks.runAfterTurn({
+        steps: turnRes.steps,
+        hadToolError: turnRes.hadToolError,
+        newMessages: newMsgs,
+        cwd: rt.config.cwd,
+      });
       if (turnRes.finishReason === "workflow_failed") {
         process.exitCode = 1;
       } else if (turnRes.stopReason === "budget_exceeded") {
@@ -531,67 +560,84 @@ export async function runHeadlessPrintMode(
     let stopReason: string | undefined;
     let finishReason: string | null = null;
     let costError: string | undefined;
+    let hadToolError = false;
 
     for await (const event of routedStream) {
       if (format === "jsonl") {
         console.log(JSON.stringify(event));
       }
 
-      if (event.type === "text_delta") {
-        if (ttftMs === null) ttftMs = Math.round(performance.now() - startMs);
-        outputText += event.text;
-        if (format === "text") process.stdout.write(event.text);
-      } else if (event.type === "reasoning_delta") {
-        if (ttftMs === null) ttftMs = Math.round(performance.now() - startMs);
-      } else if (event.type === "step_start") {
-        steps = Math.max(steps, event.step);
-      } else if (event.type === "usage") {
-        const cachedIn = event.usage.cachedInputTokens ?? 0;
-        promptTokens += event.usage.promptTokens;
-        completionTokens += event.usage.completionTokens;
-        cachedInputTokens += cachedIn;
-        lastWindowTokens =
-          event.usage.promptTokens + event.usage.completionTokens;
-        estimatedCostUsd += estimateTokenCostUsd(
-          activeModel,
-          event.usage.promptTokens,
-          event.usage.completionTokens,
-          rt.config.pricing,
-          {
-            cachedInputTokens: cachedIn,
-            cacheCreationInputTokens: event.usage.cacheCreationInputTokens,
-          },
-        );
-        if (cachedIn > 0) {
-          cacheSavedUsd += estimateCacheSavingsUsd(
+      switch (event.type) {
+        case "text_delta":
+          if (ttftMs === null) ttftMs = Math.round(performance.now() - startMs);
+          outputText += event.text;
+          if (format === "text") process.stdout.write(event.text);
+          break;
+        case "reasoning_delta":
+          if (ttftMs === null) ttftMs = Math.round(performance.now() - startMs);
+          break;
+        case "step_start":
+          steps = Math.max(steps, event.step);
+          break;
+        case "tool_call_end":
+          if (event.result.isError) hadToolError = true;
+          break;
+        case "usage": {
+          const cachedIn = event.usage.cachedInputTokens ?? 0;
+          promptTokens += event.usage.promptTokens;
+          completionTokens += event.usage.completionTokens;
+          cachedInputTokens += cachedIn;
+          lastWindowTokens =
+            event.usage.promptTokens + event.usage.completionTokens;
+          estimatedCostUsd += estimateTokenCostUsd(
             activeModel,
-            cachedIn,
+            event.usage.promptTokens,
+            event.usage.completionTokens,
             rt.config.pricing,
+            {
+              cachedInputTokens: cachedIn,
+              cacheCreationInputTokens: event.usage.cacheCreationInputTokens,
+            },
           );
-        }
-        if (args.maxCostUsd && estimatedCostUsd > args.maxCostUsd) {
-          costError = `触发 --max-cost 预算上限 ($${estimatedCostUsd.toFixed(6)} > $${args.maxCostUsd})`;
-          ac.abort();
+          if (cachedIn > 0) {
+            cacheSavedUsd += estimateCacheSavingsUsd(
+              activeModel,
+              cachedIn,
+              rt.config.pricing,
+            );
+          }
+          if (args.maxCostUsd && estimatedCostUsd > args.maxCostUsd) {
+            costError = `触发 --max-cost 预算上限 ($${estimatedCostUsd.toFixed(6)} > $${args.maxCostUsd})`;
+            ac.abort();
+          }
           break;
         }
-      } else if (event.type === "done") {
-        steps = event.steps;
-        stopReason = event.stopReason;
-        finishReason = event.finishReason;
+        case "done":
+          steps = event.steps;
+          stopReason = event.stopReason;
+          finishReason = event.finishReason;
+          break;
       }
+      if (costError) break;
     }
 
+    const persistedNewMsgs = messages.slice(checkpointLen);
+    if (persistedNewMsgs[0]?.role === "user") {
+      persistedNewMsgs[0] = { role: "user", content: effectivePrompt };
+    }
     if (resumedSession) {
-      const newMsgs = messages.slice(checkpointLen);
-      if (newMsgs[0]?.role === "user") {
-        newMsgs[0] = { role: "user", content: effectivePrompt };
-      }
       appendTurnMessagesWithWindowTokens(
         resumedSession,
-        newMsgs,
+        persistedNewMsgs,
         lastWindowTokens,
       );
     }
+    await rt.hooks.runAfterTurn({
+      steps,
+      hadToolError,
+      newMessages: persistedNewMsgs,
+      cwd: rt.config.cwd,
+    });
 
     const workflowFailed = finishReason === "workflow_failed";
     const budgetExceeded = stopReason === "budget_exceeded";
@@ -661,6 +707,7 @@ export async function runHeadlessPrintMode(
     process.exitCode = 1;
     return null;
   } finally {
+    permissionHook?.clearTurnModeOverride();
     await rt.plugins.disposeAll();
   }
 }

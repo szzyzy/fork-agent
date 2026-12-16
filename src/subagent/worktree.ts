@@ -1,5 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { runExecProcess } from "../tools/shell-exec.ts";
 
 export interface WorktreeHandle {
   /** worktree 独立工作目录绝对路径 */
@@ -25,21 +26,35 @@ export interface WorktreeListItem {
   branch?: string;
 }
 
+const GIT_WORKTREE_TIMEOUT_MS = 20_000;
+
 async function runGit(
   cwd: string,
   args: string[],
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-  const proc = Bun.spawn(["git", ...args], {
+  const res = await runExecProcess("git", args, {
     cwd,
-    stdout: "pipe",
-    stderr: "pipe",
+    timeoutMs: GIT_WORKTREE_TIMEOUT_MS,
   });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { exitCode, stdout: stdout.trim(), stderr: stderr.trim() };
+  return {
+    exitCode: res.exitCode,
+    stdout: res.stdout.trim(),
+    stderr: res.stderr.trim(),
+  };
+}
+
+/** 过滤子代理执行期自动落盘的 .forkagent/ 内部产物（如超大输出 spill 文件），避免将纯只读 worktree 误判为 dirty */
+function filterOutInternalStatusLines(rawStatus: string): string {
+  if (!rawStatus) return "";
+  return rawStatus
+    .split(/\r?\n/)
+    .filter((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return false;
+      const target = trimmed.slice(2).trim().replace(/^"|"$/g, "");
+      return target !== ".forkagent" && !target.startsWith(".forkagent/");
+    })
+    .join("\n");
 }
 
 /**
@@ -116,7 +131,7 @@ export async function inspectWorktreeChanges(
       commitLog = logRes.stdout ? `[新增 ${commitsAhead} 个提交]\n${logRes.stdout}` : "";
     }
   }
-  const statusShort = statusRes.stdout;
+  const statusShort = filterOutInternalStatusLines(statusRes.stdout);
   const diffStat = [diffRes.stdout, commitLog].filter(Boolean).join("\n");
   return {
     dirty: statusShort.length > 0 || commitsAhead > 0,

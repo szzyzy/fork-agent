@@ -1,7 +1,8 @@
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { getActiveSnapshotManager } from "../snapshot/manager.ts";
 import { spillLargeToolOutput } from "./context.ts";
 import { defineHook, HookManager, type ContextHook } from "./hooks.ts";
+import { isReadOnlyBashCommand } from "./permission.ts";
 
 /** 常见高危破坏性 Shell 命令模式 */
 const DANGEROUS_BASH_PATTERNS: Array<{ pattern: RegExp; label: string }> = [
@@ -179,6 +180,31 @@ function extractSnapshotLabel(toolName: string, rawArgs: string): string | undef
   return toolName;
 }
 
+function shouldTriggerWorkspaceSnapshot(
+  toolName: string,
+  rawArgs: string,
+  hookCwd: string,
+  managerCwd: string,
+): boolean {
+  if (!SNAPSHOT_TRIGGER_TOOLS.has(toolName)) return false;
+  // 隔离 git worktree 子代理在独立目录运行，不应触发主工作区快照扫描
+  if (resolve(hookCwd) !== resolve(managerCwd)) return false;
+  if (toolName === "bash") {
+    try {
+      const parsed = JSON.parse(rawArgs) as { command?: unknown };
+      if (
+        typeof parsed.command === "string" &&
+        isReadOnlyBashCommand(parsed.command)
+      ) {
+        return false;
+      }
+    } catch {
+      // 参数异常时保守保留快照检查
+    }
+  }
+  return true;
+}
+
 /**
  * 内置 Hook #4：工作区自动快照安全网（beforeTool 基线 + afterTool 惰性捕获，支持 /undo /diff /restore）
  */
@@ -186,10 +212,12 @@ export const workspaceSnapshotHook: ContextHook = defineHook({
   name: "workspace-snapshot",
   description: "在 write/edit/bash 修改文件前后自动记录轻量快照（支持 /undo 一键回滚与 /diff 审阅）",
   source: "builtin",
-  async beforeTool({ call }) {
-    if (!SNAPSHOT_TRIGGER_TOOLS.has(call.name)) return;
+  async beforeTool({ call, cwd }) {
     const mgr = getActiveSnapshotManager();
     if (!mgr || mgr.disabled) return;
+    if (!shouldTriggerWorkspaceSnapshot(call.name, call.arguments, cwd, mgr.cwd)) {
+      return;
+    }
     if (!mgr.head()) {
       await mgr.captureIfChanged({
         tool: "baseline",
@@ -198,10 +226,13 @@ export const workspaceSnapshotHook: ContextHook = defineHook({
       });
     }
   },
-  async afterTool({ call, result, step }) {
-    if (result.isError || !SNAPSHOT_TRIGGER_TOOLS.has(call.name)) return;
+  async afterTool({ call, result, step, cwd }) {
+    if (result.isError) return;
     const mgr = getActiveSnapshotManager();
     if (!mgr || mgr.disabled) return;
+    if (!shouldTriggerWorkspaceSnapshot(call.name, call.arguments, cwd, mgr.cwd)) {
+      return;
+    }
     await mgr.captureIfChanged({
       tool: call.name,
       step,

@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import {
   analyzeErrorWithFastModel,
   formatErrorDiagnosisLines,
@@ -168,6 +169,8 @@ export async function bootstrapRuntime(
       tools,
       hooks,
       customProfiles: config.subagents,
+      tracesDir: join(config.cwd, ".forkagent", "traces"),
+      pricing: config.pricing,
     }),
     createLoopToolsPlugin({
       client,
@@ -244,6 +247,7 @@ async function runRpcMode(
     patterns: rt.patterns,
     snapshots: rt.snapshots,
     initialPattern: args.pattern,
+    initialMode: args.mode,
   });
   const uninstallGuards = installDaemonCrashGuards(rt, "RPC");
   const onStop = () => {
@@ -277,6 +281,7 @@ async function runServeMode(
     patterns: rt.patterns,
     snapshots: rt.snapshots,
     initialPattern: args.pattern,
+    initialMode: args.mode,
   });
   const uninstallGuards = installDaemonCrashGuards(rt, "Web/HTTP");
   const handle = startHttpRpcServer({

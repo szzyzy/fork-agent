@@ -1,4 +1,5 @@
 import type { HookManager } from "../agent/hooks.ts";
+import type { ModelPricing } from "../llm/pricing.ts";
 import type { LLMClient } from "../llm/types.ts";
 import {
   formatSubagentResult,
@@ -20,6 +21,8 @@ export interface SubagentPluginOptions {
   tools: ToolRegistry;
   hooks?: HookManager;
   customProfiles?: Record<string, SubagentConfigEntry>;
+  tracesDir?: string;
+  pricing?: Record<string, ModelPricing>;
   projectStorePath?: string;
   globalStorePath?: string;
 }
@@ -80,6 +83,8 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
         tools: options.tools,
         hooks: options.hooks,
         customProfiles: options.customProfiles,
+        tracesDir: options.tracesDir,
+        pricing: options.pricing,
         projectStorePath: options.projectStorePath,
         globalStorePath: options.globalStorePath,
       });

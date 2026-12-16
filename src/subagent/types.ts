@@ -31,6 +31,8 @@ export interface SubagentProfile {
   model?: string;
   /** 允许子代理使用的工具白名单；未指定时默认继承基础工具（自动剔除 subagent 工具防递归） */
   tools?: string[];
+  /** 是否强制只读隔离（为 true 时自动剔除写工具并拦截非只读 bash 命令，researcher / reviewer 默认开启） */
+  readOnly?: boolean;
   /** 最大工具循环步数（默认 10） */
   maxSteps?: number;
 
@@ -87,6 +89,13 @@ export interface SubagentRunResult {
   error?: string;
   durationMs: number;
   steps?: number;
+  usage?: {
+    promptTokens: number;
+    completionTokens: number;
+    cachedInputTokens: number;
+    totalTokens: number;
+  };
+  estimatedCostUsd?: number;
   worktreePath?: string;
   worktreeBranch?: string;
   worktreeKept?: boolean;

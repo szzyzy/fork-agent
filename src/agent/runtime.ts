@@ -44,6 +44,10 @@ import {
   type PatternRegistry,
 } from "./patterns/registry.ts";
 import type { PatternEvent } from "./patterns/types.ts";
+import type {
+  createPermissionHook,
+  PermissionMode,
+} from "./permission.ts";
 import {
   executeRoutedTurnStream,
   prepareRoutedTurn,
@@ -53,6 +57,7 @@ import {
   maybeAutoCompact,
   resolveContextWindowInfo,
 } from "./session-runtime.ts";
+import { SystemPromptFreezeTracker } from "./system-delta.ts";
 import { TraceRecorder } from "./trace.ts";
 import {
   DEFAULT_WRITE_GUARD_MODE,
@@ -91,6 +96,10 @@ export interface AgentRuntimeOptions {
   pricing?: Record<string, ModelPricing>;
   /** 可选：防越权写护栏模式（auto / ask / off，默认 auto） */
   writeGuardMode?: WriteGuardMode;
+  /** 可选：当前权限模式（auto / plan / ask，默认 auto） */
+  permissionMode?: PermissionMode;
+  /** 可选：已挂载到 hooks 的权限引擎实例（用于在热缓存保 Schema 模式下同步单轮防越权覆写） */
+  permissionHook?: ReturnType<typeof createPermissionHook>;
 }
 
 export interface RuntimeContextSnapshot {
@@ -150,6 +159,7 @@ export class AgentRuntime {
   public modelReasoning: Record<string, ReasoningEffortSetting>;
   public systemPrompt: string;
   public patternName: string;
+  public permissionMode: PermissionMode;
   public readonly patterns: PatternRegistry;
   public readonly interaction: InteractionPort;
 
@@ -164,6 +174,8 @@ export class AgentRuntime {
   private readonly budget: BudgetConfig;
   private readonly pricing?: Record<string, ModelPricing>;
   private readonly writeGuardMode: WriteGuardMode;
+  private readonly permissionHook?: ReturnType<typeof createPermissionHook>;
+  private readonly systemPromptFreeze = new SystemPromptFreezeTracker();
   /** 持久化单例预算守卫（保留 5 分钟防抖锁，跨轮生效） */
   public readonly budgetGuard: BudgetGuard;
 
@@ -187,6 +199,8 @@ export class AgentRuntime {
     this.budget = opts.budget ?? DEFAULT_BUDGET_CONFIG;
     this.pricing = opts.pricing;
     this.writeGuardMode = opts.writeGuardMode ?? DEFAULT_WRITE_GUARD_MODE;
+    this.permissionMode = opts.permissionMode ?? "auto";
+    this.permissionHook = opts.permissionHook;
     this.budgetGuard = new BudgetGuard(
       this.tracesDir,
       this.budget,
@@ -196,7 +210,13 @@ export class AgentRuntime {
 
   setSession(next: SessionTree): void {
     this.session = next;
+    this.systemPromptFreeze.reset();
     this.syncWindowTokensFromSession();
+  }
+
+  /** 在切换会话、切换 Prompt 模板或手动压缩后重置冻结的 System Prompt 基线 */
+  resetSystemPromptFreeze(nextBaseline?: string): void {
+    this.systemPromptFreeze.reset(nextBaseline);
   }
 
   syncWindowTokensFromSession(): void {
@@ -283,6 +303,7 @@ export class AgentRuntime {
     const pipe = runContextPipeline({
       messages: this.session.getActiveMessages(this.systemPrompt),
       toolDefinitions: toolDefs,
+      cwd: this.opts.cwd,
       foldDuplicateReads: this.foldDuplicateReads,
     });
     const win = resolveContextWindowInfo({
@@ -316,20 +337,28 @@ export class AgentRuntime {
     const maxSteps = params.maxSteps ?? this.opts.maxSteps;
     const toolDefs = this.opts.tools.definitions();
 
+    const frozenSys = this.systemPromptFreeze.resolveForTurn(this.systemPrompt);
+
     const compactRes = await maybeAutoCompact({
       session: this.session,
       client: this.opts.client,
       fastModel: this.fastModel,
-      systemPrompt: this.systemPrompt,
+      systemPrompt: frozenSys.systemPrompt,
       toolDefinitions: toolDefs,
       lastReportedWindowTokens: this.lastReportedWindowTokens,
       maxTokens: this.getEffectiveContextMaxTokens(model),
       compactThreshold: this.opts.contextCompactThreshold,
       keepRecentMessages: this.opts.contextKeepRecent,
     });
+    let effectiveDeltaBlock = frozenSys.deltaBlock;
     if (compactRes.compacted) {
       this.syncWindowTokensFromSession();
+      this.systemPromptFreeze.reset(this.systemPrompt);
+      effectiveDeltaBlock = undefined;
     }
+    const baseActiveMessages = compactRes.compacted
+      ? this.session.getActiveMessages(this.systemPrompt)
+      : compactRes.activeMessages;
 
     const userMsg: Message = {
       role: "user",
@@ -339,14 +368,17 @@ export class AgentRuntime {
         : {}),
     };
     const cacheSnap = getPromptCacheManager(this.opts.client)?.getSnapshot();
+    const cacheWarm = cacheSnap?.state === "warm";
     const ctxSnap = this.getContextSnapshot();
     const pipe = runContextPipeline({
-      messages: [...compactRes.activeMessages, userMsg],
+      messages: [...baseActiveMessages, userMsg],
       toolDefinitions: toolDefs,
+      cwd: this.opts.cwd,
       foldDuplicateReads: this.foldDuplicateReads,
-      cacheWarm: cacheSnap?.state === "warm",
+      cacheWarm,
       contextPressureRatio: ctxSnap.ratio,
       injectedSkillsText: params.injectedSkillsText,
+      contextDeltaText: effectiveDeltaBlock,
     });
     const activeMessages = pipe.messages;
     const prevLen = activeMessages.length;
@@ -375,6 +407,8 @@ export class AgentRuntime {
       budgetGuard: this.budgetGuard,
       tools: this.opts.tools,
       writeGuardMode: this.writeGuardMode,
+      permissionMode: this.permissionMode,
+      preserveToolSchemaForCache: Boolean(cacheWarm && this.permissionHook),
     });
 
     if (prepared.decision.blocked) {
@@ -421,6 +455,7 @@ export class AgentRuntime {
     let totalTokens = 0;
     let lastWindowTokens = 0;
     let hasUsage = false;
+    let hadToolError = false;
 
     const stream = executeRoutedTurnStream({
       client: this.opts.client,
@@ -444,6 +479,16 @@ export class AgentRuntime {
       pricingOverrides: this.pricing,
     });
 
+    if (
+      prepared.writeGuard.turnPermissionModeOverride &&
+      this.permissionMode !== "plan"
+    ) {
+      this.permissionHook?.setTurnModeOverride(
+        prepared.writeGuard.turnPermissionModeOverride,
+        prepared.writeGuard.posture.reason,
+      );
+    }
+
     try {
       for await (const event of stream) {
         onEvent?.(event);
@@ -456,6 +501,9 @@ export class AgentRuntime {
           case "text_delta":
             stepText += event.text;
             lastAssistantText = stepText;
+            break;
+          case "tool_call_end":
+            if (event.result.isError) hadToolError = true;
             break;
           case "usage":
             hasUsage = true;
@@ -502,26 +550,40 @@ export class AgentRuntime {
             keptMessages: compacted.keptMessages,
           });
           this.syncWindowTokensFromSession();
-          return this.runTurn(params, onEvent, true);
+          this.systemPromptFreeze.reset(this.systemPrompt);
+          getPromptCacheManager(this.opts.client)?.invalidate("auto_compact_overflow");
+          this.permissionHook?.clearTurnModeOverride();
+          return await this.runTurn(params, onEvent, true);
         } catch {
           throw err;
         }
       }
       throw err;
+    } finally {
+      this.permissionHook?.clearTurnModeOverride();
     }
 
     // 原子落盘 user + 本轮新增 assistant/tool（末尾 assistant 附带真实 windowTokens）
     const isFirstMessage = this.session.getNodeCount() === 0;
-    this.session.appendMessage(params.persistedUserMessage ?? userMsg);
+    const persistedUser = params.persistedUserMessage ?? userMsg;
+    const addedTurnMessages = activeMessages.slice(prevLen);
+    this.session.appendMessage(persistedUser);
     appendTurnMessagesWithWindowTokens(
       this.session,
-      activeMessages.slice(prevLen),
+      addedTurnMessages,
       lastWindowTokens,
     );
     if (isFirstMessage && params.prompt) {
       const autoTitle = params.prompt.replace(/\s+/g, " ").slice(0, 28);
       this.session.setTitle(autoTitle);
     }
+
+    await this.opts.hooks?.runAfterTurn({
+      steps,
+      hadToolError,
+      newMessages: [persistedUser, ...addedTurnMessages],
+      cwd: this.opts.cwd,
+    });
 
     return {
       sessionId: this.session.sessionId,

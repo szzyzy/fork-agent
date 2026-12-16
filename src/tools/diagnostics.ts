@@ -155,3 +155,415 @@ export function findOccurrenceLines(
   }
   return out;
 }
+
+export type EditMatchTier =
+  | "exact"
+  | "crlf"
+  | "line_number_stripped"
+  | "trailing_ws"
+  | "indent_shifted";
+
+export type EditMatchResolution =
+  | {
+      ok: true;
+      tier: EditMatchTier;
+      nextContent: string;
+      replacedCount: number;
+    }
+  | {
+      ok: false;
+      reason: "not_found" | "ambiguous";
+      occurrences: number;
+      hitLines: number[];
+    };
+
+const READ_LINE_PREFIX_RE = /^\s*(\d+):( |$)/;
+
+/**
+ * 若文本中所有非空行均携带 `read` 工具输出的行号前缀（如 `12:   const a = 1;`），
+ * 且多行行号满足连续递增关系（排除 `200: "OK"\n404: "Not Found"` 等对象/YAML 数字键名），
+ * 安全剥离行号前缀并完整保留冒号单空格后的原始缩进。
+ */
+export function stripReadLineNumberPrefixes(text: string): {
+  stripped: string;
+  hadPrefixes: boolean;
+} {
+  const lines = text.split(/\r?\n/);
+  let nonEmpty = 0;
+  let anchorLineNum: number | null = null;
+  let anchorIdx = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (line.trim().length === 0) continue;
+    const m = line.match(READ_LINE_PREFIX_RE);
+    if (!m) {
+      return { stripped: text, hadPrefixes: false };
+    }
+    const lineNum = Number(m[1]);
+    if (!Number.isInteger(lineNum) || lineNum < 1) {
+      return { stripped: text, hadPrefixes: false };
+    }
+    if (anchorLineNum === null) {
+      anchorLineNum = lineNum;
+      anchorIdx = i;
+    } else if (lineNum !== anchorLineNum + (i - anchorIdx)) {
+      return { stripped: text, hadPrefixes: false };
+    }
+    nonEmpty++;
+  }
+  if (nonEmpty === 0) return { stripped: text, hadPrefixes: false };
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const cleaned = lines.map((line) =>
+    line.trim().length === 0 ? "" : line.replace(READ_LINE_PREFIX_RE, ""),
+  );
+  return { stripped: cleaned.join(eol), hadPrefixes: true };
+}
+
+function countLiteralOccurrences(content: string, needle: string): number {
+  if (!needle) return 0;
+  return content.split(needle).length - 1;
+}
+
+function tryLiteralMatch(
+  content: string,
+  targetOld: string,
+  targetNew: string,
+  replaceAll: boolean,
+  tier: EditMatchTier,
+): EditMatchResolution | null {
+  const occurrences = countLiteralOccurrences(content, targetOld);
+  if (occurrences === 0) return null;
+  if (occurrences > 1 && !replaceAll) {
+    return {
+      ok: false,
+      reason: "ambiguous",
+      occurrences,
+      hitLines: findOccurrenceLines(content, targetOld),
+    };
+  }
+  const nextContent = replaceAll
+    ? content.replaceAll(targetOld, () => targetNew)
+    : content.replace(targetOld, () => targetNew);
+  return {
+    ok: true,
+    tier,
+    nextContent,
+    replacedCount: replaceAll ? occurrences : 1,
+  };
+}
+
+interface LineSpanInfo {
+  lines: string[];
+  /** 每行在原始 content 中的起始字符偏移 */
+  starts: number[];
+  /** 每行（不含换行符）在原始 content 中的结束字符偏移 */
+  ends: number[];
+  eol: string;
+}
+
+function buildLineSpanInfo(content: string): LineSpanInfo {
+  const eol = content.includes("\r\n") ? "\r\n" : "\n";
+  const lines: string[] = [];
+  const starts: number[] = [];
+  const ends: number[] = [];
+  let cursor = 0;
+  while (cursor <= content.length) {
+    const nlIdx = content.indexOf("\n", cursor);
+    if (nlIdx === -1) {
+      lines.push(content.slice(cursor));
+      starts.push(cursor);
+      ends.push(content.length);
+      break;
+    }
+    const lineEnd = nlIdx > cursor && content[nlIdx - 1] === "\r" ? nlIdx - 1 : nlIdx;
+    lines.push(content.slice(cursor, lineEnd));
+    starts.push(cursor);
+    ends.push(lineEnd);
+    cursor = nlIdx + 1;
+    if (cursor === content.length) {
+      lines.push("");
+      starts.push(cursor);
+      ends.push(cursor);
+      break;
+    }
+  }
+  return { lines, starts, ends, eol };
+}
+
+function computeUniformIndentShift(
+  fileSlice: string[],
+  oldLines: string[],
+): { kind: "added" | "removed"; prefix: string } | null {
+  let shift: { kind: "added" | "removed"; prefix: string } | null = null;
+  let nonEmptyCount = 0;
+
+  for (let k = 0; k < oldLines.length; k++) {
+    const fLine = fileSlice[k]!.replace(/[ \t]+$/g, "");
+    const oLine = oldLines[k]!.replace(/[ \t]+$/g, "");
+    const fTrim = fLine.trim();
+    const oTrim = oLine.trim();
+    if (fTrim.length === 0 && oTrim.length === 0) continue;
+    if (fTrim !== oTrim) return null;
+    nonEmptyCount++;
+
+    const fLead = fLine.slice(0, fLine.length - fTrim.length);
+    const oLead = oLine.slice(0, oLine.length - oTrim.length);
+    if (fLead === oLead) return null;
+
+    let curShift: { kind: "added" | "removed"; prefix: string } | null = null;
+    if (fLead.endsWith(oLead)) {
+      curShift = { kind: "added", prefix: fLead.slice(0, fLead.length - oLead.length) };
+    } else if (oLead.endsWith(fLead)) {
+      curShift = { kind: "removed", prefix: oLead.slice(0, oLead.length - fLead.length) };
+    }
+    if (!curShift || !/^[ \t]+$/.test(curShift.prefix)) return null;
+
+    if (!shift) {
+      shift = curShift;
+    } else if (shift.kind !== curShift.kind || shift.prefix !== curShift.prefix) {
+      return null;
+    }
+  }
+
+  // 要求 ≥2 条非空行满足完全恒定的整体缩进偏移，或单条 ≥16 字符高特异性代码行唯一命中
+  const singleSpecificOk =
+    nonEmptyCount === 1 &&
+    oldLines.some((l) => l.trim().length >= 16);
+  if (nonEmptyCount < 2 && !singleSpecificOk) return null;
+  return shift;
+}
+
+function computeCommonLeadingWhitespace(lines: string[]): string {
+  let common: string | null = null;
+  for (const raw of lines) {
+    if (raw.trim().length === 0) continue;
+    const lead = raw.match(/^[ \t]*/)?.[0] ?? "";
+    if (common === null) {
+      common = lead;
+      continue;
+    }
+    let k = 0;
+    const maxLen = Math.min(common.length, lead.length);
+    while (k < maxLen && common[k] === lead[k]) k++;
+    common = common.slice(0, k);
+  }
+  return common ?? "";
+}
+
+function applyIndentShiftToNewLines(
+  newLines: string[],
+  fileSlice: string[],
+  oldLines: string[],
+  shift: { kind: "added" | "removed"; prefix: string },
+): string[] {
+  const fileBase = computeCommonLeadingWhitespace(fileSlice);
+  const oldBase = computeCommonLeadingWhitespace(oldLines);
+  const newBase = computeCommonLeadingWhitespace(newLines);
+
+  // 若 newText 已经自带与原文件一致的基线缩进，直接原样保留，防止二次叠加缩进
+  if (newBase === fileBase && newBase !== oldBase) {
+    return newLines.map((l) => (l.trim().length === 0 ? "" : l));
+  }
+
+  // 若 newText 与 oldText 共享相同基线缩进，按精确 shift 偏移（保持内部相对缩进严丝合缝）
+  if (newBase === oldBase) {
+    const canCleanlyRemove =
+      shift.kind === "removed" &&
+      newLines.every(
+        (l) => l.trim().length === 0 || l.startsWith(shift.prefix),
+      );
+    if (shift.kind === "added") {
+      return newLines.map((l) =>
+        l.trim().length === 0 ? "" : `${shift.prefix}${l}`,
+      );
+    }
+    if (canCleanlyRemove) {
+      return newLines.map((l) =>
+        l.trim().length === 0 ? "" : l.slice(shift.prefix.length),
+      );
+    }
+  }
+
+  // 兜底重定基线：剥离 newLines 公共前导空白并换上原文件块级基线空白，绝不压扁内层嵌套缩进
+  return newLines.map((l) =>
+    l.trim().length === 0 ? "" : `${fileBase}${l.slice(newBase.length)}`,
+  );
+}
+
+function tryLineBlockMatch(
+  content: string,
+  oldText: string,
+  newText: string,
+  replaceAll: boolean,
+  mode: "trailing_ws" | "indent_shifted",
+): EditMatchResolution | null {
+  const candidates: Array<{ oldStr: string; newStr: string }> = [
+    { oldStr: oldText, newStr: newText },
+  ];
+  if (/\r?\n$/.test(oldText)) {
+    candidates.push({
+      oldStr: oldText.replace(/\r?\n$/, ""),
+      newStr: newText.replace(/\r?\n$/, ""),
+    });
+  }
+
+  const span = buildLineSpanInfo(content);
+
+  for (const cand of candidates) {
+    const oldLines = cand.oldStr.split(/\r?\n/);
+    if (oldLines.length === 0 || oldLines.every((l) => l.trim().length === 0)) {
+      continue;
+    }
+    if (oldLines.length > span.lines.length) continue;
+    const rawNewLines = cand.newStr.split(/\r?\n/);
+
+    const hits: Array<{
+      startLineIdx: number;
+      endLineIdx: number;
+      replacement: string;
+    }> = [];
+
+    let i = 0;
+    while (i <= span.lines.length - oldLines.length) {
+      const slice = span.lines.slice(i, i + oldLines.length);
+      if (mode === "trailing_ws") {
+        const allEqual = slice.every(
+          (fLine, k) =>
+            fLine.replace(/[ \t]+$/g, "") === oldLines[k]!.replace(/[ \t]+$/g, ""),
+        );
+        if (allEqual) {
+          hits.push({
+            startLineIdx: i,
+            endLineIdx: i + oldLines.length - 1,
+            replacement: rawNewLines.join(span.eol),
+          });
+          i += oldLines.length;
+          continue;
+        }
+      } else {
+        const shift = computeUniformIndentShift(slice, oldLines);
+        if (shift) {
+          const shiftedNew = applyIndentShiftToNewLines(
+            rawNewLines,
+            slice,
+            oldLines,
+            shift,
+          );
+          hits.push({
+            startLineIdx: i,
+            endLineIdx: i + oldLines.length - 1,
+            replacement: shiftedNew.join(span.eol),
+          });
+          i += oldLines.length;
+          continue;
+        }
+      }
+      i++;
+    }
+
+    if (hits.length === 0) continue;
+    if (hits.length > 1 && !replaceAll) {
+      return {
+        ok: false,
+        reason: "ambiguous",
+        occurrences: hits.length,
+        hitLines: hits.slice(0, 8).map((h) => h.startLineIdx + 1),
+      };
+    }
+
+    const toApply = replaceAll ? hits : [hits[0]!];
+    let updated = content;
+    for (let hIdx = toApply.length - 1; hIdx >= 0; hIdx--) {
+      const h = toApply[hIdx]!;
+      const charStart = span.starts[h.startLineIdx]!;
+      const charEnd = span.ends[h.endLineIdx]!;
+      updated = `${updated.slice(0, charStart)}${h.replacement}${updated.slice(charEnd)}`;
+    }
+    return {
+      ok: true,
+      tier: mode,
+      nextContent: updated,
+      replacedCount: toApply.length,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * 表驱动 4 级确定性编辑匹配器（零歧义猜测，多处命中一律拒绝并报行号）：
+ * 1. exact: 原生字节级精确匹配；
+ * 2. crlf: LF 片段自动适配 CRLF 源码并保持原换行风格；
+ * 3. line_number_stripped: 自动剥离模型误拷入的 `read` 行号前缀（如 `12:   const a = 1;`）；
+ * 4. trailing_ws / indent_shifted: 行尾不可见空白归一与块级恒定整体缩进偏移对齐（自动同幅补偿 newText 缩进）。
+ */
+export function matchAndApplyEdit(
+  content: string,
+  oldText: string,
+  newText: string,
+  replaceAll: boolean,
+): EditMatchResolution {
+  const strippedOldInfo = stripReadLineNumberPrefixes(oldText);
+  const strippedNewInfo = strippedOldInfo.hadPrefixes
+    ? stripReadLineNumberPrefixes(newText)
+    : { stripped: newText, hadPrefixes: false };
+  const baseOld = strippedOldInfo.hadPrefixes ? strippedOldInfo.stripped : oldText;
+  const baseNew = strippedNewInfo.hadPrefixes ? strippedNewInfo.stripped : newText;
+
+  const strategies: Array<() => EditMatchResolution | null> = [
+    () => tryLiteralMatch(content, oldText, newText, replaceAll, "exact"),
+    () => {
+      if (!content.includes("\r\n") || oldText.includes("\r\n") || !oldText.includes("\n")) {
+        return null;
+      }
+      return tryLiteralMatch(
+        content,
+        oldText.replace(/\n/g, "\r\n"),
+        newText.replace(/\r?\n/g, "\r\n"),
+        replaceAll,
+        "crlf",
+      );
+    },
+    // 先对未剥离原文尝试行尾空白与整体缩进对齐（防止形如 `200: "OK"` 的单行对象键被误剥前缀）
+    () => tryLineBlockMatch(content, oldText, newText, replaceAll, "trailing_ws"),
+    () => tryLineBlockMatch(content, oldText, newText, replaceAll, "indent_shifted"),
+    () => {
+      if (!strippedOldInfo.hadPrefixes) return null;
+      const direct = tryLiteralMatch(
+        content,
+        baseOld,
+        baseNew,
+        replaceAll,
+        "line_number_stripped",
+      );
+      if (direct) return direct;
+      if (content.includes("\r\n") && !baseOld.includes("\r\n") && baseOld.includes("\n")) {
+        const crlfStripped = tryLiteralMatch(
+          content,
+          baseOld.replace(/\n/g, "\r\n"),
+          baseNew.replace(/\r?\n/g, "\r\n"),
+          replaceAll,
+          "line_number_stripped",
+        );
+        if (crlfStripped) return crlfStripped;
+      }
+      return (
+        tryLineBlockMatch(content, baseOld, baseNew, replaceAll, "trailing_ws") ??
+        tryLineBlockMatch(content, baseOld, baseNew, replaceAll, "indent_shifted")
+      );
+    },
+  ];
+
+  for (const run of strategies) {
+    const res = run();
+    if (res) return res;
+  }
+
+  return {
+    ok: false,
+    reason: "not_found",
+    occurrences: 0,
+    hitLines: [],
+  };
+}

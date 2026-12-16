@@ -460,6 +460,7 @@ export async function handleSessionSlashCommand(
       const pipe = runContextPipeline({
         messages: msgs,
         toolDefinitions: toolDefs,
+        cwd: cfg.cwd,
         foldDuplicateReads: true,
         maxTokens: effMax,
       });

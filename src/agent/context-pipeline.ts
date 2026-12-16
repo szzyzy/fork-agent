@@ -16,7 +16,9 @@ export interface ContextFileAttribution {
 export interface ContextPipelineOptions {
   messages: Message[];
   toolDefinitions?: ToolDefinition[];
-  /** 是否自动折叠同一文件同一范围（或全文件）的陈旧重复 read 输出（默认 true，不改磁盘 JSONL） */
+  /** 可选：工作区根目录，用于将绝对路径与相对路径归一化为同一文件键 */
+  cwd?: string;
+  /** 是否自动折叠同一文件同一范围（或全文件）的陈旧重复 read 输出，以及被后续 write/edit 覆盖的过期 read（默认 true，不改磁盘 JSONL） */
   foldDuplicateReads?: boolean;
   /** 是否对早期的陈旧大工具输出（bash / grep / glob 等）做时间衰减折叠（默认 true，保留最近 N 条原文） */
   decayStaleToolOutputs?: boolean;
@@ -50,8 +52,12 @@ export interface ContextPipelineResult {
   messages: Message[];
   /** 本地估算明细（含 Tool Schema） */
   budget: ContextBudgetBreakdown;
-  /** 被折叠的陈旧重复 read 次数 */
+  /** 被折叠的陈旧重复或写后过期 read 次数 */
   foldedReadCount: number;
+  /** 其中因后续发生成功 write/edit 而自动折叠的过期 read 次数 */
+  invalidatedReadCount: number;
+  /** 上次 read 后已被 write/edit 修改且尚未重新 read 的文件路径列表 */
+  staleUnreadFiles: string[];
   /** 被时间衰减折叠的早期大工具输出次数 */
   decayedToolCount: number;
   /** 被入口噪声节流（去 ANSI/折叠重复行）的工具输出次数 */
@@ -67,20 +73,60 @@ export interface ContextPipelineResult {
 }
 
 interface ParsedReadKey {
+  /** 归一化后的唯一路径键（如 src/a.ts） */
   path: string;
   rangeKey: string;
   isFullFile: boolean;
 }
 
-function parseReadToolArgs(rawArgs: string): ParsedReadKey | null {
+/**
+ * 零依赖统一上下文路径归一化：
+ * 将 `./src/a.ts`、`src\\a.ts`、`src//a.ts` 与 `<cwd>/src/a.ts` 归一为同一键，消除重复 read / 写后失效漏识别。
+ */
+export function normalizeContextPath(rawPath: string, cwd?: string): string {
+  let p = rawPath.trim().replace(/\\/g, "/");
+  if (!p) return "";
+  if (cwd) {
+    const normCwd = cwd.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+    if (normCwd && p.startsWith(`${normCwd}/`)) {
+      p = p.slice(normCwd.length + 1);
+    }
+  }
+  p = p.replace(/\/+/g, "/");
+  while (p.startsWith("./")) {
+    p = p.slice(2);
+  }
+  if (p.length > 1 && p.endsWith("/")) {
+    p = p.replace(/\/+$/, "");
+  }
+  return p;
+}
+
+function isErrorToolOutput(content: string): boolean {
+  const trimmed = content.trimStart();
+  return (
+    trimmed.startsWith("Error:") ||
+    trimmed.startsWith("错误:") ||
+    trimmed.startsWith("⛔") ||
+    trimmed.startsWith("[已中止]") ||
+    trimmed.startsWith("[防越权护栏") ||
+    trimmed.startsWith("[Ask 审批模式]") ||
+    trimmed.startsWith("[用户已拒绝]") ||
+    trimmed.startsWith("[用户选择跳过]") ||
+    trimmed.startsWith("安全护栏")
+  );
+}
+
+function parseReadToolArgs(rawArgs: string, cwd?: string): ParsedReadKey | null {
   try {
     const parsed = JSON.parse(rawArgs) as Record<string, unknown>;
-    const path =
+    const rawPath =
       typeof parsed.path === "string"
-        ? parsed.path.trim()
+        ? parsed.path
         : typeof parsed.file_path === "string"
-          ? parsed.file_path.trim()
+          ? parsed.file_path
           : "";
+    const path = normalizeContextPath(rawPath, cwd);
     if (!path) return null;
     const offset =
       typeof parsed.offset === "number"
@@ -99,6 +145,48 @@ function parseReadToolArgs(rawArgs: string): ParsedReadKey | null {
     return { path, rangeKey, isFullFile };
   } catch {
     return null;
+  }
+}
+
+function parseMutatingToolPath(rawArgs: string, cwd?: string): string | null {
+  try {
+    const parsed = JSON.parse(rawArgs) as Record<string, unknown>;
+    const rawPath =
+      typeof parsed.path === "string"
+        ? parsed.path
+        : typeof parsed.file_path === "string"
+          ? parsed.file_path
+          : "";
+    const norm = normalizeContextPath(rawPath, cwd);
+    return norm || null;
+  } catch {
+    return null;
+  }
+}
+
+function parseBatchReadPaths(rawArgs: string, cwd?: string): string[] {
+  try {
+    const parsed = JSON.parse(rawArgs) as Record<string, unknown>;
+    const out: string[] = [];
+    if (Array.isArray(parsed.paths)) {
+      for (const item of parsed.paths) {
+        if (typeof item === "string") {
+          const norm = normalizeContextPath(item, cwd);
+          if (norm) out.push(norm);
+        }
+      }
+    }
+    if (Array.isArray(parsed.files)) {
+      for (const item of parsed.files) {
+        if (item && typeof item === "object" && typeof (item as { path?: unknown }).path === "string") {
+          const norm = normalizeContextPath((item as { path: string }).path, cwd);
+          if (norm) out.push(norm);
+        }
+      }
+    }
+    return out;
+  } catch {
+    return [];
   }
 }
 
@@ -134,16 +222,24 @@ export function runContextPipeline(
   const throttleEnabled = !prefixPreservedForCache && (options.throttleNoisyToolOutputs ?? true);
   const keepRecentTools = options.keepRecentToolMessages ?? 6;
 
-  // 1. 建立 toolCallId -> read 参数映射，并定位需要保留原文的最近 N 条 tool 消息下标
+  // 1. 建立 toolCallId -> read / batch_read / write|edit 参数映射，并定位需要保留原文的最近 N 条 tool 消息下标
   const readCallMap = new Map<string, ParsedReadKey>();
+  const batchReadCallMap = new Map<string, string[]>();
+  const mutationCallMap = new Map<string, string>();
   const toolMessageIndices: number[] = [];
   for (let i = 0; i < options.messages.length; i++) {
     const m = options.messages[i]!;
     if (m.role === "assistant" && m.toolCalls) {
       for (const tc of m.toolCalls) {
         if (tc.name === "read") {
-          const parsed = parseReadToolArgs(tc.arguments);
+          const parsed = parseReadToolArgs(tc.arguments, options.cwd);
           if (parsed) readCallMap.set(tc.id, parsed);
+        } else if (tc.name === "write" || tc.name === "edit") {
+          const mutPath = parseMutatingToolPath(tc.arguments, options.cwd);
+          if (mutPath) mutationCallMap.set(tc.id, mutPath);
+        } else if (tc.name === "batch_read") {
+          const paths = parseBatchReadPaths(tc.arguments, options.cwd);
+          if (paths.length > 0) batchReadCallMap.set(tc.id, paths);
         }
       }
     } else if (m.role === "tool") {
@@ -152,25 +248,60 @@ export function runContextPipeline(
   }
   const recentToolSet = new Set(toolMessageIndices.slice(-keepRecentTools));
 
-  // 2. 找出每个 (path, rangeKey) 与每个 path 整文件读取的「最后一次出现下标」
+  // 2. 找出每个 (path, rangeKey)、整文件读取、任意读取以及成功 write/edit 的「最后一次出现下标」
   const lastExactIdx = new Map<string, number>();
   const lastFullFileIdx = new Map<string, number>();
+  const firstReadIdx = new Map<string, number>();
+  const lastAnyReadIdx = new Map<string, number>();
+  const lastMutationIdx = new Map<string, number>();
 
   for (let i = 0; i < options.messages.length; i++) {
     const m = options.messages[i]!;
     if (m.role !== "tool" || !m.toolCallId) continue;
+    if (isErrorToolOutput(m.content)) continue;
+
+    const mutPath = mutationCallMap.get(m.toolCallId);
+    if (mutPath) {
+      lastMutationIdx.set(mutPath, i);
+      continue;
+    }
+
+    const batchPaths = batchReadCallMap.get(m.toolCallId);
+    if (batchPaths) {
+      for (const bp of batchPaths) {
+        if (!firstReadIdx.has(bp)) firstReadIdx.set(bp, i);
+        lastAnyReadIdx.set(bp, i);
+      }
+      continue;
+    }
+
     const info = readCallMap.get(m.toolCallId);
     if (!info) continue;
-    // 只对非报错的成功读取做覆盖判定
-    if (m.content.startsWith("错误:") || m.content.startsWith("Error:")) continue;
+    if (!firstReadIdx.has(info.path)) firstReadIdx.set(info.path, i);
+    lastAnyReadIdx.set(info.path, i);
     lastExactIdx.set(`${info.path}@@${info.rangeKey}`, i);
     if (info.isFullFile) {
       lastFullFileIdx.set(info.path, i);
     }
   }
 
-  // 3. 构造输出消息数组：折叠陈旧重复 read + 衰减早期大工具输出 + 近期输出入口节流，同时统计按文件归因
+  // 检测「先 read、后被 edit/write 修改、且此后从未重读」的文件列表
+  const staleUnreadFiles: string[] = [];
+  for (const [mutPath, mutIdx] of lastMutationIdx.entries()) {
+    const earliestRead = firstReadIdx.get(mutPath);
+    const latestRead = lastAnyReadIdx.get(mutPath);
+    if (
+      earliestRead !== undefined &&
+      earliestRead < mutIdx &&
+      (latestRead === undefined || latestRead < mutIdx)
+    ) {
+      staleUnreadFiles.push(mutPath);
+    }
+  }
+
+  // 3. 构造输出消息数组：折叠陈旧重复/写后过期 read + 衰减早期大工具输出 + 近期输出入口节流，同时统计按文件归因
   let foldedReadCount = 0;
+  let invalidatedReadCount = 0;
   let decayedToolCount = 0;
   let throttledToolCount = 0;
   let savedTokens = 0;
@@ -224,16 +355,27 @@ export function runContextPipeline(
 
     const exactLatest = lastExactIdx.get(`${info.path}@@${info.rangeKey}`);
     const fullLatest = lastFullFileIdx.get(info.path);
-    const isSuperseded =
+    const mutLatest = lastMutationIdx.get(info.path);
+    const isInvalidatedByMutation =
       foldEnabled &&
+      !isErrorToolOutput(m.content) &&
+      origTokens >= 40 &&
+      mutLatest !== undefined &&
+      idx < mutLatest;
+    const isSupersededByNewerRead =
+      foldEnabled &&
+      !isInvalidatedByMutation &&
       origTokens >= 80 &&
       ((exactLatest !== undefined && idx < exactLatest) ||
         (fullLatest !== undefined && idx < fullLatest));
 
-    if (isSuperseded) {
-      const placeholder = `[已折叠旧版 read: ${info.path} (${info.rangeKey}) — 后续已有更新读取，节省 ~${origTokens} tokens]`;
+    if (isInvalidatedByMutation || isSupersededByNewerRead) {
+      const placeholder = isInvalidatedByMutation
+        ? `[已折叠过期 read: ${info.path} (${info.rangeKey}) — 该文件随后已被 edit/write 修改，旧行号与内容已失效；如需继续编辑请先 read 最新内容，节省 ~${origTokens} tokens]`
+        : `[已折叠旧版 read: ${info.path} (${info.rangeKey}) — 后续已有更新读取，节省 ~${origTokens} tokens]`;
       const newTokens = estimateTokens(placeholder);
       foldedReadCount++;
+      if (isInvalidatedByMutation) invalidatedReadCount++;
       savedTokens += Math.max(0, origTokens - newTokens);
       stat.foldedReads++;
       stat.tokens += newTokens;
@@ -246,8 +388,16 @@ export function runContextPipeline(
     return m;
   });
 
-  // 4. 可选：动态粘性技能与中途系统增量 (<context_delta>) 后置到末尾 user 消息（保持 System Prompt Cache 前缀不变）
+  // 4. 可选：动态粘性技能、中途系统增量 (<context_delta>) 及热态过期 read 警示 (<stale_reads_notice>) 后置到末尾 user 消息
+  // 注意：热态 <stale_reads_notice> 仅在最末尾消息确为本轮新 user 消息时挂载，绝不回溯改写历史中间的旧 user 消息
+  const tailIsFreshUser =
+    assembled.length > 0 && assembled[assembled.length - 1]!.role === "user";
   const tailAdditions: string[] = [];
+  if (prefixPreservedForCache && tailIsFreshUser && staleUnreadFiles.length > 0) {
+    tailAdditions.push(
+      `<stale_reads_notice>\n注意：以下文件在上次 read 后已被 edit/write 修改且尚未重读（${staleUnreadFiles.slice(0, 8).join(", ")}）。上下文中的旧 read 行号与片段已过期，如需再次 edit 请先局部 read 最新内容。\n</stale_reads_notice>`,
+    );
+  }
   if (options.contextDeltaText && options.contextDeltaText.trim()) {
     tailAdditions.push(options.contextDeltaText.trim());
   }
@@ -293,6 +443,8 @@ export function runContextPipeline(
     messages: assembled,
     budget,
     foldedReadCount,
+    invalidatedReadCount,
+    staleUnreadFiles,
     decayedToolCount,
     throttledToolCount,
     savedTokens,

@@ -579,6 +579,7 @@ export async function executeReplUserTurn(
   const pipelineRes = runContextPipeline({
     messages: activeMessages,
     toolDefinitions: state.opts.tools.definitions(),
+    cwd: state.config.cwd,
     foldDuplicateReads: true,
     cacheWarm,
     contextPressureRatio: pressureRatio,

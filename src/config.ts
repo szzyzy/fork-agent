@@ -406,6 +406,7 @@ function readYamlFile(filePath: string): YamlConfigShape {
   const contextObj = asObject(parsed.context);
   const promptCacheObj = asObject(parsed.prompt_cache);
   const hooksObj = asObject(parsed.hooks);
+  const permissionsObj = asObject(parsed.permissions);
   const pluginsObj = asObject(parsed.plugins);
   const mcpObj = asObject(parsed.mcp);
   const memoryObj = asObject(parsed.memory);
@@ -557,6 +558,7 @@ function readYamlFile(filePath: string): YamlConfigShape {
       router_threshold: asNumber(skillsObj.router_threshold),
       max_selected: asNumber(skillsObj.max_selected),
       disabled: asStringArray(skillsObj.disabled),
+      extra_dirs: asStringArray(skillsObj.extra_dirs),
     },
     session: {
       retention_days: asNumber(sessionObj.retention_days),
@@ -581,6 +583,10 @@ function readYamlFile(filePath: string): YamlConfigShape {
     },
     hooks: {
       disabled: asStringArray(hooksObj.disabled),
+    },
+    permissions: {
+      allow: asStringArray(permissionsObj.allow),
+      deny: asStringArray(permissionsObj.deny),
     },
     plugins: {
       disabled: asStringArray(pluginsObj.disabled),
@@ -694,6 +700,15 @@ function mergeYamlConfigs(
         override.skills?.router_threshold ?? base.skills?.router_threshold,
       max_selected: override.skills?.max_selected ?? base.skills?.max_selected,
       disabled: override.skills?.disabled ?? base.skills?.disabled,
+      extra_dirs:
+        base.skills?.extra_dirs && override.skills?.extra_dirs
+          ? Array.from(
+              new Set([
+                ...base.skills.extra_dirs,
+                ...override.skills.extra_dirs,
+              ]),
+            )
+          : (override.skills?.extra_dirs ?? base.skills?.extra_dirs),
     },
     session: {
       retention_days:
@@ -720,6 +735,10 @@ function mergeYamlConfigs(
     },
     hooks: {
       disabled: override.hooks?.disabled ?? base.hooks?.disabled,
+    },
+    permissions: {
+      allow: override.permissions?.allow ?? base.permissions?.allow,
+      deny: override.permissions?.deny ?? base.permissions?.deny,
     },
     plugins: {
       disabled: override.plugins?.disabled ?? base.plugins?.disabled,

@@ -15,6 +15,10 @@ import {
 import { AgentRuntime } from "../agent/runtime.ts";
 import type { PatternEvent } from "../agent/patterns/types.ts";
 import {
+  createPermissionHook,
+  type PermissionMode,
+} from "../agent/permission.ts";
+import {
   buildSystemPrompt,
   listPromptProfiles,
   resolvePromptTemplatePath,
@@ -89,6 +93,7 @@ export interface RpcEngineOptions {
   patterns?: PatternRegistry;
   snapshots?: SnapshotManager;
   initialPattern?: string;
+  initialMode?: PermissionMode;
 }
 
 export interface RpcPromptParams {
@@ -137,6 +142,8 @@ export class RpcEngine {
   private currentUserName: string;
   private currentUserProfileBlock?: string;
   private currentSystemPrompt: string;
+  private currentPermissionMode: PermissionMode;
+  private readonly permissionHook: ReturnType<typeof createPermissionHook>;
   private readonly runtime: AgentRuntime;
   private readonly patterns: PatternRegistry;
   private readonly snapshots: SnapshotManager;
@@ -152,6 +159,13 @@ export class RpcEngine {
     this.currentUserName = opts.config.userName || DEFAULT_USER_NAME;
     this.currentUserProfileBlock = opts.config.userProfileBlock;
     this.currentSystemPrompt = opts.config.systemPrompt;
+    this.currentPermissionMode = opts.initialMode ?? "auto";
+    this.permissionHook = createPermissionHook({
+      cwd: opts.config.cwd,
+      getMode: () => this.currentPermissionMode,
+      getRules: () => this.opts.config.permissions,
+    });
+    const rpcHooks = opts.hooks.forkWith([this.permissionHook]);
     this.patterns = opts.patterns ?? createDefaultPatternRegistry();
     this.currentPatternName =
       opts.initialPattern && this.patterns.has(opts.initialPattern)
@@ -164,7 +178,7 @@ export class RpcEngine {
       client: opts.client,
       session: this.session,
       tools: opts.tools,
-      hooks: opts.hooks,
+      hooks: rpcHooks,
       patterns: this.patterns,
       cwd: opts.config.cwd,
       model: this.currentModel,
@@ -180,6 +194,9 @@ export class RpcEngine {
       modelReasoning: opts.config.modelReasoning,
       budget: opts.config.budget,
       pricing: opts.config.pricing,
+      writeGuardMode: opts.config.writeGuardMode,
+      permissionMode: this.currentPermissionMode,
+      permissionHook: this.permissionHook,
     });
     getFastModelHealthTracker(this.opts.client)?.setFastModelGetter(
       () => this.currentFastModel,
@@ -362,6 +379,8 @@ export class RpcEngine {
       modelReasoning: this.runtime.getEffectiveModelReasoning(),
       promptProfile: this.currentPromptName,
       pattern: this.currentPatternName,
+      permissionMode: this.currentPermissionMode,
+      writeGuardMode: this.opts.config.writeGuardMode,
       userName: this.currentUserName,
       sessionId: this.session.sessionId,
       headId: this.session.headId,
@@ -580,7 +599,23 @@ export class RpcEngine {
           userProfile: this.currentUserProfileBlock,
         });
         this.runtime.systemPrompt = this.currentSystemPrompt;
+        this.runtime.resetSystemPromptFreeze(this.currentSystemPrompt);
+        getPromptCacheManager(this.opts.client)?.invalidate("prompt_change");
         this.session.setPromptOverride(resolved.name);
+        return this.getInfo();
+      },
+
+      "agent.setPermissionMode": (params) => {
+        const raw =
+          typeof params.mode === "string" ? params.mode.trim().toLowerCase() : "";
+        if (raw !== "auto" && raw !== "plan" && raw !== "ask") {
+          throw new Error(
+            `无效权限模式 "${raw}"，仅支持: auto | plan | ask`,
+          );
+        }
+        this.currentPermissionMode = raw;
+        this.runtime.permissionMode = raw;
+        this.permissionHook.resetSessionApprovals();
         return this.getInfo();
       },
 
@@ -771,6 +806,9 @@ export class RpcEngine {
           typeof params.label === "string" ? params.label.trim() : undefined;
         const forked = this.session.fork(target, label);
         this.runtime.syncWindowTokensFromSession();
+        if (target) {
+          getPromptCacheManager(this.opts.client)?.invalidate("session_fork");
+        }
         return {
           sessionId: this.session.sessionId,
           headId: this.session.headId,
@@ -813,6 +851,7 @@ export class RpcEngine {
         if (!target) throw new Error("session.checkout 必须提供 target 参数");
         this.session.checkout(target);
         this.runtime.syncWindowTokensFromSession();
+        getPromptCacheManager(this.opts.client)?.invalidate("session_checkout");
         return {
           sessionId: this.session.sessionId,
           headId: this.session.headId,

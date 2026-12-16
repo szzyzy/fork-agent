@@ -432,6 +432,7 @@ async function runGoalEngineInternal(
     const pipeRes = runContextPipeline({
       messages: rawGoalMessages,
       toolDefinitions: opts.tools.definitions(),
+      cwd: opts.cwd,
       foldDuplicateReads: true,
     });
     const goalMessages = pipeRes.messages;

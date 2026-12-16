@@ -8,6 +8,7 @@ import type {
 } from "../llm/types.ts";
 import type { ToolRegistry, ToolResult } from "../tools/types.ts";
 import type { HookManager } from "./hooks.ts";
+import { isReadOnlyBashCommand } from "./permission.ts";
 
 /** AgentLoop 结束原因：正常完成 / 重复调用死循环 / 连续报错 / 连续无新信息进展空转 / Token 预算熔断 / 绝对步数硬顶 / 中止 */
 export type AgentStopReason =
@@ -32,11 +33,90 @@ export interface LoopGuardOptions {
 }
 
 const DEFAULT_MAX_STEPS = 50;
+const DEFAULT_MAX_PARALLEL_TOOLS = 6;
 const DEFAULT_DOOM_LOOP_THRESHOLD = 3;
 const DEFAULT_MAX_ERROR_STREAK = 5;
 const DEFAULT_MAX_NO_PROGRESS_STEPS = 6;
 const DEFAULT_SAME_ERROR_ESCALATE_THRESHOLD = 2;
 const DOOM_LOOP_WINDOW = 12;
+
+export interface ToolCallWave {
+  readOnly: boolean;
+  calls: ToolCall[];
+}
+
+/**
+ * 判定单次工具调用是否具备无副作用只读语义：
+ * - 工具本身显式声明 `readOnly: true`（如 read / grep / glob / lsp_*）；
+ * - 或 `bash` 工具且其命令通过 `isReadOnlyBashCommand` 白名单无副作用校验（如 `git status` / `git diff` / `rg`）。
+ */
+export function isToolCallReadOnly(
+  call: ToolCall,
+  tools: ToolRegistry,
+): boolean {
+  const tool = tools.get(call.name);
+  if (tool?.readOnly) return true;
+  if (call.name === "bash") {
+    try {
+      const parsed = JSON.parse(call.arguments) as { command?: unknown };
+      return (
+        typeof parsed.command === "string" &&
+        isReadOnlyBashCommand(parsed.command)
+      );
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * 波次屏障调度切分（Wave-Barrier Partitioning）：
+ * - 连续只读调用合并为同一并发波次（Read-Only Wave）；
+ * - 任意写/有副作用调用独立成为单元素屏障波次（Mutating Barrier），严格保证前后读写因果序。
+ */
+export function partitionToolCallWaves(
+  calls: ToolCall[],
+  tools: ToolRegistry,
+): ToolCallWave[] {
+  const waves: ToolCallWave[] = [];
+  for (const call of calls) {
+    const ro = isToolCallReadOnly(call, tools);
+    const prev = waves[waves.length - 1];
+    if (ro && prev?.readOnly) {
+      prev.calls.push(call);
+    } else {
+      waves.push({ readOnly: ro, calls: [call] });
+    }
+  }
+  return waves;
+}
+
+async function runWithBoundedConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length <= 1 || concurrency <= 1) {
+    const serial: R[] = [];
+    for (const item of items) {
+      serial.push(await worker(item));
+    }
+    return serial;
+  }
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const laneCount = Math.min(concurrency, items.length);
+  await Promise.all(
+    Array.from({ length: laneCount }, async () => {
+      while (nextIdx < items.length) {
+        const cur = nextIdx++;
+        results[cur] = await worker(items[cur]!);
+      }
+    }),
+  );
+  return results;
+}
 
 /**
  * 归一化工具报错输出，提取稳定的「同类错误指纹」：
@@ -163,6 +243,8 @@ export interface AgentLoopOptions {
   cwd: string;
   /** 单轮绝对步数硬顶（默认 50，兜底防止无限推进烧 token） */
   maxSteps?: number;
+  /** 单波次只读工具最大并发度（默认 6，防止单步扇出过多句柄/子进程风暴） */
+  maxParallelTools?: number;
   /** 单轮累计 Token 预算硬顶（0 或未设置表示不限制；超限时优雅收尾输出中间结果） */
   maxTurnTokens?: number;
   /** 推理深度档位（快车道 none，慢车道 high；透传至底层协议适配器） */
@@ -197,6 +279,10 @@ export async function* runAgentLoop(
   options: AgentLoopOptions,
 ): AsyncGenerator<AgentEvent> {
   const maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
+  const maxParallelTools = Math.max(
+    1,
+    options.maxParallelTools ?? DEFAULT_MAX_PARALLEL_TOOLS,
+  );
   const doomLoopThreshold =
     options.guard?.doomLoopThreshold ?? DEFAULT_DOOM_LOOP_THRESHOLD;
   const maxErrorStreak =
@@ -470,15 +556,18 @@ export async function* runAgentLoop(
       }
     };
 
-    // 3. 执行工具：若本步全部为只读工具且数量 >=2，自动并发执行（显著提速）；否则串行执行保证写安全
-    const allReadOnly =
-      toolCalls.length > 1 &&
-      toolCalls.every((c) => Boolean(options.tools.get(c.name)?.readOnly));
+    // 3. 波次屏障工具执行：连续只读波次有界并发提速，写操作独占屏障严格保序
+    const waves = partitionToolCallWaves(toolCalls, options.tools);
+    const stepOutcomes: Array<{ call: ToolCall; result: ToolResult }> = [];
+    const cacheMgr =
+      options.purpose === "subagent"
+        ? undefined
+        : getPromptCacheManager(options.client);
 
-    if (allReadOnly) {
-      // 3a. 先依次过 beforeTool Hook（保证安全护栏与 /debug 断点顺序一致）
+    for (const wave of waves) {
+      // 3a. 当前波次依次经过 beforeTool Hook（保持安全护栏与 /debug 单步断点确定性顺序）
       const prepared: Array<{ call: ToolCall; blockedReason?: string }> = [];
-      for (const call of toolCalls) {
+      for (const call of wave.calls) {
         let blockedReason: string | undefined;
         if (options.hooks) {
           const preTool = await options.hooks.runBeforeTool({
@@ -487,7 +576,10 @@ export async function* runAgentLoop(
             cwd: options.cwd,
           });
           if (preTool.aborted) {
-            backfillAbortedToolCalls(new Set(), preTool.reason);
+            backfillAbortedToolCalls(
+              new Set(stepOutcomes.map((o) => o.call.id)),
+              preTool.reason,
+            );
             yield {
               type: "done",
               steps: step,
@@ -503,14 +595,19 @@ export async function* runAgentLoop(
         prepared.push({ call, blockedReason });
       }
 
-      // 3b. 并发执行所有未拦截的只读工具（主会话耗时工具执行期开启 Prompt Cache 保活）
-      const cacheMgrParallel =
-        options.purpose === "subagent" ? undefined : getPromptCacheManager(options.client);
-      cacheMgrParallel?.setInFlightTool(true);
-      let executed: Array<{ call: ToolCall; result: ToolResult; durationMs: number }>;
+      // 3b. 执行当前波次（只读波次按 maxParallelTools 有界并发；写屏障波次单元素串行）
+      const waveConcurrency = wave.readOnly ? maxParallelTools : 1;
+      cacheMgr?.setInFlightTool(true);
+      let executed: Array<{
+        call: ToolCall;
+        result: ToolResult;
+        durationMs: number;
+      }>;
       try {
-        executed = await Promise.all(
-          prepared.map(async ({ call, blockedReason }) => {
+        executed = await runWithBoundedConcurrency(
+          prepared,
+          waveConcurrency,
+          async ({ call, blockedReason }) => {
             const startTime = performance.now();
             const result: ToolResult = blockedReason
               ? { output: blockedReason, isError: true }
@@ -523,14 +620,13 @@ export async function* runAgentLoop(
               result,
               durationMs: Math.round(performance.now() - startTime),
             };
-          }),
+          },
         );
       } finally {
-        cacheMgrParallel?.setInFlightTool(false);
+        cacheMgr?.setInFlightTool(false);
       }
 
-      // 3c. 按原始调用顺序跑 afterTool Hook 并写入消息与发射事件
-      const stepOutcomes: Array<{ call: ToolCall; result: ToolResult }> = [];
+      // 3c. 按原始调用顺序运行 afterTool Hook、追加消息并发射 tool_call_end
       for (const item of executed) {
         let result = item.result;
         let abortedAfterTool = false;
@@ -579,114 +675,6 @@ export async function* runAgentLoop(
           return;
         }
       }
-      if (maxTurnTokens > 0 && turnTotalTokens >= maxTurnTokens) {
-      earlyStop = {
-        reason: "budget_exceeded",
-        detail: `本轮累计消耗 ${turnTotalTokens.toLocaleString()} tokens，已达单轮预算上限 (${maxTurnTokens.toLocaleString()})`,
-        steps: step,
-      };
-      break;
-    }
-
-    earlyStop = evaluateStepGuard(step, stepOutcomes);
-      if (earlyStop) break;
-      const escalations = collectStepEscalations(stepOutcomes);
-      for (const esc of escalations) {
-        options.messages.push({ role: "user", content: esc.message });
-        yield { type: "escalation", ...esc };
-      }
-      continue;
-    }
-
-    const stepOutcomes: Array<{ call: ToolCall; result: ToolResult }> = [];
-    for (const call of toolCalls) {
-      let blockedReason: string | undefined;
-      if (options.hooks) {
-        const preTool = await options.hooks.runBeforeTool({
-          step,
-          call,
-          cwd: options.cwd,
-        });
-        if (preTool.aborted) {
-          backfillAbortedToolCalls(
-            new Set(stepOutcomes.map((o) => o.call.id)),
-            preTool.reason,
-          );
-          yield {
-            type: "done",
-            steps: step,
-            finishReason: preTool.reason || "aborted_by_hook",
-            hitMaxSteps: false,
-            stopReason: "aborted",
-          };
-          return;
-        }
-        if (preTool.blocked) {
-          blockedReason = preTool.reason;
-        }
-      }
-
-      yield { type: "tool_call_start", call };
-
-      const startTime = performance.now();
-      let result: ToolResult;
-      if (blockedReason) {
-        result = { output: blockedReason, isError: true };
-      } else {
-        const cacheMgrSeq =
-          options.purpose === "subagent" ? undefined : getPromptCacheManager(options.client);
-        cacheMgrSeq?.setInFlightTool(true);
-        try {
-          result = await options.tools.execute(call.name, call.arguments, {
-            cwd: options.cwd,
-            signal: options.signal,
-          });
-        } finally {
-          cacheMgrSeq?.setInFlightTool(false);
-        }
-      }
-      const durationMs = Math.round(performance.now() - startTime);
-
-      let abortedAfterTool = false;
-      let abortAfterReason: string | undefined;
-      if (options.hooks) {
-        const postTool = await options.hooks.runAfterTool({
-          step,
-          call,
-          result,
-          durationMs,
-          cwd: options.cwd,
-        });
-        result = postTool.result;
-        abortedAfterTool = postTool.aborted;
-        abortAfterReason = postTool.reason;
-      }
-
-      stepOutcomes.push({ call, result });
-
-      options.messages.push({
-        role: "tool",
-        toolCallId: call.id,
-        name: call.name,
-        content: result.output,
-      });
-
-      yield { type: "tool_call_end", call, result, durationMs };
-
-      if (abortedAfterTool) {
-        backfillAbortedToolCalls(
-          new Set(stepOutcomes.map((o) => o.call.id)),
-          abortAfterReason,
-        );
-        yield {
-          type: "done",
-          steps: step,
-          finishReason: abortAfterReason || "aborted_by_hook",
-          hitMaxSteps: false,
-          stopReason: "aborted",
-        };
-        return;
-      }
     }
 
     if (maxTurnTokens > 0 && turnTotalTokens >= maxTurnTokens) {
@@ -732,6 +720,9 @@ export async function* runAgentLoop(
       model: options.model,
       messages: wrapUpMessages,
       tools: [],
+      purpose: options.purpose === "subagent" ? "subagent" : "wrapup",
+      cacheTtl: "off",
+      ...(options.promptCacheKey ? { promptCacheKey: options.promptCacheKey } : {}),
       ...(options.maxTokens ? { maxTokens: options.maxTokens } : {}),
       signal: options.signal,
     })) {

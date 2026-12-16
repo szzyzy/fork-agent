@@ -30,16 +30,22 @@ bun run src/index.ts --rpc
 | 方法 | 参数 | 说明 |
 | :--- | :--- | :--- |
 | `ping` | `{}` | 健康检查 |
-| `agent.info` | `{}` | 获取当前模型、上下文预算、工具清单、插件状态与会话 ID |
-| `agent.prompt` | `{ prompt, images?, sessionId?, model?, maxSteps? }` | 发起一轮对话并流式推送 `agent.event`，自动落盘到 `SessionTree` |
+| `agent.info` | `{}` | 获取当前模型、权限模式、Prompt Cache 状态、上下文预算、工具清单、插件状态与会话 ID |
+| `agent.prompt` | `{ prompt, images?, sessionId?, model?, pattern?, reasoningEffort?, maxSteps? }` | 发起一轮对话并流式推送 `agent.event`，自动落盘到 `SessionTree` |
 | `agent.abort` | `{}` | 立即中止当前运行中的轮次 |
-| `session.list` | `{}` | 列出历史会话摘要 |
-| `session.create` | `{}` | 新建空白会话 |
-| `session.get` | `{ sessionId? }` | 获取指定或当前会话的活跃消息列表 |
-| `session.checkout` | `{ target }` | 切换到指定历史节点、书签标签或 `root` |
-| `session.label` | `{ label }` | 给当前 HEAD 节点贴书签标签 |
-| `tools.list` | `{}` | 列出全部已注册工具与 JSON Schema |
-| `plugins.list` | `{}` | 列出全部 Mini-Cordis 插件状态 |
+| `agent.setModel` / `agent.setFastModel` | `{ model }` / `{ fastModel }` | 热切换当前会话主大脑或小脑模型 |
+| `agent.setReasoning` | `{ level, model?, scope? }` | 设置模型思考深度档位（支持会话级或全局） |
+| `agent.setPrompt` / `agent.setPattern` | `{ prompt }` / `{ pattern }` | 切换角色人设模板或单轮执行范式 |
+| `agent.setPermissionMode` | `{ mode: "auto" \| "plan" \| "ask" }` | 切换无头/Web UI 运行时权限引擎模式（`plan` 只读护栏 / `auto` / `ask`） |
+| `cache.status` / `cache.reset` | `{}` / `{ route? }` | 查询多模型 Prompt Cache 热态快照或重置路由实测画像 |
+| `usage.summary` | `{}` | 获取当前会话与当日 Token、费用、缓存节省及耗时瓶颈分析 |
+| `session.list` / `session.search` | `{}` / `{ query, limit? }` | 列出或全文搜索历史会话摘要 |
+| `session.create` / `session.switch` | `{}` / `{ sessionId }` | 新建空白会话或切换到指定历史会话 |
+| `session.get` / `session.tree` | `{ sessionId? }` / `{}` | 获取会话活跃消息列表或渲染 ASCII 分支树 |
+| `session.fork` / `session.checkout` | `{ target?, label? }` / `{ target }` | 从指定节点创建新分支或切换到历史节点/书签/`root` |
+| `session.label` / `session.export` | `{ label }` / `{}` | 给当前 HEAD 贴标签或导出当前分支 Markdown |
+| `snapshot.list` / `snapshot.undo` / `snapshot.diff` | `{}` / `{ steps? }` / `{ fromId?, toId? }` | 查看工作区快照、一键回滚文件变更或生成补丁 Diff |
+| `tools.list` / `plugins.list` | `{}` / `{}` | 列出全部已注册工具 JSON Schema 与 Mini-Cordis 插件状态 |
 
 ---
 

@@ -1,9 +1,12 @@
 import { runAgentLoop } from "../agent/loop.ts";
+import { isReadOnlyBashCommand } from "../agent/permission.ts";
 import { resolveHealthyFastModel } from "../llm/health.ts";
+import { estimateTokenCostUsd, formatUsd, type ModelPricing } from "../llm/pricing.ts";
 import { buildSystemPrompt } from "../agent/prompt.ts";
 import type { HookManager } from "../agent/hooks.ts";
+import { TraceRecorder } from "../agent/trace.ts";
 import type { LLMClient, Message } from "../llm/types.ts";
-import { ToolRegistry } from "../tools/types.ts";
+import { ToolRegistry, type Tool } from "../tools/types.ts";
 import { isCliCommandAvailable, runCliSubagent } from "./cli-backend.ts";
 import {
   getSubagentStorePath,
@@ -63,6 +66,7 @@ export const BUILTIN_SUBAGENT_PROFILES: SubagentProfile[] = [
       "find_references",
       "bash",
     ],
+    readOnly: true,
     maxSteps: 10,
     worktree: false,
     timeoutMs: DEFAULT_TIMEOUT_MS,
@@ -109,6 +113,7 @@ export const BUILTIN_SUBAGENT_PROFILES: SubagentProfile[] = [
       "find_references",
       "bash",
     ],
+    readOnly: true,
     maxSteps: 8,
     worktree: false,
     timeoutMs: DEFAULT_TIMEOUT_MS,
@@ -160,6 +165,10 @@ export interface SubagentManagerOptions {
   hooks?: HookManager;
   /** 来自 forkagent.yml 的自定义/覆盖子代理配置 */
   customProfiles?: Record<string, SubagentConfigEntry>;
+  /** 可选 Trace 落盘目录（传入时自动将原生子代理 Token 与成本计入日预算与 /usage 台账） */
+  tracesDir?: string;
+  /** 可选模型单价覆盖表 */
+  pricing?: Record<string, ModelPricing>;
   /** 可选覆盖托管存储路径（主要用于测试隔离） */
   projectStorePath?: string;
   globalStorePath?: string;
@@ -661,6 +670,23 @@ export class SubagentManager {
     return spec;
   }
 
+  private wrapReadOnlyBashTool(baseBash: Tool, agentName: string): Tool {
+    return {
+      readOnly: true,
+      definition: baseBash.definition,
+      async execute(args, ctx) {
+        const command = String(args.command ?? "").trim();
+        if (!isReadOnlyBashCommand(command)) {
+          return {
+            output: `⛔ [只读子代理拦截] 子代理 "${agentName}" 处于只读模式，禁止执行非只读 bash 命令: ${command || "(empty)"}（请改用 read/grep/glob/git status/git diff 等只读工具）`,
+            isError: true,
+          };
+        }
+        return baseBash.execute(args, ctx);
+      },
+    };
+  }
+
   private buildSubagentTools(profile: SubagentProfile): ToolRegistry {
     const scoped = new ToolRegistry();
     const allowSet =
@@ -672,6 +698,13 @@ export class SubagentManager {
       const name = tool.definition.name;
       if (SUBAGENT_META_TOOLS.has(name)) continue;
       if (allowSet && !allowSet.has(name)) continue;
+      if (profile.readOnly) {
+        if (name === "bash") {
+          scoped.register(this.wrapReadOnlyBashTool(tool, profile.name));
+          continue;
+        }
+        if (!tool.readOnly) continue;
+      }
       scoped.register(tool);
     }
     return scoped;
@@ -728,6 +761,35 @@ export class SubagentManager {
     let steps = 0;
     let currentStepText = "";
     let lastNonEmptyText = "";
+    let promptTokens = 0;
+    let completionTokens = 0;
+    let cachedInputTokens = 0;
+    let totalTokens = 0;
+    let estimatedCostUsd = 0;
+    let hasUsage = false;
+    let sawDoneEvent = false;
+    const tracer = this.options.tracesDir
+      ? new TraceRecorder("subagents", this.options.tracesDir, this.options.pricing)
+      : null;
+    tracer?.startTurn({
+      model,
+      pattern: `subagent:${profile.name}`,
+      readonly: Boolean(profile.readOnly),
+      toolCount: subTools.list().length,
+    });
+
+    const buildUsagePatch = () =>
+      hasUsage
+        ? {
+            usage: {
+              promptTokens,
+              completionTokens,
+              cachedInputTokens,
+              totalTokens,
+            },
+            estimatedCostUsd,
+          }
+        : {};
 
     try {
       const subCacheKey = `forkagent-sub-${profile.name}-${start.toString(36)}`;
@@ -743,16 +805,42 @@ export class SubagentManager {
         promptCacheKey: subCacheKey,
         signal: controller.signal,
       })) {
-        if (event.type === "step_start") {
-          steps = event.step;
-          currentStepText = "";
-        } else if (event.type === "text_delta") {
-          currentStepText += event.text;
-          if (currentStepText.trim()) {
-            lastNonEmptyText = currentStepText.trim();
+        tracer?.recordEvent(event);
+        switch (event.type) {
+          case "step_start":
+            steps = event.step;
+            currentStepText = "";
+            break;
+          case "text_delta":
+            currentStepText += event.text;
+            if (currentStepText.trim()) {
+              lastNonEmptyText = currentStepText.trim();
+            }
+            break;
+          case "usage": {
+            hasUsage = true;
+            const cachedIn = event.usage.cachedInputTokens ?? 0;
+            const cacheCreateIn = event.usage.cacheCreationInputTokens ?? 0;
+            promptTokens += event.usage.promptTokens;
+            completionTokens += event.usage.completionTokens;
+            cachedInputTokens += cachedIn;
+            totalTokens += event.usage.totalTokens;
+            estimatedCostUsd += estimateTokenCostUsd(
+              model,
+              event.usage.promptTokens,
+              event.usage.completionTokens,
+              this.options.pricing,
+              {
+                cachedInputTokens: cachedIn,
+                cacheCreationInputTokens: cacheCreateIn,
+              },
+            );
+            break;
           }
-        } else if (event.type === "done") {
-          steps = event.steps;
+          case "done":
+            sawDoneEvent = true;
+            steps = event.steps;
+            break;
         }
       }
 
@@ -766,6 +854,7 @@ export class SubagentManager {
           error: `内置子代理 "${profile.name}" 执行超时 (${timeoutMs}ms)`,
           durationMs: Date.now() - start,
           steps,
+          ...buildUsagePatch(),
         };
       }
 
@@ -779,6 +868,7 @@ export class SubagentManager {
           error: `内置子代理 "${profile.name}" 已被用户中止`,
           durationMs: Date.now() - start,
           steps,
+          ...buildUsagePatch(),
         };
       }
 
@@ -790,6 +880,7 @@ export class SubagentManager {
         output: lastNonEmptyText || "(子代理已完成，无文本输出)",
         durationMs: Date.now() - start,
         steps,
+        ...buildUsagePatch(),
       };
     } catch (err) {
       return {
@@ -805,8 +896,18 @@ export class SubagentManager {
             : String(err),
         durationMs: Date.now() - start,
         steps,
+        ...buildUsagePatch(),
       };
     } finally {
+      if (!sawDoneEvent) {
+        tracer?.recordEvent({
+          type: "done",
+          steps,
+          finishReason: timedOut ? "timeout" : "aborted",
+          hitMaxSteps: false,
+          stopReason: "aborted",
+        });
+      }
       clearTimeout(timer);
       outerSignal?.removeEventListener("abort", onOuterAbort);
     }
@@ -822,6 +923,10 @@ export function formatSubagentResult(res: SubagentRunResult): string {
     `backend=${res.backend}`,
     `${res.durationMs}ms`,
     ...(res.steps !== undefined ? [`steps=${res.steps}`] : []),
+    ...(res.usage ? [`tokens=${res.usage.totalTokens}`] : []),
+    ...(typeof res.estimatedCostUsd === "number" && res.estimatedCostUsd > 0
+      ? [`cost=${formatUsd(res.estimatedCostUsd)}`]
+      : []),
   ];
   const lines = [
     `### [Subagent:${res.agent}] ${statusTag} (${metaParts.join(" | ")})`,
