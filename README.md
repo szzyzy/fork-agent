@@ -16,7 +16,7 @@
 ## 为什么用 ForkAgent
 
 - **不锁厂商，又快又省**：自由混搭 DeepSeek / Claude / Gemini / OpenAI / Ollama 或私有网关；支持 `/model-detection` 主动探测模型能力，纯问答自动走无工具极速小脑，改代码走强模型，支持 Prompt 缓存计费与日预算熔断。
-- **改代码有后悔药与权限引擎**：先用 `/grill-me` 聊清需求、`/plan` 确认方案再动手；写文件前后内联彩色 Diff，`/permissions` 引擎实时护航（拦截时可人工同意、按 `p` 改放行范围、跳过或结束）；每次改动自动快照，随时 `/diff`、`/undo` 或 `/rewind` 对话与文件同步回溯。
+- **改代码有后悔药、权限引擎与防越权护栏**：内置**防越权写护栏（`/guard`，默认 `auto`）**，方案讨论/只读问答阶段自动物理裁剪写工具或写前弹窗确认，杜绝激进模型聊着方案顺手改完代码；也可先用 `/grill-me` 聊清需求、`/plan` 确认方案再动手；写文件前后内联彩色 Diff，`/permissions` 引擎实时护航（拦截时可人工同意、按 `p` 改放行范围、跳过或结束）；每次改动自动快照，随时 `/diff`、`/undo` 或 `/rewind` 对话与文件同步回溯。
 - **对话可分叉，越用越懂你**：像 Git 一样用 `/fork` 开分支试错而不污染主线；支持 `@file`/`@dir/` 逐层钻取预装载、SQLite FTS5 长期记忆自动召回、外部 Skills（`skills.extra_dirs`）与双层可复制的持久化自学引擎（`/learn stats|export|import`）。
 - **AI-Native 自治闭环与评测基准**：`/goal` 与无头 `--goal` / `--goal-file` 支持 Spec-First 契约、多 `--verify` 硬门禁、证据驱动 DoD 软验收、防作弊扫描、`forbidden_paths` 禁改守卫与同错自动快照回滚；结束自动生成决策级交付卡，配合 `/eval capture` 与 `bun run eval:tasks`（`--gold` / `--save` / `--compare`）形成“编码 → 验收 → 沉淀回归集”的完整闭环。
 - **零黑盒，形态全**：全部源码白盒可控，可编译成单文件二进制；自带终端 REPL、无头管道（`-p` / `--goal`）、Web UI（`--serve`），支持 MCP、Subagent 与热重载插件。

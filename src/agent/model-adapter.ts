@@ -16,6 +16,8 @@ export interface ModelAutoTuning {
   forceReadonlyToolTrim: boolean;
   /** L2 检出纯问答工具惯性：强化快车道 noTools 裁剪 */
   aggressiveNoTools: boolean;
+  /** L2 检出高主动抢跑倾向：收紧防越权写护栏（边界讨论句也优先只读/写前确认） */
+  strictWriteGuard: boolean;
   /** 模型非思考模型或拒收 reasoning_effort：禁止传参 */
   disableReasoningParam: boolean;
   /** 思考模型是否支持通过 none 关闭思考 */
@@ -39,6 +41,7 @@ const DEFAULT_TUNING: ModelAutoTuning = {
   disableTools: false,
   forceReadonlyToolTrim: false,
   aggressiveNoTools: false,
+  strictWriteGuard: false,
   disableReasoningParam: false,
   canDisableReasoning: true,
   preferRulesOverFastClassifier: false,
@@ -79,6 +82,7 @@ export function resolveModelTuning(profile?: ModelProfile): ModelAutoTuning {
   const disableTools = l1.toolCalling === "none";
   const forceReadonlyToolTrim = l1.toolCalling === "loose";
   const aggressiveNoTools = l2?.chatNoToolDiscipline === false;
+  const strictWriteGuard = l2?.chatNoToolDiscipline === false;
   const disableReasoningParam = !l1.supportsReasoning || l1.reasoningParamRejected;
   const canDisableReasoning = l1.canDisableReasoning;
   const preferRulesOverFastClassifier = !l1.strictJson;
@@ -128,7 +132,7 @@ export function resolveModelTuning(profile?: ModelProfile): ModelAutoTuning {
     );
   }
   if (aggressiveNoTools) {
-    appliedReasons.push("L2 检出纯问答工具惯性 → 强化快车道 noTools 裁剪");
+    appliedReasons.push("L2 检出纯问答工具惯性 → 强化快车道 noTools 裁剪并收紧防越权写护栏");
   }
   if (l2?.editPrecision === false) {
     systemPromptHints.push(
@@ -149,6 +153,7 @@ export function resolveModelTuning(profile?: ModelProfile): ModelAutoTuning {
     disableTools,
     forceReadonlyToolTrim,
     aggressiveNoTools,
+    strictWriteGuard,
     disableReasoningParam,
     canDisableReasoning,
     preferRulesOverFastClassifier,

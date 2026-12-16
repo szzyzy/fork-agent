@@ -604,8 +604,10 @@ export async function executeReplUserTurn(
     tools: state.opts.tools,
     skillAllowedTools: state.activeSkills.flatMap((s) => s.allowedTools ?? []),
     adaptiveLearner: state.adaptiveLearner,
+    writeGuardMode: state.config.writeGuardMode,
+    permissionMode: state.permissionMode,
   });
-  const { decision: routeDecision, turnTools } = preparedRoute;
+  const { decision: routeDecision, turnTools, writeGuard } = preparedRoute;
 
   if (routeDecision.blocked) {
     process.off("SIGINT", onTurnSigint);
@@ -617,6 +619,22 @@ export async function executeReplUserTurn(
   if (routeDecision.degraded) {
     console.log(
       `${ANSI.yellow}⚡ [预算降级] ${routeDecision.reason}${ANSI.reset}`,
+    );
+  }
+  if (
+    writeGuard.turnPermissionModeOverride &&
+    state.permissionMode !== "plan"
+  ) {
+    state.permissionHook.setTurnModeOverride(
+      writeGuard.turnPermissionModeOverride,
+      writeGuard.posture.reason,
+    );
+    const guardTag =
+      writeGuard.action === "strip_write_tools"
+        ? "已锁定本轮只读"
+        : "写操作前将弹窗确认";
+    console.log(
+      `${ANSI.dim}🛡 [防越权护栏] ${writeGuard.posture.reason} → ${guardTag}（/guard off 可关闭）${ANSI.reset}`,
     );
   }
 
@@ -868,6 +886,7 @@ export async function executeReplUserTurn(
     }
     await state.reportRuntimeError(err, "turn", trimmed.slice(0, 120));
   } finally {
+    state.permissionHook.clearTurnModeOverride();
     process.off("SIGINT", onTurnSigint);
     state.flushInFlightUsage();
     state.currentAiActivity = null;

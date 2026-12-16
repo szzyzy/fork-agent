@@ -17,6 +17,11 @@ import {
 } from "./agent/skill-router.ts";
 import type { IntentGateMode } from "./agent/intent-gate.ts";
 import {
+  DEFAULT_WRITE_GUARD_MODE,
+  parseWriteGuardMode,
+  type WriteGuardMode,
+} from "./agent/turn-posture.ts";
+import {
   DEFAULT_BUDGET_CONFIG,
   type BudgetConfig,
 } from "./agent/budget-guard.ts";
@@ -98,6 +103,8 @@ export interface AppConfig {
   skillRouterMode: SkillRouterMode;
   /** 意图清晰度门禁模式（auto=智能分档 / off=关闭 / strict=严格对齐，默认 auto） */
   intentGateMode: IntentGateMode;
+  /** 防越权写护栏模式（auto=强讨论硬裁剪+边界句弹窗 / ask=讨论态一律弹窗 / off=关闭，默认 auto） */
+  writeGuardMode: WriteGuardMode;
   /** 用户可控思考级别档位（兜底/CLI 覆盖；优先按 modelReasoning[model] 生效） */
   reasoningEffort: ReasoningEffortSetting;
   /** 按模型 ID 固定的思考级别映射（如 { "auto/glm-5.4": "high", "auto/deepseek-v4-pro": "xhigh" }） */
@@ -231,6 +238,7 @@ interface YamlConfigShape {
     system_prompt?: string;
     extra_instructions?: string;
     intent_gate?: IntentGateMode;
+    write_guard?: WriteGuardMode;
   };
   skills?: {
     router?: SkillRouterMode;
@@ -536,6 +544,13 @@ function readYamlFile(filePath: string): YamlConfigShape {
       system_prompt_file: asString(agentObj.system_prompt_file),
       system_prompt: asString(agentObj.system_prompt),
       extra_instructions: asString(agentObj.extra_instructions),
+      intent_gate:
+        agentObj.intent_gate === "auto" ||
+        agentObj.intent_gate === "off" ||
+        agentObj.intent_gate === "strict"
+          ? agentObj.intent_gate
+          : undefined,
+      write_guard: parseWriteGuardMode(agentObj.write_guard),
     },
     skills: {
       router: asRouterMode(skillsObj.router),
@@ -670,6 +685,8 @@ function mergeYamlConfigs(
       system_prompt: override.agent?.system_prompt ?? base.agent?.system_prompt,
       extra_instructions:
         override.agent?.extra_instructions ?? base.agent?.extra_instructions,
+      intent_gate: override.agent?.intent_gate ?? base.agent?.intent_gate,
+      write_guard: override.agent?.write_guard ?? base.agent?.write_guard,
     },
     skills: {
       router: override.skills?.router ?? base.skills?.router,
@@ -1102,6 +1119,8 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     yamlCfg.agent?.intent_gate === "strict"
       ? yamlCfg.agent.intent_gate
       : "auto";
+  const writeGuardMode: WriteGuardMode =
+    parseWriteGuardMode(yamlCfg.agent?.write_guard) ?? DEFAULT_WRITE_GUARD_MODE;
   const reasoningEffort: ReasoningEffortSetting =
     overrides?.reasoningEffort ??
     parseReasoningEffortSetting(process.env.LLM_REASONING_EFFORT) ??
@@ -1200,6 +1219,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     skillRouterThreshold,
     skillMaxSelected,
     intentGateMode,
+    writeGuardMode,
     reasoningEffort,
     modelReasoning,
     routing,

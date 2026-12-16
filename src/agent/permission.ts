@@ -47,6 +47,8 @@ export interface ApprovalPromptContext {
   matchedRule?: string;
   pathRelation?: PathRelation;
   normalizedTarget?: string;
+  /** true 表示本次弹窗由单轮防越权写护栏触发 */
+  guardTriggered?: boolean;
 }
 
 export interface PermissionRulesConfig {
@@ -73,6 +75,8 @@ export interface PermissionCheckResult {
   action: PermissionCheckAction;
   source: PermissionCheckSource;
   matchedRule?: string;
+  /** true 表示由单轮防越权护栏覆写触发 */
+  guardTriggered?: boolean;
   pathRelation?: PathRelation;
   normalizedTarget?: string;
   reason: string;
@@ -385,6 +389,9 @@ export function createPermissionHook(
   engine: PermissionEngine;
   resetSessionApprovals: () => void;
   resetRuntimeRules: () => void;
+  setTurnModeOverride: (mode: PermissionMode | null, reason?: string) => void;
+  clearTurnModeOverride: () => void;
+  getTurnModeOverride: () => { mode: PermissionMode; reason?: string } | null;
   getSessionApprovals: () => string[];
   getRules: () => PermissionRulesConfig;
   addRule: (kind: "allow" | "deny", rule: string) => { added: boolean; rule: string };
@@ -444,7 +451,9 @@ export function createPermissionHook(
       if (!options.askApproval) {
         return {
           block: true,
-          reason: `[Ask 审批模式] 工具 "${call.name}" 需要用户审批，但当前无交互审批器。`,
+          reason: verdict.guardTriggered
+            ? `[防越权护栏] 检测到本轮疑似方案讨论且当前无交互审批器，已拦截写操作 "${call.name}"。请先基于已读代码输出方案建议并等待用户明确下达修改指令。`
+            : `[Ask 审批模式] 工具 "${call.name}" 需要用户审批，但当前无交互审批器。`,
         };
       }
 
@@ -453,9 +462,11 @@ export function createPermissionHook(
         reason: verdict.reason,
         pathRelation: verdict.pathRelation,
         normalizedTarget: verdict.normalizedTarget,
+        ...(verdict.guardTriggered ? { guardTriggered: true } : {}),
       });
       if (decision === "allow_session") {
         engine.allowForSession(call.name);
+        if (verdict.guardTriggered) engine.clearTurnModeOverride();
         return;
       }
       if (decision === "allow_once") {
@@ -471,6 +482,12 @@ export function createPermissionHook(
           reason: `[用户已结束] 用户在工具 "${call.name}" 审批处选择结束本轮执行。`,
         };
       }
+      if (verdict.guardTriggered) {
+        return {
+          block: true,
+          reason: `[防越权护栏 · 用户选择仅讨论] 用户暂未批准修改文件，已拦截 "${call.name}"。请勿重试写操作，请直接基于已读代码输出方案对比与建议，并在结尾询问用户是否确认按此方案执行。`,
+        };
+      }
       return {
         block: true,
         reason: `[用户已拒绝] 用户跳过执行工具 "${call.name}"，请调整方案或向用户确认下一步。`,
@@ -483,6 +500,9 @@ export function createPermissionHook(
     engine,
     resetSessionApprovals: () => engine.resetSessionApprovals(),
     resetRuntimeRules: () => engine.resetRuntimeRules(),
+    setTurnModeOverride: (mode, reason) => engine.setTurnModeOverride(mode, reason),
+    clearTurnModeOverride: () => engine.clearTurnModeOverride(),
+    getTurnModeOverride: () => engine.getTurnModeOverride(),
     getSessionApprovals: () => engine.getSessionApprovals(),
     getRules: () => engine.getRules(),
     addRule: (kind, rule) => engine.addRule(kind, rule),

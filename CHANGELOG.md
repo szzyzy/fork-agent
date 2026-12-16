@@ -2,6 +2,11 @@
 
 ## [2026-12-16]
 ### 新增
+- **三层防越权写护栏（TurnPosture & WriteGuard，防止方案讨论阶段模型擅自修改代码）**（`src/agent/turn-posture.ts`、`src/agent/routed-turn.ts`、`src/agent/permission-engine.ts`、`src/agent/permission.ts`、`src/agent/model-adapter.ts`、`src/agent/runtime.ts`、`src/config.ts`、`src/cli/{repl-turn-pipeline,repl-approval,headless,commands}.ts`、`src/cli/slash-handlers/config.ts`、`tests/write-guard.test.ts`）：
+  - **L1 0ms 表驱动单轮姿态判定（`classifyTurnPosture`）**：将每轮输入分为 `discuss`（显式禁写 / 强方案讨论 / 边界假设探讨）、`inspect`（只读调研）与 `execute`（明确执行改动），不打扰正常编码执行；
+  - **L2 工具层物理裁剪 + `PermissionEngine` 单轮临时覆写双保险**：默认 `auto` 模式下，强讨论/只读句在 `prepareRoutedTurn` 物理裁剪 `write`/`edit` 工具并单轮覆写 `plan`（保留只读 `bash` 白名单），边界探讨句单轮降级为 `ask` 写前弹窗确认，且快车道升档至慢车道亦严守护栏、回合结束 `finally` 自动还原不污染全局 `/mode`；
+  - **L3 拒绝回流防重试 + 模型画像联动**：拦截/拒绝写操作时返回明确方案讨论引导防止模型死循环重试；L2 实测存在抢跑倾向的模型（`chatNoToolDiscipline === false`）自动开启 `strictWriteGuard` 收紧护栏；
+  - **全栈配置与热切换**：支持 `forkagent.yml` 的 `agent.write_guard: auto | ask | off`（默认 `auto` 向后兼容）及 `/guard [status|auto|ask|off]` 斜杠命令与 Tab 补全，同时修复 `agent.intent_gate` 在 YAML 读取与合并时的透传。
 - **零依赖多模型 Prompt Cache 生命周期管理与有界保活内核**（`src/llm/prompt-cache.ts`、`src/llm/protocols/anthropic.ts`、`src/llm/types.ts`、`src/config.ts`、`src/cli/bootstrap.ts`、`src/cli/slash-handlers/session.ts`、`src/agent/session-runtime.ts`、`forkagent.yml`、`tests/prompt-cache.test.ts`）：
   - **表驱动多模型策略 + 按路由 LRU 隔离**：内置 `anthropic_explicit`（5m/1h 显式断点 + 命中重置时钟）、`auto_prefix`（OpenAI/DeepSeek/GLM 等 30m 自动前缀续期）与 `local_vram`（本地 Ollama/vLLM/内网免时钟）策略，多模型按 `provider|api|baseUrl|model` 独立追踪（LRU=16），切换模型再切回无缝保留热态不串台；
   - **One-shot 零浪费与自适应 `5m → 1h` 升档（`ttl: "auto"`）**：自动识别无工具单轮辅助请求（起标题、压缩、错误诊断）强制 `cacheTtl: "off"` 避免白付写缓存费；机器节奏（`-p`/`--goal`）固定 `5m`，人机交互（REPL/Web UI）`5m` 起步并在首次停顿 `>= 5m` 后自动升档 `1h`；

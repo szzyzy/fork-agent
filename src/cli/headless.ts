@@ -274,19 +274,21 @@ export async function runHeadlessPrintMode(
   }
 
   const permRules = rt.config.permissions;
-  if (
-    args.mode ||
+  const needPermHook =
+    Boolean(args.mode) ||
     (permRules?.deny?.length ?? 0) > 0 ||
-    (permRules?.allow?.length ?? 0) > 0
-  ) {
-    rt.hooks.use(
-      createPermissionHook({
+    (permRules?.allow?.length ?? 0) > 0 ||
+    rt.config.writeGuardMode !== "off";
+  const permissionHook = needPermHook
+    ? createPermissionHook({
         cwd: rt.config.cwd,
         getMode: () => args.mode ?? "auto",
         getRules: () => rt.config.permissions,
         askApproval: async () => "allow_once",
-      }),
-    );
+      })
+    : null;
+  if (permissionHook) {
+    rt.hooks.use(permissionHook);
   }
 
   const workflowVars: Record<string, string> = {
@@ -386,7 +388,20 @@ export async function runHeadlessPrintMode(
       modelCapabilities,
       budgetGuard,
       tools: rt.tools,
+      writeGuardMode: rt.config.writeGuardMode,
+      permissionMode: args.mode ?? "auto",
     });
+
+    if (
+      permissionHook &&
+      preparedRoute.writeGuard.turnPermissionModeOverride &&
+      (args.mode ?? "auto") !== "plan"
+    ) {
+      permissionHook.setTurnModeOverride(
+        preparedRoute.writeGuard.turnPermissionModeOverride,
+        preparedRoute.writeGuard.posture.reason,
+      );
+    }
 
     if (preparedRoute.decision.blocked) {
       emitHeadlessError(

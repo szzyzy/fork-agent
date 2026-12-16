@@ -106,6 +106,11 @@ export function createToolApprovalPrompter(
   return (call, ctx) => {
     if (!input.isTTY) return Promise.resolve("allow_once");
     return withApprovalActivity(cb, `等待审批 [${call.name}]`, async () => {
+      if (ctx?.guardTriggered && ctx.reason) {
+        output.write(
+          `\n${ANSI.cyan}🛡 ${ctx.reason}${ANSI.reset}\n`,
+        );
+      }
       const diffPreview = renderToolDiffPreview(call.name, call.arguments, {
         cwd: cb.getCwd?.(),
         maxLines: 24,

@@ -236,6 +236,9 @@ export class PermissionEngine {
   private readonly runtimeRemovedDeny = new Set<string>();
   /** 本会话人工覆盖放行规则（优先级高于 deny，用于拦截弹窗中用户把 xxx/xx1 放宽为 xxx/*） */
   private readonly runtimeOverrides = new Set<string>();
+  /** 单轮防越权护栏临时模式覆写（回合结束自动清空，不污染全局 /mode） */
+  private turnModeOverride: PermissionMode | null = null;
+  private turnGuardReason: string | null = null;
   private runtimeVersion = 0;
 
   private cachedConfigRef: PermissionRulesConfig | undefined;
@@ -335,6 +338,26 @@ export class PermissionEngine {
     this.runtimeVersion++;
   }
 
+  /** 设置单轮防越权护栏临时模式覆写（仅作用于当前回合，不改写全局 /mode） */
+  setTurnModeOverride(mode: PermissionMode | null, reason?: string): void {
+    this.turnModeOverride = mode;
+    this.turnGuardReason = mode ? (reason?.trim() || null) : null;
+  }
+
+  /** 清除单轮防越权护栏临时模式覆写 */
+  clearTurnModeOverride(): void {
+    this.turnModeOverride = null;
+    this.turnGuardReason = null;
+  }
+
+  getTurnModeOverride(): { mode: PermissionMode; reason?: string } | null {
+    if (!this.turnModeOverride) return null;
+    return {
+      mode: this.turnModeOverride,
+      ...(this.turnGuardReason ? { reason: this.turnGuardReason } : {}),
+    };
+  }
+
   /** 添加本会话人工覆盖放行规则（优先级高于 deny 规则，同时加入 allow 列表） */
   addOverrideRule(rule: string): { added: boolean; rule: string } {
     const normalized = rule.trim();
@@ -432,6 +455,7 @@ export class PermissionEngine {
       source: PermissionCheckSource,
       reason: string,
       matchedRule?: string,
+      guardTriggered?: boolean,
     ): PermissionCheckResult => {
       const elapsedMs = Number((performance.now() - t0).toFixed(3));
       if (opts?.recordAudit) {
@@ -460,6 +484,7 @@ export class PermissionEngine {
         action,
         source,
         ...(matchedRule ? { matchedRule } : {}),
+        ...(guardTriggered ? { guardTriggered: true } : {}),
         pathRelation: pathInfo.relation,
         normalizedTarget: pathInfo.normalized,
         reason,
@@ -487,7 +512,9 @@ export class PermissionEngine {
       );
     }
 
-    const mode = opts?.modeOverride ?? this.getModeFn();
+    const baseMode = this.getModeFn();
+    const isTurnGuarded = opts?.modeOverride === undefined && this.turnModeOverride !== null;
+    const mode = opts?.modeOverride ?? this.turnModeOverride ?? baseMode;
     if (mode === "auto") {
       const scopeHint =
         pathInfo.relation === "outside_project" ? "（注意：目标位于项目目录之外）" : "";
@@ -515,6 +542,16 @@ export class PermissionEngine {
     }
 
     if (mode === "plan") {
+      if (isTurnGuarded && baseMode !== "plan") {
+        const detail = this.turnGuardReason ? `（${this.turnGuardReason}）` : "";
+        return finalize(
+          "deny",
+          "plan_mode",
+          `[防越权护栏] 本轮处于方案讨论/只读态${detail}，已拦截写操作工具 "${call.name}"。请勿重试写操作，请基于已读代码直接输出方案对比与建议，并在结尾询问用户是否确认执行修改。`,
+          undefined,
+          true,
+        );
+      }
       return finalize(
         "deny",
         "plan_mode",
@@ -532,11 +569,22 @@ export class PermissionEngine {
       );
     }
 
-    if (this.sessionAllowed.has(call.name)) {
+    if (this.sessionAllowed.has(call.name) && !isTurnGuarded) {
       return finalize(
         "allow",
         "session_allowed",
         `工具 "${call.name}" 已在本会话临时放行列表中，直接放行。`,
+      );
+    }
+
+    if (isTurnGuarded && baseMode !== "ask") {
+      const detail = this.turnGuardReason ? `（${this.turnGuardReason}）` : "";
+      return finalize(
+        "ask",
+        "ask_prompt",
+        `[防越权护栏] 检测到本轮疑似方案讨论${detail}，执行写操作 "${call.name}" 前需用户确认。`,
+        undefined,
+        true,
       );
     }
 

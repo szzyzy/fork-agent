@@ -53,6 +53,10 @@ import {
   resolveContextWindowInfo,
 } from "./session-runtime.ts";
 import { TraceRecorder } from "./trace.ts";
+import {
+  DEFAULT_WRITE_GUARD_MODE,
+  type WriteGuardMode,
+} from "./turn-posture.ts";
 
 export interface AgentRuntimeOptions {
   client: LLMClient;
@@ -84,6 +88,8 @@ export interface AgentRuntimeOptions {
   budget?: BudgetConfig;
   /** 可选：模型单价覆盖表 */
   pricing?: Record<string, ModelPricing>;
+  /** 可选：防越权写护栏模式（auto / ask / off，默认 auto） */
+  writeGuardMode?: WriteGuardMode;
 }
 
 export interface RuntimeContextSnapshot {
@@ -156,6 +162,7 @@ export class AgentRuntime {
   private readonly routing: RoutingConfig;
   private readonly budget: BudgetConfig;
   private readonly pricing?: Record<string, ModelPricing>;
+  private readonly writeGuardMode: WriteGuardMode;
   /** 持久化单例预算守卫（保留 5 分钟防抖锁，跨轮生效） */
   public readonly budgetGuard: BudgetGuard;
 
@@ -178,6 +185,7 @@ export class AgentRuntime {
     this.routing = opts.routing ?? { ...DEFAULT_ROUTING_CONFIG, mode: "off" };
     this.budget = opts.budget ?? DEFAULT_BUDGET_CONFIG;
     this.pricing = opts.pricing;
+    this.writeGuardMode = opts.writeGuardMode ?? DEFAULT_WRITE_GUARD_MODE;
     this.budgetGuard = new BudgetGuard(
       this.tracesDir,
       this.budget,
@@ -361,6 +369,7 @@ export class AgentRuntime {
       modelCapabilities,
       budgetGuard: this.budgetGuard,
       tools: this.opts.tools,
+      writeGuardMode: this.writeGuardMode,
     });
 
     if (prepared.decision.blocked) {

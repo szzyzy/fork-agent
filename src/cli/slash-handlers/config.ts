@@ -475,6 +475,7 @@ export async function handleConfigSlashCommand(
           `  配色主题:   ${cfg.themeName}${cfg.themeFile ? ` (${cfg.themeFile})` : ""}`,
           `  Prompt预设: ${cfg.promptName} (${cfg.promptTemplateFile})${session.promptOverride ? ` ${ANSI.dim}(当前会话覆盖)${ANSI.reset}` : ""}`,
           `  意图门禁:   ${cfg.intentGateMode}${session.gateOverride ? ` ${ANSI.dim}(当前会话覆盖)${ANSI.reset}` : ""}`,
+          `  防越权护栏: ${cfg.writeGuardMode} ${ANSI.dim}(用 /guard 切换)${ANSI.reset}`,
           `  权限模式:   ${ctx.getPermissionMode()}`,
           `  执行范式:   ${ctx.getActivePattern()}`,
           `  单步调试:   ${ctx.getDebugMode() ? "开启" : "关闭"}`,
@@ -597,6 +598,44 @@ export async function handleConfigSlashCommand(
       }
       console.log(
         `${ANSI.yellow}未知参数 "${arg}"，可选：status | on | off | strict${ANSI.reset}\n`,
+      );
+      return false;
+    }
+
+    case "/guard": {
+      const cfg = ctx.getConfig();
+      const sub = arg.trim().toLowerCase();
+      const modeDesc: Record<"auto" | "ask" | "off", string> = {
+        auto: "智能防越权（明确讨论/只读句物理裁剪写工具，边界讨论句写前弹窗确认）",
+        ask: "保守确认（不隐藏写工具，凡讨论态触发写操作一律弹窗确认）",
+        off: "已关闭（完全交由当前 /mode 权限模式决定）",
+      };
+      if (!sub || sub === "status") {
+        console.log(
+          `${ANSI.cyan}🛡 防越权写护栏（Write Guard）${ANSI.reset} 当前模式：${ANSI.green}[${cfg.writeGuardMode}]${ANSI.reset} ${ANSI.dim}— ${modeDesc[cfg.writeGuardMode]}${ANSI.reset}`,
+        );
+        console.log(
+          `${ANSI.dim}用法：/guard [status|auto|ask|off]（持久化请配置 forkagent.yml 的 agent.write_guard）${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      const nextModeMap: Record<string, "auto" | "ask" | "off"> = {
+        auto: "auto",
+        on: "auto",
+        ask: "ask",
+        off: "off",
+      };
+      const nextMode = nextModeMap[sub];
+      if (!nextMode) {
+        console.log(
+          `${ANSI.yellow}未知参数 "${arg}"，可选：status | auto | ask | off${ANSI.reset}\n`,
+        );
+        return false;
+      }
+      cfg.writeGuardMode = nextMode;
+      const color = nextMode === "off" ? ANSI.yellow : ANSI.green;
+      console.log(
+        `${color}已切换防越权写护栏为 [${nextMode}]${ANSI.reset} ${ANSI.dim}— ${modeDesc[nextMode]}${ANSI.reset}\n`,
       );
       return false;
     }

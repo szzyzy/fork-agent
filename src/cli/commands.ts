@@ -905,6 +905,25 @@ const GENERAL_COMMANDS: CommandNode[] = [
     ],
   },
   {
+    name: "/guard",
+    usage: "/guard [status|auto|ask|off]",
+    desc: "查看或切换防越权写护栏（防止方案讨论阶段模型擅自修改代码）",
+    group: "general",
+    takesArgs: true,
+    args: [
+      {
+        name: "模式",
+        desc: "防越权写护栏模式",
+        complete: () => [
+          { value: "auto", label: "auto", desc: "智能模式：明确讨论句硬裁剪写工具，边界讨论句写前弹窗确认", submitOnEnter: true },
+          { value: "ask", label: "ask", desc: "保守模式：不藏写工具，讨论态触发写操作一律弹窗确认", submitOnEnter: true },
+          { value: "off", label: "off", desc: "关闭防越权写护栏，完全按当前 /mode 权限模式执行", submitOnEnter: true },
+          { value: "status", label: "status", desc: "查看当前防越权写护栏模式", submitOnEnter: true },
+        ],
+      },
+    ],
+  },
+  {
     name: "/gate",
     usage: "/gate [status|auto|on|off|strict]",
     desc: "查看或切换首轮意图清晰度门禁（auto 智能分档 / off 关闭 / strict 严格对齐）",

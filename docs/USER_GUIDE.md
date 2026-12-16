@@ -72,7 +72,7 @@ steps:
 
 ---
 
-## 3. 规划、设计拷问与权限引擎（`/mode` · `/permissions` · `/plan` · `/grill-me` · `/proceed`）
+## 3. 规划、设计拷问、权限引擎与防越权护栏（`/mode` · `/guard` · `/permissions` · `/plan` · `/grill-me` · `/proceed`）
 
 ### 3.1 三种权限模式（`/mode`）
 
@@ -147,13 +147,21 @@ permissions:
     - **目录（如 `@docs/`）**：注入一级目录清单（最多 30 项，跳过 `.git`/`node_modules`），省掉模型多跑 1 轮 `glob`/`ls`；
   - **强制权限检查**：预装载前自动经由 `PermissionEngine` 校验 `read` 权限，若命中 `deny`（如 `read(.env*)`），交互式终端弹出同样的人工判定（`y` 同意本次 / `p` 改范围放行 / `s` 跳过 / `q` 取消发送）。
 
-### 3.4 Plan → Proceed 与意图清晰度门禁（`/plan` · `/grill-me` · `/proceed` · `/gate`）
+### 3.4 Plan → Proceed、意图清晰度门禁与防越权写护栏（`/plan` · `/grill-me` · `/proceed` · `/gate` · `/guard`）
 
 - **Plan → Proceed 闭环**：
-  - `/plan <任务>`：进入只读调研并输出方案，自动按「会话 ID + 节点 ID」隔离落盘至 `.forkagent/plans/`；
+  - `/plan <任务>`：进入只读调研并输出方案，自动按「会话 ID + 节点 ID」隔离落盘至 `.forkagent/plans/`（同时物理裁剪 `write`/`edit` 工具，避免规划期越权落盘）；
   - `/grill-me <需求>` 或 `/plan /grill-me <需求>`：一次只问一个关键设计问题，弹出支持**鼠标点击 + `↑/↓` + 自定义输入**的选择题卡片，逐步收敛后再出最终方案；
   - `/proceed [--ask] [文件名] [补充范围]`（别名 `/plando` / `/go`）：批准方案、解除只读并立即按计划执行（支持 Plan 文件名 Tab 补全）；执行完毕标记 `done` 并保留 12 小时供复盘，未理睬/已拒绝方案默认 3 天后自动清理。
   - `/plan list` / `/plan reject` / `/plan clean`：查看、拒绝或清空方案。
+- **防越权写护栏（Write Guard · `/guard`）**：
+  - 专为高主动性 Coding 模型设计，无需手动反复切换 `/mode plan` 与 `/mode auto`：在默认 `/mode auto` 下自动通过 0ms 规则判定每轮输入属于**方案讨论（`discuss`）**、**只读调研（`inspect`）**还是**明确执行（`execute`）**；
+  - **三种策略模式**：
+    - `auto`（默认，推荐）：显式禁写（如“先别改”“仅讨论”）与强方案讨论/只读调研句自动**物理裁剪 `write`/`edit` 工具**并单轮覆写为只读 `plan`（保留只读 `bash` 白名单，且快车道升档至慢车道亦严守裁剪）；边界探讨句（如“是不是应该加个缓存？”）不隐藏工具，但首次触发写操作前自动单轮降级为 `ask` 弹窗确认；回合结束自动还原，不污染全局 `/mode`；
+    - `ask`（保守）：不隐藏写工具，凡讨论/只读态触发写操作一律弹出确认框；
+    - `off`：关闭护栏，完全交由当前 `/mode` 决定；
+  - **模型画像联动**：经 `/model-detection --deep` 检出 L2 存在工具抢跑倾向的模型会自动收紧护栏（边界讨论句同步升级为只读裁剪）；若在弹窗中拒绝写操作，系统会向模型回流方案讨论指引，防止模型死循环重试；
+  - 运行时可通过 `/guard [status|auto|ask|off]` 实时切换（`/config` 可查看当前状态）；持久化请在 `forkagent.yml` 配置 `agent.write_guard: auto | ask | off`（默认 `auto`）。
 - **首轮意图清晰度门禁（Intent Gate · `/gate`）**：
   - 在交互式终端的会话首轮遇到非琐碎或短模糊需求（如 `帮我看看用什么技能来做`、`用skill来做`）时，小脑结合当前可用技能 Top-16 清单快速判定意图清晰度（超时或异常兜底直放）：`clear` 直接执行；`ambiguous` 回显复述并弹出 1 题澄清卡片（选项可直接绑定真实技能），把你的选择拼回需求后再开跑；`vague-risky`（高模糊或含删除/强推/重置等高风险动作）建议一键转入 `/grill-me` 只读逐题拷问。
   - 运行时可通过 `/gate [status|on|off|strict]` 实时切换（仅当前会话生效）；持久化请在 `forkagent.yml` 配置 `agent.intent_gate: auto | off | strict`（默认 `auto`）。

@@ -30,7 +30,14 @@ import {
   type RoutingConfig,
 } from "./model-router.ts";
 import type { AgentPattern, PatternEvent } from "./patterns/types.ts";
+import type { PermissionMode } from "./permission.ts";
 import type { RouteLane, TraceRecorder } from "./trace.ts";
+import {
+  DIRECT_WRITE_TOOL_NAMES,
+  resolveWriteGuardDecision,
+  type WriteGuardDecision,
+  type WriteGuardMode,
+} from "./turn-posture.ts";
 
 export interface PrepareRoutedTurnOptions {
   userQuery: string;
@@ -58,12 +65,18 @@ export interface PrepareRoutedTurnOptions {
   skillAllowedTools?: string[];
   /** 可选：自适应学习器（用于快慢车道历史偏置） */
   adaptiveLearner?: AdaptiveLearner;
+  /** 可选：防越权写护栏模式（auto / ask / off，默认 auto） */
+  writeGuardMode?: WriteGuardMode;
+  /** 可选：当前全局权限模式（auto / plan / ask） */
+  permissionMode?: PermissionMode;
 }
 
 export interface PreparedRoutedTurn {
   decision: RouteDecision;
-  /** 经技能白名单与快车道只读策略裁剪后的本轮工具视图 */
+  /** 经技能白名单、防越权护栏与快车道只读策略裁剪后的本轮工具视图 */
   turnTools: ToolRegistry;
+  /** 本轮防越权护栏判定结果 */
+  writeGuard: WriteGuardDecision;
 }
 
 /**
@@ -108,10 +121,25 @@ export async function prepareRoutedTurn(
     modelProfiles: options.modelProfiles,
   });
 
+  const mainTuning = resolveModelTuning(
+    lookupModelProfile(options.mainModel, options.modelProfiles),
+  );
+  const writeGuard = resolveWriteGuardDecision({
+    userQuery: options.userQuery,
+    mode: options.writeGuardMode,
+    permissionMode: options.permissionMode,
+    strictModelPolicy: mainTuning.strictWriteGuard,
+  });
+
   let turnTools = options.tools;
   if (options.skillAllowedTools && options.skillAllowedTools.length > 0) {
     const subset = turnTools.subset(options.skillAllowedTools);
     if (subset.list().length > 0) turnTools = subset;
+  }
+  if (writeGuard.trimWriteTools) {
+    turnTools = turnTools.filter(
+      (t) => !DIRECT_WRITE_TOOL_NAMES.has(t.definition.name),
+    );
   }
   if (decision.toolFilter === "none") {
     turnTools = turnTools.filter(() => false);
@@ -120,7 +148,7 @@ export async function prepareRoutedTurn(
     if (ro.list().length > 0) turnTools = ro;
   }
 
-  return { decision, turnTools };
+  return { decision, turnTools, writeGuard };
 }
 
 export interface ExecuteRoutedTurnOptions {
@@ -190,10 +218,13 @@ export async function* executeRoutedTurnStream(
     fallbacks: string[],
   ): AsyncGenerator<PatternEvent> {
     const tuning = resolveModelTuning(lookupModelProfile(model, options.modelProfiles));
+    const combinedHints = options.prepared.writeGuard?.promptHint
+      ? [...tuning.systemPromptHints, options.prepared.writeGuard.promptHint]
+      : tuning.systemPromptHints;
     const origFirst = options.messages[0];
     let swappedSystem = false;
-    if (tuning.systemPromptHints.length > 0 && origFirst?.role === "system") {
-      const hinted = applyModelPromptHints(options.messages, tuning.systemPromptHints);
+    if (combinedHints.length > 0 && origFirst?.role === "system") {
+      const hinted = applyModelPromptHints(options.messages, combinedHints);
       if (hinted !== options.messages && hinted[0]?.role === "system") {
         options.messages[0] = hinted[0];
         swappedSystem = true;
@@ -264,9 +295,14 @@ export async function* executeRoutedTurnStream(
         fallbackFast: options.routing.fastReasoning,
         fallbackSlow: options.routing.slowReasoning,
       });
+    const slowTools = options.prepared.writeGuard?.trimWriteTools
+      ? options.fullTools.filter(
+          (t) => !DIRECT_WRITE_TOOL_NAMES.has(t.definition.name),
+        )
+      : options.fullTools;
     for await (const ev of createStream(
       options.mainModel,
-      options.fullTools,
+      slowTools,
       slowEffort,
       options.routing.slowMaxSteps,
       options.routing.fallbackModels,
