@@ -53,6 +53,8 @@ import {
 import type { PluginKernel } from "../plugin/kernel.ts";
 import type { LoopToolsService } from "../plugin/loop-tools-plugin.ts";
 import type { MemoryService } from "../plugin/memory-plugin.ts";
+import { getDlpService } from "../security/service.ts";
+import type { DlpMode } from "../security/types.ts";
 import { SessionTree } from "../session/tree.ts";
 import { SnapshotManager } from "../snapshot/manager.ts";
 import type { SubagentManager } from "../subagent/runner.ts";
@@ -555,6 +557,40 @@ export class RpcEngine {
             limit,
           }),
         };
+      },
+
+      "dlp.status": () => {
+        const dlp = getDlpService();
+        return {
+          active: dlp.isActive(),
+          config: dlp.getConfig(),
+          stats: dlp.getStats(),
+          vault: dlp.listVault(),
+        };
+      },
+
+      "dlp.audit": (params) => {
+        const limit =
+          typeof params.limit === "number" && params.limit > 0
+            ? Math.floor(params.limit)
+            : 20;
+        const dlp = getDlpService();
+        return {
+          entries: dlp.getAuditLog(limit),
+          stats: dlp.getStats(),
+        };
+      },
+
+      "dlp.setMode": (params) => {
+        const mode = String(params.mode ?? "").trim().toLowerCase() as DlpMode;
+        const valid = new Set<DlpMode>(["off", "redact", "block", "reversible"]);
+        if (!valid.has(mode)) {
+          throw new Error(`Invalid DLP mode: ${mode}`);
+        }
+        const dlp = getDlpService();
+        dlp.setMode(mode);
+        this.opts.config.dlp = dlp.getConfig();
+        return { mode, active: dlp.isActive() };
       },
 
       "agent.models": async () => {

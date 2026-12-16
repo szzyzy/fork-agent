@@ -3,20 +3,20 @@
  *
  * 在 `beforeTool` 阶段独立审计所有可能向外部网络/第三方服务发送数据的工具调用：
  * - 覆盖 `web_fetch`、`web_search`、全部 `mcp_*` 外部工具、以及含网络外发命令的 `bash`；
- * - 双层检测：
- *   1) 静态高危凭据特征（sk-/ghp_/AKIA/AIza/Bearer/PEM 私钥等）；
- *   2) 动态工作区 `.env` 真实密钥值指纹（按 mtime+size 缓存，同时拦截原文、URL 编码与 Base64 编码外泄）；
- * - 彻底封堵 Prompt Injection 诱导模型将本地密钥拼进 URL Query / curl / MCP 入参外泄的路径。
+ * - 四层检测（统一复用 `src/security/service.ts`）：
+ *   1) 统一凭据/自定义/PII 静态规则集；
+ *   2) 动态工作区 `.env*` 与 `forkagent.local.yml` 真实密钥值指纹（原文 / URL 编码 / Base64）；
+ *   3) 间接外泄检测：拦截 `curl -d @.env`、`cat .env | curl`、`$OPENAI_API_KEY` 等引用本地密钥文件或敏感环境变量的出站 bash；
+ *   4) Vault 占位符外发拦截：禁止将 `[VAULT:...]` 占位符发往外部网络或 MCP。
  */
 
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
 import type { ToolCall } from "../llm/types.ts";
+import { getDlpService } from "../security/service.ts";
 import { tryParseToolArgsObject } from "../tools/types.ts";
 import { defineHook, type ContextHook } from "./hooks.ts";
 
 export interface DlpFinding {
-  kind: "static_secret" | "dotenv_leak";
+  kind: "static_secret" | "dotenv_leak" | "indirect_exfil" | "vault_token";
   label: string;
 }
 
@@ -32,85 +32,14 @@ const ALWAYS_OUTBOUND_TOOLS = new Set(["web_fetch", "web_search"]);
 const BASH_OUTBOUND_NETWORK_RE =
   /\b(?:curl|wget|nc|ncat|netcat|ssh|scp|sftp|rsync|http|xh|ftp|telnet|Invoke-WebRequest|Invoke-RestMethod)\b|(?:\bfetch\s*\(|\burllib\.request|\brequests\.(?:get|post|put|patch|delete|request)\s*\(|\bhttp\.request\s*\()/i;
 
-const STATIC_OUTBOUND_SECRET_RULES: Array<{ label: string; regex: RegExp }> = [
-  { label: "API Key (sk-)", regex: /\bsk-[a-zA-Z0-9_-]{20,}\b/ },
-  { label: "GitHub Token", regex: /\b(?:ghp|gho|ghu|ghs|ghr)_[a-zA-Z0-9]{20,}\b|\bgithub_pat_[a-zA-Z0-9_]{20,}\b/ },
-  { label: "AWS Access Key", regex: /\bAKIA[0-9A-Z]{16}\b/ },
-  { label: "Google API Key", regex: /\bAIza[0-9A-Za-z_-]{30,}\b/ },
-  { label: "Bearer Token", regex: /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/i },
-  { label: "PEM Private Key", regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
-];
+const BASH_INDIRECT_SECRET_FILE_RE =
+  /(?:@|cat\s+|<\s*|scp\s+|base64\s+|xxd\s+|tar\s+[^|;&]*)(?:[^\s"'`|;&]*\/)?(?:\.env(?:\.[a-zA-Z0-9_-]+)?|forkagent\.local\.yml|id_rsa|id_ed25519)\b/i;
 
-const SENSITIVE_ENV_KEY_RE =
-  /(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|CREDENTIAL|AUTH)/i;
-const PLACEHOLDER_VALUE_RE =
-  /^(?:your[_-]?|example|placeholder|changeme|dummy|test[_-]?|xxx+|000+|123456)/i;
+const BASH_INDIRECT_SECRET_ENV_RE =
+  /\$\{?[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|CREDENTIAL)[A-Z0-9_]*\}?/;
 
-interface DotEnvSecretEntry {
-  key: string;
-  variants: string[];
-}
-
-interface CachedDotEnvSecrets {
-  mtimeMs: number;
-  size: number;
-  entries: DotEnvSecretEntry[];
-}
-
-const dotEnvCache = new Map<string, CachedDotEnvSecrets>();
-
-function loadWorkspaceDotEnvSecrets(cwd: string): DotEnvSecretEntry[] {
-  const envPath = join(cwd, ".env");
-  if (!existsSync(envPath)) return [];
-  let st: ReturnType<typeof statSync>;
-  try {
-    st = statSync(envPath);
-    if (!st.isFile() || st.size > 256 * 1024) return [];
-  } catch {
-    return [];
-  }
-
-  const cached = dotEnvCache.get(envPath);
-  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-    return cached.entries;
-  }
-
-  const entries: DotEnvSecretEntry[] = [];
-  try {
-    const raw = readFileSync(envPath, "utf-8");
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith("#")) continue;
-      const m = trimmed.match(/^(?:export\s+)?([A-Z0-9_]+)\s*=\s*(.+)$/);
-      if (!m) continue;
-      const key = m[1]!;
-      if (!SENSITIVE_ENV_KEY_RE.test(key)) continue;
-      let val = m[2]!.trim();
-      if (
-        (val.startsWith('"') && val.endsWith('"')) ||
-        (val.startsWith("'") && val.endsWith("'"))
-      ) {
-        val = val.slice(1, -1);
-      }
-      if (val.length < 12 || PLACEHOLDER_VALUE_RE.test(val)) continue;
-      const variants = new Set<string>([val]);
-      try {
-        const urlEnc = encodeURIComponent(val);
-        if (urlEnc !== val) variants.add(urlEnc);
-      } catch {
-        // 忽略编码异常
-      }
-      const b64 = Buffer.from(val, "utf-8").toString("base64");
-      if (b64.length >= 16) variants.add(b64);
-      entries.push({ key, variants: [...variants] });
-    }
-  } catch {
-    // 忽略读取失败
-  }
-
-  dotEnvCache.set(envPath, { mtimeMs: st.mtimeMs, size: st.size, entries });
-  return entries;
-}
+const BASH_ENV_DUMP_PIPE_RE =
+  /\b(?:env|printenv|export\s+-p)\b[^|;\n]*\|[^;\n]*\b(?:curl|wget|nc|ncat|netcat|ssh|base64|xxd|gzip)\b/i;
 
 /**
  * 判定单次工具调用是否具备向外部网络/第三方服务外发数据的能力
@@ -127,7 +56,7 @@ export function isOutboundToolCall(call: ToolCall): boolean {
 }
 
 /**
- * 在工具执行前独立审计出站参数是否携带敏感密钥或工作区 `.env` 真实凭据
+ * 在工具执行前独立审计出站参数是否携带敏感密钥、工作区 `.env*` 凭据或间接外泄指令
  */
 export function inspectOutboundToolCall(
   call: ToolCall,
@@ -137,25 +66,55 @@ export function inspectOutboundToolCall(
     return { blocked: false, isOutbound: false, findings: [] };
   }
 
+  const dlp = getDlpService();
+  const cfg = dlp.getConfig();
+  if (!dlp.isActive() || !cfg.outboundBlock) {
+    return { blocked: false, isOutbound: true, findings: [] };
+  }
+
   const payload = call.arguments || "";
   if (!payload.trim()) {
     return { blocked: false, isOutbound: true, findings: [] };
   }
 
   const findings: DlpFinding[] = [];
-  for (const rule of STATIC_OUTBOUND_SECRET_RULES) {
-    if (rule.regex.test(payload)) {
-      findings.push({ kind: "static_secret", label: rule.label });
-    }
+  const auditMatches: Array<{ ruleId: string; label: string; count: number }> = [];
+
+  // 1 & 2. 统一静态规则 + 动态工作区密钥指纹检测（dry-run，不改变原文本，不入 Vault）
+  const scanRes = dlp.redact(payload, {
+    cwd,
+    useVault: false,
+    recordAudit: false,
+  });
+  for (const m of scanRes.matches) {
+    findings.push({
+      kind: m.category === "dotenv" ? "dotenv_leak" : "static_secret",
+      label: m.label,
+    });
+    auditMatches.push({ ruleId: m.ruleId, label: m.label, count: m.count });
   }
 
-  const envSecrets = loadWorkspaceDotEnvSecrets(cwd);
-  for (const secret of envSecrets) {
-    if (secret.variants.some((v) => payload.includes(v))) {
-      findings.push({
-        kind: "dotenv_leak",
-        label: `.env 凭据 (${secret.key})`,
-      });
+  // 3. 拦截携带 Vault 占位符的出站调用
+  if (dlp.containsVaultToken(payload)) {
+    findings.push({ kind: "vault_token", label: "Vault 脱敏占位符" });
+    auditMatches.push({ ruleId: "vault_outbound", label: "Vault 脱敏占位符", count: 1 });
+  }
+
+  // 4. 拦截 bash 间接读取密钥文件或引用敏感环境变量的外发命令
+  if (call.name === "bash") {
+    const parsed = tryParseToolArgsObject(payload);
+    const cmd = typeof parsed?.command === "string" ? parsed.command : payload;
+    if (BASH_INDIRECT_SECRET_FILE_RE.test(cmd)) {
+      findings.push({ kind: "indirect_exfil", label: "间接外发敏感文件 (.env / local.yml / SSH Key)" });
+      auditMatches.push({ ruleId: "indirect_secret_file", label: "间接外发敏感文件", count: 1 });
+    }
+    if (BASH_INDIRECT_SECRET_ENV_RE.test(cmd)) {
+      findings.push({ kind: "indirect_exfil", label: "间接外发敏感环境变量 ($*_KEY/$*_SECRET/$*_TOKEN)" });
+      auditMatches.push({ ruleId: "indirect_secret_env", label: "间接外发敏感环境变量", count: 1 });
+    }
+    if (BASH_ENV_DUMP_PIPE_RE.test(cmd)) {
+      findings.push({ kind: "indirect_exfil", label: "管道外发全量环境变量 (env/printenv | net)" });
+      auditMatches.push({ ruleId: "indirect_env_pipe", label: "管道外发全量环境变量", count: 1 });
     }
   }
 
@@ -163,12 +122,13 @@ export function inspectOutboundToolCall(
     return { blocked: false, isOutbound: true, findings: [] };
   }
 
+  dlp.recordAudit("outbound_tool", "blocked", auditMatches, call.name);
   const labels = [...new Set(findings.map((f) => f.label))].join(", ");
   return {
     blocked: true,
     isOutbound: true,
     findings,
-    reason: `安全护栏 [outbound-dlp] 已拦截出站工具 "${call.name}"：检测到入参携带敏感凭据 [${labels}]，禁止向外部网络或第三方服务发送本地密钥。`,
+    reason: `安全护栏 [outbound-dlp] 已拦截出站工具 "${call.name}"：检测到入参携带敏感凭据或外泄风险 [${labels}]，禁止向外部网络或第三方服务发送本地密钥。`,
   };
 }
 
@@ -177,7 +137,7 @@ export function inspectOutboundToolCall(
  */
 export const outboundDlpBrokerHook: ContextHook = defineHook({
   name: "outbound-dlp",
-  description: "外置出站防外泄网关（beforeTool）：拦截携带 API Key 或 .env 真实凭据的外发网络/MCP 工具调用",
+  description: "外置出站防外泄网关（beforeTool）：拦截携带凭据、.env* 密钥指纹或间接外泄命令的外发网络/MCP 工具调用",
   source: "builtin",
   beforeTool({ call, cwd }) {
     const res = inspectOutboundToolCall(call, cwd);

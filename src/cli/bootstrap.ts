@@ -43,6 +43,7 @@ import { createSubagentPlugin } from "../plugin/subagent-plugin.ts";
 import { RpcEngine } from "../rpc/engine.ts";
 import { startHttpRpcServer } from "../rpc/http-server.ts";
 import { startStdioRpcServer } from "../rpc/stdio-server.ts";
+import { configureDlpService } from "../security/service.ts";
 import { SessionTree } from "../session/tree.ts";
 import {
   setActiveSnapshotManager,
@@ -78,6 +79,7 @@ export interface BootstrappedRuntime {
 export async function bootstrapRuntime(
   config: AppConfig,
 ): Promise<BootstrappedRuntime> {
+  configureDlpService(config.dlp, config.cwd);
   const sessionsDir = pruneWorkspaceArtifacts(config);
   const fastHealthTracker = new FastModelHealthTracker({
     getFastModel: () => config.fastModel,

@@ -202,6 +202,9 @@ permissions:
     - `off`：关闭护栏，完全交由当前 `/mode` 决定；
   - **模型画像联动**：经 `/model-detection --deep` 检出 L2 存在工具抢跑倾向的模型会自动收紧护栏（边界讨论句同步升级为只读裁剪）；若在弹窗中拒绝写操作，系统会向模型回流方案讨论指引，防止模型死循环重试；
   - 运行时可通过 `/guard [status|auto|ask|off]` 实时切换（`/config` 可查看当前状态）；持久化请在 `forkagent.yml` 配置 `agent.write_guard: auto | ask | off`（默认 `auto`）。
+- **统一脱敏与防外泄服务（Unified DLP · `/dlp` · `dlp_manage`）**：
+  - 全链路覆盖 LLM 出站前（`beforeModel`）、出站网络/MCP/bash 工具拦截（`beforeTool`）、工具输出回灌（`afterTool`）、Session/Memory 持久化落盘与日志递归脱敏，支持 `redact` / `block` / `reversible`（可逆 Vault）/ `off` 四种模式及可选 PII、自定义规则与白名单。
+  - 完整规则清单、可逆 Vault 原理、`security.dlp` 配置与 `/dlp` / `dlp_manage` 操作手册见专篇指南：[DLP_SECURITY_GUIDE.md](./DLP_SECURITY_GUIDE.md)。
 - **首轮意图清晰度门禁（Intent Gate · `/gate`）**：
   - 在交互式终端的会话首轮遇到非琐碎或短模糊需求（如 `帮我看看用什么技能来做`、`用skill来做`）时，小脑结合当前可用技能 Top-16 清单快速判定意图清晰度（超时或异常兜底直放）：`clear` 直接执行；`ambiguous` 回显复述并弹出 1 题澄清卡片（选项可直接绑定真实技能），把你的选择拼回需求后再开跑；`vague-risky`（高模糊或含删除/强推/重置等高风险动作）建议一键转入 `/grill-me` 只读逐题拷问。
   - 运行时可通过 `/gate [status|on|off|strict]` 实时切换（仅当前会话生效）；持久化请在 `forkagent.yml` 配置 `agent.intent_gate: auto | off | strict`（默认 `auto`）。
@@ -344,6 +347,7 @@ ForkAgent 内置只读并发语义工具（支持 TS/JS/Vue/Svelte/Python/Go/Rus
 | `/context [detail]` | 查看当前会话上下文窗口占用（优先显示 API 实测值 + 本地明细估算）、Prompt Cache 热态倒计时、写后过期 `read` 折叠统计、15% Slack 健康度与 Skill / MCP / 工具 Schema 占用 |
 | `/cache [status\|ttl\|keepalive\|reset]` | 查看或热调多模型 Prompt Cache 策略（`ttl auto\|5m\|1h\|off`、有界空闲/长工具保活开关、重置路由实测画像） |
 | `/guard [status\|auto\|ask\|off]` | 查看或切换单轮防越权写护栏模式（防止方案讨论轮模型擅自改写代码） |
+| `/dlp [status\|mode\|pii\|rules\|enable\|disable\|allow\|unallow\|test\|audit\|vault]` | 查看与管理统一脱敏防外泄服务（切换 `redact\|block\|reversible\|off`、开关 PII、管理规则与白名单、干跑测试、查看审计日志与可逆 Vault 掩码映射） |
 | `/usage [reset]` | 查看当前会话累计 Token 消耗、TTFT/耗时瓶颈三段剖析、今日费用聚合（含原生 Subagent 消耗）与当前窗口占用（`reset` 仅清零累计计数器，不破坏窗口占用） |
 | `/think [-s] [level]` | 查看或切换当前模型的思考级别层次（按模型 ID 维度全局记忆，`-s` 仅本会话生效；别名 `/reasoning`） |
 | `/compact [保留重点]` | 由小脑无损浓缩早期对话并保留最近几轮（原完整历史保留在 `/tree`，随时可 `/checkout` 回溯） |

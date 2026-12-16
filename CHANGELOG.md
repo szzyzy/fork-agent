@@ -1,6 +1,13 @@
 # Changelog
 
 ## [2026-12-16]
+### 新增
+- **全链路统一脱敏与防外泄服务（Unified DLP & Reversible Vault）及配套运维工具**（`src/security/{types,vault,redactor,service,index}.ts`、`src/tools/{dlp-tool,builtin}.ts`、`src/agent/{outbound-dlp,builtin-hooks,loop}.ts`、`src/plugin/builtin-plugins.ts`、`src/session/tree.ts`、`src/memory/store.ts`、`src/logger.ts`、`src/eval/bad-case-capture.ts`、`src/rpc/engine.ts`、`src/config.ts`、`src/cli/{bootstrap,commands,slash-handlers/config}.ts`、`forkagent.yml`、`docs/{DLP_SECURITY_GUIDE,USER_GUIDE}.md`、`README.md`、`tests/dlp-redaction.test.ts`）：
+  - **统一脱敏内核收口与热路径优化（`src/security/`）**：将原分散在 4 处的正则收口为零依赖基础层 `DlpService`，补齐 GitHub Fine-Grained PAT、Stripe、阿里云 `LTAI`、腾讯云 `AKID`、飞书/钉钉/企微 Webhook、数据库连接串（Postgres/MySQL/Redis/MongoDB）、裸 JWT、香农高熵未知密钥兜底（`entropy_detection`）与可选 PII（手机号/身份证/邮箱/内网 IP）；引入预编译规则/白名单缓存、`.env*` 2s TTL 节流、防 ReDoS 嵌套量词预检与 `logger.redactMeta` 任意深度递归脱敏（含循环引用保护）；
+  - **全链路盲区堵漏与多会话可逆 Vault**：新增 `llm-dlp-guard`（`beforeModel` 发往外部 LLM 前脱敏/Vault 占位或阻断，支持 `WeakMap` 增量扫描）与 `SessionTree`/`MemoryStore` 持久化落盘脱敏；修复 `core-guardrails` 插件漏挂 `outbound-dlp` 的问题；动态指纹扫描扩展覆盖 `.env.local`/`.env.production`/`.env.development`/`forkagent.local.yml`，并拦截 `curl -d @.env`、`$*_API_KEY`、`printenv | curl`、`base64 .env | curl` 等间接与管道 bash 外发；支持按 `sessionId` 隔离的 `reversible` 会话级可逆保险库（模型仅见 `[VAULT:...]` 占位符，本地非出站工具自动还原，出站工具严禁还原并拦截）；
+  - **配置化、持久化、RPC 与专篇文档**：`forkagent.yml` 新增 `security.dlp`（模式、PII、高熵检测、JSONL 审计落盘 `audit_file`、自定义规则、白名单与禁用规则）；新增内置 Agent 工具 `dlp_manage`、REPL 斜杠命令 `/dlp [status|mode|pii|rules|enable|disable|allow|unallow|test|audit|vault|save]`（含 `/dlp save` 一键写回配置与 Tab 补全）及 `RpcEngine` 的 `dlp.status` / `dlp.audit` / `dlp.setMode` 接口；新增专篇使用指南 [docs/DLP_SECURITY_GUIDE.md](docs/DLP_SECURITY_GUIDE.md) 并纳入 `src/embedded-assets.ts`。
+  - **待开发架构规划**：新增 [docs/MULTI_AGENT_ORCHESTRATION_ROADMAP.md](docs/MULTI_AGENT_ORCHESTRATION_ROADMAP.md)（企业级 Multi-Agent 编排与 Subagent 上下文隔离及多端 MCP/Daemon 共享演进设计文档）并纳入 `src/embedded-assets.ts`。
+
 ### 优化
 - **P0 核心算法架构级重构（零依赖文本原语、中文记忆检索、AST-lite 词法/LRU、抗噪 Cache 校准与自适应路由泛化）**（`src/text/search-primitives.ts`、`src/memory/store.ts`、`src/tools/code-index.ts`、`src/llm/prompt-cache.ts`、`src/agent/adaptive-learner.ts`、`tests/p0-algorithms.test.ts`、`tests/prompt-cache.test.ts`）：
   - **统一底层文本检索与相似度原语层（`src/text/search-primitives.ts`）**：抽离零依赖的中英文混合分词（英文词元 + 中文滑动 2-gram + 停用词过滤）、Jaccard/字符 2-gram 融合相似度、数值指纹提取、查询词元覆盖度打分与指数时间半衰期衰减原语，供 `memory/`、`agent/`、`tools/` 无环复用；

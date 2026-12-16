@@ -6,8 +6,10 @@ import type {
   TokenUsage,
   ToolCall,
 } from "../llm/types.ts";
+import { getDlpService } from "../security/service.ts";
 import { tryParseToolArgsObject, type ToolRegistry, type ToolResult } from "../tools/types.ts";
 import type { HookManager } from "./hooks.ts";
+import { isOutboundToolCall } from "./outbound-dlp.ts";
 import { isReadOnlyBashCommand } from "./permission.ts";
 
 /** AgentLoop 结束原因：正常完成 / 重复调用死循环 / 连续报错 / 连续无新信息进展空转 / Token 预算熔断 / 绝对步数硬顶 / 中止 */
@@ -741,9 +743,13 @@ export async function* runAgentLoop(
           waveConcurrency,
           async ({ call, blockedReason }) => {
             const startTime = performance.now();
+            const execArgs =
+              !blockedReason && !isOutboundToolCall(call)
+                ? getDlpService().detokenizeForLocalTool(call.arguments, call.name)
+                : call.arguments;
             const result: ToolResult = blockedReason
               ? { output: blockedReason, isError: true }
-              : await options.tools.execute(call.name, call.arguments, {
+              : await options.tools.execute(call.name, execArgs, {
                   cwd: options.cwd,
                   signal: options.signal,
                 });

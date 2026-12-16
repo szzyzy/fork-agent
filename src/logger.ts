@@ -11,6 +11,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, renameSync, statSync } from "node:fs";
 import { dirname } from "node:path";
+import { redactText, redactValueRecursive } from "./security/redactor.ts";
 
 export type LogLevel = "debug" | "info" | "warn" | "error" | "silent";
 
@@ -70,36 +71,20 @@ export function parseLogLevel(raw: string | undefined, fallback: LogLevel = "war
 }
 
 /**
- * 脱敏日志文本中的常见敏感密钥与凭据，防止日志落盘或终端回显泄露
+ * 脱敏日志文本中的常见敏感密钥与凭据，防止日志落盘或终端回显泄露（统一复用 src/security/redactor.ts）
  */
 export function redactLogText(text: string): string {
-  return text
-    .replace(
-      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-      "<REDACTED_PRIVATE_KEY>",
-    )
-    .replace(/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}\b/g, "<REDACTED_KEY>")
-    .replace(/\bAIza[0-9A-Za-z_-]{30,}\b/g, "<REDACTED_GOOGLE_KEY>")
-    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "<REDACTED_TOKEN>")
-    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, "<REDACTED_TOKEN>")
-    .replace(/\bBearer\s+[A-Za-z0-9._-]{16,}\b/gi, "Bearer <REDACTED_TOKEN>")
-    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "<REDACTED_AWS_KEY>")
-    .replace(/(https?:\/\/)([^/\s:@"'`]+):([^/\s@"'`]+)@/gi, "$1<REDACTED_CRED>@");
+  return redactText(text, undefined, "angle");
 }
 
 function redactMeta(
   meta: Record<string, unknown> | undefined,
 ): Record<string, unknown> | undefined {
   if (!meta) return undefined;
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(meta)) {
-    if (/(api[_-]?key|token|secret|password|authorization)/i.test(k)) {
-      out[k] = "<REDACTED>";
-      continue;
-    }
-    out[k] = typeof v === "string" ? redactLogText(v) : v;
-  }
-  return out;
+  return redactValueRecursive(meta, undefined, 0, new WeakSet<object>(), "angle") as Record<
+    string,
+    unknown
+  >;
 }
 
 interface InternalLoggerState {

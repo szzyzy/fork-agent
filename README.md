@@ -65,7 +65,7 @@ bun start             # 启动终端交互
 /grill-me 重构认证模块          # 先逐题对齐需求，再生成方案
 /proceed --ask                 # 批准方案，写入前展示彩色 Diff 逐次确认
 /permissions report            # 扫描当前项目关联路径的 ACCEPT / REJECT 影响
-/guard  /cache status          # 查看防越权写护栏状态与多模型 Prompt Cache 热态倒计时
+/guard  /dlp status  /cache status  # 查看防越权写护栏、统一脱敏防外泄（DLP/Vault）与 Prompt Cache 状态
 /diff  /undo  /rewind <节点>   # 查看改动，一键回滚或对话+文件同步回溯
 /fork                          # 分叉当前对话，换个思路试错
 /goal 补齐单测并跑通 bun test              # 多轮自动推进直到验证通过（结束输出交付卡）
@@ -92,7 +92,7 @@ bun run eval:tasks --save                              # 实跑端到端编码�
 
 - [完整使用手册](./docs/USER_GUIDE.md) — 命令、范式、工作流与进阶配置
 - [设计与实现理念（含开源 Agent 对比）](./docs/ARCHITECTURE_AND_DESIGN.md) — 核心哲学、架构分层与主流开源 Agent 横向对比
-- [插件开发指南](./docs/PLUGIN_DEV.md) · [MCP 接入](./docs/MCP_GUIDE.md) · [多代理 Subagent](./docs/SUBAGENT_GUIDE.md) · [RPC & Web UI](./docs/RPC_GUIDE.md)
+- [插件开发指南](./docs/PLUGIN_DEV.md) · [MCP 接入](./docs/MCP_GUIDE.md) · [多代理 Subagent](./docs/SUBAGENT_GUIDE.md) · [RPC & Web UI](./docs/RPC_GUIDE.md) · [脱敏与防外泄 (DLP)](./docs/DLP_SECURITY_GUIDE.md)
 - [工程规范 (`AGENTS.md`)](./AGENTS.md) · [更新日志 (`CHANGELOG.md`)](./CHANGELOG.md) · [贡献指南 (`CONTRIBUTING.md`)](./CONTRIBUTING.md)
 
 ## License

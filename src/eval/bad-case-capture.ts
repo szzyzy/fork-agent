@@ -9,6 +9,7 @@ import {
 import { basename, join } from "node:path";
 import { captureWorkspaceEvidence } from "../agent/goal-verifier.ts";
 import type { Message } from "../llm/types.ts";
+import { redactText } from "../security/redactor.ts";
 import type { EvalTaskSpec } from "./task-harness.ts";
 
 export type BadCaseType = "task" | "routing";
@@ -57,18 +58,7 @@ export interface CaptureBadCaseResult {
  * 脱敏 Bad-Case 文本中的常见敏感凭据与本机绝对路径（防止 --save-repo 意外提交密钥到仓库）
  */
 export function sanitizeBadCaseText(input: string): string {
-  return input
-    .replace(
-      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-      "<REDACTED_PRIVATE_KEY>",
-    )
-    .replace(/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}\b/g, "<REDACTED_KEY>")
-    .replace(/\bAIza[0-9A-Za-z_-]{30,}\b/g, "<REDACTED_GOOGLE_KEY>")
-    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "<REDACTED_TOKEN>")
-    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, "<REDACTED_TOKEN>")
-    .replace(/\bBearer\s+[A-Za-z0-9._-]{16,}\b/gi, "Bearer <REDACTED_TOKEN>")
-    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "<REDACTED_AWS_KEY>")
-    .replace(/(https?:\/\/)([^/\s:@"'`]+):([^/\s@"'`]+)@/gi, "$1<REDACTED_CRED>@")
+  return redactText(input, undefined, "angle")
     .replace(/(?:\/Users\/|\/home\/)[^/\s"'`]+/g, "~")
     .replace(/[A-Za-z]:\\Users\\[^\\\s"'`]+/g, "~")
     .trim();

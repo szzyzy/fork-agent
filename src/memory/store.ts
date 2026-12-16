@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { getDlpService } from "../security/service.ts";
 import {
   computeHalfLifeDecay,
   computeTermOverlapScore,
@@ -361,10 +362,19 @@ export class MemoryStore {
   write(input: WriteMemoryInput): { item: MemoryItem; deduped: boolean } {
     const scope: MemoryScope = input.scope ?? "project";
     const category: MemoryCategory = input.category ?? "fact";
-    const content = input.content.trim();
-    if (!content) {
+    const rawContent = input.content.trim();
+    if (!rawContent) {
       throw new Error("记忆内容不能为空");
     }
+    const dlp = getDlpService();
+    const content =
+      dlp.isActive() && dlp.getConfig().persistGuard
+        ? dlp.redact(rawContent, {
+            stage: "memory_persist",
+            target: `${scope}:${category}`,
+            useVault: false,
+          }).text
+        : rawContent;
 
     const db = this.getDb(scope);
     const now = new Date().toISOString();

@@ -1,4 +1,6 @@
 import { join, resolve } from "node:path";
+import type { Message } from "../llm/types.ts";
+import { getDlpService } from "../security/service.ts";
 import { getActiveSnapshotManager } from "../snapshot/manager.ts";
 import { tryParseToolArgsObject } from "../tools/types.ts";
 import { spillLargeToolOutput } from "./context.ts";
@@ -62,76 +64,137 @@ export const bashGuardHook: ContextHook = defineHook({
   },
 });
 
-/** 常见 API Key / Token 脱敏规则 */
-const SECRET_PATTERNS: Array<{ regex: RegExp; replacement: string }> = [
-  // OpenAI / DeepSeek / Anthropic 风格 sk-xxx
-  {
-    regex: /\bsk-[a-zA-Z0-9_-]{20,}\b/g,
-    replacement: "[REDACTED:SK_KEY]",
-  },
-  // GitHub PAT
-  {
-    regex: /\b(ghp|gho|ghu|ghs|ghr)_[a-zA-Z0-9]{20,}\b/g,
-    replacement: "[REDACTED:GITHUB_TOKEN]",
-  },
-  // AWS Access Key ID
-  {
-    regex: /\bAKIA[0-9A-Z]{16}\b/g,
-    replacement: "[REDACTED:AWS_KEY]",
-  },
-  // Google API Key
-  {
-    regex: /\bAIza[0-9A-Za-z_-]{30,}\b/g,
-    replacement: "[REDACTED:GOOGLE_API_KEY]",
-  },
-  // Authorization Bearer Token / JWT
-  {
-    regex: /(Bearer\s+)[A-Za-z0-9._~+/=-]{20,}/g,
-    replacement: "$1[REDACTED:BEARER_TOKEN]",
-  },
-  // PEM 私钥块
-  {
-    regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-    replacement: "[REDACTED:PRIVATE_KEY]",
-  },
-  // .env 常见密钥赋值（保留变量名，隐藏值）
-  {
-    regex: /^((?:[A-Z0-9_]*?(?:API_KEY|SECRET|TOKEN|PASSWORD)[A-Z0-9_]*)\s*=\s*)(['"]?)([^\s'"#]{8,})\2/gm,
-    replacement: "$1$2[REDACTED]$2",
-  },
-];
-
+/**
+ * 统一脱敏入口（兼容旧签名，内部委托给 src/security/service.ts）
+ */
 export function redactSecrets(text: string): { text: string; count: number } {
-  let out = text;
-  let count = 0;
-  for (const { regex, replacement } of SECRET_PATTERNS) {
-    regex.lastIndex = 0;
-    const matches = out.match(regex);
-    if (matches) {
-      count += matches.length;
-      out = out.replace(regex, replacement);
-    }
-  }
-  return { text: out, count };
+  const res = getDlpService().redact(text, { recordAudit: false });
+  return { text: res.text, count: res.totalMatches };
 }
 
 /**
  * 内置 Hook #2：工具输出敏感密钥自动脱敏（afterTool）
- * 防止 read .env 或 bash env 把真实密钥直接喂进大模型上下文。
+ * 防止 read .env 或 bash env 把真实密钥直接喂进大模型上下文；支持 reversible 模式替换为 Vault 占位符。
  */
 export const secretRedactorHook: ContextHook = defineHook({
   name: "secret-redactor",
-  description: "在工具输出写入上下文前自动脱敏 sk-/ghp_/AKIA/.env 等敏感密钥",
+  description: "在工具输出写入上下文前自动脱敏/Vault 占位常见凭据与工作区 .env* 密钥",
   source: "builtin",
-  afterTool({ result }) {
-    const { text, count } = redactSecrets(result.output);
-    if (count === 0) return;
+  afterTool({ call, result, cwd }) {
+    const res = getDlpService().redact(result.output, {
+      stage: "tool_output",
+      target: call.name,
+      cwd,
+    });
+    if (!res.changed) return;
     return {
       result: {
         ...result,
-        output: text,
+        output: res.text,
       },
     };
+  },
+});
+
+const scannedMessageCache = new WeakMap<
+  Message,
+  { content: string; argsKey: string; version: number }
+>();
+
+/**
+ * 内置 Hook #2b：LLM 出站前脱敏/拦截护栏（beforeModel）
+ * 防止用户直贴密钥、@file 注入敏感文件或历史上下文携带明文凭据外发至外部 LLM 提供商。
+ * 使用 WeakMap 增量游标缓存，仅扫描新增或发生变更的消息（配置热更新时自动失效）。
+ */
+export const llmDlpGuardHook: ContextHook = defineHook({
+  name: "llm-dlp-guard",
+  description: "发往外部 LLM 前执行脱敏/Vault 占位或阻断（beforeModel），防止明文密钥直出",
+  source: "builtin",
+  beforeModel({ messages, cwd, model }) {
+    const dlp = getDlpService();
+    const cfg = dlp.getConfig();
+    if (!dlp.isActive() || !cfg.llmGuard) return;
+
+    const isBlockMode = cfg.mode === "block";
+    const version = dlp.getConfigVersion();
+    const blockedLabels = new Set<string>();
+
+    for (const msg of messages) {
+      if (msg.role === "system") continue;
+      const curContent = typeof msg.content === "string" ? msg.content : "";
+      const curArgsKey =
+        msg.role === "assistant" && msg.toolCalls && msg.toolCalls.length > 0
+          ? msg.toolCalls.map((tc) => tc.arguments).join("\0")
+          : "";
+
+      const cached = scannedMessageCache.get(msg);
+      if (
+        !isBlockMode &&
+        cached &&
+        cached.version === version &&
+        cached.content === curContent &&
+        cached.argsKey === curArgsKey
+      ) {
+        continue;
+      }
+
+      if (curContent) {
+        const res = dlp.redact(curContent, {
+          stage: "before_model",
+          target: `${model}:${msg.role}`,
+          cwd,
+          useVault: !isBlockMode && cfg.mode === "reversible",
+          recordAudit: !isBlockMode,
+        });
+        if (res.totalMatches > 0) {
+          if (isBlockMode) {
+            for (const m of res.matches) blockedLabels.add(m.label);
+            dlp.recordAudit("before_model", "blocked", res.matches, `${model}:${msg.role}`);
+          } else {
+            msg.content = res.text;
+          }
+        }
+      }
+      if (msg.role === "assistant" && msg.toolCalls && msg.toolCalls.length > 0) {
+        for (const tc of msg.toolCalls) {
+          if (!tc.arguments) continue;
+          const res = dlp.redact(tc.arguments, {
+            stage: "before_model",
+            target: `${model}:tool_call:${tc.name}`,
+            cwd,
+            useVault: !isBlockMode && cfg.mode === "reversible",
+            recordAudit: !isBlockMode,
+          });
+          if (res.totalMatches > 0) {
+            if (isBlockMode) {
+              for (const m of res.matches) blockedLabels.add(m.label);
+              dlp.recordAudit("before_model", "blocked", res.matches, `${model}:tool_call:${tc.name}`);
+            } else {
+              tc.arguments = res.text;
+            }
+          }
+        }
+      }
+
+      if (!isBlockMode) {
+        const nextArgsKey =
+          msg.role === "assistant" && msg.toolCalls && msg.toolCalls.length > 0
+            ? msg.toolCalls.map((tc) => tc.arguments).join("\0")
+            : "";
+        scannedMessageCache.set(msg, {
+          content: typeof msg.content === "string" ? msg.content : "",
+          argsKey: nextArgsKey,
+          version,
+        });
+      }
+    }
+
+    if (isBlockMode && blockedLabels.size > 0) {
+      return {
+        abort: true,
+        reason: `安全护栏 [llm-dlp-guard] 已阻断发往外部模型 "${model}" 的请求：检测到消息携带敏感信息 [${[...blockedLabels].join(", ")}]。可切换 /dlp mode redact 自动脱敏，或 /dlp allow 添加白名单。`,
+      };
+    }
   },
 });
 
@@ -249,6 +312,7 @@ export function createDefaultHookManager(options?: {
   const allHooks: ContextHook[] = [
     bashGuardHook,
     outboundDlpBrokerHook,
+    llmDlpGuardHook,
     secretRedactorHook,
     toolOutputSpillerHook,
     workspaceSnapshotHook,

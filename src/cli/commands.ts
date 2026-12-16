@@ -946,6 +946,71 @@ const GENERAL_COMMANDS: CommandNode[] = [
     ],
   },
   {
+    name: "/dlp",
+    usage: "/dlp [status|mode|pii|rules|enable|disable|allow|unallow|test|audit|vault|save]",
+    desc: "查看与管理统一脱敏防外泄服务（模式切换 / PII 开关 / 规则与白名单 / 干跑测试 / 审计 / Vault）",
+    group: "general",
+    takesArgs: true,
+    subcommands: [
+      { name: "status", desc: "查看当前脱敏模式、开关、工作区指纹与命中统计" },
+      {
+        name: "mode",
+        usage: "/dlp mode <redact|block|reversible|off>",
+        desc: "切换脱敏模式（redact 自动脱敏 / block 遇密钥阻断 / reversible 可逆 Vault / off 关闭）",
+        args: [
+          {
+            name: "模式",
+            desc: "DLP 运行模式",
+            complete: () => [
+              { value: "redact", label: "redact", desc: "默认模式：自动脱敏上下文/日志/落盘并拦截出站密钥", submitOnEnter: true },
+              { value: "block", label: "block", desc: "严格模式：发往外部 LLM 检测到敏感凭据直接阻断", submitOnEnter: true },
+              { value: "reversible", label: "reversible", desc: "可逆保险库模式：模型仅见 [VAULT:...]，本地非出站工具自动还原", submitOnEnter: true },
+              { value: "off", label: "off", desc: "临时关闭 DLP 脱敏与拦截护栏", submitOnEnter: true },
+            ],
+          },
+        ],
+      },
+      {
+        name: "pii",
+        usage: "/dlp pii <on|off>",
+        desc: "开关个人敏感信息（手机号/身份证/邮箱/内网 IP）脱敏",
+        args: [
+          {
+            name: "开关",
+            desc: "on 或 off",
+            complete: () => [
+              { value: "on", label: "on", desc: "开启 PII 脱敏规则", submitOnEnter: true },
+              { value: "off", label: "off", desc: "关闭 PII 脱敏规则", submitOnEnter: true },
+            ],
+          },
+        ],
+      },
+      { name: "rules", desc: "列出全部内置与自定义脱敏规则及其启停状态" },
+      { name: "enable", usage: "/dlp enable <ruleId>", desc: "启用指定规则 ID" },
+      { name: "disable", usage: "/dlp disable <ruleId>", desc: "禁用指定规则 ID" },
+      { name: "allow", usage: "/dlp allow <pattern>", desc: "添加误报白名单（子串或 /regex/flags）" },
+      { name: "unallow", usage: "/dlp unallow <pattern>", desc: "移除白名单条目" },
+      { name: "test", usage: "/dlp test <样本文本>", desc: "干跑测试文本脱敏效果与命中规则" },
+      { name: "audit", desc: "查看最近脱敏与拦截审计日志" },
+      {
+        name: "vault",
+        usage: "/dlp vault [list|clear]",
+        desc: "查看会话可逆 Vault 掩码映射或清空 Vault",
+        args: [
+          {
+            name: "动作",
+            desc: "list 或 clear",
+            complete: () => [
+              { value: "list", label: "list", desc: "列出当前会话 Vault 掩码映射", submitOnEnter: true },
+              { value: "clear", label: "clear", desc: "清空会话 Vault 映射", submitOnEnter: true },
+            ],
+          },
+        ],
+      },
+      { name: "save", desc: "将当前运行时 DLP 配置（模式/PII/白名单/自定义规则）持久化写回 forkagent.yml" },
+    ],
+  },
+  {
     name: "/guard",
     usage: "/guard [status|auto|ask|off]",
     desc: "查看或切换防越权写护栏（防止方案讨论阶段模型擅自修改代码）",

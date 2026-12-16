@@ -63,9 +63,32 @@ prompt_cache:
   min_warm_tokens: 4096
 
 hooks:
-  # 内置 Hook 默认全开：bash-guard / secret-redactor / tool-output-spiller
+  # 内置 Hook 默认全开：bash-guard / outbound-dlp / llm-dlp-guard / secret-redactor / tool-output-spiller / workspace-snapshot
   # 自定义扩展可放 hooks/*.ts（export default defineHook({...})），如需禁用可填名称列表：
   # disabled: [bash-guard]
+
+# security:
+#   dlp:
+#     # 统一脱敏与防外泄模式：redact（默认自动脱敏）| block（遇密钥直接阻断发往 LLM）| reversible（会话级可逆 Vault 占位，本地工具自动还原）| off
+#     mode: redact
+#     # 是否启用个人敏感信息（PII：手机号 / 身份证 / 邮箱 / 内网 IP）脱敏，默认 false
+#     pii: false
+#     # 自动扫描工作区 .env* 与 forkagent.local.yml 真实密钥指纹（默认 true）
+#     scan_env_files: true
+#     # 发往外部 LLM 前（beforeModel）与持久化落盘（Session/Memory）保护开关
+#     llm_guard: true
+#     persist_guard: true
+#     outbound_block: true
+#     # 误报白名单（支持子串或 /regex/flags）
+#     allowlist: []
+#     # 显式禁用的内置规则 ID
+#     disabled_rules: []
+#     # 自定义脱敏规则
+#     custom_rules:
+#       - id: internal_token
+#         label: Internal Service Token
+#         pattern: "\\bINT_[A-Za-z0-9]{20,}\\b"
+#         replacement: "[REDACTED:INTERNAL_TOKEN]"
 
 plugins:
   # Mini-Cordis 插件扩展目录：plugins/*.ts 或 plugins/<name>/index.ts（全局放 ~/.forkagent/plugins/）

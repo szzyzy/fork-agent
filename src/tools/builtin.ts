@@ -15,6 +15,7 @@ import {
   invalidateCodeIndexFile,
 } from "./code-index.ts";
 import { createBatchReadTool } from "./batch-read.ts";
+import { createDlpManageTool } from "./dlp-tool.ts";
 import { createGitInfoTool } from "./git-info.ts";
 import { createWebFetchTool } from "./web-fetch.ts";
 import { createWebSearchTool } from "./web-search.ts";
@@ -654,5 +655,6 @@ export function createBuiltinRegistry(): ToolRegistry {
     .register(createFindSymbolTool())
     .register(createFindReferencesTool())
     .register(createWebFetchTool())
-    .register(createWebSearchTool());
+    .register(createWebSearchTool())
+    .register(createDlpManageTool());
 }

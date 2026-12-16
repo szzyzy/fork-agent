@@ -58,6 +58,12 @@ import {
   type ReasoningEffortSetting,
 } from "./llm/types.ts";
 import { UserProfileStore } from "./memory/profile-store.ts";
+import {
+  DEFAULT_DLP_CONFIG,
+  type DlpConfig,
+  type DlpCustomRuleConfig,
+  type DlpMode,
+} from "./security/types.ts";
 import type { PermissionRulesConfig } from "./agent/permission.ts";
 import type { MemoryConfig, MemoryProviderKind } from "./memory/types.ts";
 import type { McpServerConfig } from "./mcp/types.ts";
@@ -139,6 +145,8 @@ export interface AppConfig {
   disabledHooks: string[];
   /** 声明式工具权限规则（forkagent.yml 的 permissions.allow / permissions.deny） */
   permissions: PermissionRulesConfig;
+  /** 统一脱敏与防外泄网关配置（forkagent.yml 的 security.dlp） */
+  dlp: DlpConfig;
   /** 被禁用的插件名称列表 */
   disabledPlugins: string[];
   /** 插件专属配置映射（来自 forkagent.yml 的 plugins.<name> 对象，透传给 ctx.config） */
@@ -309,6 +317,22 @@ interface YamlConfigShape {
     max_tokens_per_turn?: number;
     cooldown_minutes?: number;
   };
+  security?: {
+    dlp?: {
+      enabled?: boolean;
+      mode?: DlpMode;
+      pii?: boolean;
+      scan_env_files?: boolean;
+      llm_guard?: boolean;
+      persist_guard?: boolean;
+      outbound_block?: boolean;
+      entropy_detection?: boolean;
+      audit_file?: string;
+      allowlist?: string[];
+      disabled_rules?: string[];
+      custom_rules?: DlpCustomRuleConfig[];
+    };
+  };
   pricing?: Record<string, ModelPricing>;
 }
 
@@ -415,7 +439,35 @@ function readYamlFile(filePath: string): YamlConfigShape {
   const updateObj = asObject(parsed.update);
   const routingObj = asObject(parsed.routing);
   const budgetObj = asObject(parsed.budget);
+  const securityObj = asObject(parsed.security);
+  const dlpObj = asObject(securityObj.dlp);
   const pricingObj = asObject(parsed.pricing);
+
+  const parseDlpMode = (v: YamlValue | undefined): DlpMode | undefined => {
+    const s = asString(v)?.toLowerCase();
+    if (s === "off" || s === "redact" || s === "block" || s === "reversible") {
+      return s;
+    }
+    return undefined;
+  };
+
+  const dlpCustomRules: DlpCustomRuleConfig[] = [];
+  if (Array.isArray(dlpObj.custom_rules)) {
+    for (const item of dlpObj.custom_rules) {
+      const rObj = asObject(item);
+      const id = asString(rObj.id);
+      const pattern = asString(rObj.pattern);
+      if (!id || !pattern) continue;
+      dlpCustomRules.push({
+        id,
+        label: asString(rObj.label) ?? id,
+        pattern,
+        flags: asString(rObj.flags),
+        replacement: asString(rObj.replacement),
+        enabled: typeof rObj.enabled === "boolean" ? rObj.enabled : true,
+      });
+    }
+  }
 
   const parseReasoning = (v: YamlValue | undefined): ReasoningEffort | undefined => {
     const s = asString(v);
@@ -640,6 +692,28 @@ function readYamlFile(filePath: string): YamlConfigShape {
       max_tokens_per_turn: asNumber(budgetObj.max_tokens_per_turn),
       cooldown_minutes: asNumber(budgetObj.cooldown_minutes),
     },
+    security: {
+      dlp: {
+        enabled: typeof dlpObj.enabled === "boolean" ? dlpObj.enabled : undefined,
+        mode: parseDlpMode(dlpObj.mode),
+        pii: typeof dlpObj.pii === "boolean" ? dlpObj.pii : undefined,
+        scan_env_files:
+          typeof dlpObj.scan_env_files === "boolean" ? dlpObj.scan_env_files : undefined,
+        llm_guard: typeof dlpObj.llm_guard === "boolean" ? dlpObj.llm_guard : undefined,
+        persist_guard:
+          typeof dlpObj.persist_guard === "boolean" ? dlpObj.persist_guard : undefined,
+        outbound_block:
+          typeof dlpObj.outbound_block === "boolean" ? dlpObj.outbound_block : undefined,
+        entropy_detection:
+          typeof dlpObj.entropy_detection === "boolean"
+            ? dlpObj.entropy_detection
+            : undefined,
+        audit_file: asString(dlpObj.audit_file),
+        allowlist: asStringArray(dlpObj.allowlist),
+        disabled_rules: asStringArray(dlpObj.disabled_rules),
+        custom_rules: dlpCustomRules.length > 0 ? dlpCustomRules : undefined,
+      },
+    },
     pricing: Object.keys(pricingMap).length > 0 ? pricingMap : undefined,
   };
 }
@@ -806,6 +880,37 @@ function mergeYamlConfigs(
         base.budget?.max_tokens_per_turn,
       cooldown_minutes:
         override.budget?.cooldown_minutes ?? base.budget?.cooldown_minutes,
+    },
+    security: {
+      dlp: {
+        enabled: override.security?.dlp?.enabled ?? base.security?.dlp?.enabled,
+        mode: override.security?.dlp?.mode ?? base.security?.dlp?.mode,
+        pii: override.security?.dlp?.pii ?? base.security?.dlp?.pii,
+        scan_env_files:
+          override.security?.dlp?.scan_env_files ??
+          base.security?.dlp?.scan_env_files,
+        llm_guard:
+          override.security?.dlp?.llm_guard ?? base.security?.dlp?.llm_guard,
+        persist_guard:
+          override.security?.dlp?.persist_guard ??
+          base.security?.dlp?.persist_guard,
+        outbound_block:
+          override.security?.dlp?.outbound_block ??
+          base.security?.dlp?.outbound_block,
+        entropy_detection:
+          override.security?.dlp?.entropy_detection ??
+          base.security?.dlp?.entropy_detection,
+        audit_file:
+          override.security?.dlp?.audit_file ?? base.security?.dlp?.audit_file,
+        allowlist:
+          override.security?.dlp?.allowlist ?? base.security?.dlp?.allowlist,
+        disabled_rules:
+          override.security?.dlp?.disabled_rules ??
+          base.security?.dlp?.disabled_rules,
+        custom_rules:
+          override.security?.dlp?.custom_rules ??
+          base.security?.dlp?.custom_rules,
+      },
     },
     pricing: {
       ...(base.pricing ?? {}),
@@ -1260,6 +1365,29 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
       deny: Array.isArray(yamlCfg.permissions?.deny)
         ? yamlCfg.permissions.deny.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
         : [],
+    },
+    dlp: {
+      enabled: yamlCfg.security?.dlp?.enabled ?? DEFAULT_DLP_CONFIG.enabled,
+      mode: yamlCfg.security?.dlp?.mode ?? DEFAULT_DLP_CONFIG.mode,
+      pii: yamlCfg.security?.dlp?.pii ?? DEFAULT_DLP_CONFIG.pii,
+      scanEnvFiles:
+        yamlCfg.security?.dlp?.scan_env_files ?? DEFAULT_DLP_CONFIG.scanEnvFiles,
+      llmGuard: yamlCfg.security?.dlp?.llm_guard ?? DEFAULT_DLP_CONFIG.llmGuard,
+      persistGuard:
+        yamlCfg.security?.dlp?.persist_guard ?? DEFAULT_DLP_CONFIG.persistGuard,
+      outboundBlock:
+        yamlCfg.security?.dlp?.outbound_block ?? DEFAULT_DLP_CONFIG.outboundBlock,
+      entropyDetection:
+        yamlCfg.security?.dlp?.entropy_detection ??
+        DEFAULT_DLP_CONFIG.entropyDetection,
+      auditFile: yamlCfg.security?.dlp?.audit_file ?? DEFAULT_DLP_CONFIG.auditFile,
+      allowlist: yamlCfg.security?.dlp?.allowlist ?? [...DEFAULT_DLP_CONFIG.allowlist],
+      disabledRuleIds: yamlCfg.security?.dlp?.disabled_rules ?? [
+        ...DEFAULT_DLP_CONFIG.disabledRuleIds,
+      ],
+      customRules: yamlCfg.security?.dlp?.custom_rules ?? [
+        ...DEFAULT_DLP_CONFIG.customRules,
+      ],
     },
     disabledPlugins,
     pluginConfigs,

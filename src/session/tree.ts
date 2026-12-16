@@ -11,6 +11,7 @@ import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { formatCompactionBoundaryMessage } from "./compaction-format.ts";
 import type { Message } from "../llm/types.ts";
+import { getDlpService } from "../security/service.ts";
 
 /**
  * 树形 JSONL 会话存储（借鉴 Pi 的 append-only 对话树设计，真正实现 ForkAgent 的分叉与回滚）
@@ -534,6 +535,44 @@ export class SessionTree {
     }
   }
 
+  private sanitizeMessageForPersistence(message: Message): Message {
+    const dlp = getDlpService();
+    const cfg = dlp.getConfig();
+    if (!dlp.isActive() || !cfg.persistGuard) return message;
+
+    let content = message.content;
+    if (typeof content === "string" && content) {
+      content = dlp.redact(content, {
+        stage: "session_persist",
+        target: message.role,
+        useVault: false,
+      }).text;
+    }
+
+    if (message.role === "assistant" && message.toolCalls) {
+      const toolCalls = message.toolCalls.map((tc) => ({
+        ...tc,
+        arguments: tc.arguments
+          ? dlp.redact(tc.arguments, {
+              stage: "session_persist",
+              target: `tool_call:${tc.name}`,
+              useVault: false,
+            }).text
+          : tc.arguments,
+      }));
+      return {
+        ...message,
+        content,
+        toolCalls,
+      };
+    }
+
+    return {
+      ...message,
+      content,
+    };
+  }
+
   /**
    * 在当前 headId 下追加一条消息节点并持久化到 JSONL
    */
@@ -541,12 +580,13 @@ export class SessionTree {
     message: Message,
     meta?: { windowTokens?: number },
   ): SessionMessageNode {
+    const persistedMessage = this.sanitizeMessageForPersistence(message);
     const node: SessionMessageNode = {
       type: "message",
       id: shortId(),
       parentId: this.headId,
       createdAt: new Date().toISOString(),
-      message,
+      message: persistedMessage,
       ...(meta?.windowTokens && meta.windowTokens > 0
         ? { windowTokens: Math.round(meta.windowTokens) }
         : {}),
@@ -577,14 +617,26 @@ export class SessionTree {
     compactedCount: number;
     keptMessages: Message[];
   }): SessionCompactionNode {
+    const dlp = getDlpService();
+    const persistGuard = dlp.isActive() && dlp.getConfig().persistGuard;
+    const summary = persistGuard
+      ? dlp.redact(params.summary, {
+          stage: "session_persist",
+          target: "compaction_summary",
+          useVault: false,
+        }).text
+      : params.summary;
+    const keptMessages = persistGuard
+      ? params.keptMessages.map((m) => this.sanitizeMessageForPersistence(m))
+      : params.keptMessages;
     const node: SessionCompactionNode = {
       type: "compaction",
       id: shortId(),
       parentId: this.headId,
       createdAt: new Date().toISOString(),
-      summary: params.summary,
+      summary,
       compactedCount: params.compactedCount,
-      keptMessages: params.keptMessages,
+      keptMessages,
     };
     this.indexNode(node);
     this.headId = node.id;

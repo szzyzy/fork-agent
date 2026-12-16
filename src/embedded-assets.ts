@@ -11,9 +11,11 @@ import roadmapMd from "../ROADMAP.md" with { type: "text" };
 import adaptiveRoutingBrainSvg from "../docs/assets/adaptive-routing-brain.svg" with { type: "text" };
 import architectureAndDesignMd from "../docs/ARCHITECTURE_AND_DESIGN.md" with { type: "text" };
 import contextSessionArchSvg from "../docs/assets/context-session-arch.svg" with { type: "text" };
+import dlpSecurityGuideMd from "../docs/DLP_SECURITY_GUIDE.md" with { type: "text" };
 import goalEvalLoopSvg from "../docs/assets/goal-eval-loop.svg" with { type: "text" };
 import howItWorksSvg from "../docs/assets/how-it-works.svg" with { type: "text" };
 import mcpGuideMd from "../docs/MCP_GUIDE.md" with { type: "text" };
+import multiAgentOrchestrationRoadmapMd from "../docs/MULTI_AGENT_ORCHESTRATION_ROADMAP.md" with { type: "text" };
 import multiSurfaceRpcSvg from "../docs/assets/multi-surface-rpc.svg" with { type: "text" };
 import pluginDevMd from "../docs/PLUGIN_DEV.md" with { type: "text" };
 import pluginMicrokernelSvg from "../docs/assets/plugin-microkernel.svg" with { type: "text" };
@@ -73,6 +75,7 @@ export const EMBEDDED_FILES: Record<string, string> = {
   "AGENTS.md": agentsMd,
   "docs/USER_GUIDE.md": userGuideMd,
   "docs/ARCHITECTURE_AND_DESIGN.md": architectureAndDesignMd,
+  "docs/DLP_SECURITY_GUIDE.md": dlpSecurityGuideMd,
   "docs/assets/how-it-works.svg": howItWorksSvg,
   "docs/assets/goal-eval-loop.svg": goalEvalLoopSvg,
   "docs/assets/context-session-arch.svg": contextSessionArchSvg,
@@ -83,6 +86,7 @@ export const EMBEDDED_FILES: Record<string, string> = {
   "docs/assets/multi-surface-rpc.svg": multiSurfaceRpcSvg,
   "docs/PLUGIN_DEV.md": pluginDevMd,
   "docs/MCP_GUIDE.md": mcpGuideMd,
+  "docs/MULTI_AGENT_ORCHESTRATION_ROADMAP.md": multiAgentOrchestrationRoadmapMd,
   "docs/SUBAGENT_GUIDE.md": subagentGuideMd,
   "docs/RPC_GUIDE.md": rpcGuideMd,
   "prompts/coding.md": codingPrompt,
