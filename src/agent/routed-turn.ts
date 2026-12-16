@@ -11,7 +11,17 @@ import {
   type ReasoningEffort,
   type ReasoningEffortSetting,
 } from "../llm/types.ts";
+import type { SnapshotManager } from "../snapshot/manager.ts";
 import type { ToolRegistry } from "../tools/types.ts";
+import { getDefaultGraphsDir, GraphCheckpointStore } from "./graph/checkpoint.ts";
+import type { InteractionPort } from "./interaction.ts";
+import { isWorkflowReadOnly, matchWorkflowTrigger } from "./patterns/workflow.ts";
+import {
+  CEREBELLUM_TASKS,
+  type CerebellumHub,
+  type PreflightBundleInput,
+  type PreflightBundleOutput,
+} from "./cerebellum/index.ts";
 import type { AdaptiveLearner } from "./adaptive-learner.ts";
 import type { BudgetGuard } from "./budget-guard.ts";
 import type { HookManager } from "./hooks.ts";
@@ -61,6 +71,8 @@ export interface PrepareRoutedTurnOptions {
   modelProfiles?: Record<string, ModelProfile>;
   budgetGuard?: BudgetGuard;
   tools: ToolRegistry;
+  /** 可选：工作区根目录（用于声明式工作流触发器匹配与挂起检查点自动感知） */
+  cwd?: string;
   /** 可选：激活技能声明的 allowed_tools 白名单（硬裁剪） */
   skillAllowedTools?: string[];
   /** 可选：自适应学习器（用于快慢车道历史偏置） */
@@ -69,6 +81,10 @@ export interface PrepareRoutedTurnOptions {
   writeGuardMode?: WriteGuardMode;
   /** 可选：当前全局权限模式（auto / plan / ask） */
   permissionMode?: PermissionMode;
+  /** 可选：统一小脑协作中枢（启用时优先通过 preflight.bundle 走 P1 低延迟超时与缓存） */
+  cerebellum?: CerebellumHub;
+  /** 可选：上游已完成的 preflight.bundle 预判结果（0ms 直接复用，避免重复小脑往返） */
+  preflightHint?: PreflightBundleOutput;
   /**
    * 可选：是否保持 tools Schema 列表恒定以保护 Prompt Cache（需上游已挂载 permission-guard 运行时硬拦截）；
    * 为 true 时讨论态不物理增删写工具，避免打穿 tools->system->messages 最前段缓存。
@@ -104,18 +120,61 @@ export async function prepareRoutedTurn(
   const fastTuning = resolveModelTuning(
     lookupModelProfile(effectiveFastModel, options.modelProfiles),
   );
-  const classification = await classifyRoute({
-    userQuery: options.userQuery,
-    routing: options.routing,
-    client: options.client,
-    fastModel: effectiveFastModel,
-    hasImages: options.hasImages,
-    rulesOnly:
-      options.rulesOnly ||
-      fastModelBroken ||
-      fastTuning.preferRulesOverFastClassifier,
-    adaptiveLearner: options.adaptiveLearner,
-  });
+  const useRulesOnly =
+    options.rulesOnly ||
+    fastModelBroken ||
+    fastTuning.preferRulesOverFastClassifier;
+
+  let classification: Awaited<ReturnType<typeof classifyRoute>> | null = null;
+  if (options.preflightHint && options.routing.mode === "auto") {
+    const isSimple = options.preflightHint.lane === "fast";
+    classification = {
+      tier: isSimple ? "simple" : "complex",
+      readonly: isSimple,
+      confidence: 0.9,
+      reason: `preflight:${options.preflightHint.reason}`,
+      source: "classifier",
+      durationMs: 0,
+    };
+  } else if (
+    options.cerebellum &&
+    !useRulesOnly &&
+    options.routing.mode === "auto" &&
+    options.cerebellum.hasTask(CEREBELLUM_TASKS.PREFLIGHT_BUNDLE)
+  ) {
+    const learnedBias = options.adaptiveLearner?.getRouteBias(options.userQuery) ?? null;
+    const bundled = await options.cerebellum.run<
+      PreflightBundleInput,
+      PreflightBundleOutput
+    >(CEREBELLUM_TASKS.PREFLIGHT_BUNDLE, {
+      userQuery: options.userQuery,
+      hasImages: options.hasImages,
+      learnedBias,
+    });
+    if (bundled.ok && bundled.value) {
+      const isSimple = bundled.value.lane === "fast";
+      classification = {
+        tier: isSimple ? "simple" : "complex",
+        readonly: isSimple,
+        confidence: bundled.source === "rule" ? 0.95 : 0.85,
+        reason: `${bundled.source}:${bundled.value.reason}`,
+        source: bundled.source === "rule" ? "rule" : "classifier",
+        durationMs: bundled.latencyMs,
+      };
+    }
+  }
+
+  if (!classification) {
+    classification = await classifyRoute({
+      userQuery: options.userQuery,
+      routing: options.routing,
+      client: options.client,
+      fastModel: effectiveFastModel,
+      hasImages: options.hasImages,
+      rulesOnly: useRulesOnly,
+      adaptiveLearner: options.adaptiveLearner,
+    });
+  }
   const decision = resolveRouteDecision({
     classification,
     mainModel: options.mainModel,
@@ -153,10 +212,31 @@ export async function prepareRoutedTurn(
       );
     }
   }
+  // 声明式工作流触发器或挂起检查点防误杀：命中时避免快车道把 run_workflow 裁掉（同时严守 writeGuard 禁写边界）
+  const matchedWf = options.cwd
+    ? matchWorkflowTrigger(options.userQuery, options.cwd)
+    : undefined;
+  const hasPausedGraph = options.cwd
+    ? Boolean(
+        new GraphCheckpointStore(getDefaultGraphsDir(options.cwd)).findLatestPausedRun(),
+      )
+    : false;
+  const preserveWorkflowTool =
+    hasPausedGraph ||
+    Boolean(
+      matchedWf && (!writeGuard.trimWriteTools || isWorkflowReadOnly(matchedWf)),
+    );
+
   if (decision.toolFilter === "none") {
-    turnTools = turnTools.filter(() => false);
+    turnTools = turnTools.filter((t) =>
+      preserveWorkflowTool ? t.definition.name === "run_workflow" : false,
+    );
   } else if (decision.toolFilter === "readonly") {
-    const ro = turnTools.filter((t) => Boolean(t.readOnly));
+    const ro = turnTools.filter(
+      (t) =>
+        Boolean(t.readOnly) ||
+        (preserveWorkflowTool && t.definition.name === "run_workflow"),
+    );
     if (ro.list().length > 0) turnTools = ro;
   }
 
@@ -194,6 +274,9 @@ export interface ExecuteRoutedTurnOptions {
   signal?: AbortSignal;
   pattern?: AgentPattern;
   patternArgs?: string;
+  interaction?: InteractionPort;
+  snapshotManager?: SnapshotManager | null;
+  graphsDir?: string;
   trace?: TraceRecorder;
   pricingOverrides?: Record<string, ModelPricing>;
   onFallback?: (info: FallbackEventInfo) => void;
@@ -276,6 +359,9 @@ export async function* executeRoutedTurnStream(
       hooks: options.hooks,
       signal: options.signal,
       patternArgs: options.patternArgs,
+      interaction: options.interaction,
+      snapshotManager: options.snapshotManager,
+      graphsDir: options.graphsDir,
     };
     const stream = options.pattern ? options.pattern.run(ctx) : runAgentLoop(ctx);
     try {

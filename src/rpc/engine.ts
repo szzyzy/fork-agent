@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { BudgetGuard } from "../agent/budget-guard.ts";
+import type { CerebellumHub } from "../agent/cerebellum/index.ts";
 import {
   analyzeErrorWithFastModel,
   classifyErrorByRules,
@@ -174,6 +175,12 @@ export class RpcEngine {
     this.snapshots =
       opts.snapshots ?? new SnapshotManager({ cwd: opts.config.cwd });
     this.snapshots.setSessionId(this.session.sessionId);
+    const cerebellum = opts.plugins.getService<CerebellumHub>("cerebellum");
+    cerebellum?.setModelGetters({
+      getFastModel: () => this.currentFastModel,
+      getMainModel: () => this.currentModel,
+    });
+    cerebellum?.setSessionIdGetter(() => this.session.sessionId);
     this.runtime = new AgentRuntime({
       client: opts.client,
       session: this.session,
@@ -183,6 +190,7 @@ export class RpcEngine {
       cwd: opts.config.cwd,
       model: this.currentModel,
       fastModel: this.currentFastModel,
+      cerebellum,
       systemPrompt: this.currentSystemPrompt,
       maxSteps: opts.config.maxSteps,
       contextMaxTokens: opts.config.contextMaxTokens,
@@ -332,11 +340,32 @@ export class RpcEngine {
     return this.session;
   }
 
-  /** 对运行期异常执行分级根因诊断（供 HTTP SSE 与外部客户端共用） */
+  /** 对运行期异常执行分级根因诊断（供 HTTP SSE 与外部客户端共用，优先经由 CerebellumHub P0 通道调度入账） */
   async diagnoseError(
     err: unknown,
     stage: ErrorStage = "rpc",
   ): Promise<ErrorDiagnosis> {
+    const hub = this.opts.plugins.getService<CerebellumHub>("cerebellum");
+    if (hub) {
+      const res = await hub.runAdhoc<ErrorDiagnosis>({
+        id: "error.diagnose",
+        priority: "P0",
+        degradePolicy: "rule-only",
+        timeoutMs: 8_000,
+        execute: async (execCtx) => ({
+          value: await analyzeErrorWithFastModel({
+            error: err,
+            stage,
+            client: execCtx.client,
+            fastModel: execCtx.model,
+            llmConfigured: this.opts.config.llmConfigured,
+            activeModel: this.currentModel,
+            pattern: this.currentPatternName,
+          }),
+        }),
+      });
+      if (res.ok && res.value) return res.value;
+    }
     return analyzeErrorWithFastModel({
       error: err,
       stage,
@@ -368,6 +397,9 @@ export class RpcEngine {
         isFatal: false,
         lastFailedAt: 0,
       },
+      cerebellum:
+        this.opts.plugins?.getService<CerebellumHub>("cerebellum")?.getSnapshot() ??
+        null,
       promptCache: cacheSnap
         ? {
             ...cacheSnap,
@@ -499,6 +531,31 @@ export class RpcEngine {
       ping: () => ({ ok: true, ts: Date.now() }),
 
       "agent.info": () => this.getInfo(),
+
+      "cerebellum.report": (params) => {
+        const hub = this.opts.plugins.getService<CerebellumHub>("cerebellum");
+        if (!hub) return { available: false };
+        const scopeRaw = typeof params.scope === "string" ? params.scope : "session";
+        const allowed = new Set(["session", "recent", "24h", "7d", "all"]);
+        const scope = (allowed.has(scopeRaw) ? scopeRaw : "session") as
+          | "session"
+          | "recent"
+          | "24h"
+          | "7d"
+          | "all";
+        const limit =
+          typeof params.limit === "number" && params.limit > 0
+            ? Math.floor(params.limit)
+            : undefined;
+        return {
+          available: true,
+          report: hub.queryReport({
+            scope,
+            sessionId: this.session.sessionId,
+            limit,
+          }),
+        };
+      },
 
       "agent.models": async () => {
         if (this.opts.client.listModels) {

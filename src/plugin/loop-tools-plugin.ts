@@ -7,8 +7,14 @@ import {
 } from "../agent/goal-engine.ts";
 import { DEFAULT_GOAL_MAX_ROUNDS } from "../agent/goal-runner.ts";
 import { discoverGoalSpecs, loadGoalSpecFile } from "../agent/goal-spec.ts";
+import { getDefaultGraphsDir, GraphCheckpointStore } from "../agent/graph/checkpoint.ts";
 import type { HookManager } from "../agent/hooks.ts";
 import { runAgentLoop } from "../agent/loop.ts";
+import {
+  discoverWorkflows,
+  isWorkflowReadOnly,
+  workflowPattern,
+} from "../agent/patterns/workflow.ts";
 import type { SkillMeta } from "../agent/skills.ts";
 import type { AppConfig } from "../config.ts";
 import {
@@ -27,7 +33,7 @@ import {
   type EvalRunSummary,
   type TaskEvalOutcome,
 } from "../eval/task-harness.ts";
-import type { LLMClient } from "../llm/types.ts";
+import type { LLMClient, Message } from "../llm/types.ts";
 import { SessionTree } from "../session/tree.ts";
 import type { SnapshotManager } from "../snapshot/manager.ts";
 import { ToolRegistry } from "../tools/types.ts";
@@ -69,7 +75,7 @@ function toStringArray(raw: unknown): string[] {
     .filter(Boolean);
 }
 
-/** 构造过滤掉 run_goal 的子工具集，从协议层彻底禁止 Goal 内部递归调用 run_goal */
+/** 构造过滤掉 run_goal 的子工具集（防 Goal 递归套娃；保留 run_workflow 并在其内部按写能力分级放行只读工作流） */
 function createNestedGoalTools(source: ToolRegistry): ToolRegistry {
   const nested = new ToolRegistry();
   for (const tool of source.list()) {
@@ -105,6 +111,7 @@ export function createLoopToolsPlugin(
       let currentModel = options.config.model;
       let currentFastModel = options.config.fastModel;
       let getActiveSession: () => SessionTree | null = () => null;
+      let workflowActive = false;
       const repoRoot =
         options.repoRoot ?? resolve(import.meta.dir, "..", "..");
 
@@ -123,20 +130,24 @@ export function createLoopToolsPlugin(
 
       // Layer B：插件自声明感知层（Co-location + Prompt Cache 热前缀冻结）
       // - 会话首轮锁定基线 <loop_tools_guidance> 写入 system，保证后续多轮 messages[0] 字节级恒定不破缓存；
-      // - 会话中途新创建的 specs/*.md 契约以 <specs_delta> 仅追加至当轮末尾 user 消息。
+      // - 会话中途新创建的 specs/*.md 或 .forkagent/workflows/*.yml 以 delta 仅追加至当轮末尾 user 消息。
       const frozenGuidanceByCwd = new Map<
         string,
-        { block: string; specPaths: Set<string> }
+        { block: string; specPaths: Set<string>; workflowNames: Set<string> }
       >();
 
       ctx.registerHook({
         name: "loop-tools-guidance",
-        description: "按需注入 Goal/Spec/Eval 能力声明与工作区 specs/*.md 渐进索引（冻结前缀保缓存）",
+        description: "按需注入 Goal/Spec/Graph Workflow/Eval 能力声明与工作区索引（冻结前缀保缓存）",
         source: "builtin",
         beforeModel(hookCtx) {
           if (hookCtx.step !== 1) return;
-          if (isGoalEngineActive()) return;
-          if (hookCtx.toolNames && !hookCtx.toolNames.includes("run_goal")) {
+          if (isGoalEngineActive() || workflowActive) return;
+          if (
+            hookCtx.toolNames &&
+            !hookCtx.toolNames.includes("run_goal") &&
+            !hookCtx.toolNames.includes("run_workflow")
+          ) {
             return;
           }
           const sysMsg = hookCtx.messages[0];
@@ -146,20 +157,29 @@ export function createLoopToolsPlugin(
             (m) => m.role === "assistant" || m.role === "tool",
           );
           const currentSpecs = discoverGoalSpecs(hookCtx.cwd);
+          const currentWorkflows = discoverWorkflows(hookCtx.cwd);
 
           if (!hasPriorTurns || !frozenGuidanceByCwd.has(hookCtx.cwd)) {
             const specLines =
               currentSpecs.length > 0
                 ? `\n当前工作区可用 Spec 契约：\n${currentSpecs.map((s) => `- \`${s.relPath}\` — ${s.title} (verify:${s.verifyCount}, forbidden:${s.forbiddenCount})`).join("\n")}`
                 : "";
+            const wfLines =
+              currentWorkflows.length > 0
+                ? `\n当前可用 Graph/确定性工作流：\n${currentWorkflows.map((w) => `- \`${w.name}\` [${w.graph.format} · ${isWorkflowReadOnly(w) ? "只读" : "可写"}] — ${w.description}`).join("\n")}`
+                : "";
             const block =
               "\n\n<loop_tools_guidance>\n" +
-              "- **自治闭环 (`run_goal`)**：当用户提供 Spec 契约文件，或明确要求“多轮迭代直到验收全绿 / 强制禁改边界”时调用；普通问答与简单小改动直接处理，勿滥用。\n" +
-              "- **评测与沉淀 (`run_eval` / `capture_eval_case`)**：需要跑隔离沙箱基准或对比报告时调 `run_eval`；排查完典型坑或被用户纠偏时可调 `capture_eval_case` 沉淀回归样本。" +
-              `${specLines}\n</loop_tools_guidance>`;
+              "工具路由决策矩阵（互斥边界，按需选用、勿滥用）：\n" +
+              "1. **普通问答 / 单点修改** → 直接使用基础工具（ReAct），**不要调用** `run_workflow` 或 `run_goal`。\n" +
+              "2. **固定可复现流水线 / 并行隔离交付 (`run_workflow`)** → 当任务匹配下方工作流列表，或需要“并行调研+隔离改码+纯代码归并+验证回环+人工检查点”，或恢复/分叉挂起检查点时调用。\n" +
+              "3. **开放探索型多轮交付 (`run_goal`)** → 当用户提供 Spec 契约，或要求无固定步骤的多轮迭代+强硬验收+禁改红线时调用。\n" +
+              "4. **评测与沉淀 (`run_eval` / `capture_eval_case`)** → 跑隔离沙箱基准用 `run_eval`，沉淀典型坑回归样本用 `capture_eval_case`。" +
+              `${specLines}${wfLines}\n</loop_tools_guidance>`;
             frozenGuidanceByCwd.set(hookCtx.cwd, {
               block,
               specPaths: new Set(currentSpecs.map((s) => s.relPath)),
+              workflowNames: new Set(currentWorkflows.map((w) => w.name)),
             });
           }
 
@@ -172,25 +192,64 @@ export function createLoopToolsPlugin(
             const addedSpecs = currentSpecs.filter(
               (s) => !baseline.specPaths.has(s.relPath),
             );
+            const addedWfs = currentWorkflows.filter(
+              (w) => !baseline.workflowNames.has(w.name),
+            );
             const tailMsg = hookCtx.messages[hookCtx.messages.length - 1];
-            if (addedSpecs.length > 0 && tailMsg?.role === "user") {
-              const deltaLines = addedSpecs
-                .map(
-                  (s) =>
-                    `- \`${s.relPath}\` — ${s.title} (verify:${s.verifyCount}, forbidden:${s.forbiddenCount})`,
-                )
-                .join("\n");
-              const deltaBlock = `<specs_delta>\n会话中途新发现的 Spec 契约：\n${deltaLines}\n</specs_delta>`;
-              const alreadyInHistory = hookCtx.messages.some(
-                (m) => m.role === "user" && m.content.includes(deltaBlock),
-              );
-              if (!alreadyInHistory && !tailMsg.content.includes("<specs_delta>")) {
+            if (tailMsg?.role === "user") {
+              const deltas: string[] = [];
+              if (addedSpecs.length > 0 && !tailMsg.content.includes("<specs_delta>")) {
+                const deltaLines = addedSpecs
+                  .map(
+                    (s) =>
+                      `- \`${s.relPath}\` — ${s.title} (verify:${s.verifyCount}, forbidden:${s.forbiddenCount})`,
+                  )
+                  .join("\n");
+                const deltaBlock = `<specs_delta>\n会话中途新发现的 Spec 契约：\n${deltaLines}\n</specs_delta>`;
+                if (!hookCtx.messages.some((m) => m.role === "user" && m.content.includes(deltaBlock))) {
+                  deltas.push(deltaBlock);
+                }
+              }
+              if (addedWfs.length > 0 && !tailMsg.content.includes("<workflows_delta>")) {
+                const wfDeltaLines = addedWfs
+                  .map((w) => `- \`${w.name}\` [${w.graph.format}] — ${w.description}`)
+                  .join("\n");
+                const wfDeltaBlock = `<workflows_delta>\n会话中途新发现的工作流：\n${wfDeltaLines}\n</workflows_delta>`;
+                if (!hookCtx.messages.some((m) => m.role === "user" && m.content.includes(wfDeltaBlock))) {
+                  deltas.push(wfDeltaBlock);
+                }
+              }
+              if (deltas.length > 0) {
                 hookCtx.messages[hookCtx.messages.length - 1] = {
                   ...tailMsg,
-                  content: `${tailMsg.content}\n\n${deltaBlock}`,
+                  content: `${tailMsg.content}\n\n${deltas.join("\n\n")}`,
                 };
               }
             }
+          }
+
+          // Layer C：事件驱动挂起态唤醒（仅当存在 paused_for_human 检查点时挂尾，正常对话零开销、不改 system 保缓存）
+          const pausedCp = new GraphCheckpointStore(
+            getDefaultGraphsDir(hookCtx.cwd),
+          ).findLatestPausedRun();
+          const latestTail = hookCtx.messages[hookCtx.messages.length - 1];
+          if (
+            pausedCp &&
+            latestTail?.role === "user" &&
+            !latestTail.content.includes("<pending_workflow_checkpoint>")
+          ) {
+            const optsText = pausedCp.state.human.options?.length
+              ? ` | 可选项: ${pausedCp.state.human.options.join(" / ")}`
+              : "";
+            const pendingBlock =
+              `<pending_workflow_checkpoint>\n` +
+              `存在等待人工决策的暂停工作流：run_id=\`${pausedCp.runId}\` (${pausedCp.graphName})，节点=\`${pausedCp.state.human.pendingNodeId ?? "human"}\`，问题="${pausedCp.state.human.question ?? ""}"${optsText}。\n` +
+              `若用户本轮回复已明确表达对应决策，请直接调用 \`run_workflow(action="resume", run_id="${pausedCp.runId}", choice="...", note="...")\` 恢复执行。\n` +
+              `</pending_workflow_checkpoint>`;
+            hookCtx.messages[hookCtx.messages.length - 1] = {
+              ...latestTail,
+              content: `${latestTail.content}\n\n${pendingBlock}`,
+            };
           }
         },
       });
@@ -596,6 +655,183 @@ export function createLoopToolsPlugin(
               output: `错误: ${err instanceof Error ? err.message : String(err)}`,
               isError: true,
             };
+          }
+        },
+      });
+
+      // 4. run_workflow：AI 自主按需触发 Graph 状态机 / 确定性 YAML 工作流及检查点续跑/分叉
+      ctx.registerTool({
+        dangerous: true,
+        definition: {
+          name: "run_workflow",
+          description:
+            "按需执行 Graph 状态机或确定性 YAML 工作流（支持 DAG 并行 fan-out、隔离 worktree 写码自动 3-way 合并、verify 门禁与预算感知环回、Checkpoint 续跑/分叉与 HITL 人工决策恢复）。普通问答或简单小改动请勿滥用。",
+          parameters: {
+            type: "object",
+            properties: {
+              action: {
+                type: "string",
+                enum: ["run", "list", "runs", "inspect", "resume", "fork"],
+                description:
+                  "操作类型：run（默认，运行指定工作流）、list（列出可用工作流）、runs（列出历史运行）、inspect（查看检查点时间线）、resume（续跑或提交人工决策）、fork（从历史检查点分叉重跑）",
+              },
+              name: {
+                type: "string",
+                description: "action=run 时必填：工作流名称（如 repo-check / pr-review / graph-delivery）或 YAML 路径",
+              },
+              input: {
+                type: "string",
+                description: "传给工作流的任务目标或附加参数",
+              },
+              vars: {
+                type: "object",
+                description: "可选自定义模板变量键值对（供 {{vars.<k>}} 插值）",
+              },
+              run_id: {
+                type: "string",
+                description: "action=inspect/resume/fork 时的目标运行 ID",
+              },
+              checkpoint_id: {
+                type: "string",
+                description: "action=fork 时的目标检查点 ID",
+              },
+              choice: {
+                type: "string",
+                description: "action=resume/fork 时注入的人工选项决策（用于恢复 paused_for_human）",
+              },
+              note: {
+                type: "string",
+                description: "action=resume/fork 时注入的人工补充说明",
+              },
+              restore_snapshot: {
+                type: "boolean",
+                description: "action=fork 时是否同步回溯对应工作区快照（默认 false）",
+              },
+            },
+          },
+        },
+        async execute(args, toolCtx) {
+          if (workflowActive) {
+            return {
+              output: "错误: 当前已在 Workflow/Graph 执行中，禁止递归嵌套调用 run_workflow。",
+              isError: true,
+            };
+          }
+          const action =
+            typeof args.action === "string" ? args.action.trim().toLowerCase() : "run";
+
+          // 在 Goal 自治闭环内按写能力分级放行：允许只读查询与纯只读确定性工作流，禁止写型 Graph 防双状态机写冲突
+          if (isGoalEngineActive()) {
+            const isQueryAction =
+              action === "list" || action === "runs" || action === "inspect";
+            if (!isQueryAction) {
+              if (action !== "run") {
+                return {
+                  output:
+                    "错误: 当前处于 Goal 自治闭环内，禁止执行会修改状态的 resume/fork，仅允许只读查询或纯只读工作流。",
+                  isError: true,
+                };
+              }
+              const targetName = typeof args.name === "string" ? args.name.trim() : "";
+              const targetWf = discoverWorkflows(toolCtx.cwd).find(
+                (w) => w.name === targetName,
+              );
+              if (!targetWf || !isWorkflowReadOnly(targetWf)) {
+                return {
+                  output:
+                    `错误: 当前处于 Goal 自治闭环内，为避免双状态机写冲突，仅允许调用纯只读确定性工作流（"${targetName || "(未指定)"}" 非只读或未发现）。`,
+                  isError: true,
+                };
+              }
+            }
+          }
+
+          const buildPatternArgs = (): string | null => {
+            if (action === "list") return "list";
+            if (action === "runs") return "runs";
+            if (action === "inspect") {
+              const rid = typeof args.run_id === "string" ? args.run_id.trim() : "";
+              return rid ? `inspect ${rid}` : null;
+            }
+            if (action === "resume" || action === "fork") {
+              const rid = typeof args.run_id === "string" ? args.run_id.trim() : "";
+              const cpId =
+                typeof args.checkpoint_id === "string" ? args.checkpoint_id.trim() : "";
+              if (!rid || (action === "fork" && !cpId)) return null;
+              const parts = [action, rid, ...(action === "fork" ? [cpId] : [])];
+              if (typeof args.choice === "string" && args.choice.trim()) {
+                parts.push(`--choice ${JSON.stringify(args.choice.trim())}`);
+              }
+              if (typeof args.note === "string" && args.note.trim()) {
+                parts.push(`--note ${JSON.stringify(args.note.trim())}`);
+              }
+              if (args.restore_snapshot === true) {
+                parts.push("--restore-snapshot");
+              }
+              return parts.join(" ");
+            }
+            const name = typeof args.name === "string" ? args.name.trim() : "";
+            if (!name) return null;
+            const input = typeof args.input === "string" ? args.input.trim() : "";
+            const fullSpec = input ? `${name} ${input}` : name;
+            if (args.vars && typeof args.vars === "object" && !Array.isArray(args.vars)) {
+              const cleanVars: Record<string, string> = {};
+              for (const [k, v] of Object.entries(args.vars as Record<string, unknown>)) {
+                cleanVars[k] = String(v ?? "");
+              }
+              return JSON.stringify({ name: fullSpec, vars: cleanVars });
+            }
+            return fullSpec;
+          };
+
+          const patternArgs = buildPatternArgs();
+          if (!patternArgs) {
+            return {
+              output:
+                "错误: 缺少必填参数（run 需 name；inspect/resume 需 run_id；fork 需 run_id 与 checkpoint_id）。",
+              isError: true,
+            };
+          }
+
+          workflowActive = true;
+          try {
+            const nestedTools = createNestedGoalTools(options.tools);
+            const wfMessages: Message[] = [{ role: "user", content: patternArgs }];
+            let finishReason = "stop";
+            let steps = 0;
+            for await (const ev of workflowPattern.run({
+              client: currentClient,
+              model: currentModel,
+              fastModel: currentFastModel,
+              messages: wfMessages,
+              tools: nestedTools,
+              hooks: options.hooks,
+              cwd: toolCtx.cwd,
+              maxSteps: currentConfig.maxSteps,
+              signal: toolCtx.signal,
+              patternArgs,
+              snapshotManager: options.snapshots ?? null,
+            })) {
+              if (ev.type === "done") {
+                finishReason = ev.finishReason ?? "stop";
+                steps = ev.steps;
+              }
+            }
+            const reply =
+              [...wfMessages]
+                .reverse()
+                .find((m) => m.role === "assistant")
+                ?.content.trim() ?? "(工作流已结束，无文本输出)";
+            const pausedHint =
+              finishReason === "paused_for_human"
+                ? "\n\n[提示] 工作流已暂停等待人工决策。请向用户确认选项后，使用 `run_workflow(action=\"resume\", run_id=\"...\", choice=\"...\")` 恢复执行。"
+                : "";
+            return {
+              output: `[workflow:${finishReason} · steps=${steps}]\n${reply}${pausedHint}`,
+              isError: finishReason === "workflow_failed",
+            };
+          } finally {
+            workflowActive = false;
           }
         },
       });

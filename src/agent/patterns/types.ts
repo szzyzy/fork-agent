@@ -1,3 +1,5 @@
+import type { SnapshotManager } from "../../snapshot/manager.ts";
+import type { InteractionPort } from "../interaction.ts";
 import type { AgentEvent, AgentLoopOptions } from "../loop.ts";
 
 /**
@@ -19,6 +21,12 @@ export interface PatternRunContext extends AgentLoopOptions {
   fastModel?: string;
   /** 可选范式参数（如 workflow 名称、reflexion 的 --max-iters 等） */
   patternArgs?: string;
+  /** 可选跨端人工交互通道（供 Graph human 节点在 CLI/RPC/Headless 下统一执行 HITL） */
+  interaction?: InteractionPort;
+  /** 可选工作区快照管理器（供 Graph Checkpoint 绑定磁盘状态实现时间旅行回滚） */
+  snapshotManager?: SnapshotManager | null;
+  /** 可选 Graph Checkpoint 持久化目录（默认 <cwd>/.forkagent/graphs） */
+  graphsDir?: string;
 }
 
 export interface AgentPattern {

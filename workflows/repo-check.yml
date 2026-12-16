@@ -1,5 +1,9 @@
 name: repo-check
 description: 确定性仓库健康自检流水线（git 状态 -> 单元测试 -> 条件门禁 -> 摘要）
+triggers:
+  - 提交前检查
+  - 仓库自检
+  - 仓库健康检查
 steps:
   - id: git_status
     type: shell

@@ -4,6 +4,37 @@
 
 ---
 
+## 0. 小白 30 秒上手与 5W2H 选型指南
+
+功能很多，但**你不需要背命令**。记住下面 5 句话就能用好 95% 的场景：
+
+1. **问问题 / 改几行小代码** → 直接打字说话（默认 `react` 自动处理，什么命令都不用敲）。
+2. **需求没想清楚 / 怕 AI 乱改代码** → 先 `/grill-me` 聊清需求，再 `/plan` 出方案，看完满意再 `/proceed`。
+3. **固定可复现流程（提交前检查 / PR 审查 / 发版自检 / 并行调研+改码+验证）** → `/pattern workflow <名称>`（或直接说触发词如“提交前检查 / PR 审查”，AI 会按需自动调用）。
+4. **大任务要 AI 自己写完 → 跑测试 → 修错直到全绿** → `/goal <目标> --verify "bun test"`。
+5. **改坏了别慌** → `/undo` 撤回文件，或 `/rewind` 连对话带代码一起时光倒流。
+
+### 完整 5W2H 选型全景表
+
+| What（能力） | Why（解决什么痛点） | When（什么时候用 / 什么时候别用） | Who（谁触发） | Where（适用场景） | How（最简用法） | How much（成本与耗时） |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **直接对话（默认 `react`）** | 零门槛快进快出，日常效率最高 | **用**：问答、查代码、修小 Bug、单文件改动<br>**别用**：需要反复试错跑测试的大需求 | 人直接说话 | REPL / `-p` / Web UI / RPC | 直接输入需求即可 | **低**（1–5 步，纯问答自动走极速小脑） |
+| **`/grill-me` → `/plan` → `/proceed`** | 防止需求模糊时 AI 盲目改烂代码 | **用**：重构、架构设计、不确定边界的功能<br>**别用**：已经非常明确的简单小修改 | 人主动发起（`/guard` 会自动拦截讨论期越权写） | REPL / Web UI | `/grill-me 重构登录` → `/proceed --ask` | **低–中**（先只读对齐，零误改风险） |
+| **`/pattern plan-execute`** | 复杂单轮任务先列清单再稳步推进，遇错自动重规划 | **用**：跨 3–6 个文件、步骤清晰但不想分多次催的改动<br>**别用**：一句话就能解决的小问题 | 人切换或单次调用 | REPL / `-p` | `/pattern plan-execute 拆出独立配置模块` | **中**（共享上下文复用缓存，减少重复读） |
+| **`/pattern reflexion`** | Actor 写完由小脑 Critic 挑刺打分、反复打磨质量 | **用**：高质量代码实现、复杂文档/方案评审<br>**别用**：简单查询或纯命令执行 | 人切换或单次调用 | REPL / `-p` | `/pattern reflexion 优化错误提示文案` | **中–高**（2–3 轮自我迭代） |
+| **`/pattern workflow`（Graph 状态机）** | 固定流程零幻觉可复现；支持并行隔离改码、纯代码归并、预算感知回环与检查点续跑/分叉 | **用**：仓库自检、PR 审查、发版前检查、CI 排障、并行调研+编码+验证、需要人工审批断点<br>**别用**：一次性闲聊或随手改一行代码 | **人或 AI 自动**（说触发词或挂起检查点时 AI 自动调用 `run_workflow`） | REPL / `-p` / CI / Web UI / RPC | `/pattern workflow repo-check` 或 `/pattern workflow graph-delivery <目标>` | **极低–中**（纯 tool/shell 节点 **0 Token**；Graph 含 `usd_limit` 预算硬顶） |
+| **`/goal`（自治目标 + Spec）** | 无人值守多轮“写码→硬验收→防作弊→同错回滚”直到达标 | **用**：有明确测试/验收命令的复杂功能、按 Spec 契约交付、需要禁改红线<br>**别用**：没有验收标准的开放闲聊 | **人或 AI 自动**（提供 Spec 或明确要求多轮验收时 AI 调 `run_goal`） | REPL / `--goal` / CI | `/goal 补齐单测 --verify "bun test"` 或 `/goal --spec specs/a.md` | **高**（多轮迭代，受 `max_rounds` 与日预算熔断保护） |
+| **`Subagent`（`@researcher` 等）** | 把大范围调研/审查隔离到独立上下文，不撑爆主对话窗口 | **用**：跨模块调研、并行查代码、隔离分支试写<br>**别用**：读 1–2 个已知文件 | **人（`@角色`）或 AI 自动**（调 `delegate_subagent`） | REPL / `-p` / Web UI / RPC | `@researcher 梳理鉴权链路` | **中**（只读角色默认走小脑，费用统一入账） |
+| **`/undo` · `/rewind` · `/fork`** | 改坏秒撤回、换思路不污染主线 | **用**：代码改坏、想退回上一节点、想对比两种方案<br>**别用**：无副作用的纯问答 | 人按需触发（`/goal` 同错也会自动回滚） | REPL / Web UI | `/undo` · `/rewind <节点>` · `/fork` | **0 Token**（毫秒级本地磁盘/树形会话操作） |
+
+### 小白最常纠结的 3 组二选一
+
+- **`/pattern workflow` vs `/goal`**：流程步骤**固定、要可复现或中途人工审批/续跑** → 选 `workflow`；步骤**不固定、靠不断试错直到测试全绿** → 选 `/goal`。
+- **`/plan + /proceed` vs `/pattern plan-execute`**：想**先看方案亲自批准再动代码** → 选 `/plan`；信任 AI **自己拆步骤当轮一口气做完** → 选 `plan-execute`。
+- **`/undo` vs `/rewind` vs `/fork`**：**只撤回文件改动** → `/undo`；**文件和聊天记录一起倒流** → `/rewind`；**保留当前进度另开一条实验分支** → `/fork`。
+
+---
+
 ## 1. 终端交互与快捷键
 
 - **多行输入**：`Shift+Enter` / `Alt+Enter` / `Ctrl+J` 换行，`Enter` 发送；支持跨行 `↑/↓` 移动光标与按项目目录持久化的整条历史回溯（`.forkagent/input-history.jsonl`）。
@@ -38,10 +69,14 @@ ForkAgent 将**思考与执行拓扑**抽象为可插拔的 `AgentPattern`，与
    ```text
    /pattern reflexion --max-iters 3 --threshold 8 重构错误处理与边界校验
    ```
-4. **`workflow`（Deterministic Tool Use）**：基于零依赖 YAML 驱动固定流水线，`tool`/`shell`/`gate` 节点**全程不经过 LLM、零幻觉可复现**，仅在显式 `llm` 节点调用模型。
+4. **`workflow`（Graph 状态机与确定性编排引擎）**：底层由零依赖 `src/agent/graph/` 状态机驱动，**100% 向后兼容旧版线性 `steps[]` YAML**，并原生支持新版 Graph 拓扑（`State / Node / Edge / Router / Reducer / Checkpoint`）：
+   - **8 类一等节点**：`tool` / `shell` / `gate` / `fn`（纯代码归并去重）/ `llm`（单次调用）/ `loop`（节点内运行局部 `runAgentLoop` 或内置 `researcher`/`coder`/`reviewer` 角色）/ `verify`（复用 `goal-verifier` 测试与防作弊扫描）/ `human`（跨 CLI/RPC/Headless 人工介入）；
+   - **真依赖并发与写能力隔离**：按 `edges` / `depends_on` 自动分波次（Wave）并发派发；并行波次中的写节点自动启用 `git worktree` 隔离防脏读与竞态，`Reducer` 自动 `git apply --3way` 合并回主工作区并回收临时分支（冲突时写入 `state.errors` 交由 Router 路由），只读节点共享零开销基准视图；
+   - **预算感知路由与受控环回**：`edges` 支持条件求值（`&&`/`||`/比较运算符）、`else: true` 兜底边与 `kind: feedback` 失败环回边（自动受 `max_visits`、步数与真实 USD 费用门控，环回时 BFS 精确复位下游状态）；
+   - **Checkpoint 持久化、时间旅行与跨状态自动触发**：每波次自动追加落盘至 `.forkagent/graphs/<runId>.jsonl`（写节点同步绑定 `SnapshotManager` 磁盘快照），REPL 中 `human` 节点当场弹窗决策、Headless 自动暂停落盘；工作流 YAML 支持声明式 `triggers`（命中或存在 `paused_for_human` 挂起检查点时，`routed-turn` 自动防快车道误杀，`beforeModel` 挂尾 `<pending_workflow_checkpoint>` 唤醒 AI 自动续跑）；内置 `loop-tools` 注册 `run_workflow` 工具并通过单一事实源决策矩阵让 AI 在 REPL / `-p` / RPC / `/goal`（分级放行只读工作流）按需自主调用。
 
-### 编写自定义确定性工作流
-在项目 `.forkagent/workflows/<名称>.yml` 新建文件即自动发现（内置示例见 `workflows/repo-check.yml`）：
+### 编写自定义工作流（线性 `steps[]` 或 Graph `nodes/edges`）
+在项目 `.forkagent/workflows/<名称>.yml` 新建文件即自动发现（线性示例见 `workflows/repo-check.yml`，完整生产 Graph 拓扑见 `workflows/graph-delivery.yml`）：
 
 ```yaml
 name: repo-check
@@ -68,7 +103,12 @@ steps:
       {{steps.git_status.output}}
 ```
 
-交互式运行：`/pattern workflow repo-check 提交前检查`；无头/CI 运行：`bun start -- --pattern workflow -p "repo-check"`。
+常用命令：
+- 交互式运行：`/pattern workflow repo-check 提交前检查` 或 `/pattern workflow graph-delivery 实现新功能`
+- 无头/CI 运行：`bun start -- --pattern workflow -p "repo-check"`
+- 查看历史运行与检查点时间线：`/pattern workflow runs` · `/pattern workflow inspect <runId>`
+- 断点续跑 / HITL 人工决策恢复：`/pattern workflow resume <runId> --choice "发布" --note "已确认"`
+- 从任意历史检查点分叉重跑（可选回溯磁盘快照）：`/pattern workflow fork <runId> <checkpointId> --restore-snapshot`
 
 ---
 
@@ -439,7 +479,11 @@ $ bun start -- -s        # 下次启动上下键选择历史会话恢复，直�
   - **跨提供商复用**：剥离网关/厂商前缀后按纯模型名持久化至 `~/.forkagent/model-profiles.json`，切换中转/提供商 0ms 复用；
   - **内核自动调优**：依据实测档案自动关闭无工具模型 `tools` 下发、屏蔽不支持的 `reasoning_effort`、小脑 JSON 不稳时切 0ms 规则快路径、拦截无视觉模型贴图、小窗口（≤32k）提前至 65% 压缩；
   - **子命令**：`/model-detection [模型ID] [--deep] [--force]` | `show [模型ID]` | `list` | `reset [模型ID]`（切到未探测模型时自动提示；重复探测先展示旧档案并确认，已有 L1 执行 `--deep` 可仅补跑 L2）。
-- `/model` / `/fast-model` / `/prompt` / `/plugin` / `/hooks` / `/tools`：运行时查看与热切换。
+- **小脑统一协作中枢（CerebellumHub）与多维运行面板**：
+  - **四级优先级舱壁与持久化续跑**：所有小脑任务（`P0` 压缩/报错诊断、`P1` 联合前哨/高危风险摘要、`P2` 大日志感官提纯/异常监工/DoD 验收、`P3` 画像学习/技能提炼/会话命名/记忆整理）统一由 `CerebellumHub` 治理，支持 Singleflight 并发防惊群、429 自动冻结 `P3` 并落盘 `.forkagent/cerebellum/pending-jobs.jsonl` 重启自动续跑，以及 `AdaptiveLearner` 0ms 自我消解闭环；
+  - **多维 A+ 极简面板**：输入 `/fast-model detail [session | recent [N] | 24h | 7d | all]` 查看本会话调用、免模型率、P95 延迟、省 Token 与最近执行流水；`/cerebellum [status | tasks | drain | flush]` 管理任务与待办队列；`/memory consolidate` 可手动触发小脑去重整理长期记忆；
+  - **项目级调优**：可在 `forkagent.yml` 的 `plugins.cerebellum` 中按需配置 `distill_min_chars`（默认 4500）、`watchdog_error_threshold`（默认 2）与 `backpressure_window_ms`（默认 300000）。
+- `/model` / `/fast-model [detail]` / `/cerebellum` / `/prompt` / `/plugin` / `/hooks` / `/tools`：运行时查看与热切换。
 - 修改保存 `forkagent.yml`、`AGENTS.md`、`prompts/*.md`、`themes/*.yml` 后**无需重启，下一轮自动热更新**。
 
 ---

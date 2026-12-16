@@ -102,6 +102,8 @@ export function parseYaml(source: string): Record<string, YamlValue> {
         result.push(parseBlock(expectedIndent + 1));
       } else if (isBlockScalarHeader(rest)) {
         result.push(parseBlockScalar(expectedIndent, rest));
+      } else if (rest.startsWith("{") || rest.startsWith("[")) {
+        result.push(parseScalar(stripInlineComment(rest).trim()));
       } else {
         const inlineColon = findKeyValueColon(rest);
         if (inlineColon !== -1) {
@@ -334,6 +336,21 @@ function parseScalar(raw: string): YamlValue {
     return splitInlineItems(inner).map((item) => parseScalar(item));
   }
 
+  // 行内对象 { key: value, ... }
+  if (text.startsWith("{") && text.endsWith("}")) {
+    const inner = text.slice(1, -1).trim();
+    if (!inner) return {};
+    const obj: Record<string, YamlValue> = {};
+    for (const pair of splitInlineItems(inner)) {
+      const colonIdx = findKeyValueColon(pair);
+      if (colonIdx === -1) continue;
+      const k = unquoteYamlKey(pair.slice(0, colonIdx));
+      const v = pair.slice(colonIdx + 1).trim();
+      obj[k] = parseScalar(v);
+    }
+    return obj;
+  }
+
   // 数字（整数或浮点数）
   if (/^-?(0|[1-9]\d*)(\.\d+)?$/.test(text)) {
     return Number(text);
@@ -346,6 +363,7 @@ function splitInlineItems(inner: string): string[] {
   const items: string[] = [];
   let current = "";
   let quote: "'" | '"' | null = null;
+  let depth = 0;
 
   for (let i = 0; i < inner.length; i++) {
     const ch = inner[i]!;
@@ -364,7 +382,17 @@ function splitInlineItems(inner: string): string[] {
       current += ch;
       continue;
     }
-    if (ch === ",") {
+    if (ch === "{" || ch === "[") {
+      depth++;
+      current += ch;
+      continue;
+    }
+    if (ch === "}" || ch === "]") {
+      depth = Math.max(0, depth - 1);
+      current += ch;
+      continue;
+    }
+    if (ch === "," && depth === 0) {
       items.push(current.trim());
       current = "";
       continue;

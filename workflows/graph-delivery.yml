@@ -1,0 +1,107 @@
+name: graph-delivery
+description: Graph Engineering 生产拓扑：Plan → 并行 Research/Code/Review → 纯代码 Reducer → Verifier → 预算感知回环或人工介入
+triggers:
+  - 并行调研编码验证
+  - 状态机交付
+  - graph交付
+state:
+  budget:
+    max_steps: 40
+    usd_limit: 1.5
+  reducers:
+    evidence: unique_by_source
+    artifacts: unique_by_id
+    errors: append
+
+nodes:
+  - id: plan
+    kind: llm
+    model: brain
+    prompt: |
+      你是任务规划器（Planner），请将以下目标拆解为清晰的调研、编码与审查要点（简洁要点列表，不要编造文件）：
+      目标：{{input}}
+
+  - id: research
+    kind: loop
+    mutates: false
+    isolation: readonly
+    loop:
+      profile: researcher
+      max_steps: 6
+      prompt: |
+        基于规划开展只读代码库调研，定位相关文件、依赖与边界风险：
+        规划：{{steps.plan.output}}
+        目标：{{input}}
+
+  - id: code
+    kind: loop
+    mutates: true
+    isolation: auto
+    max_visits: 3
+    loop:
+      profile: coder
+      max_steps: 12
+      prompt: |
+        基于规划落地最小必要改动并保持测试可运行；如前序存在验证失败或人工指引请优先修复：
+        规划：{{steps.plan.output}}
+        人工补充：{{state.human.note}}
+        目标：{{input}}
+
+  - id: review
+    kind: loop
+    mutates: false
+    isolation: readonly
+    loop:
+      profile: reviewer
+      max_steps: 6
+      prompt: |
+        基于规划列出本次改动需重点防备的回归风险与代码质量门禁清单：
+        规划：{{steps.plan.output}}
+        目标：{{input}}
+
+  - id: reduce
+    kind: fn
+    fn: builtin:merge_evidence_and_artifacts
+
+  - id: verify
+    kind: verify
+    verify:
+      commands:
+        - bun test
+      detect_tampering: true
+
+  - id: human_gate
+    kind: human
+    human:
+      question: "验证未通过或已达自动回环上限，请选择下一步处理方式"
+      options:
+        - 补充指引后继续修复
+        - 接受当前产物并汇总
+        - 终止工作流
+      pause_on_headless: true
+
+  - id: synthesize
+    kind: llm
+    model: brain
+    prompt: |
+      你是交付总结器（Synthesizer），请基于客观归并证据与验证结果输出简洁交付报告：
+      - 目标：{{input}}
+      - 归并摘要：
+      {{steps.reduce.output}}
+      - 验证结果（ok={{steps.verify.ok}}）：
+      {{steps.verify.output}}
+
+edges:
+  - { from: plan, to: research }
+  - { from: plan, to: code }
+  - { from: plan, to: review }
+  - { from: research, to: reduce }
+  - { from: code, to: reduce }
+  - { from: review, to: reduce }
+  - { from: reduce, to: verify }
+  - { from: verify, to: synthesize, when: "{{state.last_ok}} == true" }
+  - { from: verify, to: code, kind: feedback, when: "{{state.last_ok}} == false && {{state.budget.remaining_steps}} > 5 && {{state.visits.code}} < 3" }
+  - { from: verify, to: human_gate, else: true }
+  - { from: human_gate, to: code, kind: feedback, when: "{{state.human.choice}} == 补充指引后继续修复" }
+  - { from: human_gate, to: synthesize, when: "{{state.human.choice}} == 接受当前产物并汇总" }
+  - { from: human_gate, to: __end__, else: true }

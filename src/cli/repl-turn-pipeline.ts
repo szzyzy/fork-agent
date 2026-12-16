@@ -31,6 +31,7 @@ import {
 import type { SkillMeta } from "../agent/skills.ts";
 import { TraceRecorder } from "../agent/trace.ts";
 import type { ImageAttachment } from "../llm/types.ts";
+import { createCliInteractionPort } from "./interaction-cli.ts";
 import { generateShortTitle } from "../session/namer.ts";
 import type { MemoryService } from "../plugin/memory-plugin.ts";
 import {
@@ -391,6 +392,7 @@ export async function executeReplUserTurn(
     maxTokens: state.getEffectiveContextMaxTokens(),
     compactThreshold: state.getEffectiveCompactThreshold(),
     keepRecentMessages: state.config.contextKeepRecent,
+    cerebellum: state.opts.plugins?.getService("cerebellum"),
     onBeforeCompact: ({ usedTokens, source, triggerLimit }) => {
       const prefix = source === "api" ? "" : "~";
       console.log(
@@ -611,10 +613,16 @@ export async function executeReplUserTurn(
 
   const effectiveModelReasoning = state.getEffectiveModelReasoning();
   state.budgetGuard.updateConfig(state.config.budget);
+  const cerebellum = state.opts.plugins?.getService("cerebellum");
   const preparedRoute = await prepareRoutedTurn({
     userQuery: trimmed,
     hasImages: turnImages.length > 0,
-    rulesOnly: state.config.intentGateMode !== "off" && !isTrivialInput(trimmed),
+    // 未启用 CerebellumHub 时在 intentGate 开启场景下强制 rulesOnly 避免二次小脑往返；
+    // 启用 CerebellumHub 后交由 P1 preflight.bundle（带 0ms 规则快路径 + 60s 缓存 + 2s 硬超时）统一治理
+    rulesOnly:
+      !cerebellum &&
+      state.config.intentGateMode !== "off" &&
+      !isTrivialInput(trimmed),
     client: state.client,
     mainModel: state.currentModel,
     fastModel: state.currentFastModel,
@@ -624,10 +632,12 @@ export async function executeReplUserTurn(
     modelCapabilities: state.buildModelCapabilitiesMap(),
     budgetGuard: state.budgetGuard,
     tools: state.opts.tools,
+    cwd: state.config.cwd,
     skillAllowedTools: state.activeSkills.flatMap((s) => s.allowedTools ?? []),
     adaptiveLearner: state.adaptiveLearner,
     writeGuardMode: state.config.writeGuardMode,
     permissionMode: state.permissionMode,
+    cerebellum: cerebellum as import("../agent/cerebellum/index.ts").CerebellumHub | undefined,
     preserveToolSchemaForCache: cacheWarm,
   });
   const { decision: routeDecision, turnTools, writeGuard } = preparedRoute;
@@ -696,6 +706,8 @@ export async function executeReplUserTurn(
       signal: turnAbort.signal,
       pattern: turnPattern,
       patternArgs: oneShotPatternArgs,
+      interaction: createCliInteractionPort(),
+      snapshotManager: state.opts.snapshots,
       trace: tracer,
       pricingOverrides: state.config.pricing,
       onFallback: (info) => {
@@ -843,12 +855,32 @@ export async function executeReplUserTurn(
 
     if (!state.session.title) {
       const targetSession = state.session;
-      void generateShortTitle({
-        client: state.client,
-        fastModel: state.currentFastModel,
-        text: trimmed,
-      }).then((title) => {
-        if (!targetSession.title) {
+      const hub = state.opts.plugins?.getService<
+        import("../agent/cerebellum/index.ts").CerebellumHub
+      >("cerebellum");
+      const namePromise = hub
+        ? hub
+            .runAdhoc<string>({
+              id: "session.name",
+              priority: "P3",
+              degradePolicy: "skip",
+              timeoutMs: 6_000,
+              execute: async (execCtx) => ({
+                value: await generateShortTitle({
+                  client: execCtx.client,
+                  fastModel: execCtx.model,
+                  text: trimmed,
+                }),
+              }),
+            })
+            .then((r) => (r.ok && r.value ? r.value : ""))
+        : generateShortTitle({
+            client: state.client,
+            fastModel: state.currentFastModel,
+            text: trimmed,
+          });
+      void namePromise.then((title) => {
+        if (title && !targetSession.title) {
           targetSession.setTitle(title);
         }
       });

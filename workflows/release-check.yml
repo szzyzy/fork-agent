@@ -1,5 +1,9 @@
 name: release-check
 description: 发版前并发自检流水线（工作区状态 + 全量单测 + 路由评测 + 门禁）
+triggers:
+  - 发版检查
+  - 发布前检查
+  - 发版前自检
 steps:
   - id: checks
     type: parallel

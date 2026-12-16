@@ -1,5 +1,10 @@
 import { join } from "node:path";
 import {
+  CerebellumHub,
+  FileCerebellumStore,
+  getDefaultCerebellumDir,
+} from "../agent/cerebellum/index.ts";
+import {
   analyzeErrorWithFastModel,
   formatErrorDiagnosisLines,
 } from "../agent/error-analyzer.ts";
@@ -28,6 +33,7 @@ import { createLogger } from "../logger.ts";
 
 const log = createLogger("bootstrap");
 import { createCoreGuardrailsPlugin } from "../plugin/builtin-plugins.ts";
+import { createCerebellumPlugin } from "../plugin/cerebellum-plugin.ts";
 import { discoverPlugins, PluginKernel } from "../plugin/kernel.ts";
 import { createLoopToolsPlugin } from "../plugin/loop-tools-plugin.ts";
 import { createLspPlugin } from "../plugin/lsp-plugin.ts";
@@ -61,6 +67,7 @@ export interface BootstrappedRuntime {
   patterns: PatternRegistry;
   snapshots: SnapshotManager;
   plugins: PluginKernel;
+  cerebellum: CerebellumHub;
   customHooks: ContextHook[];
   sessionsDir: string;
 }
@@ -152,8 +159,30 @@ export async function bootstrapRuntime(
     },
   });
 
+  const cerebellumCfg = config.pluginConfigs.cerebellum;
+  const bpWindowMs =
+    typeof cerebellumCfg?.backpressure_window_ms === "number" &&
+    Number.isFinite(cerebellumCfg.backpressure_window_ms) &&
+    cerebellumCfg.backpressure_window_ms >= 1_000
+      ? Math.floor(cerebellumCfg.backpressure_window_ms)
+      : undefined;
+
+  const cerebellum = new CerebellumHub({
+    client,
+    getFastModel: () => config.fastModel,
+    getMainModel: () => config.model,
+    cwd: config.cwd,
+    store: new FileCerebellumStore(getDefaultCerebellumDir(config.cwd)),
+    ...(bpWindowMs !== undefined ? { backpressureWindowMs: bpWindowMs } : {}),
+  });
+
   const allPlugins = [
+    // core-guardrails 必须先于 cerebellum 挂载，确保 afterTool 严格按「脱敏 -> 溢出落盘 -> 小脑感官提纯」顺序执行
     createCoreGuardrailsPlugin(config.disabledHooks),
+    createCerebellumPlugin({
+      hub: cerebellum,
+      disabledHooks: config.disabledHooks,
+    }),
     createMcpPlugin(config.mcpServers),
     createMemoryPlugin({
       memoryConfig: config.memory,
@@ -191,6 +220,9 @@ export async function bootstrapRuntime(
     log.error(`[Plugin:${e.name}] 启动挂载失败（已原子回滚）: ${e.error}`);
   }
 
+  // 启动后异步续跑上次退出或 429 背压遗留的 P3 持久化后台任务
+  void cerebellum.drainPendingJobs(3).catch(() => {});
+
   return {
     config,
     client,
@@ -199,6 +231,7 @@ export async function bootstrapRuntime(
     patterns,
     snapshots,
     plugins,
+    cerebellum,
     customHooks,
     sessionsDir,
   };

@@ -1,5 +1,10 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import {
+  FileCerebellumStore,
+  getDefaultCerebellumDir,
+  type CerebellumStatsSnapshot,
+} from "../agent/cerebellum/index.ts";
 import { discoverWorkflows } from "../agent/patterns/workflow.ts";
 import { resolveModelTuning } from "../agent/model-adapter.ts";
 import type { AppConfig } from "../config.ts";
@@ -11,6 +16,11 @@ import type { FastModelHealthSnapshot } from "../llm/health.ts";
 import { LspManager, parseLspPluginConfigs } from "../lsp/registry.ts";
 import { SnapshotManager } from "../snapshot/manager.ts";
 import { ANSI } from "./turn-runner.ts";
+import {
+  padEndDisplay,
+  renderDashboardHeader,
+  renderKpiRow,
+} from "./ui-dashboard.ts";
 
 export type DoctorStatus = "pass" | "warn" | "fail";
 
@@ -109,6 +119,7 @@ export function runDoctorChecks(
     fastModelHealth?: FastModelHealthSnapshot;
     activeModel?: string;
     activeFastModel?: string;
+    cerebellum?: CerebellumStatsSnapshot;
   },
 ): DoctorReport {
   const homeDir = getForkAgentHome();
@@ -152,6 +163,40 @@ export function runDoctorChecks(
         ...(config.llmConfigured
           ? {}
           : { hint: "运行 `forkagent --init` 或配置 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL" }),
+      };
+    },
+    () => {
+      const snap = runtime?.cerebellum;
+      if (snap) {
+        const warn = snap.backpressureActive || snap.pendingJobs > 0;
+        const bp = snap.backpressureActive ? "背压激活" : "正常";
+        return {
+          id: "cerebellum",
+          label: "小脑协作中枢",
+          status: warn ? "warn" : "pass",
+          detail: `${bp} · 任务=${snap.registeredTasks.length} · 规则拦截=${(snap.ruleHitRate * 100).toFixed(0)}% · 缓存=${(snap.cacheHitRate * 100).toFixed(0)}% · P3待办=${snap.pendingJobs} · 省≈${snap.totalSavedTokens}tok`,
+          ...(warn ? { hint: "可运行 /cerebellum status 或 /cerebellum drain 查看并消费积压任务" } : {}),
+        };
+      }
+      const store = new FileCerebellumStore(getDefaultCerebellumDir(config.cwd));
+      const persisted = store.loadState();
+      const pending = store.loadPendingJobs();
+      const taskCount = Object.keys(persisted.tasks).length;
+      const savedTokens = Object.values(persisted.tasks).reduce(
+        (acc, m) => acc + m.estimatedSavedTokens,
+        0,
+      );
+      return {
+        id: "cerebellum",
+        label: "小脑协作中枢",
+        status: pending.length > 0 ? "warn" : "pass",
+        detail:
+          taskCount > 0 || pending.length > 0
+            ? `持久化记录=${taskCount} 类任务 · P3待办=${pending.length} · 累计省≈${savedTokens}tok`
+            : "已就绪（尚无历史调用记录，运行 /cerebellum 查看实时状态）",
+        ...(pending.length > 0
+          ? { hint: "下次启动会自动续跑 P3 待办，也可运行 /cerebellum drain 立即消费" }
+          : {}),
       };
     },
     () => {
@@ -256,32 +301,56 @@ export function runDoctorChecks(
 }
 
 const STATUS_BADGE: Record<DoctorStatus, string> = {
-  pass: `${ANSI.green}✓${ANSI.reset}`,
-  warn: `${ANSI.yellow}⚠${ANSI.reset}`,
-  fail: `${ANSI.red}✗${ANSI.reset}`,
+  pass: `${ANSI.green}●${ANSI.reset}`,
+  warn: `${ANSI.yellow}●${ANSI.reset}`,
+  fail: `${ANSI.red}●${ANSI.reset}`,
 };
 
-/** 格式化 Doctor 体检报告（供 --doctor 与 /doctor 共用） */
+/** 格式化 Doctor 体检报告（A+ 无边框极简杂志风，供 --doctor 与 /doctor 共用） */
 export function formatDoctorReport(report: DoctorReport): string {
+  const overallBadge =
+    report.failures > 0
+      ? `${ANSI.red}● 异常${ANSI.reset}`
+      : report.warnings > 0
+        ? `${ANSI.yellow}● 警告${ANSI.reset}`
+        : `${ANSI.green}● 全部就绪${ANSI.reset}`;
+
   const lines: string[] = [
-    `${ANSI.cyan}🩺 ForkAgent 环境与配置体检 (/doctor)${ANSI.reset}`,
+    renderDashboardHeader(
+      `${ANSI.bold}体检${ANSI.reset} ${ANSI.dim}· 环境与配置 (/doctor)${ANSI.reset}`,
+      overallBadge,
+    ),
+    "",
+    ...renderKpiRow([
+      { value: String(report.passed), label: "通过项", color: ANSI.green },
+      {
+        value: String(report.warnings),
+        label: "警告项",
+        color: report.warnings > 0 ? ANSI.yellow : undefined,
+      },
+      {
+        value: String(report.failures),
+        label: "失败项",
+        color: report.failures > 0 ? ANSI.red : undefined,
+      },
+      { value: String(report.items.length), label: "总计检查" },
+    ]),
+    "",
+    `  ${ANSI.dim}检查明细${ANSI.reset}`,
   ];
+
   for (const item of report.items) {
     lines.push(
-      `  ${STATUS_BADGE[item.status]} ${item.label.padEnd(24)} ${item.detail}`,
+      `  ${STATUS_BADGE[item.status]}  ${padEndDisplay(item.label, 22)}  ${item.detail}`,
     );
     if (item.hint) {
-      lines.push(`      ${ANSI.dim}建议: ${item.hint}${ANSI.reset}`);
+      lines.push(`     ${ANSI.dim}↳ ${item.hint}${ANSI.reset}`);
     }
   }
-  const summaryColor =
-    report.failures > 0
-      ? ANSI.red
-      : report.warnings > 0
-        ? ANSI.yellow
-        : ANSI.green;
   lines.push(
-    `\n${summaryColor}结论: 通过 ${report.passed} · 警告 ${report.warnings} · 失败 ${report.failures}${ANSI.reset}\n`,
+    "",
+    `  ${ANSI.dim}结论: 通过 ${report.passed} · 警告 ${report.warnings} · 失败 ${report.failures}${ANSI.reset}`,
+    "",
   );
   return lines.join("\n");
 }

@@ -2,36 +2,42 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { parseYaml, type YamlValue } from "../../config/yaml.ts";
 import { getBuiltinAssetsRoot } from "../../embedded-assets.ts";
-import { completeText } from "../../llm/complete.ts";
-import { resolveHealthyFastModel } from "../../llm/health.ts";
-import type { ToolCall } from "../../llm/types.ts";
-import { runShellCommand } from "../../tools/shell-exec.ts";
+import {
+  getActiveSnapshotManager,
+  type SnapshotManager,
+} from "../../snapshot/manager.ts";
+import {
+  compileWorkflowYaml,
+  createDefaultGraphFnRegistry,
+  createDefaultReducerRegistry,
+  createGraphNodeExecutor,
+  createInitialGraphState,
+  evaluateGraphCondition,
+  getDefaultGraphsDir,
+  GraphCheckpointStore,
+  interpolateGraphTemplate,
+  runGraphEngine,
+  type GraphCheckpointRecord,
+  type GraphDef,
+  type GraphRunSummary,
+  type GraphState,
+  type GraphStepResult,
+} from "../graph/index.ts";
 import type { AgentPattern, PatternEvent, PatternRunContext } from "./types.ts";
 
 export interface WorkflowStepDef {
   id: string;
-  type: "tool" | "shell" | "llm" | "gate" | "parallel";
-  /** 可选执行条件，如 "{{steps.tests.ok}} == true" 或 "{{steps.status.output}} contains src/" */
+  type: "tool" | "shell" | "llm" | "gate" | "parallel" | "fn" | "loop" | "verify" | "human";
   when?: string;
-  /** type=tool 时必填：内置或 MCP 工具名 */
   tool?: string;
-  /** type=tool 时的确定性入参对象（支持 {{var}} 模板替换） */
   args?: Record<string, YamlValue>;
-  /** type=shell 时的命令 */
   command?: string;
-  /** type=llm 时的提示词模板 */
   prompt?: string;
-  /** type=llm 时指定 "fast" 使用小脑模型，默认大脑模型 */
   model?: "brain" | "fast" | string;
-  /** type=parallel 时的并发子步骤 */
   steps?: WorkflowStepDef[];
-  /** 失败后的自动重试次数（默认 0，不含首次执行） */
   retry?: number;
-  /** 重试间隔毫秒数（默认 300） */
   retryDelayMs?: number;
-  /** 失败时是否继续后续节点（默认 false，遇到失败立即中止） */
   continueOnError?: boolean;
-  /** shell 节点超时毫秒数（默认 60000） */
   timeoutMs?: number;
 }
 
@@ -41,20 +47,11 @@ export interface WorkflowDef {
   filePath: string;
   source: "project" | "builtin";
   steps: WorkflowStepDef[];
+  /** 统一编译后的 Graph 状态机定义（旧版线性 steps[] 与新版 nodes/edges 同构） */
+  graph: GraphDef;
 }
 
-export interface WorkflowStepResult {
-  id: string;
-  ok: boolean;
-  output: string;
-  skipped?: boolean;
-}
-
-function asObj(v: YamlValue | undefined): Record<string, YamlValue> | undefined {
-  return v && typeof v === "object" && !Array.isArray(v)
-    ? (v as Record<string, YamlValue>)
-    : undefined;
-}
+export type WorkflowStepResult = GraphStepResult;
 
 export interface WorkflowTemplateVars {
   input: string;
@@ -63,81 +60,43 @@ export interface WorkflowTemplateVars {
   customVars?: Record<string, string>;
 }
 
+function asObj(v: YamlValue | undefined): Record<string, YamlValue> | undefined {
+  return v && typeof v === "object" && !Array.isArray(v)
+    ? (v as Record<string, YamlValue>)
+    : undefined;
+}
+
+function varsToCompatState(vars: WorkflowTemplateVars): GraphState {
+  const state = createInitialGraphState({
+    input: vars.input,
+    cwd: vars.cwd,
+    customVars: vars.customVars,
+  });
+  state.steps = vars.steps;
+  return state;
+}
+
 /**
- * 纯函数：支持 `{{input}}`、`{{cwd}}`、`{{vars.<key>}}`、`{{steps.<id>.output}}`、`{{steps.<id>.ok}}` 模板插值
+ * 纯函数：向后兼容模板插值（委托至 Graph 统一表达式引擎）
  */
 export function interpolateTemplate(
   template: string,
   vars: WorkflowTemplateVars,
 ): string {
-  return template.replace(/\{\{\s*([^}]+?)\s*\}\}/g, (_full, rawExpr: string) => {
-    const pipeIdx = rawExpr.indexOf("|");
-    const expr = (pipeIdx === -1 ? rawExpr : rawExpr.slice(0, pipeIdx)).trim();
-    const fallback = pipeIdx === -1 ? "" : rawExpr.slice(pipeIdx + 1).trim();
-
-    let resolved = "";
-    if (expr === "input") {
-      resolved = vars.input || vars.customVars?.input || "";
-    } else if (expr === "cwd") {
-      resolved = vars.cwd;
-    } else {
-      const parts = expr.split(".");
-      if (parts[0] === "vars" && parts.length >= 2) {
-        resolved = vars.customVars?.[parts.slice(1).join(".")] ?? "";
-      } else if (parts[0] === "steps" && parts.length >= 3) {
-        const stepRes = vars.steps[parts[1]!];
-        if (stepRes) {
-          const field = parts[2]!;
-          if (field === "output") resolved = stepRes.output;
-          else if (field === "ok") resolved = String(stepRes.ok);
-          else if (field === "skipped") resolved = String(Boolean(stepRes.skipped));
-        }
-      }
-    }
-    return resolved || fallback;
-  });
-}
-
-function interpolateArgs(
-  value: YamlValue,
-  vars: WorkflowTemplateVars,
-): unknown {
-  if (typeof value === "string") return interpolateTemplate(value, vars);
-  if (Array.isArray(value)) return value.map((item) => interpolateArgs(item, vars));
-  if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) {
-      out[k] = interpolateArgs(v, vars);
-    }
-    return out;
-  }
-  return value;
+  return interpolateGraphTemplate(template, varsToCompatState(vars));
 }
 
 /**
- * 纯函数：零依赖安全条件求值器（支持 `==`, `!=`, `contains`, `!contains` 与布尔真值）
+ * 纯函数：向后兼容条件求值器（委托至 Graph 统一表达式引擎）
  */
 export function evaluateCondition(
   expr: string,
   vars: WorkflowTemplateVars,
 ): boolean {
-  const rendered = interpolateTemplate(expr, vars).trim();
-  const eq = rendered.match(/^([\s\S]*?)\s*==\s*([\s\S]*)$/);
-  if (eq) return eq[1]!.trim() === eq[2]!.trim();
-  const neq = rendered.match(/^([\s\S]*?)\s*!=\s*([\s\S]*)$/);
-  if (neq) return neq[1]!.trim() !== neq[2]!.trim();
-  const notContains = rendered.match(/^([\s\S]*?)\s+!contains\s+([\s\S]*)$/);
-  if (notContains) return !notContains[1]!.includes(notContains[2]!.trim());
-  const contains = rendered.match(/^([\s\S]*?)\s+contains\s+([\s\S]*)$/);
-  if (contains) return contains[1]!.includes(contains[2]!.trim());
-  return (
-    rendered.length > 0 &&
-    rendered.toLowerCase() !== "false" &&
-    rendered !== "0"
-  );
+  return evaluateGraphCondition(expr, varsToCompatState(vars));
 }
 
-function parseStepList(rawSteps: YamlValue[]): WorkflowStepDef[] {
+function parseLegacyStepList(rawSteps: YamlValue[]): WorkflowStepDef[] {
   const steps: WorkflowStepDef[] = [];
   for (let i = 0; i < rawSteps.length; i++) {
     const obj = asObj(rawSteps[i]);
@@ -149,7 +108,11 @@ function parseStepList(rawSteps: YamlValue[]): WorkflowStepDef[] {
       rawType === "shell" ||
       rawType === "llm" ||
       rawType === "gate" ||
-      rawType === "parallel"
+      rawType === "parallel" ||
+      rawType === "fn" ||
+      rawType === "loop" ||
+      rawType === "verify" ||
+      rawType === "human"
         ? rawType
         : hasSubSteps
           ? "parallel"
@@ -181,7 +144,7 @@ function parseStepList(rawSteps: YamlValue[]): WorkflowStepDef[] {
       command: typeof obj.command === "string" ? obj.command : undefined,
       prompt: typeof obj.prompt === "string" ? obj.prompt : undefined,
       model: typeof obj.model === "string" ? obj.model.trim() : undefined,
-      steps: hasSubSteps ? parseStepList(obj.steps as YamlValue[]) : undefined,
+      steps: hasSubSteps ? parseLegacyStepList(obj.steps as YamlValue[]) : undefined,
       retry: retryVal,
       retryDelayMs: retryDelayVal,
       continueOnError: obj.continue_on_error === true || obj.continueOnError === true,
@@ -192,7 +155,7 @@ function parseStepList(rawSteps: YamlValue[]): WorkflowStepDef[] {
 }
 
 /**
- * 解析单个 YAML Workflow 定义文件
+ * 解析单个 YAML Workflow / Graph 定义文件（同时兼容旧版 `steps[]` 与新版 `nodes[]/edges[]`）
  */
 export function loadWorkflowFile(
   filePath: string,
@@ -200,19 +163,96 @@ export function loadWorkflowFile(
 ): WorkflowDef {
   const raw = readFileSync(filePath, "utf-8");
   const doc = parseYaml(raw);
-  const name =
-    typeof doc.name === "string" && doc.name.trim()
-      ? doc.name.trim()
-      : basename(filePath).replace(/\.ya?ml$/i, "");
-  const description =
-    typeof doc.description === "string" && doc.description.trim()
-      ? doc.description.trim()
-      : `确定性工作流 (${basename(filePath)})`;
-
+  const graph = compileWorkflowYaml(raw, filePath, source);
   const rawSteps = Array.isArray(doc.steps) ? doc.steps : [];
-  const steps = parseStepList(rawSteps);
+  const steps: WorkflowStepDef[] =
+    rawSteps.length > 0
+      ? parseLegacyStepList(rawSteps)
+      : graph.nodes.map((n) => ({
+          id: n.id,
+          type: n.kind,
+          when: n.when,
+          tool: n.tool,
+          args: n.args,
+          command: n.command,
+          prompt: n.prompt,
+          model: n.model,
+          retry: n.retry,
+          retryDelayMs: n.retryDelayMs,
+          continueOnError: n.continueOnError,
+          timeoutMs: n.timeoutMs,
+        }));
 
-  return { name, description, filePath, source, steps };
+  return {
+    name: graph.name || basename(filePath).replace(/\.ya?ml$/i, ""),
+    description: graph.description,
+    filePath,
+    source,
+    steps,
+    graph,
+  };
+}
+
+const READONLY_TOOL_NAMES = new Set([
+  "read",
+  "batch_read",
+  "grep",
+  "glob",
+  "code_outline",
+  "find_symbol",
+  "find_references",
+  "lsp_definition",
+  "lsp_references",
+  "lsp_hover",
+  "lsp_diagnostics",
+]);
+
+/**
+ * 判断工作流是否全节点纯只读无写副作用（用于 /goal 内部按写能力分级放行与提示标签）
+ */
+export function isWorkflowReadOnly(wf: WorkflowDef): boolean {
+  for (const node of wf.graph.nodes) {
+    if (node.mutates === true) return false;
+    if (node.kind === "loop" && node.mutates !== false) return false;
+    if (
+      node.kind === "tool" &&
+      node.tool &&
+      !READONLY_TOOL_NAMES.has(node.tool)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * 声明式触发匹配（零硬编码）：按已发现工作流的 `name`（词边界）或自声明 `triggers`（子串）匹配用户输入
+ */
+export function matchWorkflowTrigger(
+  userQuery: string,
+  cwd: string,
+): WorkflowDef | undefined {
+  const q = userQuery.trim().toLowerCase();
+  if (!q) return undefined;
+  const workflows = discoverWorkflows(cwd);
+  for (const wf of workflows) {
+    const nameLower = wf.name.toLowerCase();
+    if (
+      nameLower.length >= 3 &&
+      new RegExp(`(?:^|[\\s/'"\`.,:;!?()\\[\\]])${escapeRegExp(nameLower)}(?:$|[\\s/'"\`.,:;!?()\\[\\]])`, "i").test(q)
+    ) {
+      return wf;
+    }
+    for (const trig of wf.graph.triggers ?? []) {
+      const t = trig.trim().toLowerCase();
+      if (t && q.includes(t)) return wf;
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -239,7 +279,7 @@ export function discoverWorkflows(cwd: string): WorkflowDef[] {
       const fullPath = join(dir, file);
       try {
         const wf = loadWorkflowFile(fullPath, source);
-        if (wf.steps.length > 0) {
+        if (wf.graph.nodes.length > 0) {
           byName.set(wf.name, wf);
         }
       } catch {
@@ -248,32 +288,6 @@ export function discoverWorkflows(cwd: string): WorkflowDef[] {
     }
   }
   return Array.from(byName.values());
-}
-
-async function runShellNode(
-  command: string,
-  cwd: string,
-  signal?: AbortSignal,
-  timeoutMs = 60_000,
-): Promise<{ ok: boolean; output: string }> {
-  const execRes = await runShellCommand(command, {
-    cwd,
-    timeoutMs,
-    signal,
-  });
-  const combined = [execRes.stdout.trim(), execRes.stderr.trim()].filter(Boolean).join("\n");
-  const clipped =
-    combined.length > 4000
-      ? `${combined.slice(0, 1800)}\n...[已截断]...\n${combined.slice(-1800)}`
-      : combined || "(无输出)";
-  return {
-    ok: !execRes.timedOut && !execRes.aborted && execRes.exitCode === 0,
-    output: execRes.timedOut
-      ? `[超时 ${timeoutMs}ms]\n${clipped}`
-      : execRes.aborted
-        ? `[已中止]\n${clipped}`
-        : clipped,
-  };
 }
 
 function parseWorkflowInvocation(rawSpec: string): {
@@ -309,165 +323,145 @@ function parseWorkflowInvocation(rawSpec: string): {
   };
 }
 
-interface AtomicStepOutcome {
-  result: WorkflowStepResult;
-  events: PatternEvent[];
+function parseFlagValue(text: string, flag: string): { value?: string; rest: string } {
+  const re = new RegExp(
+    `(?:^|\\s)${flag}(?:=|\\s+)(?:"([^"]*)"|'([^']*)'|(\\S+))`,
+  );
+  const m = text.match(re);
+  if (!m) return { rest: text };
+  const value = m[1] ?? m[2] ?? m[3] ?? "";
+  const rest = text.replace(m[0], " ").trim();
+  return { value, rest };
 }
 
-async function runAtomicStepOnce(
-  node: WorkflowStepDef,
-  idx: number,
-  vars: WorkflowTemplateVars,
-  ctx: PatternRunContext,
-): Promise<AtomicStepOutcome> {
-  const events: PatternEvent[] = [];
-
-  if (node.type === "tool") {
-    if (!node.tool) {
-      return {
-        result: { id: node.id, ok: false, output: "缺少 tool 字段" },
-        events,
-      };
-    }
-    const renderedArgs = node.args ? interpolateArgs(node.args, vars) : {};
-    const call: ToolCall = {
-      id: `wf_${node.id}_${idx}`,
-      name: node.tool,
-      arguments: JSON.stringify(renderedArgs),
-    };
-    events.push({ type: "tool_call_start", call });
-    const t0 = performance.now();
-    const res = await ctx.tools.execute(call.name, call.arguments, {
-      cwd: ctx.cwd,
-      signal: ctx.signal,
-    });
-    const durationMs = Math.round(performance.now() - t0);
-    events.push({ type: "tool_call_end", call, result: res, durationMs });
-    return {
-      result: { id: node.id, ok: !res.isError, output: res.output },
-      events,
-    };
+function resolveWorkflowByName(
+  wfName: string,
+  cwd: string,
+  workflows: WorkflowDef[],
+): WorkflowDef | undefined {
+  const found = workflows.find((w) => w.name === wfName);
+  if (found) return found;
+  if (!wfName) return undefined;
+  const directPath = resolve(cwd, wfName);
+  if (existsSync(directPath) && statSync(directPath).isFile()) {
+    return loadWorkflowFile(directPath, "project");
   }
-
-  if (node.type === "shell") {
-    const cmd = interpolateTemplate(node.command ?? "", vars);
-    const call: ToolCall = {
-      id: `wf_${node.id}_${idx}`,
-      name: "workflow:shell",
-      arguments: JSON.stringify({ command: cmd }),
-    };
-    events.push({ type: "tool_call_start", call });
-    const t0 = performance.now();
-    const res = await runShellNode(cmd, ctx.cwd, ctx.signal, node.timeoutMs);
-    const durationMs = Math.round(performance.now() - t0);
-    events.push({
-      type: "tool_call_end",
-      call,
-      result: { output: res.output, isError: !res.ok },
-      durationMs,
-    });
-    return {
-      result: { id: node.id, ok: res.ok, output: res.output },
-      events,
-    };
-  }
-
-  if (node.type === "gate") {
-    const passed = node.prompt ? evaluateCondition(node.prompt, vars) : true;
-    return {
-      result: {
-        id: node.id,
-        ok: passed,
-        output: passed ? "门禁通过" : `门禁未通过: ${node.prompt ?? ""}`,
-      },
-      events,
-    };
-  }
-
-  // llm：捕获瞬态异常转为失败结果，确保 retry / continueOnError / parallel 兄弟隔离均生效
-  const renderedPrompt = interpolateTemplate(node.prompt ?? "", vars);
-  const targetModel =
-    node.model === "fast"
-      ? resolveHealthyFastModel(ctx.client, ctx.fastModel, ctx.model)
-      : node.model && node.model !== "brain"
-        ? node.model
-        : ctx.model;
-  try {
-    const llmRes = await completeText({
-      client: ctx.client,
-      model: targetModel,
-      prompt: renderedPrompt,
-      temperature: 0.2,
-      signal: ctx.signal,
-    });
-    if (llmRes.usage) events.push({ type: "usage", usage: llmRes.usage });
-    events.push({ type: "text_delta", text: `${llmRes.text}\n` });
-    return {
-      result: { id: node.id, ok: true, output: llmRes.text },
-      events,
-    };
-  } catch (err) {
-    if (ctx.signal?.aborted) {
-      return {
-        result: { id: node.id, ok: false, output: "[已中止] LLM 节点被用户中断" },
-        events,
-      };
-    }
-    const errMsg = err instanceof Error ? err.message : String(err);
-    return {
-      result: { id: node.id, ok: false, output: `LLM 节点失败: ${errMsg}` },
-      events,
-    };
-  }
+  return undefined;
 }
 
-async function runAtomicStepWithRetry(
-  node: WorkflowStepDef,
-  idx: number,
-  vars: WorkflowTemplateVars,
-  ctx: PatternRunContext,
-): Promise<AtomicStepOutcome> {
-  const maxAttempts = 1 + (node.retry ?? 0);
-  const delayMs = node.retryDelayMs ?? 300;
-  let lastOutcome: AtomicStepOutcome | undefined;
+function formatSummaryReport(
+  wf: WorkflowDef,
+  summary: GraphRunSummary,
+): string {
+  const lines: string[] = [
+    `### Workflow \`${wf.name}\` 执行报告 (${summary.status} · run=${summary.runId})`,
+  ];
+  const displayNodes =
+    wf.graph.format === "linear"
+      ? wf.steps.map((s) => ({ id: s.id, labelType: s.type }))
+      : wf.graph.nodes.map((n) => ({
+          id: n.id,
+          labelType: n.parallelChildrenIds ? "parallel" : n.kind,
+        }));
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    lastOutcome = await runAtomicStepOnce(node, idx, vars, ctx);
-    if (lastOutcome.result.ok || attempt >= maxAttempts || ctx.signal?.aborted) {
-      return lastOutcome;
-    }
-    if (delayMs > 0) {
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          ctx.signal?.removeEventListener("abort", onAbort);
-          resolve();
-        }, delayMs);
-        const onAbort = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        if (ctx.signal?.aborted) {
-          onAbort();
-          return;
-        }
-        ctx.signal?.addEventListener("abort", onAbort, { once: true });
-      });
-      if (ctx.signal?.aborted) return lastOutcome;
+  for (const item of displayNodes) {
+    const res = summary.state.steps[item.id];
+    if (!res) continue;
+    if (res.skipped) {
+      lines.push(`- ⏭ **${item.id}** (${item.labelType}): 已跳过`);
+    } else {
+      lines.push(
+        `- ${res.ok ? "✓" : "✗"} **${item.id}** (${item.labelType}): ${res.ok ? "成功" : "失败"}`,
+      );
     }
   }
-  return lastOutcome!;
+  if (summary.lastCheckpointId) {
+    lines.push(
+      `\n> Checkpoint: \`${summary.lastCheckpointId}\`（可用 \`/pattern workflow inspect ${summary.runId}\` 查看或 \`resume\` / \`fork\`）`,
+    );
+  }
+  return lines.join("\n");
+}
+
+function buildFinalWorkflowOutput(
+  wf: WorkflowDef,
+  summary: GraphRunSummary,
+): { text: string; alreadyStreamed: boolean } {
+  const lastNode = wf.graph.nodes[wf.graph.nodes.length - 1];
+  const lastRes = lastNode ? summary.state.steps[lastNode.id] : undefined;
+  const hasLlmFinal =
+    summary.status === "completed" &&
+    lastNode?.kind === "llm" &&
+    Boolean(lastRes?.output);
+  if (hasLlmFinal && lastRes) {
+    return { text: lastRes.output, alreadyStreamed: true };
+  }
+  return { text: formatSummaryReport(wf, summary), alreadyStreamed: false };
+}
+
+function formatRunsList(store: GraphCheckpointStore): string {
+  const runs = store.listRuns(20);
+  if (runs.length === 0) {
+    return "暂无 Graph/Workflow 检查点记录（运行任意工作流后将自动落盘至 `.forkagent/graphs/`）。";
+  }
+  const lines = [
+    `最近 Graph/Workflow 运行记录 (${runs.length}):`,
+    ...runs.map(
+      (r) =>
+        `- **${r.runId}** [${r.graphName}] · 状态: \`${r.status}\` · 检查点: ${r.checkpointCount} (最新 \`${r.lastCheckpointId}\`)${r.hasWorkspaceSnapshot ? " · 含磁盘快照" : ""}`,
+    ),
+    `\n用法: \`/pattern workflow inspect <runId>\` · \`/pattern workflow resume <runId>\` · \`/pattern workflow fork <runId> <checkpointId>\``,
+  ];
+  return lines.join("\n");
+}
+
+function formatRunInspection(
+  store: GraphCheckpointStore,
+  runId: string,
+): string {
+  const records = store.loadRun(runId);
+  if (records.length === 0) {
+    return `未找到运行记录 \`${runId}\`。可用 \`/pattern workflow runs\` 查看最近运行列表。`;
+  }
+  const latest = records[records.length - 1]!;
+  const lines = [
+    `### Graph Run \`${latest.runId}\` (${latest.graphName})`,
+    `- 状态: \`${latest.status}\` · 检查点数: ${records.length}`,
+    `- 步数预算: ${latest.state.budget.usedSteps}/${latest.state.budget.maxSteps} · 证据: ${latest.state.evidence.length} · 产物: ${latest.state.artifacts.length} · 错误: ${latest.state.errors.length}`,
+    `- 待执行节点: ${latest.nextReadyNodes.length > 0 ? latest.nextReadyNodes.join(", ") : "(无)"}`,
+    ...(latest.state.human.pendingNodeId
+      ? [`- 等待人工介入 [${latest.state.human.pendingNodeId}]: ${latest.state.human.question ?? ""}`]
+      : []),
+    `\n检查点时间线:`,
+    ...records.map(
+      (r, idx) =>
+        `  ${idx + 1}. \`${r.checkpointId}\` (${r.status}) 完成=[${r.completedNodeIds.join(",")}] 下一步=[${r.nextReadyNodes.join(",")}]${r.workspaceSnapshotId ? ` snap=${r.workspaceSnapshotId}` : ""}`,
+    ),
+  ];
+  return lines.join("\n");
+}
+
+async function restoreSnapshotIfRequested(
+  cp: GraphCheckpointRecord,
+  restoreFlag: boolean,
+  snapshotManager: SnapshotManager | null,
+): Promise<string | undefined> {
+  if (!restoreFlag || !cp.workspaceSnapshotId || !snapshotManager) return undefined;
+  const res = await snapshotManager.restore(cp.workspaceSnapshotId);
+  return `已同步恢复工作区快照 ${cp.workspaceSnapshotId}（还原 ${res.restored} 个文件，删除 ${res.deleted} 个文件）`;
 }
 
 /**
- * Workflow / Deterministic Tool Use（确定性编排工作流）执行范式：
- * 读取 `.forkagent/workflows/*.yml` 或内置 `workflows/*.yml`，按声明式 DAG/流水线
- * 执行 tool / shell / parallel / gate / llm 节点——tool 与 shell 节点完全不经过 LLM，零幻觉、可复现。
+ * Workflow / Graph Engineering（确定性编排与状态机引擎）执行范式：
+ * - 100% 兼容旧版线性 `steps[]` YAML，并原生支持新版 `nodes/edges` DAG、局部 Loop、Verify、Human、Reducer 与 Checkpoint；
+ * - 支持 `runs` / `inspect` / `resume` / `fork` 检查点时间旅行与人工介入恢复。
  */
 export const workflowPattern: AgentPattern = {
   name: "workflow",
   label: "Workflow",
   icon: "⇢",
-  description: "YAML 确定性流水线（tool / shell / parallel / gate 零幻觉直调 + 重试与变量注入 + 可选 llm 汇总）",
+  description:
+    "Graph 状态机与确定性流水线（DAG / Loop / Verify / Human / Reducer / Checkpoint 续跑与分叉）",
   source: "builtin",
   async *run(ctx: PatternRunContext): AsyncGenerator<PatternEvent> {
     const lastUser =
@@ -475,139 +469,216 @@ export const workflowPattern: AgentPattern = {
     const rawSpec = (ctx.patternArgs?.trim() || lastUser).trim();
     const { wfName, wfInput, customVars } = parseWorkflowInvocation(rawSpec);
 
-    const workflows = discoverWorkflows(ctx.cwd);
-    const directPath = wfName ? resolve(ctx.cwd, wfName) : "";
-    const isDirectFile = Boolean(
-      directPath && existsSync(directPath) && statSync(directPath).isFile(),
+    const store = new GraphCheckpointStore(
+      ctx.graphsDir ?? getDefaultGraphsDir(ctx.cwd),
     );
-    const wf =
-      workflows.find((w) => w.name === wfName) ??
-      (isDirectFile ? loadWorkflowFile(directPath, "project") : undefined);
+    const snapshotManager =
+      ctx.snapshotManager !== undefined
+        ? ctx.snapshotManager
+        : getActiveSnapshotManager();
 
-    if (!wf) {
-      const available =
-        workflows.length > 0
-          ? workflows.map((w) => `- **${w.name}** (${w.source}): ${w.description}`).join("\n")
-          : "（尚未发现任何工作流，可在 `.forkagent/workflows/<name>.yml` 创建）";
-      const msg =
-        (wfName && wfName !== "list"
-          ? `未找到名为 \`${wfName}\` 的工作流。\n\n`
-          : "") +
-        `可用确定性工作流（用法: \`/pattern workflow <名称> [输入参数]\`）：\n${available}`;
-      yield { type: "text_delta", text: msg };
+    // 1. 检查点管理子命令：runs / inspect
+    if (wfName === "runs") {
+      const msg = formatRunsList(store);
+      yield { type: "text_delta", text: `${msg}\n` };
       ctx.messages.push({ role: "assistant", content: msg });
       yield { type: "done", steps: 0, finishReason: "stop", hitMaxSteps: false };
       return;
     }
 
-    yield {
-      type: "pattern_phase",
-      pattern: "workflow",
-      phase: `启动确定性工作流 [${wf.name}]`,
-      detail: `${wf.steps.length} 个节点 · ${wf.description}`,
-    };
+    if (wfName === "inspect") {
+      const targetRunId = wfInput.split(/\s+/)[0]?.trim() ?? "";
+      const msg = targetRunId
+        ? formatRunInspection(store, targetRunId)
+        : "用法: `/pattern workflow inspect <runId>`";
+      yield { type: "text_delta", text: `${msg}\n` };
+      ctx.messages.push({ role: "assistant", content: msg });
+      yield { type: "done", steps: 0, finishReason: "stop", hitMaxSteps: false };
+      return;
+    }
 
-    const stepResults: Record<string, WorkflowStepResult> = {};
-    const vars: WorkflowTemplateVars = {
-      input: wfInput,
-      cwd: ctx.cwd,
-      steps: stepResults,
-      customVars,
-    };
-    let executedCount = 0;
-    let workflowFailed = false;
-    const summaryLines: string[] = [`### Workflow \`${wf.name}\` 执行报告`];
+    // 2. 断点续跑 / 分叉重跑：resume <runId> | fork <runId> <checkpointId>
+    const isResume = wfName === "resume";
+    const isFork = wfName === "fork";
+    const workflows = discoverWorkflows(ctx.cwd);
 
-    for (let i = 0; i < wf.steps.length; i++) {
-      if (ctx.signal?.aborted) break;
-      const node = wf.steps[i]!;
+    let wf: WorkflowDef | undefined;
+    let initialState: GraphState;
+    let runId: string | undefined;
+    let resumeFrom:
+      | {
+          parentCheckpointId: string;
+          completedNodeIds: string[];
+          nextReadyNodes: string[];
+        }
+      | undefined;
 
-      if (node.when && !evaluateCondition(node.when, vars)) {
-        stepResults[node.id] = { id: node.id, ok: true, output: "", skipped: true };
+    if (isResume || isFork) {
+      const choiceParsed = parseFlagValue(wfInput, "--choice");
+      const noteParsed = parseFlagValue(choiceParsed.rest, "--note");
+      const restoreSnap = noteParsed.rest.includes("--restore-snapshot");
+      const positional = noteParsed.rest
+        .replace(/--restore-snapshot/g, "")
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
+      const targetRunId = positional[0];
+      const targetCpId = isFork ? positional[1] : undefined;
+
+      if (!targetRunId || (isFork && !targetCpId)) {
+        const usage = isFork
+          ? "用法: `/pattern workflow fork <runId> <checkpointId> [--restore-snapshot] [--choice \"...\"]`"
+          : "用法: `/pattern workflow resume <runId> [--choice \"...\"] [--note \"...\"]`";
+        yield { type: "text_delta", text: `${usage}\n` };
+        ctx.messages.push({ role: "assistant", content: usage });
+        yield { type: "done", steps: 0, finishReason: "stop", hitMaxSteps: false };
+        return;
+      }
+
+      const cp = targetCpId
+        ? store.getCheckpoint(targetRunId, targetCpId)
+        : store.getLatestCheckpoint(targetRunId);
+      if (!cp) {
+        const msg = `未找到指定检查点（run=${targetRunId}${targetCpId ? `, cp=${targetCpId}` : ""}）。`;
+        yield { type: "text_delta", text: `${msg}\n` };
+        ctx.messages.push({ role: "assistant", content: msg });
+        yield { type: "done", steps: 0, finishReason: "stop", hitMaxSteps: false };
+        return;
+      }
+
+      wf =
+        resolveWorkflowByName(cp.graphName, ctx.cwd, workflows) ??
+        (cp.graphFilePath && existsSync(cp.graphFilePath)
+          ? loadWorkflowFile(cp.graphFilePath, "project")
+          : undefined);
+      if (!wf) {
+        const msg = `检查点对应的工作流 \`${cp.graphName}\` 已不存在，无法恢复。`;
+        yield { type: "text_delta", text: `${msg}\n` };
+        ctx.messages.push({ role: "assistant", content: msg });
+        yield { type: "done", steps: 0, finishReason: "stop", hitMaxSteps: false };
+        return;
+      }
+
+      const snapNote = await restoreSnapshotIfRequested(cp, restoreSnap, snapshotManager);
+      if (snapNote) {
         yield {
           type: "pattern_phase",
           pattern: "workflow",
-          phase: `⏭ 跳过节点 [${node.id}] (${node.type})`,
-          detail: `条件未满足: ${node.when}`,
+          phase: "↺ 工作区快照已回溯",
+          detail: snapNote,
         };
-        summaryLines.push(`- ⏭ **${node.id}** (${node.type}): 已跳过`);
-        continue;
       }
 
-      executedCount++;
+      initialState = structuredClone(cp.state);
+      if (choiceParsed.value !== undefined) {
+        initialState.human.choice = choiceParsed.value;
+        initialState.human.approved = choiceParsed.value !== "rejected";
+      }
+      if (noteParsed.value !== undefined) {
+        initialState.human.note = noteParsed.value;
+      }
+      // fork 生成新 runId，resume 延续原 runId
+      runId = isFork ? undefined : cp.runId;
+      resumeFrom = {
+        parentCheckpointId: cp.checkpointId,
+        completedNodeIds: cp.completedNodeIds,
+        nextReadyNodes: cp.nextReadyNodes,
+      };
       yield {
         type: "pattern_phase",
         pattern: "workflow",
-        phase: `节点 [${i + 1}/${wf.steps.length}] ${node.id} (${node.type})`,
+        phase: `${isFork ? "⑂ 分叉重跑" : "▶ 恢复运行"} [${wf.name}]`,
+        detail: `起点检查点 ${cp.checkpointId} · 待执行: ${cp.nextReadyNodes.join(", ") || "(无)"}`,
       };
-
-      if (node.type === "parallel") {
-        const subSteps = node.steps ?? [];
-        const outcomes = await Promise.all(
-          subSteps.map(async (sub, subIdx) => {
-            if (sub.when && !evaluateCondition(sub.when, vars)) {
-              return {
-                result: { id: sub.id, ok: true, output: "", skipped: true },
-                events: [] as PatternEvent[],
-              };
-            }
-            return runAtomicStepWithRetry(sub, i * 100 + subIdx, vars, ctx);
-          }),
-        );
-        const allOk = outcomes.every(
-          (o, idx) => o.result.ok || Boolean(subSteps[idx]?.continueOnError),
-        );
-        const combinedOut: string[] = [];
-        for (const outcome of outcomes) {
-          stepResults[outcome.result.id] = outcome.result;
-          for (const ev of outcome.events) yield ev;
-          combinedOut.push(`[${outcome.result.id}] ${outcome.result.ok ? "ok" : "fail"}: ${outcome.result.output}`);
-        }
-        stepResults[node.id] = {
-          id: node.id,
-          ok: allOk,
-          output: combinedOut.join("\n"),
-        };
-      } else {
-        const outcome = await runAtomicStepWithRetry(node, i, vars, ctx);
-        stepResults[node.id] = outcome.result;
-        for (const ev of outcome.events) yield ev;
+    } else {
+      wf = resolveWorkflowByName(wfName, ctx.cwd, workflows);
+      if (!wf) {
+        const available =
+          workflows.length > 0
+            ? workflows
+                .map(
+                  (w) =>
+                    `- **${w.name}** (${w.source}, ${w.graph.format}): ${w.description}`,
+                )
+                .join("\n")
+            : "（尚未发现任何工作流，可在 `.forkagent/workflows/<name>.yml` 创建）";
+        const msg =
+          (wfName && wfName !== "list"
+            ? `未找到名为 \`${wfName}\` 的工作流。\n\n`
+            : "") +
+          `可用工作流（用法: \`/pattern workflow <名称> [输入参数]\` · 历史: \`runs\` / \`inspect\` / \`resume\` / \`fork\`）：\n${available}`;
+        yield { type: "text_delta", text: msg };
+        ctx.messages.push({ role: "assistant", content: msg });
+        yield { type: "done", steps: 0, finishReason: "stop", hitMaxSteps: false };
+        return;
       }
 
-      const cur = stepResults[node.id]!;
-      summaryLines.push(
-        `- ${cur.ok ? "✓" : "✗"} **${node.id}** (${node.type}): ${cur.ok ? "成功" : "失败"}`,
-      );
-      if (!cur.ok && !node.continueOnError) {
-        workflowFailed = true;
-        yield {
-          type: "pattern_phase",
-          pattern: "workflow",
-          phase: `✗ 工作流在节点 [${node.id}] 处终止`,
-          detail: cur.output.slice(0, 200),
-        };
+      initialState = createInitialGraphState({
+        input: wfInput,
+        cwd: ctx.cwd,
+        customVars,
+        maxSteps: wf.graph.budget?.maxSteps ?? ctx.maxSteps ?? 50,
+        usdLimit: wf.graph.budget?.usdLimit,
+        nodes: wf.graph.nodes,
+      });
+
+      yield {
+        type: "pattern_phase",
+        pattern: "workflow",
+        phase: `启动${wf.graph.format === "graph" ? " Graph 状态机" : "确定性工作流"} [${wf.name}]`,
+        detail: `${wf.graph.nodes.length} 个节点 · ${wf.description}`,
+      };
+    }
+
+    const fns = createDefaultGraphFnRegistry();
+    const reducers = createDefaultReducerRegistry();
+    const executeNode = createGraphNodeExecutor({
+      patternCtx: ctx,
+      fns,
+      interaction: ctx.interaction,
+    });
+
+    const gen = runGraphEngine({
+      graph: wf.graph,
+      initialState,
+      executeNode,
+      reducers,
+      fns,
+      signal: ctx.signal,
+      runId,
+      resumeFrom,
+      checkpointHook: store.createEngineHook(snapshotManager),
+    });
+
+    let summary: GraphRunSummary;
+    while (true) {
+      const next = await gen.next();
+      if (next.done) {
+        summary = next.value;
         break;
       }
+      yield next.value;
     }
 
-    const lastNode = wf.steps[wf.steps.length - 1];
-    const hasLlmFinal = lastNode?.type === "llm" && stepResults[lastNode.id]?.output;
-    const finalText = hasLlmFinal
-      ? stepResults[lastNode!.id]!.output
-      : summaryLines.join("\n");
-    if (!hasLlmFinal) {
-      yield { type: "text_delta", text: `${finalText}\n` };
+    const finalOut = buildFinalWorkflowOutput(wf, summary);
+    if (!finalOut.alreadyStreamed) {
+      yield { type: "text_delta", text: `${finalOut.text}\n` };
     }
-    ctx.messages.push({ role: "assistant", content: finalText });
+    ctx.messages.push({ role: "assistant", content: finalOut.text });
+
+    const finishReason =
+      summary.status === "aborted"
+        ? "aborted"
+        : summary.status === "failed"
+          ? "workflow_failed"
+          : summary.status === "paused_for_human"
+            ? "paused_for_human"
+            : "stop";
 
     yield {
       type: "done",
-      steps: executedCount,
-      finishReason: ctx.signal?.aborted
-        ? "aborted"
-        : workflowFailed
-          ? "workflow_failed"
-          : "stop",
+      steps: summary.executedNodes,
+      finishReason,
       hitMaxSteps: false,
     };
   },

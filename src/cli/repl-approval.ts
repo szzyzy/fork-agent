@@ -1,6 +1,12 @@
 import { stdin as input, stdout as output } from "node:process";
 import { createInterface } from "node:readline";
 import {
+  CEREBELLUM_TASKS,
+  type CerebellumHub,
+  type SafetyExplainInput,
+  type SafetyExplainOutput,
+} from "../agent/cerebellum/index.ts";
+import {
   buildScopedRuleFromInput,
   type ApprovalDecision,
   type ApprovalPromptContext,
@@ -16,6 +22,23 @@ export interface ToolApprovalCallbacks {
   setActivity: (next: AiActivityInfo | null) => void;
   getBottomDock: () => BottomDock | null;
   getCwd?: () => string;
+  getCerebellum?: () => CerebellumHub | undefined;
+}
+
+async function maybeRenderSafetySummary(
+  cb: ToolApprovalCallbacks,
+  call: { name: string; arguments: string },
+  matchedRule?: string,
+): Promise<void> {
+  const hub = cb.getCerebellum?.();
+  if (!hub || !hub.hasTask(CEREBELLUM_TASKS.SAFETY_EXPLAIN)) return;
+  const res = await hub.run<SafetyExplainInput, SafetyExplainOutput>(
+    CEREBELLUM_TASKS.SAFETY_EXPLAIN,
+    { toolName: call.name, rawArgs: call.arguments, matchedRule },
+  );
+  if (!res.ok || !res.value?.summary) return;
+  const color = res.value.riskLevel === "high" ? ANSI.red : ANSI.cyan;
+  output.write(`  ${color}● 影响摘要:${ANSI.reset} ${res.value.summary}\n`);
 }
 
 function readSingleDecisionKey(): Promise<string> {
@@ -117,14 +140,17 @@ export function createToolApprovalPrompter(
       });
       if (diffPreview) {
         output.write(`\n${diffPreview}\n`);
+        await maybeRenderSafetySummary(cb, call, ctx?.matchedRule);
         output.write(
           `${ANSI.yellow}🛡 [审批] 允许执行 [${call.name}] 应用上述变更 ?${ANSI.reset} ` +
             `${ANSI.dim}(y 同意一次 / p 改范围放行 / a 本会话放行 / s 跳过 / q 结束本轮)${ANSI.reset} `,
         );
       } else {
         const preview = formatToolArgsPreview(call.arguments);
+        output.write(`\n`);
+        await maybeRenderSafetySummary(cb, call, ctx?.matchedRule);
         output.write(
-          `\n${ANSI.yellow}🛡 [审批] 允许执行 [${call.name}] ${preview} ?${ANSI.reset} ` +
+          `${ANSI.yellow}🛡 [审批] 允许执行 [${call.name}] ${preview} ?${ANSI.reset} ` +
             `${ANSI.dim}(y 同意一次 / p 改范围放行 / a 本会话放行 / s 跳过 / q 结束本轮)${ANSI.reset} `,
         );
       }
@@ -205,6 +231,7 @@ export function createDeniedOverridePrompter(
         const preview = formatToolArgsPreview(call.arguments);
         output.write(`  ${ANSI.dim}参数: ${preview}${ANSI.reset}\n`);
       }
+      await maybeRenderSafetySummary(cb, call, ctx.matchedRule);
       output.write(
         `${ANSI.yellow}请人工判定:${ANSI.reset} ` +
           `${ANSI.dim}(y 同意一次 / p 改范围放行 / s 跳过 / q 结束本轮)${ANSI.reset} `,

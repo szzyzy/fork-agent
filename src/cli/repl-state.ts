@@ -191,6 +191,18 @@ export class ReplSessionState {
       opts.reloadOverrides?.fastModel ||
       this.session.fastModelOverride ||
       this.config.fastModel;
+    const cerebellum = opts.plugins?.getService<{
+      setModelGetters?: (g: {
+        getFastModel?: () => string;
+        getMainModel?: () => string;
+      }) => void;
+      setSessionIdGetter?: (fn: () => string | undefined) => void;
+    }>("cerebellum");
+    cerebellum?.setModelGetters?.({
+      getFastModel: () => this.currentFastModel,
+      getMainModel: () => this.currentModel,
+    });
+    cerebellum?.setSessionIdGetter?.(() => this.session.sessionId);
     this.applySessionPromptAndGate(
       this.session,
       Boolean(opts.reloadOverrides?.prompt),
@@ -228,6 +240,10 @@ export class ReplSessionState {
       },
       getBottomDock: () => this.bottomDock,
       getCwd: () => this.config.cwd,
+      getCerebellum: () =>
+        opts.plugins?.getService("cerebellum") as
+          | import("../agent/cerebellum/index.ts").CerebellumHub
+          | undefined,
     };
     const askToolApproval = createToolApprovalPrompter(approvalCallbacks);
     const askDeniedOverride = createDeniedOverridePrompter(approvalCallbacks);
@@ -881,5 +897,8 @@ export class ReplSessionState {
     this.unsubFastHealth();
     this.unsubProfileChange?.();
     this.bottomDock.detach();
+    this.opts.plugins
+      ?.getService<{ flush?: () => void }>("cerebellum")
+      ?.flush?.();
   }
 }

@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import type { CerebellumHub } from "./cerebellum/index.ts";
 import {
   loadModelCapabilitiesCache,
   loadModelContextCache,
@@ -100,6 +101,8 @@ export interface AgentRuntimeOptions {
   permissionMode?: PermissionMode;
   /** 可选：已挂载到 hooks 的权限引擎实例（用于在热缓存保 Schema 模式下同步单轮防越权覆写） */
   permissionHook?: ReturnType<typeof createPermissionHook>;
+  /** 可选：统一小脑协作中枢（用于 P1 联合前哨缓存与背压治理） */
+  cerebellum?: CerebellumHub;
 }
 
 export interface RuntimeContextSnapshot {
@@ -349,6 +352,7 @@ export class AgentRuntime {
       maxTokens: this.getEffectiveContextMaxTokens(model),
       compactThreshold: this.opts.contextCompactThreshold,
       keepRecentMessages: this.opts.contextKeepRecent,
+      cerebellum: this.opts.cerebellum,
     });
     let effectiveDeltaBlock = frozenSys.deltaBlock;
     if (compactRes.compacted) {
@@ -406,8 +410,10 @@ export class AgentRuntime {
       modelCapabilities,
       budgetGuard: this.budgetGuard,
       tools: this.opts.tools,
+      cwd: this.opts.cwd,
       writeGuardMode: this.writeGuardMode,
       permissionMode: this.permissionMode,
+      cerebellum: this.opts.cerebellum,
       preserveToolSchemaForCache: Boolean(cacheWarm && this.permissionHook),
     });
 

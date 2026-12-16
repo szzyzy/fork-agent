@@ -614,8 +614,8 @@ const MODEL_COMMANDS: CommandNode[] = [
   },
   {
     name: "/fast-model",
-    usage: "/fast-model [-s|-l] [id|序号]",
-    desc: "查看或切换小脑模型（默认全局记住，-s 仅本会话 / -l 仅当前项目）",
+    usage: "/fast-model [detail | [-s|-l] [id|序号]]",
+    desc: "查看/切换小脑模型或查看运行明细（detail=健康/背压/ROI/任务统计，-s 仅本会话 / -l 仅当前项目）",
     group: "model",
     takesArgs: true,
     options: [
@@ -624,9 +624,17 @@ const MODEL_COMMANDS: CommandNode[] = [
     ],
     args: [
       {
-        name: "模型ID",
-        desc: "支持 `<provider>/<model>` 跨厂商混搭",
-        complete: (ctx) => buildModelCandidates(ctx, "fast-model"),
+        name: "detail|模型ID",
+        desc: "输入 detail 查看小脑健康与协作明细，或 `<provider>/<model>` 切换小脑模型",
+        complete: (ctx) => [
+          ...buildModelCandidates(ctx, "fast-model"),
+          {
+            label: "detail",
+            value: "detail",
+            desc: "查看小脑健康状态、规则拦截率、缓存命中、背压与各协作任务明细",
+            kind: "subcommand" as const,
+          },
+        ],
       },
     ],
   },
@@ -1398,7 +1406,7 @@ const GENERAL_COMMANDS: CommandNode[] = [
       {
         name: "workflow",
         usage: "workflow <工作流名>",
-        desc: "运行确定性 YAML 工作流（零 LLM 幻觉直调工具）",
+        desc: "运行 Graph 状态机 / 确定性 YAML 工作流（支持检查点续跑与分叉）",
         takesArgs: true,
         args: [
           {

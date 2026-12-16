@@ -1,5 +1,12 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import {
+  formatCompactCount,
+  renderCleanInfoRows,
+  renderDashboardHeader,
+  renderKpiRow,
+  renderSegmentBar,
+} from "../ui-dashboard.ts";
 import { compactHistoryWithFastModel } from "../../agent/compactor.ts";
 import {
   analyzeContextBudget,
@@ -406,26 +413,68 @@ export async function handleSessionSlashCommand(
       );
       const dailySummary = summarizeDailyTraces(tracesDir, undefined, cfg.pricing);
       const budgetSnap = new BudgetGuard(tracesDir, cfg.budget, cfg.pricing).evaluate();
-      const usageLines = [
-        `${ANSI.cyan}当前会话累计用量 (/usage)${ANSI.reset} ${ANSI.dim}(Session: ${session.sessionId})${ANSI.reset}`,
-        `  大脑模型:       ${ctx.getModel()} (小脑: ${ctx.getFastModel()} · 路由: ${cfg.routing.mode} · 思考: ${ctx.getReasoningEffort()})`,
-        `  累计对话轮次:   ${u.turns} 轮 | 推理步数: ${u.steps} 步 | 工具调用: ${u.toolCalls} 次`,
-        `  累计输入 Token: ${u.promptTokens.toLocaleString()}`,
-        `  累计输出 Token: ${u.completionTokens.toLocaleString()}`,
-        `  累计总计 Token: ${totalTok.toLocaleString()}`,
-        `  累计活跃耗时:   ${totalSec}s`,
-        `  当前窗口占用:   ${winPrefix}${win.tokens.toLocaleString()} / ${effMax.toLocaleString()} tokens (${Math.round((win.tokens / Math.max(1, effMax)) * 100)}% · ${winTag})`,
+      const winPct = Math.round((win.tokens / Math.max(1, effMax)) * 100);
+      const usageLines: string[] = [
+        renderDashboardHeader(
+          `${ANSI.bold}用量${ANSI.reset} ${ANSI.dim}· 本会话 (${session.sessionId.slice(-9)})${ANSI.reset}`,
+          `${ANSI.dim}${ctx.getModel()} · ${cfg.routing.mode}${ANSI.reset}`,
+        ),
+        "",
+        ...renderKpiRow([
+          { value: `${u.turns} 轮`, label: `${u.steps} 步 · ${u.toolCalls} 工具` },
+          { value: formatCompactCount(totalTok), label: "累计 Token" },
+          {
+            value: `${winPct}%`,
+            label: `窗口 ${winPrefix}${formatCompactCount(win.tokens)}/${formatCompactCount(effMax)}`,
+            color: winPct >= 75 ? ANSI.red : winPct >= 60 ? ANSI.yellow : ANSI.cyan,
+          },
+          {
+            value:
+              traceSummary.turns > 0
+                ? formatUsd(traceSummary.estimatedCostUsd)
+                : `${totalSec}s`,
+            label: traceSummary.turns > 0 ? `活跃 ${totalSec}s` : "累计活跃耗时",
+            color: traceSummary.turns > 0 ? ANSI.green : undefined,
+          },
+        ]),
+        "",
+        ...renderSegmentBar(
+          [
+            { label: "输入", count: u.promptTokens, color: ANSI.cyan },
+            { label: "输出", count: u.completionTokens, color: ANSI.magenta },
+          ],
+          undefined,
+          winTag,
+        ),
+        "",
+      ];
+
+      const detailRows: Array<{ label: string; value: string }> = [
+        {
+          label: "模型配置",
+          value: `${ctx.getModel()} ${ANSI.dim}· 小脑 ${ctx.getFastModel()} · 思考 ${ctx.getReasoningEffort()}${ANSI.reset}`,
+        },
       ];
       if (traceSummary.turns > 0) {
-        usageLines.push(
-          `  本会话估算费用: ${formatUsd(traceSummary.estimatedCostUsd)} | 车道: fast=${traceSummary.fastTurns} slow=${traceSummary.slowTurns} (升档=${traceSummary.escalatedTurns} 降级=${traceSummary.degradedTurns})`,
-          ...(traceSummary.totalCachedInputTokens > 0
-            ? [
-                `  Prompt 缓存命中: ${traceSummary.totalCachedInputTokens.toLocaleString()} tokens (${traceSummary.cacheHitRate}% · 已省 ${formatUsd(traceSummary.cacheSavedUsd)})`,
-              ]
-            : []),
-          `  TTFT 延迟分布:  avg=${traceSummary.avgTtftMs}ms | P50=${traceSummary.p50TtftMs}ms | P95=${traceSummary.p95TtftMs}ms`,
-          `  耗时瓶颈剖析:   ${formatTraceBottleneckReport(traceSummary)}`,
+        detailRows.push({
+          label: "车道分布",
+          value: `fast ${traceSummary.fastTurns} · slow ${traceSummary.slowTurns}${ANSI.dim} (升档 ${traceSummary.escalatedTurns} · 降级 ${traceSummary.degradedTurns})${ANSI.reset}`,
+        });
+        if (traceSummary.totalCachedInputTokens > 0) {
+          detailRows.push({
+            label: "Prompt 缓存",
+            value: `${ANSI.green}${traceSummary.cacheHitRate}%${ANSI.reset} ${ANSI.dim}(${formatCompactCount(traceSummary.totalCachedInputTokens)} tok · 已省 ${formatUsd(traceSummary.cacheSavedUsd)})${ANSI.reset}`,
+          });
+        }
+        detailRows.push(
+          {
+            label: "TTFT 延迟",
+            value: `avg ${traceSummary.avgTtftMs}ms · P50 ${traceSummary.p50TtftMs}ms · P95 ${traceSummary.p95TtftMs}ms`,
+          },
+          {
+            label: "耗时剖析",
+            value: formatTraceBottleneckReport(traceSummary),
+          },
         );
       }
       if (dailySummary.turns > 0 || cfg.budget.dailyUsd > 0) {
@@ -433,12 +482,15 @@ export async function handleSessionSlashCommand(
           cfg.budget.dailyUsd > 0
             ? ` / 限额 ${formatUsd(cfg.budget.dailyUsd)} (${Math.round(budgetSnap.usageRatio * 100)}% · ${budgetSnap.status})`
             : "";
-        usageLines.push(
-          `  今日累计 (${dailySummary.date}): ${dailySummary.turns} 轮 | ${formatUsd(dailySummary.estimatedCostUsd)}${budgetInfo}`,
-        );
+        detailRows.push({
+          label: `今日 (${dailySummary.date.slice(5)})`,
+          value: `${dailySummary.turns} 轮 · ${formatUsd(dailySummary.estimatedCostUsd)}${budgetInfo}`,
+        });
       }
       usageLines.push(
-        `${ANSI.dim}  提示: 输入 /usage reset 可清零计数器${ANSI.reset}`,
+        ...renderCleanInfoRows(detailRows),
+        "",
+        `  ${ANSI.dim}/usage reset 清零计数器 · /fast-model detail 查看小脑明细${ANSI.reset}`,
         "",
       );
       console.log(usageLines.join("\n"));

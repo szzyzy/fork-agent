@@ -1,6 +1,15 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import type {
+  CerebellumHub,
+  CerebellumReportScope,
+} from "../../agent/cerebellum/index.ts";
 import { discoverWorkflows } from "../../agent/patterns/workflow.ts";
+import {
+  renderCerebellumDashboard,
+  renderCleanInfoRows,
+  renderDashboardHeader,
+} from "../ui-dashboard.ts";
 import {
   buildSyntheticToolCall,
   savePermissionRulesToFile,
@@ -70,6 +79,52 @@ export async function handleConfigSlashCommand(
       // 解析作用域标志：默认 global（全局记住），-s/--session 仅本会话，-l/--local 仅当前项目
       let scope: ModelSaveScope = "global";
       const rawTokens = arg ? arg.split(/\s+/).filter(Boolean) : [];
+
+      if (
+        isFast &&
+        rawTokens.length >= 1 &&
+        rawTokens[0]?.toLowerCase() === "detail"
+      ) {
+        const sess = ctx.getSession();
+        const fh = getFastModelHealthTracker(ctx.getClient())?.getSnapshot();
+        const hub = ctx.plugins.getService<CerebellumHub>("cerebellum");
+        const scopeMap: Record<string, CerebellumReportScope> = {
+          session: "session",
+          chat: "session",
+          recent: "recent",
+          "24h": "24h",
+          "7d": "7d",
+          all: "all",
+        };
+        const rawScope = rawTokens[1]?.toLowerCase() ?? "session";
+        const scope: CerebellumReportScope = scopeMap[rawScope] ?? "session";
+        const rawLimit = rawTokens[2] ? Number.parseInt(rawTokens[2], 10) : undefined;
+        const limit =
+          typeof rawLimit === "number" && Number.isFinite(rawLimit) && rawLimit > 0
+            ? rawLimit
+            : undefined;
+
+        if (hub) {
+          const report = hub.queryReport({
+            scope,
+            sessionId: sess.sessionId,
+            limit,
+          });
+          console.log(
+            renderCerebellumDashboard(report, {
+              fastModel: ctx.getFastModel(),
+              isSessionOverride: Boolean(sess.fastModelOverride),
+              health: fh,
+            }),
+          );
+        } else {
+          console.log(
+            `  ${ANSI.dim}未挂载 cerebellum 协作中枢插件（小脑: ${ctx.getFastModel()}）${ANSI.reset}\n`,
+          );
+        }
+        return false;
+      }
+
       const modelArgTokens: string[] = [];
       for (const tok of rawTokens) {
         const lower = tok.toLowerCase();
@@ -419,10 +474,14 @@ export async function handleConfigSlashCommand(
 
     case "/doctor": {
       const fastHealth = getFastModelHealthTracker(ctx.getClient())?.getSnapshot();
+      const cerebellumSnap = ctx.plugins
+        .getService<CerebellumHub>("cerebellum")
+        ?.getSnapshot();
       const report = runDoctorChecks(ctx.getConfig(), {
         fastModelHealth: fastHealth,
         activeModel: ctx.getModel(),
         activeFastModel: ctx.getFastModel(),
+        cerebellum: cerebellumSnap,
       });
       console.log(formatDoctorReport(report));
       return false;
@@ -462,38 +521,68 @@ export async function handleConfigSlashCommand(
       const profileStatus = activeProfile
         ? `${ANSI.green}已探测 [${activeProfile.depth.toUpperCase()}]${ANSI.reset} · 自动调优 ${resolveModelTuning(activeProfile).appliedReasons.length} 项 (用 /model-detection show 查看)`
         : `${ANSI.dim}未探测 (运行 /model-detection 自动探测并调优)${ANSI.reset}`;
+      const statusPill = cfg.llmConfigured
+        ? `${ANSI.green}● 已就绪${ANSI.reset}`
+        : `${ANSI.yellow}● 未配置${ANSI.reset}`;
       console.log(
         [
-          `${ANSI.dim}当前生效配置与运行态:${ANSI.reset}`,
-          `  配置文件:   ${files}`,
-          `  模型状态:   ${llmStatus}`,
-          ...(fastHealth?.status === "error"
-            ? [
-                `  小脑健康:   ${ANSI.red}⚠ 异常 (${fastHealth.shortReason ?? "错误"} · 连续 ${fastHealth.consecutiveFailures} 次)${ANSI.reset} — ${fastHealth.lastError ?? ""}`,
-              ]
-            : []),
-          `  提供商列表: ${providersSummary || "(无)"} (独立配置: ${getGlobalProviderFilePath()})`,
-          `  用户称呼:   ${cfg.userName} (全局记忆，用 /name <新称呼> 修改)`,
-          `  配色主题:   ${cfg.themeName}${cfg.themeFile ? ` (${cfg.themeFile})` : ""}`,
-          `  Prompt预设: ${cfg.promptName} (${cfg.promptTemplateFile})${session.promptOverride ? ` ${ANSI.dim}(当前会话覆盖)${ANSI.reset}` : ""}`,
-          `  意图门禁:   ${cfg.intentGateMode}${session.gateOverride ? ` ${ANSI.dim}(当前会话覆盖)${ANSI.reset}` : ""}`,
-          `  防越权护栏: ${cfg.writeGuardMode} ${ANSI.dim}(用 /guard 切换)${ANSI.reset}`,
-          `  权限模式:   ${ctx.getPermissionMode()}`,
-          `  执行范式:   ${ctx.getActivePattern()}`,
-          `  单步调试:   ${ctx.getDebugMode() ? "开启" : "关闭"}`,
-          `  AGENTS.md:  ${agentsText}`,
-          `  Skills:     ${skillsText}`,
-          `  工作流:     ${wfText}`,
-          `  Skill路由:  ${routerState}`,
-          `  Endpoint:   ${cfg.baseUrl}`,
-          `  大脑模型:   ${ctx.getModel()}${session.modelOverride ? ` ${ANSI.dim}(当前会话覆盖)${ANSI.reset}` : ""}`,
-          `  模型档案:   ${profileStatus}`,
-          `  小脑模型:   ${ctx.getFastModel()}${session.fastModelOverride ? ` ${ANSI.dim}(当前会话覆盖)${ANSI.reset}` : ""}`,
-          `  思考级别:   ${ctx.getReasoningEffort()}${session.reasoningOverrides[ctx.getModel()] ? ` ${ANSI.dim}(当前会话覆盖)${ANSI.reset}` : ""} (当前模型支持: ${ctx.getModelReasoningLevels().join(" | ") || "不支持"}，用 /think 切换)`,
-          `  双控路由:   ${cfg.routing.mode} (fast=${cfg.routing.fastReasoning}, slow=${cfg.routing.slowReasoning})`,
-          `  最大步数:   ${cfg.maxSteps}`,
-          `  工作目录:   ${cfg.cwd}`,
-          `  会话文件:   ${session.filePath}`,
+          renderDashboardHeader(
+            `${ANSI.bold}配置${ANSI.reset} ${ANSI.dim}· 当前运行态${ANSI.reset}`,
+            `${ANSI.dim}${cfg.themeName} · ${ctx.getActivePattern()}${ANSI.reset}  ${statusPill}`,
+          ),
+          "",
+          `  ${ANSI.dim}模型与路由${ANSI.reset}`,
+          ...renderCleanInfoRows([
+            { label: "模型状态", value: llmStatus },
+            {
+              label: "大脑模型",
+              value: `${ctx.getModel()}${session.modelOverride ? ` ${ANSI.dim}(会话覆盖)${ANSI.reset}` : ""}`,
+            },
+            {
+              label: "小脑模型",
+              value: `${ctx.getFastModel()}${session.fastModelOverride ? ` ${ANSI.dim}(会话覆盖)${ANSI.reset}` : ""}${fastHealth?.status === "error" ? `  ${ANSI.red}● 异常 (${fastHealth.shortReason ?? "错误"} ×${fastHealth.consecutiveFailures})${ANSI.reset}` : ""}`,
+            },
+            { label: "模型档案", value: profileStatus },
+            {
+              label: "思考级别",
+              value: `${ctx.getReasoningEffort()}${session.reasoningOverrides[ctx.getModel()] ? ` ${ANSI.dim}(会话覆盖)${ANSI.reset}` : ""} ${ANSI.dim}· 支持 ${ctx.getModelReasoningLevels().join(" | ") || "无"}${ANSI.reset}`,
+            },
+            {
+              label: "双控路由",
+              value: `${cfg.routing.mode} ${ANSI.dim}(fast=${cfg.routing.fastReasoning}, slow=${cfg.routing.slowReasoning})${ANSI.reset}`,
+            },
+            {
+              label: "提供商",
+              value: `${providersSummary || "(无)"} ${ANSI.dim}· ${getGlobalProviderFilePath()}${ANSI.reset}`,
+            },
+            { label: "Endpoint", value: `${ANSI.dim}${cfg.baseUrl}${ANSI.reset}` },
+          ]),
+          "",
+          `  ${ANSI.dim}运行态与护栏${ANSI.reset}`,
+          ...renderCleanInfoRows([
+            {
+              label: "权限与护栏",
+              value: `权限 ${ctx.getPermissionMode()} · 写护栏 ${cfg.writeGuardMode} · 意图门禁 ${cfg.intentGateMode}${session.gateOverride ? ` ${ANSI.dim}(会话覆盖)${ANSI.reset}` : ""}`,
+            },
+            {
+              label: "执行与调试",
+              value: `范式 ${ctx.getActivePattern()} · 最大 ${cfg.maxSteps} 步 · 单步调试 ${ctx.getDebugMode() ? "开启" : "关闭"}`,
+            },
+            {
+              label: "外观与人设",
+              value: `主题 ${cfg.themeName} · Prompt ${cfg.promptName}${session.promptOverride ? ` ${ANSI.dim}(会话覆盖)${ANSI.reset}` : ""} · 称呼 ${cfg.userName}`,
+            },
+          ]),
+          "",
+          `  ${ANSI.dim}工作区与扩展${ANSI.reset}`,
+          ...renderCleanInfoRows([
+            { label: "工作目录", value: cfg.cwd },
+            { label: "配置文件", value: files },
+            { label: "AGENTS.md", value: agentsText },
+            { label: "Skills", value: `${skillsText} ${ANSI.dim}· ${routerState}${ANSI.reset}` },
+            { label: "工作流", value: wfText },
+            { label: "会话文件", value: `${ANSI.dim}${session.filePath}${ANSI.reset}` },
+          ]),
           "",
         ].join("\n"),
       );

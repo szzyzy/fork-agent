@@ -19,7 +19,7 @@
 
 ## 为什么用 ForkAgent
 
-- **不锁厂商，又快又省**：自由混搭 DeepSeek / Claude / Gemini / OpenAI / Ollama 或私有网关；支持 `/model-detection` 主动探测模型能力，纯问答自动走无工具极速小脑，改代码走强模型；内置多模型 **Prompt Cache 生命周期管理（`/cache`，自适应 `5m → 1h` 升档、长工具保活、400 自动降级与热前缀保护）** 与日预算熔断（含子代理消耗统一入账）。
+- **不锁厂商，又快又省**：自由混搭 DeepSeek / Claude / Gemini / OpenAI / Ollama 或私有网关；支持 `/model-detection` 主动探测模型能力，内置 **小脑统一协作中枢（CerebellumHub）** 实现四级优先级舱壁、Singleflight 防惊群、429 背压排队续跑、大日志感官提纯、异常伴随监工、高危审批人话摘要与 0ms 自我消解（随时用 `/fast-model detail [session|recent|24h|7d|all]` 查看运行面板）；内置多模型 **Prompt Cache 生命周期管理（`/cache`，自适应 `5m → 1h` 升档、长工具保活、400 自动降级与热前缀保护）** 与日预算熔断（含子代理消耗统一入账）。
 - **改代码高准度、有后悔药与全端权限护航**：内置**四级确定性抗漂移 `edit` 引擎**（自动兼容 CRLF、行尾空白、块级缩进偏移与误拷行号，多匹配零猜测）与**写后陈旧 `read` 感知失效**；默认开启**防越权写护栏（`/guard`）** 防止讨论方案时擅自改码；`/permissions` 预编译权限引擎覆盖 REPL / `-p` / Web UI / RPC 四端（`read(.env*)` 自动联防 `batch_read`、`code_outline`、`lsp_*` 等派生读工具）；每次改动自动快照，随时 `/diff`、`/undo` 或 `/rewind` 对话与文件同步回溯。
 - **对话可分叉，越用越懂你**：像 Git 一样用 `/fork` 开分支试错而不污染主线；支持 `@file`/`@dir/` 逐层钻取预装载、SQLite FTS5 长期记忆自动召回、外部 Skills（`skills.extra_dirs`）与双层可复制的持久化自学引擎（`/learn stats|export|import`）。
 - **AI-Native 自治闭环与评测基准**：`/goal` 与无头 `--goal` / `--goal-file` 支持 Spec-First 契约、多 `--verify` 硬门禁、证据驱动 DoD 软验收、防作弊扫描、`forbidden_paths` 禁改守卫与同错自动快照回滚；结束自动生成决策级交付卡，配合 `/eval capture` 与 `bun run eval:tasks`（`--gold` / `--save` / `--compare`）形成“编码 → 验收 → 沉淀回归集”的完整闭环。
@@ -42,6 +42,20 @@ git clone https://github.com/szzyzy/fork-agent.git && cd fork-agent
 bun start -- --init   # 交互式配置模型 API Key
 bun start             # 启动终端交互
 ```
+
+## 什么场景用什么（小白 30 秒速查）
+
+不需要记复杂命令——**日常小事直接打字说**，遇到下面 5 类场景再按需选：
+
+| 你的场景 | 用什么 | 一句话怎么操作 |
+| :--- | :--- | :--- |
+| 问问题 / 读代码 / 小改动 | **直接对话（默认）** | 直接输入需求即可（纯问答自动走极速小脑） |
+| 需求模糊 / 怕 AI 改乱代码 | **`/grill-me` → `/plan` → `/proceed`** | 先逐题对齐再看方案，满意后 `/proceed --ask` 逐次确认写入 |
+| 固定检查 / 并行调研改码验证 / 需人工审批断点 | **`/pattern workflow`（Graph 状态机）** | `/pattern workflow repo-check` 或直接说“提交前检查 / PR 审查”（AI 自动触发，支持 `resume`/`fork`） |
+| 大任务要 AI 自己写完并跑测试直到全绿 | **`/goal`（持久自治验收）** | `/goal 补齐单测 --verify "bun test"` 或 `/goal --spec specs/auth.md` |
+| 改坏了想后悔 / 换个思路试错 | **`/undo` · `/rewind` · `/fork`** | `/undo` 撤文件，`/rewind` 对话+文件同步回退，`/fork` 开分支试错 |
+
+> 完整 **5W2H 选型全景表（含何时别用、触发方式与成本对比）** 见 [使用手册第 0 章](./docs/USER_GUIDE.md#0-小白-30-秒上手与-5w2h-选型指南)。
 
 ## 日常怎么用
 

@@ -1,3 +1,5 @@
+import type { CerebellumHub } from "../agent/cerebellum/index.ts";
+import { completeText } from "../llm/complete.ts";
 import {
   collectRecentSessionSnippets,
   distillProfileWithFastModel,
@@ -293,7 +295,114 @@ export function createMemoryPlugin(
         },
       });
 
-      // 4. afterTurn Hook：后台异步小脑画像蒸馏（0ms 阻塞主对话）
+      // 4. afterTurn Hook：后台异步小脑画像蒸馏（优先接入 CerebellumHub P3 持久化队列，429/退出不丢单）
+      const cerebellumHub = ctx.getService<CerebellumHub>("cerebellum");
+      if (autoDistill && cerebellumHub && runtimeClient) {
+        const disposeProfileTask = cerebellumHub.registerTask<
+          { conversationText: string; userName?: string },
+          boolean
+        >({
+          id: "profile.distill",
+          priority: "P3",
+          durable: true,
+          degradePolicy: "skip",
+          description: "后台增量蒸馏 ~/.forkagent/USER.md 用户画像（支持 429 背压排队与重启续跑）",
+          cacheKey: (input) => input.conversationText.slice(0, 120),
+          async execute(input, execCtx) {
+            const updated = await distillProfileWithFastModel({
+              client: execCtx.client,
+              fastModel: execCtx.model,
+              existingProfile: profileStore.readRaw(),
+              conversationText: input.conversationText,
+              userName: input.userName ?? runtimeUserName,
+            });
+            if (updated) {
+              profileStore.writeRaw(updated);
+              notifyProfileChanged();
+              return { value: true, summary: "已增量更新 USER.md 画像" };
+            }
+            return { value: false, summary: "画像无新增变化" };
+          },
+        });
+        ctx.onDispose(disposeProfileTask);
+      }
+
+      // 4b. 注册 memory.consolidate（P3 durable：闲时小脑去重整理长期记忆库）
+      if (cerebellumHub && runtimeClient) {
+        const disposeConsolidateTask = cerebellumHub.registerTask<
+          { limit?: number; minEntries?: number },
+          { removed: number; summary: string }
+        >({
+          id: "memory.consolidate",
+          priority: "P3",
+          durable: true,
+          degradePolicy: "skip",
+          timeoutMs: 18_000,
+          description: "闲时异步去重合并重复/过时的长期记忆条目（支持 429 背压排队与重启续跑）",
+          async execute(input, execCtx) {
+            const entries = await provider.recall({
+              limit: input.limit ?? 30,
+              scope: "all",
+            });
+            const minEntries = input.minEntries ?? 6;
+            if (entries.length < minEntries) {
+              return {
+                value: { removed: 0, summary: `条目数 ${entries.length} 未达整理阈值` },
+                summary: `仅 ${entries.length} 条，无需整理`,
+              };
+            }
+            const listText = entries
+              .map(
+                (e) =>
+                  `- [${e.scope}#${e.id}] (${e.category}) ${e.content.replace(/\s+/g, " ").slice(0, 140)}`,
+              )
+              .join("\n");
+            const { text } = await completeText({
+              client: execCtx.client,
+              model: execCtx.model,
+              systemPrompt:
+                '你是长期记忆整理助手。找出语义高度重复或已被新条目完全覆盖的旧条目 ID，仅输出 JSON：{"drop":[{"id":"...","scope":"project|global"}],"reason":"简短说明"}。若无重复返回 {"drop":[],"reason":"无重复"}。宁缺毋滥，不确定就保留。',
+              prompt: `当前记忆列表：\n${listText}`,
+              temperature: 0,
+              maxTokens: 240,
+              signal: execCtx.signal,
+            });
+            const m = text.match(/\{[\s\S]*\}/);
+            if (!m) {
+              return {
+                value: { removed: 0, summary: "无重复条目" },
+                summary: "无重复条目",
+              };
+            }
+            const parsed = JSON.parse(m[0]) as {
+              drop?: Array<{ id?: string; scope?: string }>;
+              reason?: string;
+            };
+            const validIdSet = new Map(entries.map((e) => [e.id, e.scope]));
+            let removed = 0;
+            for (const item of parsed.drop ?? []) {
+              if (!item.id || !validIdSet.has(item.id)) continue;
+              const targetScope: MemoryScope =
+                item.scope === "global" || item.scope === "project"
+                  ? item.scope
+                  : (validIdSet.get(item.id) ?? "project");
+              const ok = await provider.forget(item.id, targetScope);
+              if (ok) removed += 1;
+            }
+            const summary =
+              removed > 0
+                ? `去重清理 ${removed} 条重复记忆`
+                : parsed.reason?.trim().slice(0, 40) || "无重复记忆";
+            return {
+              value: { removed, summary },
+              estimatedSavedTokens: removed * 45,
+              summary,
+            };
+          },
+        });
+        ctx.onDispose(disposeConsolidateTask);
+      }
+
       if (autoDistill) {
         ctx.registerHook({
           name: "profile-auto-distiller",
@@ -307,6 +416,16 @@ export function createMemoryPlugin(
               .map((m) => m.content.trim());
             const combined = userMsgs.join("\n");
             if (!hasProfileSignal(combined)) return;
+
+            if (cerebellumHub?.hasTask("profile.distill")) {
+              void cerebellumHub
+                .run("profile.distill", {
+                  conversationText: combined,
+                  userName: runtimeUserName,
+                })
+                .catch(() => {});
+              return;
+            }
 
             void distillProfileWithFastModel({
               client: runtimeClient,
@@ -330,11 +449,12 @@ export function createMemoryPlugin(
       ctx.registerCommand({
         name: "/memory",
         usage:
-          "/memory [list | add [-g] [-p] <内容> | search <词> | del <id> [global]]",
-        desc: `查看、新增、搜索或删除长期记忆（当前后端: ${provider.name}）`,
+          "/memory [list | add [-g] [-p] <内容> | search <词> | del <id> [global] | consolidate]",
+        desc: `查看、新增、搜索、删除或整理长期记忆（当前后端: ${provider.name}）`,
         takesArgs: true,
         subcommands: [
           { name: "list", desc: "列出最近 20 条长期记忆" },
+          { name: "consolidate", desc: "由小脑 P3 去重清理重复/过时的长期记忆条目" },
           {
             name: "add",
             usage: "add [-g] [-p] <内容>",
@@ -471,8 +591,32 @@ export function createMemoryPlugin(
             return;
           }
 
+          if (sub === "consolidate") {
+            if (cerebellumHub?.hasTask("memory.consolidate")) {
+              const res = await cerebellumHub.run<
+                { limit?: number; minEntries?: number },
+                { removed: number; summary: string }
+              >("memory.consolidate", { limit: 30, minEntries: 2 });
+              if (res.source === "queued") {
+                console.log("当前处于小脑背压期，记忆整理任务已持久化入队待续跑。\n");
+              } else if (res.ok && res.value) {
+                console.log(`记忆整理完成：${res.value.summary}\n`);
+              } else {
+                console.log(`记忆整理已降级跳过（${res.error ?? res.source}）。\n`);
+              }
+              return;
+            }
+            if (provider.consolidate) {
+              const rep = await provider.consolidate();
+              console.log(`记忆整理完成：${rep.summary}\n`);
+              return;
+            }
+            console.log("当前记忆后端未启用小脑整理服务。\n");
+            return;
+          }
+
           console.log(
-            "用法: /memory [list | add [-g] [-p] <内容> | search <关键词> | del <id> [global]]\n",
+            "用法: /memory [list | add [-g] [-p] <内容> | search <关键词> | del <id> [global] | consolidate]\n",
           );
         },
       });

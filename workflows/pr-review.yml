@@ -1,5 +1,10 @@
 name: pr-review
 description: 并发收集当前分支 Diff 与测试结果，输出结构化代码审查意见
+triggers:
+  - pr review
+  - pr审查
+  - 代码审查
+  - diff审查
 steps:
   - id: collect
     type: parallel

@@ -1,5 +1,9 @@
 name: ci-triage
 description: CI 失败自动归因流水线（运行指定命令 -> 仅在失败时调用大脑定位根因）
+triggers:
+  - ci排障
+  - ci失败
+  - 排查ci
 steps:
   - id: run_cmd
     type: shell

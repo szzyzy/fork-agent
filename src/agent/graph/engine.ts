@@ -1,0 +1,472 @@
+import { randomBytes } from "node:crypto";
+import { createLogger } from "../../logger.ts";
+import type { PatternEvent } from "../patterns/types.ts";
+import { evaluateGraphCondition } from "./expr.ts";
+import { cleanupGraphWorktrees } from "./isolation.ts";
+import {
+  applyGraphUpdates,
+  createDefaultGraphFnRegistry,
+  createDefaultReducerRegistry,
+  type GraphFnRegistry,
+  type ReducerRegistry,
+} from "./reducers.ts";
+import { evaluateOutgoingRoutes } from "./router.ts";
+import type {
+  GraphCheckpointRecord,
+  GraphDef,
+  GraphNodeDef,
+  GraphNodeExecutionOutcome,
+  GraphRunStatus,
+  GraphRunSummary,
+  GraphState,
+} from "./types.ts";
+import { validateGraphDef } from "./yaml-compiler.ts";
+
+const log = createLogger("graph-engine");
+
+export interface GraphWaveContext {
+  waveIndex: number;
+  waveNodeIds: string[];
+  waveSize: number;
+  waveHasMutatingNode: boolean;
+}
+
+export type GraphNodeExecutor = (
+  node: GraphNodeDef,
+  state: GraphState,
+  wave: GraphWaveContext,
+  attemptIndex: number,
+) => Promise<GraphNodeExecutionOutcome>;
+
+export interface GraphCheckpointHook {
+  save(record: GraphCheckpointRecord): Promise<void> | void;
+  captureWorkspaceSnapshot?(label: string): Promise<string | undefined> | string | undefined;
+}
+
+export interface GraphEngineOptions {
+  graph: GraphDef;
+  initialState: GraphState;
+  executeNode: GraphNodeExecutor;
+  reducers?: ReducerRegistry;
+  fns?: GraphFnRegistry;
+  signal?: AbortSignal;
+  runId?: string;
+  checkpointHook?: GraphCheckpointHook;
+  /** 从历史 Checkpoint 恢复/分叉执行 */
+  resumeFrom?: {
+    parentCheckpointId: string;
+    completedNodeIds: string[];
+    nextReadyNodes: string[];
+  };
+}
+
+export function createInitialGraphState(params: {
+  input: string;
+  cwd: string;
+  customVars?: Record<string, string>;
+  maxSteps?: number;
+  usdLimit?: number;
+  nodes?: GraphNodeDef[];
+}): GraphState {
+  const maxNodeVisits: Record<string, number> = {};
+  for (const n of params.nodes ?? []) {
+    if (n.maxVisits) maxNodeVisits[n.id] = n.maxVisits;
+  }
+  return {
+    phase: "init",
+    input: params.input,
+    cwd: params.cwd,
+    customVars: { ...(params.customVars ?? {}) },
+    steps: {},
+    data: {},
+    evidence: [],
+    artifacts: [],
+    errors: [],
+    budget: {
+      maxSteps: params.maxSteps ?? 50,
+      usedSteps: 0,
+      maxNodeVisits,
+      nodeVisits: {},
+      usdLimit: params.usdLimit,
+      usedUsd: 0,
+    },
+    lastOk: true,
+    human: {},
+  };
+}
+
+function newId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${randomBytes(3).toString("hex")}`;
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function runNodeWithRetry(
+  node: GraphNodeDef,
+  state: GraphState,
+  wave: GraphWaveContext,
+  executeNode: GraphNodeExecutor,
+  signal?: AbortSignal,
+): Promise<GraphNodeExecutionOutcome> {
+  const maxAttempts = 1 + (node.retry ?? 0);
+  const delayMs = node.retryDelayMs ?? 300;
+  let lastOutcome: GraphNodeExecutionOutcome | undefined;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    lastOutcome = await executeNode(node, state, wave, attempt);
+    if (
+      lastOutcome.update.stepResult.ok ||
+      lastOutcome.update.pauseForHuman ||
+      attempt >= maxAttempts ||
+      signal?.aborted
+    ) {
+      return lastOutcome;
+    }
+    await sleepWithAbort(delayMs, signal);
+    if (signal?.aborted) return lastOutcome;
+  }
+  return lastOutcome!;
+}
+
+function collectDownstreamDataNodes(
+  graph: GraphDef,
+  startNodeId: string,
+): Set<string> {
+  const visited = new Set<string>([startNodeId]);
+  const queue: string[] = [startNodeId];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    for (const e of graph.edges) {
+      if (e.kind === "feedback" || e.to === "__end__") continue;
+      if (e.from !== cur || visited.has(e.to)) continue;
+      visited.add(e.to);
+      queue.push(e.to);
+    }
+  }
+  return visited;
+}
+
+/**
+ * 核心 Graph 状态机调度器：
+ * - 基于真实 data 边依赖分波次（Wave）并发执行就绪节点
+ * - 每波次按确定性节点 ID 顺序经 Reducer 合并状态更新
+ * - 支持条件 Router 与受预算保护的 feedback 环回边
+ * - 每波次完成自动落盘 Checkpoint（支持断点续跑、HITL 恢复与时间旅行分叉）
+ */
+export async function* runGraphEngine(
+  options: GraphEngineOptions,
+): AsyncGenerator<PatternEvent, GraphRunSummary> {
+  const { graph, initialState, executeNode, signal, checkpointHook } = options;
+  const reducers = options.reducers ?? createDefaultReducerRegistry();
+  const runId = options.runId ?? newId("run");
+
+  const validation = validateGraphDef(graph);
+  if (!validation.valid) {
+    const errMsg = `Graph 拓扑校验失败:\n${validation.errors.map((e) => `- ${e}`).join("\n")}`;
+    yield {
+      type: "pattern_phase",
+      pattern: "workflow",
+      phase: `✗ Graph [${graph.name}] 校验失败`,
+      detail: validation.errors.join("; "),
+    };
+    return {
+      runId,
+      graphName: graph.name,
+      status: "failed",
+      executedNodes: 0,
+      state: initialState,
+      finalOutput: errMsg,
+    };
+  }
+
+  const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+  // 计算每个节点的所有 data 边上游集合
+  const dataDeps = new Map<string, Set<string>>();
+  for (const n of graph.nodes) dataDeps.set(n.id, new Set());
+  for (const e of graph.edges) {
+    if (e.kind === "feedback" || e.to === "__end__") continue;
+    dataDeps.get(e.to)?.add(e.from);
+  }
+
+  const completedNodes = new Set<string>(options.resumeFrom?.completedNodeIds ?? []);
+  const pendingQueue: string[] = options.resumeFrom
+    ? [...options.resumeFrom.nextReadyNodes]
+    : [...graph.entryNodes];
+  let parentCheckpointId: string | null = options.resumeFrom?.parentCheckpointId ?? null;
+  let lastCheckpointId: string | undefined = parentCheckpointId ?? undefined;
+
+  // 记录本轮已收到的激活信号（用于 fan-in 汇聚：必须所有可达上游都已完成或至少有上游激活且无未完成的前置依赖）
+  const activatedUpstream = new Map<string, Set<string>>();
+  let waveIndex = 0;
+  let executedNodes = 0;
+  let finalStatus: GraphRunStatus = "completed";
+  let lastTextOutput = "";
+
+  const persistCheckpoint = async (
+    status: "running" | GraphRunStatus,
+    nextReady: string[],
+    snapshotLabel?: string,
+  ): Promise<void> => {
+    if (!checkpointHook) return;
+    const cpId = newId("cp");
+    let snapshotId: string | undefined;
+    if (snapshotLabel && checkpointHook.captureWorkspaceSnapshot) {
+      try {
+        snapshotId = await checkpointHook.captureWorkspaceSnapshot(snapshotLabel);
+      } catch (err) {
+        log.warn("工作区快照捕获失败，继续保存状态检查点", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    const record: GraphCheckpointRecord = {
+      type: "checkpoint",
+      checkpointId: cpId,
+      parentCheckpointId,
+      runId,
+      graphName: graph.name,
+      graphFilePath: graph.filePath,
+      completedNodeIds: [...completedNodes],
+      nextReadyNodes: [...nextReady],
+      status,
+      state: structuredClone(initialState),
+      workspaceSnapshotId: snapshotId,
+      createdAt: new Date().toISOString(),
+    };
+    await checkpointHook.save(record);
+    parentCheckpointId = cpId;
+    lastCheckpointId = cpId;
+  };
+
+  while (pendingQueue.length > 0) {
+    if (signal?.aborted) {
+      finalStatus = "aborted";
+      await persistCheckpoint("aborted", pendingQueue);
+      break;
+    }
+
+    // 去重并按定义顺序抽出当前波次所有就绪节点
+    const waveIds = [...new Set(pendingQueue)];
+    pendingQueue.length = 0;
+    waveIndex++;
+
+    const waveNodes = waveIds
+      .map((id) => nodeById.get(id))
+      .filter((n): n is GraphNodeDef => Boolean(n));
+    if (waveNodes.length === 0) break;
+
+    const waveCtx: GraphWaveContext = {
+      waveIndex,
+      waveNodeIds: waveNodes.map((n) => n.id),
+      waveSize: waveNodes.length,
+      waveHasMutatingNode: waveNodes.some((n) => Boolean(n.mutates)),
+    };
+
+    // 1. 拆分被 `when` 跳过的节点与需要实际执行的节点
+    const runnableNodes: GraphNodeDef[] = [];
+    const waveOutcomes: GraphNodeExecutionOutcome[] = [];
+
+    for (const node of waveNodes) {
+      if (node.when && !evaluateGraphCondition(node.when, initialState)) {
+        yield {
+          type: "pattern_phase",
+          pattern: "workflow",
+          phase: `⏭ 跳过节点 [${node.id}] (${node.kind})`,
+          detail: `条件未满足: ${node.when}`,
+        };
+        waveOutcomes.push({
+          nodeId: node.id,
+          update: {
+            stepResult: { id: node.id, ok: true, output: "", skipped: true },
+          },
+          events: [],
+        });
+        continue;
+      }
+
+      initialState.budget.nodeVisits[node.id] =
+        (initialState.budget.nodeVisits[node.id] ?? 0) + 1;
+      executedNodes++;
+      yield {
+        type: "pattern_phase",
+        pattern: "workflow",
+        phase: `节点 [${node.id}] (${node.kind})${waveNodes.length > 1 ? ` · 并行波次 #${waveIndex}` : ""}`,
+      };
+      runnableNodes.push(node);
+    }
+
+    // 2. 并发执行本波次所有就绪节点（每个节点读取同一波次的只读状态快照）
+    if (runnableNodes.length > 0) {
+      const stateSnapshot = structuredClone(initialState);
+      const settled = await Promise.all(
+        runnableNodes.map((node) =>
+          runNodeWithRetry(node, stateSnapshot, waveCtx, executeNode, signal),
+        ),
+      );
+      waveOutcomes.push(...settled);
+    }
+
+    // 3. 确定性 Reducer 合并状态更新并输出事件流
+    applyGraphUpdates(
+      initialState,
+      waveOutcomes.map((o) => ({ nodeId: o.nodeId, update: o.update })),
+      graph.reducers,
+      reducers,
+    );
+
+    for (const outcome of waveOutcomes) {
+      for (const ev of outcome.events) yield ev;
+      if (outcome.update.stepResult.output) {
+        lastTextOutput = outcome.update.stepResult.output;
+      }
+      completedNodes.add(outcome.nodeId);
+    }
+
+    // 4. 检查 HITL 人工暂停信号
+    const pausedOutcome = waveOutcomes.find((o) => o.update.pauseForHuman);
+    if (pausedOutcome) {
+      finalStatus = "paused_for_human";
+      // 恢复时从该 human 节点重新进入（用户传入决策后继续后续路由）
+      await persistCheckpoint(
+        "paused_for_human",
+        [pausedOutcome.nodeId],
+        `graph:${graph.name}:pause:${pausedOutcome.nodeId}`,
+      );
+      yield {
+        type: "pattern_phase",
+        pattern: "workflow",
+        phase: `⏸ 等待人工介入 [${pausedOutcome.nodeId}]`,
+        detail: lastCheckpointId
+          ? `已落盘检查点 ${lastCheckpointId}，可用 /workflow resume ${runId} 继续`
+          : undefined,
+      };
+      break;
+    }
+
+    // 5. 路由计算：判定下一波次就绪节点或失败中止
+    let hardFailedNode: GraphNodeDef | undefined;
+    let reachedExplicitEnd = false;
+    const nextWaveCandidates: string[] = [];
+
+    for (const outcome of waveOutcomes) {
+      const node = nodeById.get(outcome.nodeId)!;
+      const route = evaluateOutgoingRoutes(
+        graph,
+        node,
+        outcome.update.stepResult.ok,
+        initialState,
+      );
+
+      for (const blocked of route.blockedFeedbacks) {
+        yield {
+          type: "pattern_phase",
+          pattern: "workflow",
+          phase: `⊘ 环回边拦截 [${blocked.edge.from} → ${blocked.edge.to}]`,
+          detail: blocked.reason,
+        };
+      }
+
+      if (route.reachedEnd) {
+        reachedExplicitEnd = true;
+      }
+
+      const failedWithoutRoute =
+        !outcome.update.stepResult.ok &&
+        !node.continueOnError &&
+        route.activatedTargets.length === 0 &&
+        !route.reachedEnd;
+
+      if (failedWithoutRoute) {
+        hardFailedNode = node;
+        break;
+      }
+
+      for (const targetId of route.activatedTargets) {
+        const isFeedbackEdge = graph.edges.some(
+          (e) =>
+            e.from === node.id &&
+            e.to === targetId &&
+            e.kind === "feedback",
+        );
+        if (isFeedbackEdge) {
+          // 环回边精确复位 targetId 及所有 data 边可达下游节点，保留未受影响的并行只读支路完成态
+          const toReset = collectDownstreamDataNodes(graph, targetId);
+          for (const resetId of toReset) {
+            completedNodes.delete(resetId);
+            activatedUpstream.delete(resetId);
+          }
+          nextWaveCandidates.push(targetId);
+          continue;
+        }
+        if (!activatedUpstream.has(targetId)) {
+          activatedUpstream.set(targetId, new Set());
+        }
+        activatedUpstream.get(targetId)!.add(node.id);
+        const deps = dataDeps.get(targetId) ?? new Set();
+        const allDepsDone = [...deps].every((depId) => completedNodes.has(depId));
+        if (allDepsDone) {
+          nextWaveCandidates.push(targetId);
+        }
+      }
+    }
+
+    if (hardFailedNode) {
+      finalStatus = "failed";
+      const cur = initialState.steps[hardFailedNode.id];
+      yield {
+        type: "pattern_phase",
+        pattern: "workflow",
+        phase: `✗ 工作流在节点 [${hardFailedNode.id}] 处终止`,
+        detail: cur?.output.slice(0, 200),
+      };
+      await persistCheckpoint("failed", [hardFailedNode.id]);
+      break;
+    }
+
+    if (reachedExplicitEnd) {
+      await persistCheckpoint("completed", []);
+      break;
+    }
+
+    pendingQueue.push(...nextWaveCandidates);
+    await persistCheckpoint(
+      pendingQueue.length > 0 ? "running" : "completed",
+      pendingQueue,
+      waveCtx.waveHasMutatingNode
+        ? `graph:${graph.name}:wave-${waveIndex}`
+        : undefined,
+    );
+  }
+
+  // 非人工暂停终态下自动回收所有残留临时 worktree，防分支泄漏
+  if (finalStatus !== "paused_for_human") {
+    await cleanupGraphWorktrees(initialState.artifacts);
+  }
+
+  return {
+    runId,
+    graphName: graph.name,
+    status: finalStatus,
+    executedNodes,
+    lastCheckpointId,
+    state: initialState,
+    finalOutput: lastTextOutput,
+  };
+}

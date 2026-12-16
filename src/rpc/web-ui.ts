@@ -776,12 +776,19 @@ async function refreshInfo() {
     const fhEl = document.getElementById("meta-fast-health");
     if (fhEl) {
       const fh = info.fastModelHealth;
+      const cb = info.cerebellum;
       if (fh && fh.status === "error") {
         const cnt = fh.consecutiveFailures > 1 ? "×" + fh.consecutiveFailures : "";
         fhEl.textContent = "⚠ 小脑异常(" + (fh.shortReason || "异常") + cnt + ")";
         fhEl.title = fh.lastError || "小脑模型调用失败";
         fhEl.style.borderColor = fh.isFatal ? "var(--red)" : "var(--yellow)";
         fhEl.style.color = fh.isFatal ? "var(--red)" : "var(--yellow)";
+        fhEl.style.display = "inline-flex";
+      } else if (cb && cb.backpressureActive) {
+        fhEl.textContent = "⏳ 小脑P3背压(待办" + (cb.pendingJobs || 0) + ")";
+        fhEl.title = "规则拦截率 " + Math.round((cb.ruleHitRate || 0) * 100) + "% · 估算省 " + (cb.totalSavedTokens || 0) + " tok";
+        fhEl.style.borderColor = "var(--yellow)";
+        fhEl.style.color = "var(--yellow)";
         fhEl.style.display = "inline-flex";
       } else {
         fhEl.style.display = "none";

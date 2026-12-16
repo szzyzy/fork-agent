@@ -392,8 +392,10 @@ export async function runHeadlessPrintMode(
       modelCapabilities,
       budgetGuard,
       tools: rt.tools,
+      cwd: rt.config.cwd,
       writeGuardMode: rt.config.writeGuardMode,
       permissionMode: args.mode ?? "auto",
+      cerebellum: rt.cerebellum,
     });
 
     if (

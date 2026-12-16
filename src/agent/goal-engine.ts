@@ -10,6 +10,7 @@ import {
 } from "../snapshot/manager.ts";
 import type { ToolRegistry } from "../tools/types.ts";
 import type { BudgetGuard } from "./budget-guard.ts";
+import type { CerebellumHub } from "./cerebellum/index.ts";
 import { runContextPipeline } from "./context-pipeline.ts";
 import {
   analyzeErrorWithFastModel,
@@ -157,6 +158,8 @@ export interface GoalEngineOptions {
   client: LLMClient;
   model: string;
   fastModel: string;
+  /** 可选：统一小脑协作中枢（DoD 裁判经由 P2 通道执行并入账） */
+  cerebellum?: CerebellumHub;
   llmConfigured: boolean;
   systemPrompt: string;
   session: SessionTree;
@@ -693,6 +696,7 @@ async function executeGoalRoundsWithGuard(ctx: {
             finalReply: replyText,
             evidence: lastEvidence,
             verifyResults: lastVerifyResults,
+            cerebellum: opts.cerebellum,
             toolCallCount,
             signal: roundAbort.signal,
           });

@@ -28,7 +28,8 @@
     ↓
   cli/ · rpc/（终端 REPL / Headless / Web UI / JSON-RPC 接入层）
   ```
-- **核心能力正交解耦**：权限边界（`/mode` + `PermissionEngine`）、角色人设（`/prompt`）、单轮执行范式（`/pattern`：`react` / `plan-execute` / `reflexion` / 零幻觉 YAML `workflow`）、多轮自治目标（`/goal`）彼此正交独立，不强耦合嵌套。
+- **核心能力正交解耦**：权限边界（`/mode` + `PermissionEngine`）、角色人设（`/prompt`）、单轮执行范式（`/pattern`：`react` / `plan-execute` / `reflexion` / Graph 状态机 `workflow`）、多轮自治目标（`/goal`）彼此正交独立，不强耦合嵌套。
+- **外置 Graph 状态机内核（`src/agent/graph/`）**：将复杂任务控制流外置为 `State / Node / Edge / Router / Reducer / Checkpoint` 六大一等对象——节点内仍可运行局部 `runAgentLoop`（Harness 承载），并行波次中的写节点按“写能力 × 并发度”自动启用 `git worktree` 隔离防脏读与竞态，失败经受预算门控的 `feedback` 边回环或触发跨端 `Human Interrupt` 并落盘 `.forkagent/graphs/*.jsonl` 检查点（联动 `SnapshotManager` 支持 `resume` / `fork` 时间旅行）。
 - **B+C+D 三层正交感知触发架构**：通过插件自声明工具（`loop-tools-plugin` / `lsp-bridge`）+ `@spec` 契约自动识别 + 内置 SOP Skill（`spec-loop-delivery`），将能力从“人工记忆斜杠命令”演进为“AI 自主感知并调用闭环原语”。
 
 ### 4. 大小脑分层与自适应路由（Fast/Strong Brain + Model-Aware）

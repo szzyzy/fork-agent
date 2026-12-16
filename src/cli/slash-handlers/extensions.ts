@@ -7,6 +7,7 @@ import {
   loadPlan,
   updatePlanStatus,
 } from "../../agent/plan-store.ts";
+import type { CerebellumHub } from "../../agent/cerebellum/index.ts";
 import { learnSkillFromSession } from "../../agent/skill-learner.ts";
 import { getPromptCacheManager } from "../../llm/prompt-cache.ts";
 import { formatBytesCompact } from "../clipboard.ts";
@@ -207,19 +208,45 @@ export async function handleExtensionsSlashCommand(
         : `总结可复用 Skill (${isGlobal ? "全局" : "项目级"})`;
       console.log(`${ANSI.dim}🧠 [小脑提炼中] 正在${modeHint}...${ANSI.reset}`);
       try {
-        const res = await learnSkillFromSession({
-          client: ctx.getClient(),
-          fastModel: ctx.getFastModel(),
-          fallbackModel: ctx.getModel(),
-          messages: msgs,
-          cwd: cfg.cwd,
-          scope: isGlobal ? "global" : "project",
-          targetSkill,
-          activeSkillNames: activeNames,
-          topic: topic || undefined,
-          existingSkills: cfg.skills,
-          force: isForce,
-        });
+        const hub = ctx.plugins.getService<CerebellumHub>("cerebellum");
+        const runLearn = (clientArg = ctx.getClient(), fastArg = ctx.getFastModel()) =>
+          learnSkillFromSession({
+            client: clientArg,
+            fastModel: fastArg,
+            fallbackModel: ctx.getModel(),
+            messages: msgs,
+            cwd: cfg.cwd,
+            scope: isGlobal ? "global" : "project",
+            targetSkill,
+            activeSkillNames: activeNames,
+            topic: topic || undefined,
+            existingSkills: cfg.skills,
+            force: isForce,
+          });
+        let res: Awaited<ReturnType<typeof learnSkillFromSession>>;
+        if (hub) {
+          const hubRes = await hub.runAdhoc<
+            Awaited<ReturnType<typeof learnSkillFromSession>>
+          >({
+            id: "skill.learn",
+            priority: "P3",
+            degradePolicy: "fallback-main",
+            timeoutMs: 25_000,
+            execute: async (execCtx) => {
+              const out = await runLearn(execCtx.client, execCtx.model);
+              return {
+                value: out,
+                summary: `${out.updated ? "更新" : "新建"}技能 ${out.name}`,
+              };
+            },
+          });
+          if (!hubRes.ok || !hubRes.value) {
+            throw new Error(hubRes.error ?? "小脑技能提炼降级失败");
+          }
+          res = hubRes.value;
+        } else {
+          res = await runLearn();
+        }
         ctx.refreshConfigNow();
         const verb = res.updated ? "已增量更新旧技能" : "已学会新技能";
         const verifiedBadge = res.verified

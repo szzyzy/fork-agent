@@ -5,6 +5,7 @@ import {
   type PromptCacheWireTier,
 } from "../llm/prompt-cache.ts";
 import type { SessionTree } from "../session/tree.ts";
+import type { CerebellumHub } from "./cerebellum/index.ts";
 import { compactHistoryWithFastModel, type CompactResult } from "./compactor.ts";
 import { analyzeContextBudget } from "./context.ts";
 
@@ -93,6 +94,8 @@ export async function maybeAutoCompact(options: {
   maxTokens: number;
   compactThreshold: number;
   keepRecentMessages: number;
+  /** 可选：统一小脑协作中枢（启用时经由 P0 通道执行并记录真实省 Token ROI） */
+  cerebellum?: CerebellumHub;
   onBeforeCompact?: (info: {
     usedTokens: number;
     source: "api" | "estimate";
@@ -135,12 +138,47 @@ export async function maybeAutoCompact(options: {
   });
 
   try {
-    const result = await compactHistoryWithFastModel({
-      client: options.client,
-      fastModel: options.fastModel,
-      historyMessages: historyOnly,
-      keepRecentMessages: options.keepRecentMessages,
-    });
+    let result: CompactResult;
+    if (options.cerebellum) {
+      const res = await options.cerebellum.runAdhoc<CompactResult>({
+        id: "context.compact",
+        priority: "P0",
+        degradePolicy: "fallback-main",
+        timeoutMs: 25_000,
+        execute: async (execCtx) => {
+          const compactRes = await compactHistoryWithFastModel({
+            client: execCtx.client,
+            fastModel: execCtx.model,
+            historyMessages: historyOnly,
+            keepRecentMessages: options.keepRecentMessages,
+          });
+          const afterEst = analyzeContextBudget(
+            [
+              { role: "system", content: options.systemPrompt },
+              { role: "user", content: compactRes.summary },
+              ...compactRes.keptMessages,
+            ],
+            options.toolDefinitions,
+          ).totalTokens;
+          return {
+            value: compactRes,
+            estimatedSavedTokens: Math.max(0, win.tokens - afterEst),
+            summary: `压缩 ${compactRes.compactedCount} 条早期历史`,
+          };
+        },
+      });
+      if (!res.ok || !res.value) {
+        return { compacted: false, activeMessages };
+      }
+      result = res.value;
+    } else {
+      result = await compactHistoryWithFastModel({
+        client: options.client,
+        fastModel: options.fastModel,
+        historyMessages: historyOnly,
+        keepRecentMessages: options.keepRecentMessages,
+      });
+    }
     options.session.appendCompaction({
       summary: result.summary,
       compactedCount: result.compactedCount,

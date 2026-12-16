@@ -13,6 +13,7 @@ import { completeText } from "../llm/complete.ts";
 import { resolveHealthyFastModel } from "../llm/health.ts";
 import type { LLMClient } from "../llm/types.ts";
 import { runShellCommand } from "../tools/shell-exec.ts";
+import type { CerebellumHub } from "./cerebellum/index.ts";
 import {
   formatEvidenceForDodJudge,
   type VerifyCommandResult,
@@ -264,6 +265,8 @@ export async function evaluateGoalDoneCriteria(params: {
   verifyResults?: VerifyCommandResult[];
   toolCallCount?: number;
   signal?: AbortSignal;
+  /** 可选：统一小脑协作中枢（启用时经由 P2 fallback-main 通道执行并入账） */
+  cerebellum?: CerebellumHub;
 }): Promise<DodEvaluationResult> {
   if (params.doneCriteria.length === 0) {
     return { passed: true, missing: [] };
@@ -288,19 +291,7 @@ export async function evaluateGoalDoneCriteria(params: {
     `\n执行者最终汇报：\n${params.finalReply.slice(0, 3000)}`,
   ].join("\n");
 
-  try {
-    const evalModel = resolveHealthyFastModel(
-      params.client,
-      params.fastModel,
-      params.fallbackModel ?? params.fastModel,
-    );
-    const { text: raw } = await completeText({
-      client: params.client,
-      model: evalModel,
-      prompt,
-      temperature: 0,
-      signal: params.signal,
-    });
+  const parseDodReply = (raw: string): DodEvaluationResult => {
     const jsonMatch = raw.match(/\{[\s\S]*\}/);
     if (!jsonMatch) {
       return {
@@ -323,6 +314,57 @@ export async function evaluateGoalDoneCriteria(params: {
       return { passed: false, missing };
     }
     return { passed: true, missing: [] };
+  };
+
+  try {
+    if (params.cerebellum) {
+      const hubRes = await params.cerebellum.runAdhoc<DodEvaluationResult>(
+        {
+          id: "goal.dod",
+          priority: "P2",
+          degradePolicy: "fallback-main",
+          timeoutMs: 18_000,
+          execute: async (execCtx) => {
+            const { text: raw } = await completeText({
+              client: execCtx.client,
+              model: execCtx.model,
+              prompt,
+              temperature: 0,
+              signal: execCtx.signal,
+            });
+            const value = parseDodReply(raw);
+            return {
+              value,
+              summary: value.passed
+                ? `DoD 通过 (${params.doneCriteria.length} 项)`
+                : `缺 ${value.missing.length} 项验收标准`,
+            };
+          },
+        },
+        { signal: params.signal },
+      );
+      if (hubRes.ok && hubRes.value) return hubRes.value;
+      return {
+        passed: true,
+        missing: [],
+        degraded: true,
+        warning: `DoD 软验收降级（${hubRes.error ?? hubRes.source}），已放行`,
+      };
+    }
+
+    const evalModel = resolveHealthyFastModel(
+      params.client,
+      params.fastModel,
+      params.fallbackModel ?? params.fastModel,
+    );
+    const { text: raw } = await completeText({
+      client: params.client,
+      model: evalModel,
+      prompt,
+      temperature: 0,
+      signal: params.signal,
+    });
+    return parseDodReply(raw);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return {
