@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
+import { computeMyersLineDiff, type DiffOp } from "../text/diff.ts";
 import { getActiveTheme } from "./theme.ts";
 
 const ANSI = {
@@ -21,7 +22,6 @@ const ANSI = {
 };
 
 const MAX_DIFF_FILE_BYTES = 256 * 1024;
-const MAX_LCS_LINES = 400;
 
 export interface DiffRenderOptions {
   cwd?: string;
@@ -29,82 +29,11 @@ export interface DiffRenderOptions {
   contextLines?: number;
 }
 
-interface DiffOp {
-  kind: "same" | "del" | "add";
-  line: string;
-}
-
 /**
- * 轻量行级 diff（小文本走 LCS 精确对齐，超大文本退化为公共前后缀裁剪，保证 O(1)ms 零卡顿）
+ * 轻量行级 diff（复用底层 Myers O((N+M)D) 算法，大文件局部改动毫秒级精确对齐不退化）
  */
 export function computeLineDiff(beforeText: string, afterText: string): DiffOp[] {
-  const a = beforeText === "" ? [] : beforeText.split("\n");
-  const b = afterText === "" ? [] : afterText.split("\n");
-
-  let prefix = 0;
-  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) {
-    prefix++;
-  }
-  let suffix = 0;
-  while (
-    suffix < a.length - prefix &&
-    suffix < b.length - prefix &&
-    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
-  ) {
-    suffix++;
-  }
-
-  const midA = a.slice(prefix, a.length - suffix);
-  const midB = b.slice(prefix, b.length - suffix);
-  const ops: DiffOp[] = [];
-  for (let i = 0; i < prefix; i++) ops.push({ kind: "same", line: a[i]! });
-
-  if (midA.length <= MAX_LCS_LINES && midB.length <= MAX_LCS_LINES) {
-    ops.push(...lcsDiff(midA, midB));
-  } else {
-    for (const line of midA) ops.push({ kind: "del", line });
-    for (const line of midB) ops.push({ kind: "add", line });
-  }
-
-  for (let i = a.length - suffix; i < a.length; i++) {
-    ops.push({ kind: "same", line: a[i]! });
-  }
-  return ops;
-}
-
-function lcsDiff(a: string[], b: string[]): DiffOp[] {
-  const m = a.length;
-  const n = b.length;
-  const dp: Uint32Array[] = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
-  for (let i = m - 1; i >= 0; i--) {
-    const row = dp[i]!;
-    const nextRow = dp[i + 1]!;
-    for (let j = n - 1; j >= 0; j--) {
-      row[j] =
-        a[i] === b[j]
-          ? nextRow[j + 1]! + 1
-          : Math.max(nextRow[j]!, row[j + 1]!);
-    }
-  }
-  const out: DiffOp[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < m && j < n) {
-    if (a[i] === b[j]) {
-      out.push({ kind: "same", line: a[i]! });
-      i++;
-      j++;
-    } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
-      out.push({ kind: "del", line: a[i]! });
-      i++;
-    } else {
-      out.push({ kind: "add", line: b[j]! });
-      j++;
-    }
-  }
-  while (i < m) out.push({ kind: "del", line: a[i++]! });
-  while (j < n) out.push({ kind: "add", line: b[j++]! });
-  return out;
+  return computeMyersLineDiff(beforeText, afterText);
 }
 
 function renderMiniDiffBar(added: number, removed: number, width = 8): string {

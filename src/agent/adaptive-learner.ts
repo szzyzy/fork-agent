@@ -1,6 +1,11 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import {
+  computeHalfLifeDecay,
+  extractTextTerms,
+  jaccardSimilarity,
+} from "../text/search-primitives.ts";
 import type { SkillMeta } from "./skills.ts";
 
 export type SkillManualOverride = "pin" | "mute";
@@ -75,29 +80,9 @@ const MAX_KEYWORDS_PER_SKILL = 24;
 const MAX_ROUTE_SIGNATURES = 120;
 const HALF_LIFE_DAYS = 14;
 const UNDERFIT_COOLDOWN_MS = 7 * 24 * 3600 * 1000;
-const STOP_WORDS = new Set([
-  "的",
-  "了",
-  "是",
-  "在",
-  "我",
-  "你",
-  "他",
-  "帮我",
-  "一下",
-  "看看",
-  "用",
-  "skill",
-  "来做",
-  "这个",
-  "那个",
-  "the",
-  "and",
-  "for",
-  "with",
-  "this",
-  "that",
-]);
+const ROUTE_SIMILARITY_THRESHOLD = 0.45;
+const ROUTE_OVERLAP_THRESHOLD = 0.6;
+const ROUTE_MIN_SHARED_TERMS = 2;
 
 const ENV_MARKERS: Array<{ file: string; tag: string }> = [
   { file: "bun.lock", tag: "bun" },
@@ -124,26 +109,52 @@ export function detectCliEnvironment(cwd?: string): string[] {
   return [...tags].sort();
 }
 
-/** 从自然语言查询中提取稳定的中英文关键词特征 */
+/** 从自然语言查询中提取稳定的中英文关键词特征（英文词元 + 中文滑动 bigram，避免正则硬切跨词碎片化） */
 export function extractAdaptiveKeywords(text: string): string[] {
-  const lower = text.toLowerCase();
-  const raw = lower.match(/[a-z0-9_-]{2,}|[\u4e00-\u9fa5]{2,4}/g) ?? [];
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const tok of raw) {
-    if (STOP_WORDS.has(tok) || seen.has(tok)) continue;
-    seen.add(tok);
-    out.push(tok);
-    if (out.length >= 10) break;
-  }
-  return out;
+  return extractTextTerms(text, { maxTerms: 10 });
 }
 
 /** 生成用于快慢车道纠偏的轻量查询特征签名 */
 export function buildRouteSignature(query: string): string {
-  const keywords = extractAdaptiveKeywords(query).slice(0, 4).sort();
+  const keywords = extractAdaptiveKeywords(query).sort();
   if (keywords.length === 0) return "";
   return keywords.join("+");
+}
+
+function findMatchingRouteBiasRecord(
+  store: AdaptiveRoutingStoreData | null,
+  exactSig: string,
+  queryTerms: readonly string[],
+): RouteBiasRecord | null {
+  if (!store) return null;
+  const exact = store.routeSignatures[exactSig];
+  if (exact) return exact;
+  if (queryTerms.length < ROUTE_MIN_SHARED_TERMS) return null;
+
+  const querySet = new Set(queryTerms);
+  let bestRec: RouteBiasRecord | null = null;
+  let bestScore = 0;
+
+  for (const [sig, rec] of Object.entries(store.routeSignatures)) {
+    const sigTerms = sig.split("+").filter(Boolean);
+    if (sigTerms.length === 0) continue;
+    let shared = 0;
+    for (const t of sigTerms) {
+      if (querySet.has(t)) shared++;
+    }
+    if (shared < ROUTE_MIN_SHARED_TERMS) continue;
+    const jaccard = jaccardSimilarity(querySet, sigTerms);
+    const overlap = shared / Math.min(querySet.size, sigTerms.length);
+    const matched =
+      jaccard >= ROUTE_SIMILARITY_THRESHOLD ||
+      (shared >= 3 && overlap >= ROUTE_OVERLAP_THRESHOLD);
+    const score = Math.max(jaccard, overlap * 0.9);
+    if (matched && score > bestScore) {
+      bestScore = score;
+      bestRec = rec;
+    }
+  }
+  return bestRec;
 }
 
 function emptyStore(envTags: string[] = []): AdaptiveRoutingStoreData {
@@ -220,9 +231,7 @@ function saveStoreFile(filePath: string, data: AdaptiveRoutingStoreData): void {
 }
 
 function decayFactor(lastTs: number, nowMs: number): number {
-  if (!lastTs || lastTs <= 0) return 0.5;
-  const ageDays = Math.max(0, (nowMs - lastTs) / (24 * 3600 * 1000));
-  return Math.pow(0.5, ageDays / HALF_LIFE_DAYS);
+  return computeHalfLifeDecay(lastTs, nowMs, HALF_LIFE_DAYS);
 }
 
 function mergeSkillRecords(
@@ -416,10 +425,11 @@ export class AdaptiveLearner {
     return delta;
   }
 
-  /** 计算单个技能在当前项目与查询下的自适应加权分（项目层 2x + 全局层 1x + 环境栈匹配） */
-  scoreSkill(skill: SkillMeta, query = "", nowMs = Date.now()): number {
-    this.ensureLoaded();
-    const queryKeywords = query.trim() ? extractAdaptiveKeywords(query) : [];
+  private scoreSkillWithKeywords(
+    skill: SkillMeta,
+    queryKeywords: readonly string[],
+    nowMs: number,
+  ): number {
     let score = (skill.confidence ?? 1.0) * 10;
 
     // 冷启动 CLI 环境感知：描述或名称命中当前工作区技术栈特征时给予轻度加成
@@ -440,22 +450,35 @@ export class AdaptiveLearner {
       return -100;
     }
     if (projRec) {
-      score += this.scoreRecordDelta(projRec, queryKeywords, nowMs) * 2.0;
+      score += this.scoreRecordDelta(projRec, queryKeywords as string[], nowMs) * 2.0;
     }
     if (globRec) {
-      score += this.scoreRecordDelta(globRec, queryKeywords, nowMs) * 1.0;
+      score += this.scoreRecordDelta(globRec, queryKeywords as string[], nowMs) * 1.0;
     }
     return Number(score.toFixed(2));
   }
 
-  /** 按自适应权重对技能列表排序（不修改原数组） */
+  /** 计算单个技能在当前项目与查询下的自适应加权分（项目层 2x + 全局层 1x + 环境栈匹配） */
+  scoreSkill(skill: SkillMeta, query = "", nowMs = Date.now()): number {
+    this.ensureLoaded();
+    const queryKeywords = query.trim() ? extractAdaptiveKeywords(query) : [];
+    return this.scoreSkillWithKeywords(skill, queryKeywords, nowMs);
+  }
+
+  /** 按自适应权重对技能列表排序（不修改原数组，Schwartzian 预计算避免 sort 比较器内重复分词） */
   rankSkills(skills: SkillMeta[], query = "", nowMs = Date.now()): SkillMeta[] {
     this.ensureLoaded();
-    return [...skills].sort((a, b) => {
-      const diff = this.scoreSkill(b, query, nowMs) - this.scoreSkill(a, query, nowMs);
+    const queryKeywords = query.trim() ? extractAdaptiveKeywords(query) : [];
+    const scored = skills.map((skill) => ({
+      skill,
+      score: this.scoreSkillWithKeywords(skill, queryKeywords, nowMs),
+    }));
+    scored.sort((a, b) => {
+      const diff = b.score - a.score;
       if (Math.abs(diff) > 0.01) return diff;
-      return a.name.localeCompare(b.name);
+      return a.skill.name.localeCompare(b.skill.name);
     });
+    return scored.map((entry) => entry.skill);
   }
 
   private applyRouteOutcomeToStore(
@@ -491,11 +514,19 @@ export class AdaptiveLearner {
     }
   }
 
-  /** 记录单轮快慢车道真实执行结果（同步更新项目层与全局层） */
+  /** 记录单轮快慢车道真实执行结果（同步更新项目层与全局层；外部工具错误不误判为快车道欠拟合） */
   recordRouteOutcome(
     query: string,
     lane: "fast" | "slow",
-    outcome: { toolCalls: number; hadToolError: boolean; outputChars: number },
+    outcome: {
+      toolCalls: number;
+      hadToolError: boolean;
+      outputChars: number;
+      /** 区分外部环境/路径错误（external）与模型参数/能力欠拟合（model），避免误锁慢车道 */
+      toolErrorKind?: "model" | "external";
+      /** 快车道触发了自动升档（如只读权限不足或明确能力不足） */
+      escalated?: boolean;
+    },
     nowMs = Date.now(),
   ): void {
     const sig = buildRouteSignature(query);
@@ -507,7 +538,10 @@ export class AdaptiveLearner {
       outcome.toolCalls === 0 &&
       !outcome.hadToolError &&
       outcome.outputChars <= 600;
-    const isFastUnderfit = lane === "fast" && outcome.hadToolError;
+    const isFastUnderfit =
+      lane === "fast" &&
+      (outcome.escalated === true ||
+        (outcome.hadToolError && outcome.toolErrorKind !== "external"));
     if (!isSlowOverkill && !isFastUnderfit) return;
 
     this.applyRouteOutcomeToStore(
@@ -538,8 +572,10 @@ export class AdaptiveLearner {
     const sig = buildRouteSignature(query);
     if (!sig) return null;
     this.ensureLoaded();
+    const queryTerms = extractAdaptiveKeywords(query);
     const rec =
-      this.projectData?.routeSignatures[sig] ?? this.globalData.routeSignatures[sig];
+      findMatchingRouteBiasRecord(this.projectData, sig, queryTerms) ??
+      findMatchingRouteBiasRecord(this.globalData, sig, queryTerms);
     if (!rec) return null;
 
     const underfitActive =

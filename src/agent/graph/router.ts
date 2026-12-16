@@ -10,6 +10,33 @@ export interface RouteDecision {
   blockedFeedbacks: Array<{ edge: GraphEdgeDef; reason: string }>;
 }
 
+/** 预编译的图路由邻接表索引（避免每次路由评估重建 nodeById Map 并线性扫描全量 edges） */
+export interface GraphRouteIndex {
+  nodeById: Map<string, GraphNodeDef>;
+  outEdgesByNode: Map<string, GraphEdgeDef[]>;
+  feedbackEdgeKeys: Set<string>;
+}
+
+export function buildGraphRouteIndex(graph: GraphDef): GraphRouteIndex {
+  const nodeById = new Map<string, GraphNodeDef>();
+  const outEdgesByNode = new Map<string, GraphEdgeDef[]>();
+  const feedbackEdgeKeys = new Set<string>();
+
+  for (const n of graph.nodes) {
+    nodeById.set(n.id, n);
+    outEdgesByNode.set(n.id, []);
+  }
+  for (const e of graph.edges) {
+    const list = outEdgesByNode.get(e.from);
+    if (list) list.push(e);
+    else outEdgesByNode.set(e.from, [e]);
+    if (e.kind === "feedback") {
+      feedbackEdgeKeys.add(`${e.from}->${e.to}`);
+    }
+  }
+  return { nodeById, outEdgesByNode, feedbackEdgeKeys };
+}
+
 const DEFAULT_MAX_NODE_VISITS = 3;
 
 function checkFeedbackBudget(
@@ -62,9 +89,14 @@ export function evaluateOutgoingRoutes(
   sourceNode: GraphNodeDef,
   sourceOk: boolean,
   state: GraphState,
+  routeIndex?: GraphRouteIndex,
 ): RouteDecision {
-  const outgoing = graph.edges.filter((e) => e.from === sourceNode.id);
-  const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+  const outgoing = routeIndex
+    ? (routeIndex.outEdgesByNode.get(sourceNode.id) ?? [])
+    : graph.edges.filter((e) => e.from === sourceNode.id);
+  const nodeById = routeIndex
+    ? routeIndex.nodeById
+    : new Map(graph.nodes.map((n) => [n.id, n]));
   const activatedTargets: string[] = [];
   const blockedFeedbacks: Array<{ edge: GraphEdgeDef; reason: string }> = [];
   let reachedEnd = false;

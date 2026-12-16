@@ -15,6 +15,7 @@
  * 4. 有界低成本定时保活（每轮最多 3 次、仅对活跃路由生效、5/6 TTL 触发、maxTokens=1、连续 2 次未命中自动熔断、timer.unref()）。
  */
 
+import { createHash } from "node:crypto";
 import { createLogger } from "../logger.ts";
 import type {
   LLMClient,
@@ -164,6 +165,7 @@ const MIN_CALIBRATION_GAP_MS = 30_000;
 const MAX_CALIBRATION_GAP_MS = 2 * 60 * 60 * 1000;
 const MIN_OBSERVED_TTL_MS = 2 * 60 * 1000;
 const MAX_OBSERVED_TTL_MS = 60 * 60 * 1000;
+const DEFAULT_SHORT_MISS_CONFIRM_THRESHOLD = 2;
 
 export function parsePromptCacheTtlSetting(
   raw: unknown,
@@ -249,9 +251,30 @@ export function resolveCachePolicy(
   return PROMPT_CACHE_POLICIES.auto_prefix;
 }
 
-function computeToolSetSignature(tools: ToolDefinition[] | undefined): string {
+function canonicalizeJsonValue(val: unknown): unknown {
+  if (Array.isArray(val)) return val.map(canonicalizeJsonValue);
+  if (val && typeof val === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(val as Record<string, unknown>).sort()) {
+      out[key] = canonicalizeJsonValue((val as Record<string, unknown>)[key]);
+    }
+    return out;
+  }
+  return val;
+}
+
+/**
+ * 计算工具集规范化内容哈希（覆盖 name + description + parameters）：
+ * 相比仅拼接工具名，能精准感知 MCP / 插件参数 Schema 微调导致的前缀缓存失效。
+ */
+export function computeToolSetSignature(tools: ToolDefinition[] | undefined): string {
   if (!tools || tools.length === 0) return "";
-  return tools.map((t) => t.name).join(",");
+  const normalized = tools.map((t) => ({
+    name: t.name,
+    description: t.description,
+    parameters: canonicalizeJsonValue(t.parameters ?? {}),
+  }));
+  return createHash("sha1").update(JSON.stringify(normalized)).digest("hex");
 }
 
 /**
@@ -277,6 +300,9 @@ interface RouteCacheState {
   lastToolSignature: string | null;
   hitCount: number;
   missCount: number;
+  /** 抗噪确认计数：连续提前未命中达到阈值才下调 observedTtlMs，防单次路由抖动污染画像 */
+  pendingShortMissCount: number;
+  pendingShortMissMinGapMs: number | null;
   guaranteedUntil: number | null;
   lastTouchedAt: number | null;
   lastCachedTokens: number;
@@ -331,6 +357,8 @@ export interface PromptCacheManagerOptions {
   profileStore?: PromptCacheProfileStore;
   /** 可选自定义时钟（便于单测确定性推进时间） */
   nowFn?: () => number;
+  /** 提前未命中连续确认次数阈值（默认 2，防上游单次偶发抖动污染 TTL 画像） */
+  missConfirmThreshold?: number;
 }
 
 function defaultResolveRoute(model: string): PromptCacheRouteDescriptor {
@@ -356,6 +384,7 @@ export class PromptCacheManager {
   private readonly profileStore?: PromptCacheProfileStore;
   private readonly persistedProfiles: Record<string, PromptCacheRouteProfile>;
   private readonly nowFn: () => number;
+  private readonly missConfirmThreshold: number;
 
   private readonly routes = new Map<string, RouteCacheState>();
   private activeRouteKey: string | null = null;
@@ -374,6 +403,10 @@ export class PromptCacheManager {
     this.profileStore = opts?.profileStore;
     this.persistedProfiles = opts?.profileStore ? opts.profileStore.loadAll() : {};
     this.nowFn = opts?.nowFn ?? (() => Date.now());
+    this.missConfirmThreshold = Math.max(
+      1,
+      opts?.missConfirmThreshold ?? DEFAULT_SHORT_MISS_CONFIRM_THRESHOLD,
+    );
     this.sessionCacheKey = `forkagent-${Math.random().toString(36).slice(2, 10)}`;
   }
 
@@ -455,6 +488,8 @@ export class PromptCacheManager {
       slot.adaptiveUpgraded = false;
       slot.consecutiveMisses = 0;
       slot.mainConsecutiveMisses = 0;
+      slot.pendingShortMissCount = 0;
+      slot.pendingShortMissMinGapMs = null;
       slot.anomalyWarning = null;
       slot.disabledReason = null;
       slot.policy = resolveCachePolicy(slot.route);
@@ -521,6 +556,8 @@ export class PromptCacheManager {
       lastToolSignature: null,
       hitCount: saved?.hitCount ?? 0,
       missCount: saved?.missCount ?? 0,
+      pendingShortMissCount: 0,
+      pendingShortMissMinGapMs: null,
       guaranteedUntil: null,
       lastTouchedAt: null,
       lastCachedTokens: 0,
@@ -801,7 +838,7 @@ export class PromptCacheManager {
       }
     }
 
-    // 零成本被动实测校准：仅对隐式 auto_prefix 路由依据真实 (Δt, hit/miss) 自动收敛有效 TTL
+    // 零成本被动实测校准（抗噪连续确认 + EWMA 平滑）：仅对隐式 auto_prefix 路由依据真实 (Δt, hit/miss) 收敛有效 TTL
     let profileDirty = false;
     if (
       slot.policy.kind === "auto_prefix" &&
@@ -813,10 +850,21 @@ export class PromptCacheManager {
         const currentEst = slot.observedTtlMs ?? resolveInitialAutoPrefixTtlMs(slot.route);
         if (cachedInputTokens > 0) {
           slot.hitCount++;
-          if (slot.observedTtlMs === null || gapMs > slot.observedTtlMs) {
+          slot.pendingShortMissCount = 0;
+          slot.pendingShortMissMinGapMs = null;
+          const clampedGap = Math.min(
+            MAX_OBSERVED_TTL_MS,
+            Math.max(MIN_OBSERVED_TTL_MS, gapMs),
+          );
+          if (slot.observedTtlMs === null) {
+            slot.observedTtlMs = clampedGap;
+            slot.effectiveTtlMs = slot.observedTtlMs;
+            slot.calibrated = true;
+            profileDirty = true;
+          } else if (clampedGap > slot.observedTtlMs) {
             slot.observedTtlMs = Math.min(
               MAX_OBSERVED_TTL_MS,
-              Math.max(MIN_OBSERVED_TTL_MS, gapMs),
+              Math.round(slot.observedTtlMs * 0.4 + clampedGap * 0.6),
             );
             slot.effectiveTtlMs = slot.observedTtlMs;
             slot.calibrated = true;
@@ -824,19 +872,35 @@ export class PromptCacheManager {
           }
         } else if (hadPriorCache && gapMs < currentEst) {
           slot.missCount++;
-          slot.observedTtlMs = Math.max(
-            MIN_OBSERVED_TTL_MS,
-            Math.floor(gapMs * 0.85),
-          );
-          slot.effectiveTtlMs = slot.observedTtlMs;
-          slot.calibrated = true;
-          profileDirty = true;
-          log.info("被动实测发现隐式缓存提前过期，已自动收紧路由有效 TTL", {
-            provider: slot.route.provider,
-            model: slot.route.model,
-            gapSec: Math.round(gapMs / 1000),
-            calibratedTtlSec: Math.round(slot.observedTtlMs / 1000),
-          });
+          slot.pendingShortMissCount++;
+          slot.pendingShortMissMinGapMs =
+            slot.pendingShortMissMinGapMs === null
+              ? gapMs
+              : Math.min(slot.pendingShortMissMinGapMs, gapMs);
+          if (slot.pendingShortMissCount >= this.missConfirmThreshold) {
+            const candidate = Math.max(
+              MIN_OBSERVED_TTL_MS,
+              Math.floor(slot.pendingShortMissMinGapMs * 0.85),
+            );
+            slot.observedTtlMs =
+              slot.observedTtlMs === null
+                ? candidate
+                : Math.max(
+                    MIN_OBSERVED_TTL_MS,
+                    Math.round(slot.observedTtlMs * 0.3 + candidate * 0.7),
+                  );
+            slot.effectiveTtlMs = slot.observedTtlMs;
+            slot.calibrated = true;
+            slot.pendingShortMissCount = 0;
+            slot.pendingShortMissMinGapMs = null;
+            profileDirty = true;
+            log.info("连续被动实测确认隐式缓存提前过期，已平滑收紧路由有效 TTL", {
+              provider: slot.route.provider,
+              model: slot.route.model,
+              gapSec: Math.round(gapMs / 1000),
+              calibratedTtlSec: Math.round(slot.observedTtlMs / 1000),
+            });
+          }
         }
       }
     }
@@ -916,6 +980,8 @@ export class PromptCacheManager {
       slot.lastPromptTokens = 0;
       slot.keepaliveUsed = 0;
       slot.mainConsecutiveMisses = 0;
+      slot.pendingShortMissCount = 0;
+      slot.pendingShortMissMinGapMs = null;
       slot.anomalyWarning = null;
       slot.lastToolSignature = null;
       slot.lastReplayOptions = null;

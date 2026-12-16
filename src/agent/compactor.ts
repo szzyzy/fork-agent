@@ -3,7 +3,7 @@ import { isFastModelFatallyUnhealthy } from "../llm/health.ts";
 import type { LLMClient, Message } from "../llm/types.ts";
 import { formatCompactionBoundaryMessage } from "../session/compaction-format.ts";
 import { tryParseToolArgsObject } from "../tools/types.ts";
-import { analyzeContextBudget } from "./context.ts";
+import { analyzeContextBudget, estimateTokens } from "./context.ts";
 
 export { formatCompactionBoundaryMessage };
 
@@ -20,6 +20,8 @@ export interface CompactOptions {
   /** 不含 system 的当前活跃分支消息 */
   historyMessages: Message[];
   keepRecentMessages?: number;
+  /** 可选：保留区 Token 预算上限（避免最近几条包含超大工具输出时压缩后仍撑爆窗口） */
+  keepRecentTokenBudget?: number;
   focusHint?: string;
   timeoutMs?: number;
 }
@@ -33,28 +35,81 @@ export interface CompactResult {
   durationMs: number;
 }
 
+function estimateSingleMessageTokens(m: Message): number {
+  let tokens = 4 + estimateTokens(m.content);
+  if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
+    for (const tc of m.toolCalls) {
+      tokens += 6 + estimateTokens(tc.name) + estimateTokens(tc.arguments);
+    }
+  }
+  return tokens;
+}
+
 /**
  * 安全切分待压缩消息与保留消息：
  * 关键规则：绝不能把 `assistant(toolCalls)` 与紧随其后的 `role: "tool"` 从中间劈断，
  * 否则后续发给 OpenAI/DeepSeek/GLM API 会报 400（孤立 tool 消息）。
- * 1. 优先向前回退到干净的 `user` 消息起点；
- * 2. 若处于超长单轮多步工具链（仅首条为 `user`，后跟数十步 `assistant(toolCalls)+tool`），
+ * 1. 支持按「最大消息数 + 可选 Token 预算」双约束确定保留起点（防最近几条含超大工具输出导致压缩失效）；
+ * 2. 优先向前回退到干净的 `user` 消息起点；
+ * 3. 若处于超长单轮多步工具链（仅首条为 `user`，后跟数十步 `assistant(toolCalls)+tool`），
  *    回退到最近的非 `tool`（即 `assistant`）边界，避免长单轮任务完全无法压缩撑爆窗口。
  */
 export function splitForCompaction(
   historyMessages: Message[],
   keepRecentMessages = 6,
+  options?: { keepRecentTokenBudget?: number },
 ): CompactionSplit {
-  if (historyMessages.length <= keepRecentMessages) {
+  const tokenBudget = options?.keepRecentTokenBudget;
+  const hasTokenBudget =
+    typeof tokenBudget === "number" && Number.isFinite(tokenBudget) && tokenBudget > 0;
+
+  if (!hasTokenBudget && historyMessages.length <= keepRecentMessages) {
+    return { toCompact: [], toKeep: [...historyMessages] };
+  }
+  if (historyMessages.length <= 1) {
     return { toCompact: [], toKeep: [...historyMessages] };
   }
 
-  const targetCut = Math.max(0, historyMessages.length - keepRecentMessages);
+  let targetCut = Math.max(0, historyMessages.length - keepRecentMessages);
+
+  if (hasTokenBudget) {
+    // 从尾部向前累计保留区 Token，在不超过 keepRecentMessages 条与 tokenBudget 的前提下尽可能多保留近期上下文
+    let accTokens = 0;
+    let keptCount = 0;
+    let budgetCut = historyMessages.length;
+    for (let i = historyMessages.length - 1; i >= 0; i--) {
+      if (keptCount >= keepRecentMessages) break;
+      const msgTokens = estimateSingleMessageTokens(historyMessages[i]!);
+      if (keptCount > 0 && accTokens + msgTokens > tokenBudget) {
+        break;
+      }
+      accTokens += msgTokens;
+      keptCount++;
+      budgetCut = i;
+    }
+    targetCut = Math.max(targetCut, budgetCut);
+  }
 
   // 1) 优先向前回退至干净的 user 边界
   let cutIdx = targetCut;
   while (cutIdx > 0 && historyMessages[cutIdx]!.role !== "user") {
     cutIdx--;
+  }
+
+  // 若配置了 Token 预算且回退到 user 导致保留区严重超预算，则允许在干净的 assistant 边界切分
+  if (hasTokenBudget && cutIdx < targetCut) {
+    const keptTokensAtUser = historyMessages
+      .slice(cutIdx)
+      .reduce((sum, m) => sum + estimateSingleMessageTokens(m), 0);
+    if (keptTokensAtUser > tokenBudget * 1.5) {
+      let assistantCut = targetCut;
+      while (assistantCut > 0 && historyMessages[assistantCut]!.role === "tool") {
+        assistantCut--;
+      }
+      if (assistantCut > cutIdx) {
+        cutIdx = assistantCut;
+      }
+    }
   }
 
   // 2) 若整段都是同一轮 user 触发的长工具链，则退而对齐到不劈断 tool_calls/tool 组的 assistant 边界
@@ -179,28 +234,46 @@ function extractCompactionLedger(messages: Message[]): CompactionLedger {
 }
 
 /**
- * 构造喂给小脑压缩器的高保真转录稿（首尾双锚点 + 确定性文件/报错账本）：
- * 解决原先单纯 `.slice(-16_000)` 在超长会话中直接切丢首轮用户原始需求与上一轮 `<context_compaction>` 摘要的“二次压缩失忆”缺陷。
+ * 构造喂给小脑压缩器的高保真转录稿（首尾双锚点 + 中段高价值消息抽样 + 确定性文件/报错账本）：
+ * 按完整消息边界分配预算，避免固定字符硬切腰斩单条关键决策或报错。
  */
 export function formatMessagesForCompactor(messages: Message[]): string {
   const ledger = extractCompactionLedger(messages);
-  const chunks: string[] = [];
-  for (const m of messages) {
-    switch (m.role) {
-      case "user":
-        chunks.push(`[USER]\n${m.content.slice(0, 1400)}`);
-        break;
-      case "assistant": {
-        const calls =
-          m.toolCalls && m.toolCalls.length > 0
-            ? ` (calls: ${m.toolCalls.map((c) => `${c.name}(${c.arguments.slice(0, 120)})`).join(", ")})`
-            : "";
-        chunks.push(`[ASSISTANT${calls}]\n${m.content.slice(0, 1200)}`);
-        break;
-      }
-      case "tool":
-        chunks.push(`[TOOL:${m.name}]\n${m.content.slice(0, 600)}`);
-        break;
+  const formattedChunks: Array<{ idx: number; text: string; highPriority: boolean }> = [];
+  for (let idx = 0; idx < messages.length; idx++) {
+    const m = messages[idx]!;
+    if (m.role === "user") {
+      formattedChunks.push({
+        idx,
+        text: `[USER]\n${m.content.slice(0, 1400)}`,
+        highPriority: true,
+      });
+      continue;
+    }
+    if (m.role === "assistant") {
+      const calls =
+        m.toolCalls && m.toolCalls.length > 0
+          ? ` (calls: ${m.toolCalls.map((c) => `${c.name}(${c.arguments.slice(0, 120)})`).join(", ")})`
+          : "";
+      formattedChunks.push({
+        idx,
+        text: `[ASSISTANT${calls}]\n${m.content.slice(0, 1200)}`,
+        highPriority: Boolean(m.content.trim()),
+      });
+      continue;
+    }
+    if (m.role === "tool") {
+      const trimmed = m.content.trim();
+      const isErr =
+        trimmed.startsWith("Error:") ||
+        trimmed.startsWith("错误:") ||
+        trimmed.startsWith("⛔") ||
+        /^exit_code=(?!0\b)\d+/.test(trimmed);
+      formattedChunks.push({
+        idx,
+        text: `[TOOL:${m.name}]\n${m.content.slice(0, 600)}`,
+        highPriority: isErr,
+      });
     }
   }
 
@@ -219,14 +292,55 @@ export function formatMessagesForCompactor(messages: Message[]): string {
       ? `[客观执行账本]\n${ledgerLines.join("\n")}\n\n`
       : "";
 
-  const fullText = chunks.join("\n\n");
+  const fullText = formattedChunks.map((c) => c.text).join("\n\n");
   if (ledgerBlock.length + fullText.length <= MAX_TRANSCRIPT_CHARS) {
     return `${ledgerBlock}${fullText}`;
   }
 
-  const headPart = fullText.slice(0, HEAD_ANCHOR_CHARS);
-  const tailPart = fullText.slice(-TAIL_TRAJECTORY_CHARS);
-  return `${ledgerBlock}${headPart}\n\n... [中段对话已由上方客观账本归纳] ...\n\n${tailPart}`;
+  // 按消息边界组装：首锚点（前序压缩与初始目标）+ 尾锚点（近期轨迹）+ 中段高优先级消息（用户指令/报错）
+  const bodyBudget = Math.max(2000, MAX_TRANSCRIPT_CHARS - ledgerBlock.length - 120);
+  const headBudget = Math.min(HEAD_ANCHOR_CHARS, Math.floor(bodyBudget * 0.28));
+  const tailBudget = Math.min(TAIL_TRAJECTORY_CHARS, Math.floor(bodyBudget * 0.58));
+
+  const picked = new Set<number>();
+  let usedChars = 0;
+
+  let headChars = 0;
+  for (const c of formattedChunks) {
+    if (headChars + c.text.length > headBudget && picked.size > 0) break;
+    picked.add(c.idx);
+    headChars += c.text.length + 2;
+    usedChars += c.text.length + 2;
+  }
+
+  let tailChars = 0;
+  for (let i = formattedChunks.length - 1; i >= 0; i--) {
+    const c = formattedChunks[i]!;
+    if (picked.has(c.idx)) break;
+    if (tailChars + c.text.length > tailBudget && tailChars > 0) break;
+    picked.add(c.idx);
+    tailChars += c.text.length + 2;
+    usedChars += c.text.length + 2;
+  }
+
+  for (const c of formattedChunks) {
+    if (picked.has(c.idx) || !c.highPriority) continue;
+    if (usedChars + c.text.length > bodyBudget) continue;
+    picked.add(c.idx);
+    usedChars += c.text.length + 2;
+  }
+
+  const ordered = formattedChunks.filter((c) => picked.has(c.idx));
+  const rendered: string[] = [];
+  let prevIdx = -1;
+  for (const c of ordered) {
+    if (prevIdx !== -1 && c.idx > prevIdx + 1) {
+      rendered.push(`... [已省略 ${c.idx - prevIdx - 1} 条中段消息，详见上方客观账本] ...`);
+    }
+    rendered.push(c.text);
+    prevIdx = c.idx;
+  }
+  return `${ledgerBlock}${rendered.join("\n\n")}`;
 }
 
 export function buildFallbackSummary(messages: Message[]): string {
@@ -293,6 +407,7 @@ export async function compactHistoryWithFastModel(
   const { toCompact, toKeep } = splitForCompaction(
     options.historyMessages,
     keepRecent,
+    { keepRecentTokenBudget: options.keepRecentTokenBudget },
   );
 
   if (toCompact.length === 0) {

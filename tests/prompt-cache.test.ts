@@ -526,7 +526,20 @@ describe("Prompt Cache 自动探测、被动 TTL 自校准、400 降级与跨会
       expect(mgr1.getSnapshot().effectiveTtlMs).toBe(TTL_MS["15m"]);
       expect(mgr1.getSnapshot().calibrated).toBe(false);
 
-      // 间隔 6m 却返回 0 命中（提前过期）-> 自动收紧为 6m * 0.85 = 306_000ms 并落盘
+      // 第 1 次间隔 6m 返回 0 命中（单次偶发抖动）-> 抗噪保护不立即污染画像
+      now += 6 * 60 * 1000;
+      nextCached = 0;
+      await drain(
+        observed1.streamChat({
+          model: "deepseek-chat",
+          messages: MULTI_TURN_MESSAGES,
+          tools: [SAMPLE_TOOL],
+        }),
+      );
+      expect(mgr1.getSnapshot().calibrated).toBe(false);
+      expect(mgr1.getSnapshot().effectiveTtlMs).toBe(TTL_MS["15m"]);
+
+      // 第 2 次间隔 6m 再次返回 0 命中（连续确认提前过期）-> 自动收紧为 6m * 0.85 = 306_000ms 并落盘
       now += 6 * 60 * 1000;
       nextCached = 0;
       await drain(

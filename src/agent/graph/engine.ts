@@ -10,7 +10,11 @@ import {
   type GraphFnRegistry,
   type ReducerRegistry,
 } from "./reducers.ts";
-import { evaluateOutgoingRoutes } from "./router.ts";
+import {
+  buildGraphRouteIndex,
+  evaluateOutgoingRoutes,
+  type GraphRouteIndex,
+} from "./router.ts";
 import type {
   GraphCheckpointRecord,
   GraphDef,
@@ -145,17 +149,37 @@ async function runNodeWithRetry(
   return lastOutcome!;
 }
 
+const MAX_CHECKPOINT_STEP_OUTPUT_CHARS = 32_768;
+
+/**
+ * 为 Checkpoint 持久化构造有界状态副本：
+ * 对超长单步 output（>32KB）做头尾保真裁剪，防止长工作流每波次重复落盘数十 MB 冗余日志导致 SSD 写入放大。
+ */
+function cloneStateForCheckpoint(state: GraphState): GraphState {
+  const cloned = structuredClone(state);
+  for (const step of Object.values(cloned.steps)) {
+    if (step.output.length > MAX_CHECKPOINT_STEP_OUTPUT_CHARS) {
+      const head = step.output.slice(0, 16_384);
+      const tail = step.output.slice(-12_288);
+      const omitted = step.output.length - head.length - tail.length;
+      step.output = `${head}\n... [checkpoint 省略 ${omitted} 字符以抑制写盘放大] ...\n${tail}`;
+    }
+  }
+  return cloned;
+}
+
 function collectDownstreamDataNodes(
-  graph: GraphDef,
+  routeIndex: GraphRouteIndex,
   startNodeId: string,
 ): Set<string> {
   const visited = new Set<string>([startNodeId]);
   const queue: string[] = [startNodeId];
   while (queue.length > 0) {
     const cur = queue.shift()!;
-    for (const e of graph.edges) {
+    const outEdges = routeIndex.outEdgesByNode.get(cur) ?? [];
+    for (const e of outEdges) {
       if (e.kind === "feedback" || e.to === "__end__") continue;
-      if (e.from !== cur || visited.has(e.to)) continue;
+      if (visited.has(e.to)) continue;
       visited.add(e.to);
       queue.push(e.to);
     }
@@ -196,7 +220,8 @@ export async function* runGraphEngine(
     };
   }
 
-  const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+  const routeIndex = buildGraphRouteIndex(graph);
+  const nodeById = routeIndex.nodeById;
   // 计算每个节点的所有 data 边上游集合
   const dataDeps = new Map<string, Set<string>>();
   for (const n of graph.nodes) dataDeps.set(n.id, new Set());
@@ -246,7 +271,7 @@ export async function* runGraphEngine(
       completedNodeIds: [...completedNodes],
       nextReadyNodes: [...nextReady],
       status,
-      state: structuredClone(initialState),
+      state: cloneStateForCheckpoint(initialState),
       workspaceSnapshotId: snapshotId,
       createdAt: new Date().toISOString(),
     };
@@ -312,12 +337,13 @@ export async function* runGraphEngine(
       runnableNodes.push(node);
     }
 
-    // 2. 并发执行本波次所有就绪节点（每个节点读取同一波次的只读状态快照）
+    // 2. 并发执行本波次所有就绪节点（多节点并发波次使用只读快照隔离；单节点波次免多余深拷贝）
     if (runnableNodes.length > 0) {
-      const stateSnapshot = structuredClone(initialState);
+      const stateView =
+        runnableNodes.length > 1 ? structuredClone(initialState) : initialState;
       const settled = await Promise.all(
         runnableNodes.map((node) =>
-          runNodeWithRetry(node, stateSnapshot, waveCtx, executeNode, signal),
+          runNodeWithRetry(node, stateView, waveCtx, executeNode, signal),
         ),
       );
       waveOutcomes.push(...settled);
@@ -372,6 +398,7 @@ export async function* runGraphEngine(
         node,
         outcome.update.stepResult.ok,
         initialState,
+        routeIndex,
       );
 
       for (const blocked of route.blockedFeedbacks) {
@@ -399,15 +426,12 @@ export async function* runGraphEngine(
       }
 
       for (const targetId of route.activatedTargets) {
-        const isFeedbackEdge = graph.edges.some(
-          (e) =>
-            e.from === node.id &&
-            e.to === targetId &&
-            e.kind === "feedback",
+        const isFeedbackEdge = routeIndex.feedbackEdgeKeys.has(
+          `${node.id}->${targetId}`,
         );
         if (isFeedbackEdge) {
           // 环回边精确复位 targetId 及所有 data 边可达下游节点，保留未受影响的并行只读支路完成态
-          const toReset = collectDownstreamDataNodes(graph, targetId);
+          const toReset = collectDownstreamDataNodes(routeIndex, targetId);
           for (const resetId of toReset) {
             completedNodes.delete(resetId);
             activatedUpstream.delete(resetId);

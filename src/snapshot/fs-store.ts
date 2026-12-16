@@ -2,6 +2,7 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -9,6 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { formatUnifiedPatch } from "../text/diff.ts";
 import {
   fingerprintFiles,
   scanWorkspace,
@@ -70,31 +72,19 @@ function isBinary(buf: Buffer): boolean {
   return false;
 }
 
-/** 极简 unified diff：整文件替换式（非 git 目录只求可读，不求最小化 hunk） */
 function renderSimplePatch(
   rel: string,
   oldText: string | null,
   newText: string | null,
 ): string {
-  const oldLines = oldText === null ? [] : oldText.split("\n");
-  const newLines = newText === null ? [] : newText.split("\n");
-  const head = [
-    `--- ${oldText === null ? "/dev/null" : `a/${rel}`}`,
-    `+++ ${newText === null ? "/dev/null" : `b/${rel}`}`,
-    `@@ -${oldText === null ? 0 : 1},${oldLines.length} +${newText === null ? 0 : 1},${newLines.length} @@`,
-  ];
-  const body = [
-    ...oldLines.map((l) => `-${l}`),
-    ...newLines.map((l) => `+${l}`),
-  ];
-  return [...head, ...body].join("\n");
+  return formatUnifiedPatch(rel, oldText, newText, 3);
 }
 
 /**
- * 文件副本后端（非 git 目录兜底）。
- *
- * 仅对「发生变化」的文件做副本，manifest.json 记录相对路径 → 大小/mtime/内容哈希，
- * 还原时按 manifest 反向拷贝并删除目标点不存在的文件。
+ * 内容寻址对象池后端（CAS, Content-Addressed Storage，非 git 目录兜底）：
+ * - 所有文件内容按 SHA-1 去重存入 `<snapshotDir>/objects/<h[0..1]>/<hash>`，相同内容跨快照只写盘 1 次；
+ * - 每次快照目录 `<snapshotId>/` 仅落盘轻量 `manifest.json`，彻底消除未变文件的全量物理拷贝，大幅降低 SSD 写入放大（TBW）；
+ * - 100% 向后兼容旧版 `<snapshotId>/files/<rel>` 物理副本目录的读取与还原。
  */
 export class FsSnapshotStore implements SnapshotStore {
   readonly backend = "fs" as const;
@@ -112,16 +102,38 @@ export class FsSnapshotStore implements SnapshotStore {
     return fingerprintFiles(scanWorkspace(this.root, this.excludes));
   }
 
-  private copyInto(id: string, files: ScannedFile[]): string {
-    const dirPath = join(this.snapshotDir, id);
-    const dest = filesDir(this.root, this.relDirPath(id));
-    for (const f of files) {
-      const from = join(this.root, f.rel);
-      const to = join(dest, f.rel);
-      mkdirSync(dirname(to), { recursive: true });
-      copyFileSync(from, to);
+  private objectsRoot(): string {
+    return join(this.snapshotDir, "objects");
+  }
+
+  private casBlobPath(hash: string): string {
+    const prefix = hash.slice(0, 2) || "00";
+    return join(this.objectsRoot(), prefix, hash);
+  }
+
+  /** 将文件内容存入共享 CAS 对象池（若同哈希对象已存在则 0 磁盘写入直接复用） */
+  private storeBlobIfAbsent(hash: string, srcAbsPath: string): void {
+    const dest = this.casBlobPath(hash);
+    if (existsSync(dest)) return;
+    mkdirSync(dirname(dest), { recursive: true });
+    copyFileSync(srcAbsPath, dest);
+  }
+
+  /** 按优先级解析快照内文件实体：优先共享 CAS 对象池，兼容回退旧版 files/ 目录 */
+  private resolveSnapshotFilePath(
+    dirPath: string | undefined,
+    rel: string,
+    meta: ManifestFile,
+  ): string | null {
+    if (meta.hash) {
+      const casPath = this.casBlobPath(meta.hash);
+      if (existsSync(casPath)) return casPath;
     }
-    return dirPath;
+    if (dirPath) {
+      const legacyPath = join(filesDir(this.root, dirPath), rel);
+      if (existsSync(legacyPath)) return legacyPath;
+    }
+    return null;
   }
 
   /** 快照目录相对工作区根的路径（存进 entry.dirPath，跨机器/跨目录依然可定位） */
@@ -142,57 +154,50 @@ export class FsSnapshotStore implements SnapshotStore {
 
     const currentRel = new Set(files.map((f) => f.rel));
     const stats: SnapshotStats = { added: 0, modified: 0, deleted: 0 };
-    const toCopy: ScannedFile[] = [];
     const manifest: Manifest = { id, createdAt: Date.now(), files: {} };
 
     for (const f of files) {
       const prev = parent ? parentFiles[f.rel] : undefined;
-      if (!prev) {
-        if (parent) stats.added++;
-        toCopy.push(f);
-      } else if (prev.size !== f.size || prev.mtimeMs !== f.mtimeMs) {
-        stats.modified++;
-        toCopy.push(f);
+      const srcAbs = join(this.root, f.rel);
+      const isUnchanged = Boolean(
+        prev && prev.size === f.size && prev.mtimeMs === f.mtimeMs && prev.hash,
+      );
+
+      let hash: string;
+      if (isUnchanged && prev) {
+        hash = prev.hash;
+        // 仅当共享 CAS 对象缺失时（如从旧版 files/ 迁移过渡期）补存一次，正常增量 0 读 0 写
+        if (!existsSync(this.casBlobPath(hash))) {
+          const fallbackSrc =
+            parent?.dirPath && existsSync(join(filesDir(this.root, parent.dirPath), f.rel))
+              ? join(filesDir(this.root, parent.dirPath), f.rel)
+              : srcAbs;
+          if (existsSync(fallbackSrc)) {
+            this.storeBlobIfAbsent(hash, fallbackSrc);
+          }
+        }
+      } else {
+        if (!prev) {
+          if (parent) stats.added++;
+        } else {
+          stats.modified++;
+        }
+        hash = sha1File(srcAbs);
+        this.storeBlobIfAbsent(hash, srcAbs);
       }
-      const unchangedHash =
-        prev && prev.size === f.size && prev.mtimeMs === f.mtimeMs
-          ? prev.hash
-          : null;
+
       manifest.files[f.rel] = {
         size: f.size,
         mtimeMs: f.mtimeMs,
-        hash: unchangedHash ?? sha1File(join(this.root, f.rel)),
+        hash,
       };
     }
     for (const rel of Object.keys(parentFiles)) {
       if (!currentRel.has(rel)) stats.deleted++;
     }
 
-    if (toCopy.length === 0 && !parent) {
-      // 首次快照且工作区为空：仍然记录一个空基准点
-    }
-
     const relDirPath = this.relDirPath(id);
-    mkdirSync(join(this.root, relDirPath, "files"), { recursive: true });
-    // 首次全量、后续仅复制变化文件；未复制的文件复用父快照中的副本
-    this.copyInto(id, toCopy);
-    for (const rel of Object.keys(manifest.files)) {
-      const target = join(filesDir(this.root, relDirPath), rel);
-      if (existsSync(target)) continue;
-      const parentCopy = parent?.dirPath
-        ? join(filesDir(this.root, parent.dirPath), rel)
-        : null;
-      if (parentCopy && existsSync(parentCopy)) {
-        mkdirSync(dirname(target), { recursive: true });
-        copyFileSync(parentCopy, target);
-      } else {
-        const src = join(this.root, rel);
-        if (existsSync(src)) {
-          mkdirSync(dirname(target), { recursive: true });
-          copyFileSync(src, target);
-        }
-      }
-    }
+    mkdirSync(join(this.root, relDirPath), { recursive: true });
     writeFileSync(
       manifestPath(this.root, relDirPath),
       `${JSON.stringify(manifest, null, 2)}\n`,
@@ -248,13 +253,12 @@ export class FsSnapshotStore implements SnapshotStore {
       if (!status) continue;
       files.push({ path: rel, status });
 
-      const readOld =
-        prev && from?.dirPath
-          ? join(filesDir(this.root, from.dirPath), rel)
-          : null;
+      const readOld = prev
+        ? this.resolveSnapshotFilePath(from?.dirPath, rel, prev)
+        : null;
       const readNew = next
-        ? to?.dirPath
-          ? join(filesDir(this.root, to.dirPath), rel)
+        ? to
+          ? this.resolveSnapshotFilePath(to.dirPath, rel, next)
           : join(this.root, rel)
         : null;
       const oldBuf = readOld && existsSync(readOld) ? readFileSync(readOld) : null;
@@ -294,7 +298,6 @@ export class FsSnapshotStore implements SnapshotStore {
 
     const current = scanWorkspace(this.root, this.excludes);
     const currentMap = new Map(current.map((f) => [f.rel, f]));
-    const srcDir = filesDir(this.root, target.dirPath);
     let restored = 0;
     let deleted = 0;
     const paths: string[] = [];
@@ -302,8 +305,8 @@ export class FsSnapshotStore implements SnapshotStore {
     for (const [rel, meta] of Object.entries(manifest.files)) {
       const cur = currentMap.get(rel);
       if (cur && cur.size === meta.size && cur.mtimeMs === meta.mtimeMs) continue;
-      const src = join(srcDir, rel);
-      if (!existsSync(src)) continue;
+      const src = this.resolveSnapshotFilePath(target.dirPath, rel, meta);
+      if (!src || !existsSync(src)) continue;
       const dest = join(this.root, rel);
       mkdirSync(dirname(dest), { recursive: true });
       copyFileSync(src, dest);
@@ -333,6 +336,54 @@ export class FsSnapshotStore implements SnapshotStore {
     } catch {
       // 忽略
     }
+    this.gcUnreferencedObjects();
+  }
+
+  /**
+   * 回收 CAS 对象池中不再被任何现存快照 manifest 引用的孤立对象，避免磁盘空间无限增长。
+   */
+  gcUnreferencedObjects(): number {
+    const objRoot = this.objectsRoot();
+    if (!existsSync(objRoot) || !existsSync(this.snapshotDir)) return 0;
+
+    const liveHashes = new Set<string>();
+    try {
+      for (const entry of readdirSync(this.snapshotDir, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name === "objects") continue;
+        const manifestFile = join(this.snapshotDir, entry.name, "manifest.json");
+        if (!existsSync(manifestFile)) continue;
+        try {
+          const parsed = JSON.parse(readFileSync(manifestFile, "utf-8")) as Manifest;
+          for (const meta of Object.values(parsed.files ?? {})) {
+            if (meta?.hash) liveHashes.add(meta.hash);
+          }
+        } catch {
+          // 忽略损坏 manifest
+        }
+      }
+    } catch {
+      return 0;
+    }
+
+    let removed = 0;
+    try {
+      for (const bucket of readdirSync(objRoot, { withFileTypes: true })) {
+        if (!bucket.isDirectory()) continue;
+        const bucketDir = join(objRoot, bucket.name);
+        for (const obj of readdirSync(bucketDir, { withFileTypes: true })) {
+          if (!obj.isFile() || liveHashes.has(obj.name)) continue;
+          try {
+            unlinkSync(join(bucketDir, obj.name));
+            removed++;
+          } catch {
+            // 忽略并发删除
+          }
+        }
+      }
+    } catch {
+      // 忽略
+    }
+    return removed;
   }
 }
 

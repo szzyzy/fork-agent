@@ -42,7 +42,55 @@ const DOOM_LOOP_WINDOW = 12;
 
 export interface ToolCallWave {
   readOnly: boolean;
+  /** true 表示波次内所有调用虽含写操作但文件路径互不相交，可安全并发执行 */
+  parallelSafe?: boolean;
   calls: ToolCall[];
+}
+
+const FILE_SCOPED_TOOLS = new Set(["read", "write", "edit", "batch_read"]);
+
+function normalizeWavePath(raw: string): string {
+  return raw.trim().replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\.\//, "");
+}
+
+/**
+ * 提取文件级工具的目标路径集合；返回 null 表示该工具具备全局作用域（如 bash/grep/未知自定义工具），需走屏障隔离。
+ */
+function extractCallFilePaths(call: ToolCall): Set<string> | null {
+  if (!FILE_SCOPED_TOOLS.has(call.name)) return null;
+  const parsed = tryParseToolArgsObject(call.arguments);
+  if (!parsed) return null;
+  const out = new Set<string>();
+  const single =
+    typeof parsed.path === "string"
+      ? parsed.path
+      : typeof parsed.file_path === "string"
+        ? parsed.file_path
+        : "";
+  if (single.trim()) {
+    out.add(normalizeWavePath(single));
+  }
+  if (Array.isArray(parsed.paths)) {
+    for (const item of parsed.paths) {
+      if (typeof item === "string" && item.trim()) out.add(normalizeWavePath(item));
+    }
+  }
+  if (Array.isArray(parsed.files)) {
+    for (const item of parsed.files) {
+      if (item && typeof item === "object" && typeof (item as { path?: unknown }).path === "string") {
+        const fp = (item as { path: string }).path;
+        if (fp.trim()) out.add(normalizeWavePath(fp));
+      }
+    }
+  }
+  return out.size > 0 ? out : null;
+}
+
+function hasPathOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  for (const p of a) {
+    if (b.has(p)) return true;
+  }
+  return false;
 }
 
 /**
@@ -68,25 +116,67 @@ export function isToolCallReadOnly(
 }
 
 /**
- * 波次屏障调度切分（Wave-Barrier Partitioning）：
+ * 路径感知波次屏障调度切分（Path-Aware Wave-Barrier Partitioning）：
  * - 连续只读调用合并为同一并发波次（Read-Only Wave）；
- * - 任意写/有副作用调用独立成为单元素屏障波次（Mutating Barrier），严格保证前后读写因果序。
+ * - 带明确文件路径的读写调用（read/write/edit/batch_read）若与当前波次已有文件路径完全无交集，
+ *   可安全合并为 `parallelSafe: true` 并发波次（如同时编辑互不相关的 a.ts 与 b.ts，或读 a.ts 同时写 b.ts）；
+ * - 存在同路径冲突，或遇到全局作用域写工具（如非只读 bash / 未知写工具），严格切分独立屏障波次保因果序。
  */
 export function partitionToolCallWaves(
   calls: ToolCall[],
   tools: ToolRegistry,
 ): ToolCallWave[] {
-  const waves: ToolCallWave[] = [];
+  const waves: Array<{
+    wave: ToolCallWave;
+    /** 当前波次内所有调用是否均具备明确文件路径；null 表示包含全局作用域工具 */
+    scopedPaths: Set<string> | null;
+    hasWrite: boolean;
+  }> = [];
+
   for (const call of calls) {
     const ro = isToolCallReadOnly(call, tools);
+    const callPaths = extractCallFilePaths(call);
     const prev = waves[waves.length - 1];
-    if (ro && prev?.readOnly) {
-      prev.calls.push(call);
-    } else {
-      waves.push({ readOnly: ro, calls: [call] });
+
+    // 1. 连续纯只读波次：无条件合并
+    if (ro && prev && prev.wave.readOnly && !prev.hasWrite) {
+      prev.wave.calls.push(call);
+      if (prev.scopedPaths && callPaths) {
+        for (const p of callPaths) prev.scopedPaths.add(p);
+      } else {
+        prev.scopedPaths = null;
+      }
+      continue;
     }
+
+    // 2. 路径级无冲突并发：双方均有明确文件路径且完全不相交（如 read A + edit B 或 edit A + edit B）
+    if (
+      prev &&
+      prev.scopedPaths !== null &&
+      callPaths !== null &&
+      !hasPathOverlap(prev.scopedPaths, callPaths)
+    ) {
+      prev.wave.calls.push(call);
+      prev.wave.readOnly = prev.wave.readOnly && ro;
+      prev.wave.parallelSafe = true;
+      prev.hasWrite = prev.hasWrite || !ro;
+      for (const p of callPaths) prev.scopedPaths.add(p);
+      continue;
+    }
+
+    // 3. 否则开启新波次（有冲突或全局屏障）
+    waves.push({
+      wave: {
+        readOnly: ro,
+        ...(ro ? { parallelSafe: true } : {}),
+        calls: [call],
+      },
+      scopedPaths: callPaths ? new Set(callPaths) : null,
+      hasWrite: !ro,
+    });
   }
-  return waves;
+
+  return waves.map((w) => w.wave);
 }
 
 async function runWithBoundedConcurrency<T, R>(
@@ -113,6 +203,51 @@ async function runWithBoundedConcurrency<T, R>(
     }),
   );
   return results;
+}
+
+function canonicalizeJson(val: unknown): unknown {
+  if (Array.isArray(val)) return val.map(canonicalizeJson);
+  if (val && typeof val === "object") {
+    const sorted: Record<string, unknown> = {};
+    for (const k of Object.keys(val as Record<string, unknown>).sort()) {
+      sorted[k] = canonicalizeJson((val as Record<string, unknown>)[k]);
+    }
+    return sorted;
+  }
+  return val;
+}
+
+/**
+ * 归一化工具参数 JSON（递归按 key 排序），防止仅因字段顺序或空白差异逃逸 doom_loop 死循环检测。
+ */
+export function canonicalizeToolArguments(rawArgs: string): string {
+  const parsed = tryParseToolArgsObject(rawArgs);
+  if (!parsed) return rawArgs.trim();
+  try {
+    return JSON.stringify(canonicalizeJson(parsed));
+  } catch {
+    return rawArgs.trim();
+  }
+}
+
+/**
+ * 提取抗动态耗时/时间戳干扰的输出指纹（用于 no_progress 信息增益检测）：
+ * 剥离 ANSI 码、时间戳、毫秒/秒耗时与 UUID，避免 `bun test` 反复报同一错但耗时微变逃逸空转检测。
+ */
+export function extractOutputProgressFingerprint(
+  toolName: string,
+  trimmedOut: string,
+): string {
+  const normalized = trimmedOut
+    .replace(/\x1b\[[0-9;]*m/g, "")
+    .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, "<ts>")
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "<uuid>")
+    .replace(/\b\d+(?:\.\d+)?\s*(?:ms|s)\b/g, "<dur>")
+    .replace(/\s+/g, " ")
+    .trim();
+  const head = normalized.slice(0, 256);
+  const tail = normalized.length > 256 ? normalized.slice(-256) : "";
+  return `${toolName}::${head}::${tail}::${normalized.length}`;
 }
 
 /**
@@ -355,10 +490,10 @@ export async function* runAgentLoop(
     step: number,
     stepOutcomes: Array<{ call: ToolCall; result: ToolResult }>,
   ): typeof earlyStop => {
-    // 1. 重复调用检测（doom_loop）：完全相同的 tool + args 在近窗内出现 >= 阈值（覆盖 A-A-A 与 A-B-A-B 交替死循环）
+    // 1. 重复调用检测（doom_loop）：规范化后的 tool + args 在近窗内出现 >= 阈值（覆盖 A-A-A、A-B-A-B 与 JSON 键乱序变体）
     if (doomLoopThreshold > 0) {
       for (const { call } of stepOutcomes) {
-        const sig = `${call.name}::${call.arguments.trim()}`;
+        const sig = `${call.name}::${canonicalizeToolArguments(call.arguments)}`;
         recentCallSigs.push(sig);
         if (recentCallSigs.length > DOOM_LOOP_WINDOW) {
           recentCallSigs.shift();
@@ -410,7 +545,7 @@ export async function* runAgentLoop(
       }
       const trimmedOut = result.output.trim();
       if (!isEmptyOrNoMatchOutput(trimmedOut)) {
-        const outFp = `${call.name}::${trimmedOut.slice(0, 512)}::${trimmedOut.length}`;
+        const outFp = extractOutputProgressFingerprint(call.name, trimmedOut);
         if (!seenOutputFingerprints.has(outFp)) {
           seenOutputFingerprints.add(outFp);
           hasProgress = true;
@@ -592,8 +727,8 @@ export async function* runAgentLoop(
         prepared.push({ call, blockedReason });
       }
 
-      // 3b. 执行当前波次（只读波次按 maxParallelTools 有界并发；写屏障波次单元素串行）
-      const waveConcurrency = wave.readOnly ? maxParallelTools : 1;
+      // 3b. 执行当前波次（只读或路径无冲突波次按 maxParallelTools 有界并发；冲突/全局写屏障单元素串行）
+      const waveConcurrency = wave.readOnly || wave.parallelSafe ? maxParallelTools : 1;
       cacheMgr?.setInFlightTool(true);
       let executed: Array<{
         call: ToolCall;

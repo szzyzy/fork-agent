@@ -1,8 +1,9 @@
 import { readFileSync } from "node:fs";
 import { completeText } from "../llm/complete.ts";
-import type { AdaptiveLearner } from "./adaptive-learner.ts";
 import { isFastModelFatallyUnhealthy } from "../llm/health.ts";
 import type { LLMClient } from "../llm/types.ts";
+import { scoreBm25Documents } from "../text/search-primitives.ts";
+import type { AdaptiveLearner } from "./adaptive-learner.ts";
 import { parseSkillFrontmatter, type SkillMeta } from "./skills.ts";
 
 export type SkillRouterMode = "auto" | "always" | "off";
@@ -78,28 +79,9 @@ export function extractInlineSkillMentions(
 }
 
 /**
- * 零依赖中英文混合分词（英文按词、中文按二元切片 bigram），用于毫秒级本地粗筛
- */
-function tokenize(text: string): string[] {
-  const lower = text.toLowerCase();
-  const tokens = new Set<string>();
-
-  for (const m of lower.matchAll(/[a-z0-9][a-z0-9_-]{1,}/g)) {
-    tokens.add(m[0]);
-  }
-
-  for (const m of lower.matchAll(/[\u4e00-\u9fff]{2,}/g)) {
-    const seg = m[0];
-    for (let i = 0; i < seg.length - 1; i++) {
-      tokens.add(seg.slice(i, i + 2));
-    }
-  }
-
-  return [...tokens];
-}
-
-/**
- * 第一阶段：0ms 本地关键词粗筛（从海量 Skills 中挑出最相关的 Top-K 候选给小脑）
+ * 第一阶段：0ms 本地 BM25 粗筛（从海量 Skills 中挑出最相关的 Top-K 候选给小脑）：
+ * - name 字段 3x 权重 + description 字段 1x 权重，自动做 IDF 降权与描述长度归一化；
+ * - 显式名称命中与 AdaptiveLearner 历史偏好叠加排序。
  */
 export function prefilterSkills(
   skills: SkillMeta[],
@@ -115,20 +97,25 @@ export function prefilterSkills(
   }
 
   const lowerQuery = query.toLowerCase();
-  const queryTokens = tokenize(query);
+  const bm25Scores = scoreBm25Documents(
+    autoRoutable.map((skill) => ({
+      id: skill.name,
+      fields: [
+        { text: skill.name, weight: 3.0 },
+        { text: skill.description, weight: 1.0 },
+      ],
+    })),
+    query,
+  );
 
   const scored = autoRoutable.map((skill) => {
     const nameLower = skill.name.toLowerCase();
-    const descLower = skill.description.toLowerCase();
-    let score = adaptiveLearner ? adaptiveLearner.scoreSkill(skill, query) * 0.25 : 0;
+    let score =
+      (bm25Scores.get(skill.name) ?? 0) +
+      (adaptiveLearner ? adaptiveLearner.scoreSkill(skill, query) * 0.25 : 0);
 
     if (lowerQuery.includes(nameLower)) {
       score += 100;
-    }
-
-    for (const tok of queryTokens) {
-      if (nameLower.includes(tok)) score += 3;
-      if (descLower.includes(tok)) score += 1;
     }
 
     return { skill, score };

@@ -30,6 +30,8 @@ export interface FileIndexEntry {
   symbols: CodeSymbol[];
   imports: Array<{ line: number; source: string; text: string }>;
   lines: string[];
+  /** 词法剥离字符串与注释后的代码行（供 brace 统计与 find_references 零重复扫描复用） */
+  codeLines: string[];
 }
 
 const SUPPORTED_EXTS = new Set([
@@ -106,25 +108,37 @@ function maskSfcNonScriptLines(rawLines: string[]): string[] {
   return out;
 }
 
+interface LexState {
+  inBlockComment: boolean;
+  inTemplate: boolean;
+  /** 模板插值 `${ ... }` 的嵌套花括号深度栈 */
+  templateExprBraceDepths: number[];
+}
+
+function createLexState(): LexState {
+  return {
+    inBlockComment: false,
+    inTemplate: false,
+    templateExprBraceDepths: [],
+  };
+}
+
 /**
- * 剥离单行中的字符串字面量与行注释（用于精确统计花括号深度和跳过字符串内误匹配）
+ * 跨行词法剥离器（支持块注释、单/双引号字符串、跨行模板字符串及 `${...}` 嵌套插值）：
+ * 彻底避免多行模板字符串中的 `{` / `}` 污染花括号深度或误触发符号引用匹配。
  */
-function stripStringsAndComments(
-  line: string,
-  inBlockComment: boolean,
-): { code: string; inBlockComment: boolean } {
+function stripStringsAndComments(line: string, state: LexState): string {
   let out = "";
   let i = 0;
-  let block = inBlockComment;
-  let quote: '"' | "'" | "`" | null = null;
+  let quote: '"' | "'" | null = null;
 
   while (i < line.length) {
     const ch = line[i]!;
     const next = line[i + 1];
 
-    if (block) {
+    if (state.inBlockComment) {
       if (ch === "*" && next === "/") {
-        block = false;
+        state.inBlockComment = false;
         i += 2;
       } else {
         i++;
@@ -135,12 +149,34 @@ function stripStringsAndComments(
     if (quote) {
       if (ch === "\\") {
         i += 2;
-      } else if (ch === quote) {
-        quote = null;
-        i++;
-      } else {
-        i++;
+        continue;
       }
+      if (ch === quote) {
+        quote = null;
+      }
+      i++;
+      continue;
+    }
+
+    if (state.inTemplate) {
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        state.inTemplate = false;
+        out += " ";
+        i++;
+        continue;
+      }
+      if (ch === "$" && next === "{") {
+        state.inTemplate = false;
+        state.templateExprBraceDepths.push(0);
+        out += " ";
+        i += 2;
+        continue;
+      }
+      i++;
       continue;
     }
 
@@ -148,48 +184,93 @@ function stripStringsAndComments(
       break;
     }
     if (ch === "/" && next === "*") {
-      block = true;
+      state.inBlockComment = true;
       i += 2;
       continue;
     }
-    if (ch === '"' || ch === "'" || ch === "`") {
+    if (ch === '"' || ch === "'") {
       quote = ch;
       out += " ";
       i++;
       continue;
     }
+    if (ch === "`") {
+      state.inTemplate = true;
+      out += " ";
+      i++;
+      continue;
+    }
+
+    if (state.templateExprBraceDepths.length > 0) {
+      const topIdx = state.templateExprBraceDepths.length - 1;
+      if (ch === "{") {
+        state.templateExprBraceDepths[topIdx]!++;
+        out += ch;
+        i++;
+        continue;
+      }
+      if (ch === "}") {
+        if (state.templateExprBraceDepths[topIdx] === 0) {
+          state.templateExprBraceDepths.pop();
+          state.inTemplate = true;
+          out += " ";
+          i++;
+          continue;
+        }
+        state.templateExprBraceDepths[topIdx]!--;
+        out += ch;
+        i++;
+        continue;
+      }
+    }
+
     out += ch;
     i++;
   }
-  return { code: out, inBlockComment: block };
+  return out;
 }
 
-function findBraceBlockEnd(
-  codeLines: string[],
-  startIdx: number,
-): number {
-  let depth = 0;
-  let sawOpen = false;
-  for (let i = startIdx; i < codeLines.length; i++) {
+/**
+ * 单次 O(N) 线性栈扫描预计算每行花括号块的闭合行号（1-based）：
+ * 若同行存在多个 `{`（如参数默认对象 `fn(a = {}) {`），自动取最远闭合行，避免把参数对象误当函数体结束。
+ */
+function buildBraceEndTable(codeLines: string[]): Int32Array {
+  const table = new Int32Array(codeLines.length).fill(-1);
+  const openStack: number[] = [];
+
+  for (let i = 0; i < codeLines.length; i++) {
     const line = codeLines[i]!;
     for (let j = 0; j < line.length; j++) {
       const ch = line[j]!;
       if (ch === "{") {
-        depth++;
-        sawOpen = true;
-      } else if (ch === "}") {
-        depth--;
-        if (sawOpen && depth <= 0) {
-          return i + 1;
+        openStack.push(i);
+      } else if (ch === "}" && openStack.length > 0) {
+        const openLine = openStack.pop()!;
+        const endLine = i + 1;
+        if (endLine > table[openLine]!) {
+          table[openLine] = endLine;
         }
       }
     }
-    // 单行无花括号语句（如 type Foo = string; 或短 const）
-    if (!sawOpen && i >= startIdx + 2) {
-      return startIdx + 1;
-    }
   }
-  return sawOpen ? codeLines.length : startIdx + 1;
+
+  // 未闭合的花括号块安全兜底到文件末尾
+  for (const openLine of openStack) {
+    table[openLine] = codeLines.length;
+  }
+  return table;
+}
+
+function findBraceBlockEnd(
+  braceEndTable: Int32Array,
+  startIdx: number,
+): number {
+  const maxProbe = Math.min(braceEndTable.length - 1, startIdx + 2);
+  for (let i = startIdx; i <= maxProbe; i++) {
+    const endLine = braceEndTable[i]!;
+    if (endLine !== -1) return endLine;
+  }
+  return startIdx + 1;
 }
 
 function findPythonBlockEnd(lines: string[], startIdx: number): number {
@@ -273,19 +354,19 @@ export function indexFileContent(
         });
       }
     }
-    return { relPath, mtimeMs, size, symbols, imports, lines };
+    const pyCodeLines = lines.map((raw) => raw.replace(/#.*$/, ""));
+    return { relPath, mtimeMs, size, symbols, imports, lines, codeLines: pyCodeLines };
   }
 
   // C-family / Brace-delimited languages: TS/JS/Vue/Svelte/Go/Rust/Java
   const isSfc = ext === ".vue" || ext === ".svelte";
   const effectiveLines = isSfc ? maskSfcNonScriptLines(lines) : lines;
   const codeLines: string[] = [];
-  let inBlock = false;
+  const lexState = createLexState();
   for (const line of effectiveLines) {
-    const stripped = stripStringsAndComments(line, inBlock);
-    codeLines.push(stripped.code);
-    inBlock = stripped.inBlockComment;
+    codeLines.push(stripStringsAndComments(line, lexState));
   }
+  const braceEndTable = buildBraceEndTable(codeLines);
 
   let braceDepth = 0;
   const classStack: Array<{ name: string; endLine: number; depth: number }> = [];
@@ -336,7 +417,7 @@ export function indexFileContent(
           kind: trimmed.startsWith("func (") ? "method" : "function",
           exported: /^[A-Z]/.test(name),
           startLine: i + 1,
-          endLine: findBraceBlockEnd(codeLines, i),
+          endLine: findBraceBlockEnd(braceEndTable, i),
           signature: trimmed.replace(/\s*\{\s*$/, "").slice(0, 100),
         });
       } else if (mType) {
@@ -348,7 +429,7 @@ export function indexFileContent(
           kind,
           exported: /^[A-Z]/.test(name),
           startLine: i + 1,
-          endLine: findBraceBlockEnd(codeLines, i),
+          endLine: findBraceBlockEnd(braceEndTable, i),
           signature: trimmed.replace(/\s*\{\s*$/, "").slice(0, 100),
         });
       }
@@ -365,7 +446,7 @@ export function indexFileContent(
           kind: "function",
           exported: Boolean(rsFn[1]),
           startLine: i + 1,
-          endLine: findBraceBlockEnd(codeLines, i),
+          endLine: findBraceBlockEnd(braceEndTable, i),
           signature: trimmed.replace(/\s*\{\s*$/, "").slice(0, 100),
         });
       } else if (rsType) {
@@ -376,7 +457,7 @@ export function indexFileContent(
           kind: rsType[2] as SymbolKind,
           exported: Boolean(rsType[1]),
           startLine: i + 1,
-          endLine: findBraceBlockEnd(codeLines, i),
+          endLine: findBraceBlockEnd(braceEndTable, i),
           signature: trimmed.replace(/\s*\{\s*$/, "").slice(0, 100),
         });
       }
@@ -416,12 +497,12 @@ export function indexFileContent(
             kind: "function",
             exported: Boolean(fnMatch[1]),
             startLine: i + 1,
-            endLine: findBraceBlockEnd(codeLines, i),
+            endLine: findBraceBlockEnd(braceEndTable, i),
             signature: trimmed.replace(/\s*\{\s*$/, "").slice(0, 100),
           });
         } else if (clsMatch) {
           const name = clsMatch[2]!;
-          const endLine = findBraceBlockEnd(codeLines, i);
+          const endLine = findBraceBlockEnd(braceEndTable, i);
           symbols.push({
             name,
             qualifiedName: name,
@@ -440,7 +521,7 @@ export function indexFileContent(
             kind: "interface",
             exported: Boolean(ifaceMatch[1]),
             startLine: i + 1,
-            endLine: findBraceBlockEnd(codeLines, i),
+            endLine: findBraceBlockEnd(braceEndTable, i),
             signature: trimmed.replace(/\s*\{\s*$/, "").slice(0, 100),
           });
         } else if (typeMatch) {
@@ -451,7 +532,7 @@ export function indexFileContent(
             kind: "type",
             exported: Boolean(typeMatch[1]),
             startLine: i + 1,
-            endLine: findBraceBlockEnd(codeLines, i),
+            endLine: findBraceBlockEnd(braceEndTable, i),
             signature: trimmed.slice(0, 100),
           });
         } else if (enumMatch) {
@@ -462,7 +543,7 @@ export function indexFileContent(
             kind: "enum",
             exported: Boolean(enumMatch[1]),
             startLine: i + 1,
-            endLine: findBraceBlockEnd(codeLines, i),
+            endLine: findBraceBlockEnd(braceEndTable, i),
             signature: trimmed.replace(/\s*\{\s*$/, "").slice(0, 100),
           });
         } else if (constMatch) {
@@ -474,7 +555,7 @@ export function indexFileContent(
             kind: isArrowFn ? "function" : "const",
             exported: true,
             startLine: i + 1,
-            endLine: findBraceBlockEnd(codeLines, i),
+            endLine: findBraceBlockEnd(braceEndTable, i),
             signature: trimmed.replace(/\s*\{\s*$/, "").slice(0, 100),
           });
         }
@@ -491,7 +572,7 @@ export function indexFileContent(
             kind: "method",
             exported: !trimmed.startsWith("private "),
             startLine: i + 1,
-            endLine: findBraceBlockEnd(codeLines, i),
+            endLine: findBraceBlockEnd(braceEndTable, i),
             signature: trimmed.replace(/\s*\{\s*$/, "").slice(0, 100),
           });
         }
@@ -504,7 +585,7 @@ export function indexFileContent(
     }
   }
 
-  return { relPath, mtimeMs, size, symbols, imports, lines };
+  return { relPath, mtimeMs, size, symbols, imports, lines, codeLines };
 }
 
 function getOrIndexFile(absPath: string, rootCwd: string): FileIndexEntry | null {
@@ -517,6 +598,9 @@ function getOrIndexFile(absPath: string, rootCwd: string): FileIndexEntry | null
     if (!st.isFile() || st.size > 1024 * 1024) return null;
     const cached = fileIndexCache.get(normalizedAbs);
     if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      // 真 LRU：命中时刷新节点至队尾，防止高频热点文件被 FIFO 误淘汰
+      fileIndexCache.delete(normalizedAbs);
+      fileIndexCache.set(normalizedAbs, cached);
       return cached.relPath === relPath ? cached : { ...cached, relPath };
     }
     const content = readFileSync(normalizedAbs, "utf-8");
@@ -795,14 +879,12 @@ export function createFindReferencesTool(): Tool {
           }
         }
 
-        let inBlock = false;
         for (let i = 0; i < e.lines.length; i++) {
           const raw = e.lines[i]!;
-          const stripped = stripStringsAndComments(raw, inBlock);
-          inBlock = stripped.inBlockComment;
+          const code = e.codeLines[i] ?? raw;
           const lineNo = i + 1;
           if (defLines.has(lineNo) || impLines.has(lineNo)) continue;
-          if (!wordRe.test(stripped.code)) continue;
+          if (!wordRe.test(code)) continue;
 
           const enclosing = findEnclosingSymbol(e.symbols, lineNo);
           const scope = enclosing ? ` (in ${enclosing.qualifiedName})` : "";

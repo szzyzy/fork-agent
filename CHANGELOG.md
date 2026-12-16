@@ -1,6 +1,23 @@
 # Changelog
 
 ## [2026-12-16]
+### 优化
+- **P0 核心算法架构级重构（零依赖文本原语、中文记忆检索、AST-lite 词法/LRU、抗噪 Cache 校准与自适应路由泛化）**（`src/text/search-primitives.ts`、`src/memory/store.ts`、`src/tools/code-index.ts`、`src/llm/prompt-cache.ts`、`src/agent/adaptive-learner.ts`、`tests/p0-algorithms.test.ts`、`tests/prompt-cache.test.ts`）：
+  - **统一底层文本检索与相似度原语层（`src/text/search-primitives.ts`）**：抽离零依赖的中英文混合分词（英文词元 + 中文滑动 2-gram + 停用词过滤）、Jaccard/字符 2-gram 融合相似度、数值指纹提取、查询词元覆盖度打分与指数时间半衰期衰减原语，供 `memory/`、`agent/`、`tools/` 无环复用；
+  - **长期记忆检索引擎与近重复去重升级（`src/memory/store.ts`）**：FTS5 虚拟表自动升级至 SQLite 原生 `trigram` 分词器（旧 `unicode61` 库无损自动迁移，不支持环境回退 `unicode61`），结合多词 LIKE 补充召回、中英文词元覆盖度重排与 30 天时间半衰期衰减；写入去重升级为「精确匹配 + 相似度 ≥0.78 近重复合并（数值指纹不同不误合并，自动合并标签并集）」；
+  - **AST-lite 代码索引引擎升级（`src/tools/code-index.ts`）**：词法剥离器升级为跨行状态机，完整支持多行模板字符串（`` `...` ``）与 `${...}` 嵌套插值，杜绝模板内花括号污染 `braceDepth`；花括号闭合范围改为单次 `O(N)` 线性栈预计算表（兼容参数默认对象 `{}`）+ `O(1)` 查表；缓存项复用剥离后的 `codeLines` 消除 `find_references` 二次词法扫描，并将 `fileIndexCache` 升级为真 LRU；
+  - **Prompt Cache 抗噪 TTL 校准与工具 Schema 规范化哈希（`src/llm/prompt-cache.ts`）**：隐式前缀 TTL 被动校准由单样本硬覆盖升级为「连续 2 次提前未命中确认 + EWMA 平滑收敛」，防止单次上游路由抖动污染持久化画像；`computeToolSetSignature` 升级为规范化 JSON（`name + description + parameters`）SHA-1 哈希，精准感知工具参数变更导致的前缀缓存失效；
+  - **自适应学习器特征与路由偏置算法升级（`src/agent/adaptive-learner.ts`）**：复用底层 bigram 分词替代原正则硬切 2~4 字；`getRouteBias` 从精确签名碰撞升级为「精确命中 + Jaccard/重叠系数相似查询泛化匹配」；`recordRouteOutcome` 区分外部工具错误（`toolErrorKind: "external"`）与真实升档欠拟合（`escalated`）防误锁慢车道；`rankSkills` 改为 Schwartzian 预计算排序消除重复分词。
+- **P1 核心算法体验与精度升级（Token 估算校准、Compactor 预算切分、AgentLoop 规范化护栏/路径并发与 BM25 技能粗筛）**（`src/agent/{context,compactor,loop,skill-router}.ts`、`src/text/search-primitives.ts`、`tests/p1-algorithms.test.ts`）：
+  - **代码与 JSON Schema Token 估算校准（`src/agent/context.ts`）**：`estimateTokens` 对 ASCII 代码/JSON 语法符号（`/1.8`）、空白（`/3.5`）与字母数字（`/4.0`）分级加权，消除密集代码与 Tool Schema 25%~35% 的系统性低估；
+  - **Compactor Token 预算切分与消息边界抽样（`src/agent/compactor.ts`）**：`splitForCompaction` 支持可选 `keepRecentTokenBudget` 双约束（在绝不劈断 `assistant(toolCalls)+tool` 组的前提下防止末尾超大工具输出撑爆保留区）；`formatMessagesForCompactor` 改为按完整消息边界组装首尾锚点与中段高优先级报错/用户指令，不再字符硬切腰斩单条消息；
+  - **AgentLoop 规范化指纹与路径感知波次调度（`src/agent/loop.ts`）**：`doom_loop` 引入 `canonicalizeToolArguments`（递归按 key 排序）防 JSON 键乱序逃逸；`no_progress` 引入 `extractOutputProgressFingerprint` 剥离 ANSI/时间戳/耗时/UUID 防动态日志干扰；`partitionToolCallWaves` 升级为路径粒度无冲突并发（互不冲突的 `read`/`write`/`edit`/`batch_read` 合并为 `parallelSafe` 波次，同路径或全局写操作严格保序屏障）；
+  - **零依赖多字段 BM25 技能粗筛（`src/text/search-primitives.ts`、`src/agent/skill-router.ts`）**：在底层文本原语层新增 `scoreBm25Documents`（平滑 IDF + 文档长度归一化），`prefilterSkills` 改用多字段 BM25（`name` 3x / `description` 1x）消除长描述与高频通用词霸榜。
+- **P2 磁盘 IO 写入放大（SSD TBW）治理与复杂度优化**（`src/text/diff.ts`、`src/cli/diff-render.ts`、`src/snapshot/{fs-store,hash}.ts`、`src/agent/graph/{router,engine}.ts`、`tests/p2-algorithms.test.ts`）：
+  - **非 Git 快照内容寻址对象池（CAS）与孤立对象 GC（`src/snapshot/fs-store.ts`、`src/snapshot/hash.ts`）**：将 `FsSnapshotStore` 由每次全量物理拷贝未变文件升级为共享 CAS 对象池（`objects/<h[0..1]>/<hash>`），跨快照相同内容仅写盘 1 次、每次快照仅落盘轻量 `manifest.json`，SSD 写入量由 `O(N × RepoSize)` 降至 `O(RepoSize + Δ)`；100% 向后兼容旧版 `files/` 目录读取并在 `dispose()` 时自动 GC 孤立对象；`scanWorkspace` 新增 `compileExcludeMatcher` 扫描前预编译 glob 正则消除大目录重复正则编译；
+  - **零依赖 Myers Diff 公共算法层（`src/text/diff.ts`、`src/cli/diff-render.ts`、`src/snapshot/fs-store.ts`）**：实现标准 `O((N+M)D)` Myers 最短编辑脚本算法与 hunk 级 `formatUnifiedPatch`，取代原 `O(MN)` LCS（>400 行即退化全删全增）与非 Git 快照整文件替换式 patch；
+  - **Graph 路由预索引与 Checkpoint 写盘减负（`src/agent/graph/{router,engine}.ts`）**：新增 `buildGraphRouteIndex` 预编译邻接表与环回边集合使路由评估降至 `O(outDegree)`；单节点波次免多余全量 `structuredClone`；Checkpoint 落盘副本自动对超长单步输出（>32KB）做头尾保真裁剪抑制长工作流 SSD 写放大（运行态内存原文完全保真）。
+
 ### 新增
 - **终端 UI/UX 全链路 A+ 杂志风与交互工程升级**（`src/cli/{markdown,diff-render,turn-runner,prompt-input,repl,repl-state,repl-approval,status-bar}.ts`、`tests/ui-ux-upgrades.test.ts`）：
   - **交互式输入框与补全工程升级（`prompt-input.ts`）**：新增 `Ctrl+R` 增量历史反向搜索（`searchInputHistory` 实时过滤、关键词高亮、循环切换与 `Esc` 还原草稿）；新增空输入柔和幽灵占位提示（Ghost Placeholder）；多行输入自动显示对齐行号；修复补全菜单中英文混排 `padEnd` 错位问题（改用 `padByTerminalWidth` + `clipByTerminalWidth`）并支持查询词高亮；

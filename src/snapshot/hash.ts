@@ -36,28 +36,54 @@ export function globToRegExp(pattern: string): RegExp {
 }
 
 /**
+ * 预编译 exclude 规则匹配器：
+ * 扫描前一次性编译所有 glob 正则，避免遍历 5 万文件时重复构造数十万次 RegExp。
+ */
+export function compileExcludeMatcher(
+  excludes: string[],
+): (relPath: string) => boolean {
+  const dirRules: string[] = [];
+  const exactRules = new Set<string>();
+  const regexRules: RegExp[] = [];
+
+  for (const raw of excludes) {
+    const pattern = raw.trim();
+    if (!pattern) continue;
+    if (pattern.endsWith("/")) {
+      dirRules.push(pattern.slice(0, -1));
+      continue;
+    }
+    exactRules.add(pattern);
+    regexRules.push(globToRegExp(pattern));
+  }
+
+  return (relPath: string): boolean => {
+    const normalized = relPath.split(sep).join("/");
+    for (const dir of dirRules) {
+      if (
+        normalized === dir ||
+        normalized.startsWith(`${dir}/`) ||
+        normalized.includes(`/${dir}/`)
+      ) {
+        return true;
+      }
+    }
+    if (exactRules.has(normalized)) return true;
+    const base = normalized.slice(normalized.lastIndexOf("/") + 1);
+    for (const re of regexRules) {
+      if (re.test(normalized) || re.test(base)) return true;
+    }
+    return false;
+  };
+}
+
+/**
  * 判断相对路径是否被 exclude 规则命中。
  * - 以 `/` 结尾表示目录（匹配其下所有内容）
  * - 其余按 glob 匹配文件名或完整相对路径
  */
 export function isExcludedPath(relPath: string, excludes: string[]): boolean {
-  const normalized = relPath.split(sep).join("/");
-  for (const raw of excludes) {
-    const pattern = raw.trim();
-    if (!pattern) continue;
-    if (pattern.endsWith("/")) {
-      const dir = pattern.slice(0, -1);
-      if (normalized === dir || normalized.startsWith(`${dir}/`)) return true;
-      if (normalized.includes(`/${dir}/`)) return true;
-      continue;
-    }
-    if (normalized === pattern) return true;
-    if (globToRegExp(pattern).test(normalized)) return true;
-    // 文件名级匹配（如 *.pem 命中 deep/dir/cert.pem）
-    const base = normalized.slice(normalized.lastIndexOf("/") + 1);
-    if (globToRegExp(pattern).test(base)) return true;
-  }
-  return false;
+  return compileExcludeMatcher(excludes)(relPath);
 }
 
 /** 转换成 git pathspec 的 exclude 魔法串，供 `git add` 精确排除敏感文件 */
@@ -84,9 +110,10 @@ export interface ScannedFile {
   mtimeMs: number;
 }
 
-/** 递归扫描工作区（跳过隐藏排除项与 exclude 规则；不读取文件内容，速度优先） */
+/** 递归扫描工作区（跳过隐藏排除项与 exclude 规则；预编译正则零重复编译，不读取文件内容） */
 export function scanWorkspace(root: string, excludes: string[]): ScannedFile[] {
   const out: ScannedFile[] = [];
+  const isExcluded = compileExcludeMatcher(excludes);
   const walk = (dir: string): void => {
     let entries: ReturnType<typeof readdirSync>;
     try {
@@ -97,7 +124,7 @@ export function scanWorkspace(root: string, excludes: string[]): ScannedFile[] {
     for (const entry of entries) {
       const abs = join(dir, String(entry.name));
       const rel = relative(root, abs).split(sep).join("/");
-      if (isExcludedPath(rel, excludes)) continue;
+      if (isExcluded(rel)) continue;
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
         walk(abs);
