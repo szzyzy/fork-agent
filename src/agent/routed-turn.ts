@@ -218,16 +218,32 @@ export async function* executeRoutedTurnStream(
     fallbacks: string[],
   ): AsyncGenerator<PatternEvent> {
     const tuning = resolveModelTuning(lookupModelProfile(model, options.modelProfiles));
-    const combinedHints = options.prepared.writeGuard?.promptHint
-      ? [...tuning.systemPromptHints, options.prepared.writeGuard.promptHint]
-      : tuning.systemPromptHints;
+    const stableHints = tuning.systemPromptHints;
+    const dynamicHint = options.prepared.writeGuard?.promptHint?.trim();
     const origFirst = options.messages[0];
     let swappedSystem = false;
-    if (combinedHints.length > 0 && origFirst?.role === "system") {
-      const hinted = applyModelPromptHints(options.messages, combinedHints);
+    if (stableHints.length > 0 && origFirst?.role === "system") {
+      const hinted = applyModelPromptHints(options.messages, stableHints);
       if (hinted !== options.messages && hinted[0]?.role === "system") {
         options.messages[0] = hinted[0];
         swappedSystem = true;
+      }
+    }
+    // 动态每轮提示（如 writeGuard）注入末尾 user 消息，绝不改动 messages[0]，保护 System Prompt Cache 前缀稳定
+    let swappedTailIdx = -1;
+    let origTailUser: Message | undefined;
+    if (dynamicHint) {
+      for (let i = options.messages.length - 1; i >= 0; i--) {
+        const m = options.messages[i];
+        if (m?.role === "user") {
+          swappedTailIdx = i;
+          origTailUser = m;
+          options.messages[i] = {
+            ...m,
+            content: `${m.content}\n\n<turn_guard>\n${dynamicHint}\n</turn_guard>`,
+          };
+          break;
+        }
       }
     }
     const ctx = {
@@ -250,6 +266,9 @@ export async function* executeRoutedTurnStream(
     } finally {
       if (swappedSystem && origFirst) {
         options.messages[0] = origFirst;
+      }
+      if (swappedTailIdx >= 0 && origTailUser) {
+        options.messages[swappedTailIdx] = origTailUser;
       }
     }
   };

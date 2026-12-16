@@ -8,6 +8,7 @@ import {
   updatePlanStatus,
 } from "../../agent/plan-store.ts";
 import { learnSkillFromSession } from "../../agent/skill-learner.ts";
+import { getPromptCacheManager } from "../../llm/prompt-cache.ts";
 import { formatBytesCompact } from "../clipboard.ts";
 import { formatHelpText } from "../commands.ts";
 import { copyToClipboard } from "../markdown.ts";
@@ -363,6 +364,9 @@ export async function handleExtensionsSlashCommand(
       try {
         if (action === "off") {
           const unmounted = await ctx.plugins.unmount(target);
+          if (unmounted.length > 0) {
+            getPromptCacheManager(ctx.getClient())?.invalidate("plugin_unmount");
+          }
           console.log(
             unmounted.length > 0
               ? `${ANSI.yellow}已可逆卸载插件: [${unmounted.join(", ")}]（工具/Hook/命令/服务已全部清理）。${ANSI.reset}\n`
@@ -370,12 +374,14 @@ export async function handleExtensionsSlashCommand(
           );
         } else if (action === "reload") {
           const res = await ctx.plugins.reload(target);
+          getPromptCacheManager(ctx.getClient())?.invalidate("plugin_reload");
           const diskNote = res.reloadedFromDisk ? "（已重读磁盘最新代码）" : "";
           console.log(
             `${ANSI.green}已热重载插件 [${res.remounted.join(", ")}]${diskNote}${ANSI.reset}\n`,
           );
         } else {
           await ctx.plugins.mount(target);
+          getPromptCacheManager(ctx.getClient())?.invalidate("plugin_mount");
           console.log(
             `${ANSI.green}已重新挂载插件 [${target}]。${ANSI.reset}\n`,
           );

@@ -11,7 +11,8 @@
   - **表驱动多模型策略 + 按路由 LRU 隔离**：内置 `anthropic_explicit`（5m/1h 显式断点 + 命中重置时钟）、`auto_prefix`（OpenAI/DeepSeek/GLM 等 30m 自动前缀续期）与 `local_vram`（本地 Ollama/vLLM/内网免时钟）策略，多模型按 `provider|api|baseUrl|model` 独立追踪（LRU=16），切换模型再切回无缝保留热态不串台；
   - **One-shot 零浪费与自适应 `5m → 1h` 升档（`ttl: "auto"`）**：自动识别无工具单轮辅助请求（起标题、压缩、错误诊断）强制 `cacheTtl: "off"` 避免白付写缓存费；机器节奏（`-p`/`--goal`）固定 `5m`，人机交互（REPL/Web UI）`5m` 起步并在首次停顿 `>= 5m` 后自动升档 `1h`；
   - **有界低成本保活与全生命周期联动**：5/6 TTL 触发 `maxTokens: 1` 轻量重放（默认每轮上限 3 次、最小前缀阈值 4096 tokens、连续 2 次真实未命中自动熔断、`timer.unref()` 不阻塞退出），`/clear`、`/new`、自动/手动 `/compact` 自动失效旧缓存，`/context` 实时展示缓存热态/剩余倒计时/档位/保活计数；
-  - **被动实测 TTL 自校准、400 协议自动降级与跨会话持久化**（`src/config/prompt-cache-profiles.ts`、`src/llm/openai-client.ts`、`src/llm/protocols/anthropic.ts`）：按真实 `(Δt, hit/miss)` 零额外开销收敛隐式缓存有效窗口；支持 OpenRouter 等 OpenAI 兼容网关调 Claude 自动注入 `cache_control` 断点；遇不支持 `ttl: "1h"` 或 `cache_control` 的网关返回 HTTP 400/422 时原地透明降级重试并将路由画像原子落盘至 `~/.forkagent/prompt-cache-profiles.json`。
+  - **被动实测 TTL 自校准、400 协议自动降级与跨会话持久化**（`src/config/prompt-cache-profiles.ts`、`src/llm/openai-client.ts`、`src/llm/protocols/anthropic.ts`）：按真实 `(Δt, hit/miss)` 零额外开销收敛隐式缓存有效窗口；支持 OpenRouter 等 OpenAI 兼容网关调 Claude 自动注入 `cache_control` 断点及 OpenAI `prompt_cache_key` 会话级粘性路由；遇不支持网关返回 HTTP 400/422 时原地透明降级重试并将路由画像原子落盘至 `~/.forkagent/prompt-cache-profiles.json`；
+  - **前缀稳定性加固、长工具期保活与全端可观测闭环**（`src/agent/{routed-turn,loop}.ts`、`src/tools/types.ts`、`src/llm/pricing.ts`、`src/cli/slash-handlers/{cache,session,config,extensions}.ts`、`src/cli/{commands,doctor}.ts`、`src/rpc/engine.ts`）：每轮动态 `writeGuard` 改注末尾 `user` 消息保护 `system` 前缀稳定，`ToolRegistry.definitions()` 按名称字典序稳定输出；补齐 `/fork`、`/checkout`、`/rewind`、`/resume`、`/prompt`、`/plugin` 全场景缓存失效；`AgentLoop` 长耗时工具执行期自动启用保活防 5m 过期；`pricing.ts` 精确区分 Anthropic 5m(1.25x)/1h(2.0x) 写缓存费率；新增 `/cache [status|ttl|keepalive|reset]` 命令、RPC `cache.status`/`cache.reset` 与 `--doctor` 体检项。
 
 ## [2026-12-15]
 ### 新增

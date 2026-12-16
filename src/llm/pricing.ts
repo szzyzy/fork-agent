@@ -12,8 +12,10 @@ export interface ModelPricing {
   outputPer1M: number;
   /** 每百万缓存命中输入 Token 价格（USD，未设时按默认折扣 50% 估算） */
   cachedInputPer1M?: number;
-  /** 每百万缓存写入输入 Token 价格（USD，如 Anthropic 1.25x，未设时同 inputPer1M） */
+  /** 每百万缓存写入输入 Token 价格（USD，如 Anthropic 5m 1.25x，未设时同 inputPer1M） */
   cacheWritePer1M?: number;
+  /** 每百万 1h 扩展缓存写入输入 Token 价格（USD，如 Anthropic 1h 2.0x，未设时回退 cacheWritePer1M） */
+  cacheWrite1hPer1M?: number;
 }
 
 export interface ModelPricingRule {
@@ -40,11 +42,11 @@ const BUILTIN_PRICING_RULES: ModelPricingRule[] = [
   { match: "gpt-4.1", pricing: { inputPer1M: 2.0, outputPer1M: 8.0, cachedInputPer1M: 0.5 } },
   { match: "o3-mini", pricing: { inputPer1M: 1.1, outputPer1M: 4.4, cachedInputPer1M: 0.55 } },
   { match: "o4-mini", pricing: { inputPer1M: 1.1, outputPer1M: 4.4, cachedInputPer1M: 0.275 } },
-  // Anthropic (缓存命中 10% 价，写入 125% 价)
-  { match: "claude-3-5-haiku", pricing: { inputPer1M: 0.8, outputPer1M: 4.0, cachedInputPer1M: 0.08, cacheWritePer1M: 1.0 } },
-  { match: "claude-haiku", pricing: { inputPer1M: 0.8, outputPer1M: 4.0, cachedInputPer1M: 0.08, cacheWritePer1M: 1.0 } },
-  { match: "claude-sonnet", pricing: { inputPer1M: 3.0, outputPer1M: 15.0, cachedInputPer1M: 0.3, cacheWritePer1M: 3.75 } },
-  { match: "claude-opus", pricing: { inputPer1M: 15.0, outputPer1M: 75.0, cachedInputPer1M: 1.5, cacheWritePer1M: 18.75 } },
+  // Anthropic (缓存命中 10% 价，5m 写入 125% 价，1h 写入 200% 价)
+  { match: "claude-3-5-haiku", pricing: { inputPer1M: 0.8, outputPer1M: 4.0, cachedInputPer1M: 0.08, cacheWritePer1M: 1.0, cacheWrite1hPer1M: 1.6 } },
+  { match: "claude-haiku", pricing: { inputPer1M: 0.8, outputPer1M: 4.0, cachedInputPer1M: 0.08, cacheWritePer1M: 1.0, cacheWrite1hPer1M: 1.6 } },
+  { match: "claude-sonnet", pricing: { inputPer1M: 3.0, outputPer1M: 15.0, cachedInputPer1M: 0.3, cacheWritePer1M: 3.75, cacheWrite1hPer1M: 6.0 } },
+  { match: "claude-opus", pricing: { inputPer1M: 15.0, outputPer1M: 75.0, cachedInputPer1M: 1.5, cacheWritePer1M: 18.75, cacheWrite1hPer1M: 30.0 } },
   // Gemini (缓存命中 25% 价)
   { match: "gemini-2.5-flash-lite", pricing: { inputPer1M: 0.075, outputPer1M: 0.3, cachedInputPer1M: 0.01875 } },
   { match: "gemini-2.5-flash", pricing: { inputPer1M: 0.15, outputPer1M: 0.6, cachedInputPer1M: 0.0375 } },
@@ -112,7 +114,11 @@ export function estimateTokenCostUsd(
   promptTokens: number,
   completionTokens: number,
   overrides?: Record<string, ModelPricing>,
-  cache?: { cachedInputTokens?: number; cacheCreationInputTokens?: number },
+  cache?: {
+    cachedInputTokens?: number;
+    cacheCreationInputTokens?: number;
+    cacheWriteTtl?: "5m" | "1h";
+  },
 ): number {
   if (promptTokens <= 0 && completionTokens <= 0) return 0;
   const pricing = resolveModelPricing(model, overrides);
@@ -124,7 +130,10 @@ export function estimateTokenCostUsd(
   );
   const uncachedIn = Math.max(0, totalIn - cachedIn - cacheWriteIn);
   const cachedRate = pricing.cachedInputPer1M ?? pricing.inputPer1M * 0.5;
-  const cacheWriteRate = pricing.cacheWritePer1M ?? pricing.inputPer1M;
+  const cacheWriteRate =
+    cache?.cacheWriteTtl === "1h"
+      ? (pricing.cacheWrite1hPer1M ?? pricing.cacheWritePer1M ?? pricing.inputPer1M)
+      : (pricing.cacheWritePer1M ?? pricing.inputPer1M);
 
   const raw =
     (uncachedIn / 1_000_000) * pricing.inputPer1M +
@@ -132,6 +141,29 @@ export function estimateTokenCostUsd(
     (cacheWriteIn / 1_000_000) * cacheWriteRate +
     (Math.max(0, completionTokens) / 1_000_000) * pricing.outputPer1M;
   return Math.round(raw * 1_000_000) / 1_000_000;
+}
+
+/** 计算 Prompt Caching 净节省费用（命中读取折扣 - 写入溢价，USD 保留 6 位小数） */
+export function estimateNetCacheSavingsUsd(
+  model: string,
+  cachedInputTokens: number,
+  cacheCreationInputTokens: number,
+  overrides?: Record<string, ModelPricing>,
+  cacheWriteTtl: "5m" | "1h" = "5m",
+): number {
+  const pricing = resolveModelPricing(model, overrides);
+  const cachedRate = pricing.cachedInputPer1M ?? pricing.inputPer1M * 0.5;
+  const writeRate =
+    cacheWriteTtl === "1h"
+      ? (pricing.cacheWrite1hPer1M ?? pricing.cacheWritePer1M ?? pricing.inputPer1M)
+      : (pricing.cacheWritePer1M ?? pricing.inputPer1M);
+  const readSaved =
+    (Math.max(0, cachedInputTokens) / 1_000_000) *
+    Math.max(0, pricing.inputPer1M - cachedRate);
+  const writePremium =
+    (Math.max(0, cacheCreationInputTokens) / 1_000_000) *
+    Math.max(0, writeRate - pricing.inputPer1M);
+  return Math.round((readSaved - writePremium) * 1_000_000) / 1_000_000;
 }
 
 /** 计算 Prompt Caching 节省的费用（USD，保留 6 位小数） */

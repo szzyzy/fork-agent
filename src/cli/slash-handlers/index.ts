@@ -1,5 +1,6 @@
 import { resolveSlashCommandHelp } from "../commands.ts";
 import { ANSI } from "../turn-runner.ts";
+import { handleCacheSlashCommand } from "./cache.ts";
 import { handleConfigSlashCommand } from "./config.ts";
 import { handleEvalSlashCommand } from "./eval.ts";
 import { handleExtensionsSlashCommand } from "./extensions.ts";
@@ -35,6 +36,9 @@ export async function handleSlashCommand(
 
   const configRes = await handleConfigSlashCommand(parsed, ctx);
   if (configRes !== null) return configRes;
+
+  const cacheRes = await handleCacheSlashCommand(parsed, ctx);
+  if (cacheRes !== null) return cacheRes;
 
   const detectionRes = await handleModelDetectionCommand(parsed, ctx);
   if (detectionRes !== null) return detectionRes;

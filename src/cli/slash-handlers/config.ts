@@ -18,6 +18,7 @@ import { getDefaultPreferencesPath } from "../../config/preferences.ts";
 import { getModelProfile } from "../../config/model-profiles.ts";
 import { resolveModelTuning } from "../../agent/model-adapter.ts";
 import { defaultProtocolRegistry } from "../../llm/protocols/registry.ts";
+import { getPromptCacheManager } from "../../llm/prompt-cache.ts";
 import {
   parseReasoningEffortSetting,
   type ModelInfo,
@@ -191,6 +192,7 @@ export async function handleConfigSlashCommand(
         onSelect: ({ id }) => {
           try {
             const resolved = ctx.switchPrompt(id);
+            getPromptCacheManager(ctx.getClient())?.invalidate("switch_prompt");
             console.log(
               `${ANSI.green}已切换 System Prompt 预设为 [${resolved.name}]${ANSI.reset} ${ANSI.dim}(${resolved.filePath}，仅本会话生效)${ANSI.reset}\n`,
             );

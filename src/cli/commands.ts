@@ -886,6 +886,39 @@ const GENERAL_COMMANDS: CommandNode[] = [
     ],
   },
   {
+    name: "/cache",
+    usage: "/cache [status|ttl|keepalive|reset]",
+    desc: "查看与热调多模型 Prompt Cache 热态、自校准画像与保活策略",
+    group: "general",
+    takesArgs: true,
+    subcommands: [
+      { name: "status", desc: "查看当前活跃路由缓存热态与全部已学习路由画像" },
+      {
+        name: "ttl",
+        desc: "运行时切换缓存 TTL 策略（auto / 5m / 1h / off）",
+        subcommands: [
+          { name: "auto", desc: "人机交互 5m 起步、首次停顿 >=5m 自动升档 1h" },
+          { name: "5m", desc: "固定 5 分钟缓存档位" },
+          { name: "1h", desc: "固定 1 小时缓存档位（不支持网关自动降级 5m）" },
+          { name: "off", desc: "关闭显式缓存与保活" },
+        ],
+      },
+      {
+        name: "keepalive",
+        desc: "开关空闲/长耗时工具执行期 5/6 TTL 轻量保活（on / off）",
+        subcommands: [
+          { name: "on", desc: "开启有界保活" },
+          { name: "off", desc: "关闭保活" },
+        ],
+      },
+      {
+        name: "reset",
+        desc: "重置指定路由或全部已学习的 TTL 校准与 400 降级画像",
+        args: [{ name: "路由/模型", desc: "可选：仅重置包含该关键词的路由" }],
+      },
+    ],
+  },
+  {
     name: "/compact",
     usage: "/compact [重点]",
     desc: "由小脑无损压缩早期对话为摘要（原历史保留在 /tree）",

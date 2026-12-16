@@ -1,3 +1,4 @@
+import { getPromptCacheManager } from "../llm/prompt-cache.ts";
 import type {
   LLMClient,
   Message,
@@ -496,23 +497,30 @@ export async function* runAgentLoop(
         prepared.push({ call, blockedReason });
       }
 
-      // 3b. 并发执行所有未拦截的只读工具
-      const executed = await Promise.all(
-        prepared.map(async ({ call, blockedReason }) => {
-          const startTime = performance.now();
-          const result: ToolResult = blockedReason
-            ? { output: blockedReason, isError: true }
-            : await options.tools.execute(call.name, call.arguments, {
-                cwd: options.cwd,
-                signal: options.signal,
-              });
-          return {
-            call,
-            result,
-            durationMs: Math.round(performance.now() - startTime),
-          };
-        }),
-      );
+      // 3b. 并发执行所有未拦截的只读工具（耗时工具执行期开启 Prompt Cache 保活）
+      const cacheMgrParallel = getPromptCacheManager(options.client);
+      cacheMgrParallel?.setInFlightTool(true);
+      let executed: Array<{ call: ToolCall; result: ToolResult; durationMs: number }>;
+      try {
+        executed = await Promise.all(
+          prepared.map(async ({ call, blockedReason }) => {
+            const startTime = performance.now();
+            const result: ToolResult = blockedReason
+              ? { output: blockedReason, isError: true }
+              : await options.tools.execute(call.name, call.arguments, {
+                  cwd: options.cwd,
+                  signal: options.signal,
+                });
+            return {
+              call,
+              result,
+              durationMs: Math.round(performance.now() - startTime),
+            };
+          }),
+        );
+      } finally {
+        cacheMgrParallel?.setInFlightTool(false);
+      }
 
       // 3c. 按原始调用顺序跑 afterTool Hook 并写入消息与发射事件
       const stepOutcomes: Array<{ call: ToolCall; result: ToolResult }> = [];
@@ -618,10 +626,16 @@ export async function* runAgentLoop(
       if (blockedReason) {
         result = { output: blockedReason, isError: true };
       } else {
-        result = await options.tools.execute(call.name, call.arguments, {
-          cwd: options.cwd,
-          signal: options.signal,
-        });
+        const cacheMgrSeq = getPromptCacheManager(options.client);
+        cacheMgrSeq?.setInFlightTool(true);
+        try {
+          result = await options.tools.execute(call.name, call.arguments, {
+            cwd: options.cwd,
+            signal: options.signal,
+          });
+        } finally {
+          cacheMgrSeq?.setInFlightTool(false);
+        }
       }
       const durationMs = Math.round(performance.now() - startTime);
 

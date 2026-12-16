@@ -5,6 +5,11 @@ import { join } from "node:path";
 import { createFilePromptCacheProfileStore } from "../src/config/prompt-cache-profiles.ts";
 import { buildOpenAIMessagesWithCacheControl } from "../src/llm/openai-client.ts";
 import {
+  estimateNetCacheSavingsUsd,
+  estimateTokenCostUsd,
+} from "../src/llm/pricing.ts";
+import { ToolRegistry } from "../src/tools/types.ts";
+import {
   PromptCacheManager,
   PromptCacheObservingLLMClient,
   computeKeepaliveDelayMs,
@@ -621,5 +626,143 @@ describe("Prompt Cache 自动探测、被动 TTL 自校准、400 降级与跨会
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  test("ToolRegistry.definitions() 确定性字典序稳定，避免异步插件/MCP 破坏前缀缓存", () => {
+    const reg = new ToolRegistry();
+    for (const name of ["write", "bash", "read", "grep", "edit"]) {
+      reg.register({
+        definition: { name, description: name, parameters: { type: "object" } },
+        execute: async () => ({ output: "ok" }),
+      });
+    }
+    expect(reg.definitions().map((d) => d.name)).toEqual([
+      "bash",
+      "edit",
+      "grep",
+      "read",
+      "write",
+    ]);
+  });
+
+  test("OpenAI prompt_cache_key 会话粘性路由、400 降级记忆与 resetProfiles 清理", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "forkagent-cache-key-"));
+    const profilePath = join(tmpDir, "prompt-cache-profiles.json");
+    try {
+      const resolveRoute = (model: string): PromptCacheRouteDescriptor => ({
+        routeKey: `oa|openai|https://api.openai.com/v1|${model}`,
+        provider: "openai",
+        api: "openai",
+        baseUrl: "https://api.openai.com/v1",
+        model,
+      });
+      const mgr = new PromptCacheManager({
+        resolveRoute,
+        profileStore: createFilePromptCacheProfileStore(profilePath),
+      });
+      mgr.setSessionCacheKey("sess-abc-123");
+
+      // 主多轮请求返回稳定 prompt_cache_key；one-shot 跳过
+      expect(
+        mgr.resolveRequestPromptCacheKey({
+          model: "gpt-4.1",
+          messages: MULTI_TURN_MESSAGES,
+          tools: [SAMPLE_TOOL],
+        }),
+      ).toBe("forkagent-sess-abc-123");
+      expect(
+        mgr.resolveRequestPromptCacheKey({
+          model: "gpt-4.1",
+          messages: [{ role: "user", content: "one shot" }],
+        }),
+      ).toBeUndefined();
+
+      // 网关 400 拒绝后立即停用并持久化；resetProfiles 后恢复
+      mgr.recordFeatureRejected("gpt-4.1", "openai_prompt_cache_key");
+      expect(
+        mgr.resolveRequestPromptCacheKey({
+          model: "gpt-4.1",
+          messages: MULTI_TURN_MESSAGES,
+          tools: [SAMPLE_TOOL],
+        }),
+      ).toBeUndefined();
+      expect(mgr.listRouteProfiles().length).toBe(1);
+
+      const removed = mgr.resetProfiles("gpt-4.1");
+      expect(removed).toBe(1);
+      expect(
+        mgr.resolveRequestPromptCacheKey({
+          model: "gpt-4.1",
+          messages: MULTI_TURN_MESSAGES,
+          tools: [SAMPLE_TOOL],
+        }),
+      ).toBe("forkagent-sess-abc-123");
+      mgr.dispose();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("长耗时工具执行期（setInFlightTool）允许 auto 5m Anthropic 路由触发保活", async () => {
+    let now = 50_000_000;
+    const { client, calls } = createStubClient(() => ({
+      promptTokens: 8000,
+      cachedInputTokens: 6000,
+    }));
+    const mgr = new PromptCacheManager({
+      config: { ttl: "auto", keepalive: true, maxIdleWarms: 3, minWarmTokens: 4096 },
+      humanPaced: true,
+      resolveRoute: (model) => ({
+        routeKey: `anth|anthropic|https://api.anthropic.com|${model}`,
+        provider: "anthropic",
+        api: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+        model,
+      }),
+      nowFn: () => now,
+    });
+    const observed = new PromptCacheObservingLLMClient(client, mgr);
+    await drain(
+      observed.streamChat({
+        model: "claude-sonnet-4",
+        messages: MULTI_TURN_MESSAGES,
+        tools: [SAMPLE_TOOL],
+      }),
+    );
+
+    // 正常空闲态（未升档 1h 前）不触发保活
+    expect(await mgr.runKeepaliveOnce()).toBe(false);
+
+    // 进入长工具执行期后，允许 5m 路由保活防工具跑完前过期
+    mgr.setInFlightTool(true);
+    now += 250_000;
+    expect(await mgr.runKeepaliveOnce()).toBe(true);
+    expect(calls[calls.length - 1]!.isKeepalive).toBe(true);
+    mgr.setInFlightTool(false);
+    mgr.dispose();
+  });
+
+  test("pricing.ts 精确区分 5m (1.25x) 与 1h (2.0x) 缓存写入成本与净节省金额", () => {
+    // claude-sonnet: input=$3/1M, cached=$0.3/1M, 5m write=$3.75/1M, 1h write=$6.0/1M
+    const cost5m = estimateTokenCostUsd("claude-sonnet-4", 1_000_000, 0, undefined, {
+      cacheCreationInputTokens: 1_000_000,
+      cacheWriteTtl: "5m",
+    });
+    const cost1h = estimateTokenCostUsd("claude-sonnet-4", 1_000_000, 0, undefined, {
+      cacheCreationInputTokens: 1_000_000,
+      cacheWriteTtl: "1h",
+    });
+    expect(cost5m).toBe(3.75);
+    expect(cost1h).toBe(6.0);
+
+    // 命中 1M 省 $2.70，1h 写入 200k 溢价 $0.60 -> 净省 $2.10
+    const netSaved = estimateNetCacheSavingsUsd(
+      "claude-sonnet-4",
+      1_000_000,
+      200_000,
+      undefined,
+      "1h",
+    );
+    expect(netSaved).toBe(2.1);
   });
 });

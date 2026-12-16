@@ -139,6 +139,7 @@ export async function handleSessionSlashCommand(
         const res = session.fork(target, label);
         // HEAD 切换后同步新分支的窗口占用（有持久化的真实值则直接还原，否则回退本地估算）
         ctx.syncWindowTokensFromSession();
+        getPromptCacheManager(ctx.getClient())?.invalidate("fork");
         if (!res.node) {
           console.log(`${ANSI.yellow}当前会话还没有消息节点，无法分叉。${ANSI.reset}\n`);
           return false;
@@ -169,6 +170,7 @@ export async function handleSessionSlashCommand(
         const node = session.checkout(arg);
         // HEAD 切换后同步目标节点的窗口占用（有持久化的真实值则直接还原，否则回退本地估算）
         ctx.syncWindowTokensFromSession();
+        getPromptCacheManager(ctx.getClient())?.invalidate("checkout");
         if (!node) {
           console.log(`${ANSI.yellow}HEAD 已切换到 root（空上下文）。${ANSI.reset}\n`);
         } else {
@@ -214,6 +216,7 @@ export async function handleSessionSlashCommand(
         }
         session.checkout(targetArg);
         ctx.syncWindowTokensFromSession();
+        getPromptCacheManager(ctx.getClient())?.invalidate("rewind");
         const nodeDesc = targetNode ? `[${targetNode.id}]` : "root";
         if (!snap) {
           console.log(
@@ -347,6 +350,9 @@ export async function handleSessionSlashCommand(
       await ctx.plugins.getService<McpService>("mcp")?.resetToDefaults();
       ctx.clearCurrentPlanFile();
       ctx.syncWindowTokensFromSession();
+      const cacheMgrResume = getPromptCacheManager(ctx.getClient());
+      cacheMgrResume?.invalidate("resume");
+      cacheMgrResume?.setSessionCacheKey(loaded.sessionId);
       ctx.recentImages.length = 0;
       ctx.copyBuffer.clear();
       console.log(
@@ -641,7 +647,18 @@ export async function handleSessionSlashCommand(
 
       const cacheMgr = getPromptCacheManager(ctx.getClient());
       if (cacheMgr) {
-        lines.push(`${ANSI.dim}${formatPromptCacheStatusLine(cacheMgr.getSnapshot())}${ANSI.reset}`);
+        const cfgCtx = ctx.getConfig();
+        const traceCtx = summarizeTrace(
+          join(cfgCtx.cwd, ".forkagent", "traces", `${session.sessionId}.jsonl`),
+          cfgCtx.pricing,
+        );
+        const savedSuffix =
+          traceCtx.totalCachedInputTokens > 0
+            ? ` · 本会话命中 ${traceCtx.cacheHitRate}% (已省 ${formatUsd(traceCtx.cacheSavedUsd)})`
+            : "";
+        lines.push(
+          `${ANSI.dim}${formatPromptCacheStatusLine(cacheMgr.getSnapshot())}${savedSuffix}（/cache 管理）${ANSI.reset}`,
+        );
       }
       const hookList = ctx.getHooks().list();
       const enabledHooks = hookList.filter((h) => h.enabled).length;

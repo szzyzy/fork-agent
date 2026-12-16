@@ -4,6 +4,8 @@ import { discoverWorkflows } from "../agent/patterns/workflow.ts";
 import { resolveModelTuning } from "../agent/model-adapter.ts";
 import type { AppConfig } from "../config.ts";
 import { getModelProfile } from "../config/model-profiles.ts";
+import { createFilePromptCacheProfileStore } from "../config/prompt-cache-profiles.ts";
+import { DEFAULT_PROMPT_CACHE_CONFIG } from "../llm/prompt-cache.ts";
 import { getForkAgentHome } from "../embedded-assets.ts";
 import type { FastModelHealthSnapshot } from "../llm/health.ts";
 import { LspManager, parseLspPluginConfigs } from "../lsp/registry.ts";
@@ -179,6 +181,29 @@ export function runDoctorChecks(
         label: "模型能力档案",
         status: "pass",
         detail: `${mainProfile.key} [${mainProfile.depth.toUpperCase()}] · tools=${mainProfile.l1.toolCalling} · 自动调优=${tuningCount}项`,
+      };
+    },
+    () => {
+      const pc = config.promptCache ?? DEFAULT_PROMPT_CACHE_CONFIG;
+      const profiles = Object.values(createFilePromptCacheProfileStore().loadAll());
+      const calibratedCount = profiles.filter((p) => p.calibrated).length;
+      const downgradedCount = profiles.filter(
+        (p) =>
+          p.supportsExplicit1h === false ||
+          p.supportsOpenAICacheControl === false ||
+          p.supportsPromptCacheKey === false,
+      ).length;
+      return {
+        id: "prompt-cache",
+        label: "Prompt Cache",
+        status: "pass",
+        detail:
+          `ttl=${pc.ttl} · keepalive=${pc.keepalive ? "on" : "off"} · 已学习路由=${profiles.length}条` +
+          (calibratedCount > 0 ? ` (实测校准=${calibratedCount})` : "") +
+          (downgradedCount > 0 ? ` (网关降级=${downgradedCount})` : ""),
+        ...(profiles.length === 0
+          ? { hint: "首轮多步对话后将自动按路由学习 TTL 与网关特性，可用 /cache 查看" }
+          : {}),
       };
     },
     () => ({

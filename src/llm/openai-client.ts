@@ -241,6 +241,8 @@ export class OpenAICompatClient implements LLMClient {
   private readonly unsupportedCacheControlModels = new Set<string>();
   /** 记录不支持显式 ttl: "1h" 的 Claude 模型 */
   private readonly unsupported1hModels = new Set<string>();
+  /** 记录不支持 prompt_cache_key 的 OpenAI 兼容模型/网关 */
+  private readonly unsupportedPromptCacheKeyModels = new Set<string>();
   /** 网关是否支持 stream_options（遇旧网关 400/422 时自动降级并缓存） */
   private supportsStreamOptions = true;
 
@@ -361,6 +363,12 @@ export class OpenAICompatClient implements LLMClient {
     ) {
       body.reasoning_effort = options.reasoningEffort;
     }
+    if (
+      options.promptCacheKey &&
+      !this.unsupportedPromptCacheKeyModels.has(options.model)
+    ) {
+      body.prompt_cache_key = options.promptCacheKey;
+    }
 
     if (options.tools && options.tools.length > 0) {
       body.tools = options.tools.map((t) => ({
@@ -376,6 +384,7 @@ export class OpenAICompatClient implements LLMClient {
     let requestBody = JSON.stringify(body);
     let strippedReasoningOnce = false;
     let strippedStreamOptionsOnce = false;
+    let strippedPromptCacheKeyOnce = false;
     let downgradedCacheControlOnce = false;
     let response: Response | null = null;
     let lastError: Error | null = null;
@@ -427,6 +436,22 @@ export class OpenAICompatClient implements LLMClient {
           strippedStreamOptionsOnce = true;
           this.supportsStreamOptions = false;
           delete body.stream_options;
+          requestBody = JSON.stringify(body);
+          attempt--;
+          continue;
+        }
+
+        // 兼容不支持 prompt_cache_key 的第三方 OpenAI 兼容网关：400/422 自动剥离重试并记忆
+        if (
+          !strippedPromptCacheKeyOnce &&
+          body.prompt_cache_key !== undefined &&
+          (res.status === 400 || res.status === 422) &&
+          /prompt_cache_key|unknown|unrecognized|unsupported|extra|invalid/i.test(errorText)
+        ) {
+          strippedPromptCacheKeyOnce = true;
+          this.unsupportedPromptCacheKeyModels.add(options.model);
+          options.onCacheFeatureRejected?.("openai_prompt_cache_key");
+          delete body.prompt_cache_key;
           requestBody = JSON.stringify(body);
           attempt--;
           continue;

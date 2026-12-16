@@ -34,6 +34,10 @@ import {
 import { EMBEDDED_VERSION } from "../embedded-assets.ts";
 import { getFastModelHealthTracker } from "../llm/health.ts";
 import {
+  formatPromptCacheStatusLine,
+  getPromptCacheManager,
+} from "../llm/prompt-cache.ts";
+import {
   parseReasoningEffortSetting,
   type ImageAttachment,
   type LLMClient,
@@ -265,6 +269,9 @@ export class RpcEngine {
   private syncSessionToRuntime(): void {
     this.runtime.setSession(this.session);
     this.applySessionOverrides();
+    const cacheMgr = getPromptCacheManager(this.opts.client);
+    cacheMgr?.invalidate("session_switch");
+    cacheMgr?.setSessionCacheKey(this.session.sessionId);
   }
 
   /**
@@ -329,6 +336,8 @@ export class RpcEngine {
    */
   getInfo() {
     const snap = this.runtime.getContextSnapshot();
+    const cacheMgr = getPromptCacheManager(this.opts.client);
+    const cacheSnap = cacheMgr?.getSnapshot();
     return {
       name: "ForkAgent",
       version: EMBEDDED_VERSION,
@@ -342,6 +351,12 @@ export class RpcEngine {
         isFatal: false,
         lastFailedAt: 0,
       },
+      promptCache: cacheSnap
+        ? {
+            ...cacheSnap,
+            summary: formatPromptCacheStatusLine(cacheSnap),
+          }
+        : null,
       reasoningEffort: this.runtime.getEffectiveReasoningSetting(this.currentModel),
       reasoningLevels: this.runtime.getModelReasoningLevels(this.currentModel),
       modelReasoning: this.runtime.getEffectiveModelReasoning(),
@@ -654,6 +669,7 @@ export class RpcEngine {
           this.opts.config.budget,
           this.opts.config.pricing,
         ).evaluate();
+        const cacheMgr = getPromptCacheManager(this.opts.client);
         return {
           sessionId: this.session.sessionId,
           model: this.currentModel,
@@ -662,8 +678,30 @@ export class RpcEngine {
           session,
           daily,
           budget,
+          promptCache: cacheMgr?.getSnapshot() ?? null,
           bottleneckReport: formatTraceBottleneckReport(session),
         };
+      },
+
+      "cache.status": () => {
+        const cacheMgr = getPromptCacheManager(this.opts.client);
+        if (!cacheMgr) return { enabled: false, snapshot: null, profiles: [] };
+        const snapshot = cacheMgr.getSnapshot();
+        return {
+          enabled: true,
+          config: cacheMgr.getConfig(),
+          snapshot,
+          summary: formatPromptCacheStatusLine(snapshot),
+          profiles: cacheMgr.listRouteProfiles(),
+        };
+      },
+
+      "cache.reset": (params) => {
+        const cacheMgr = getPromptCacheManager(this.opts.client);
+        const filter =
+          typeof params.route === "string" ? params.route.trim() || undefined : undefined;
+        const removed = cacheMgr ? cacheMgr.resetProfiles(filter) : 0;
+        return { removed };
       },
 
       "session.list": () => ({

@@ -69,7 +69,9 @@ export class ToolRegistry {
   }
 
   definitions(): ToolDefinition[] {
-    return this.list().map((t) => t.definition);
+    return this.list()
+      .map((t) => t.definition)
+      .sort((a, b) => a.name.localeCompare(b.name));
   }
 
   /**

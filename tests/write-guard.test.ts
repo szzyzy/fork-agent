@@ -244,6 +244,7 @@ describe("防越权写护栏（TurnPosture & WriteGuard）", () => {
     const tools = buildTestRegistry();
     const seenToolNamesPerCall: string[][] = [];
     const seenSystemPrompts: string[] = [];
+    const seenTailUsers: string[] = [];
     let callIdx = 0;
 
     const fakeClient: LLMClient = {
@@ -251,6 +252,8 @@ describe("防越权写护栏（TurnPosture & WriteGuard）", () => {
         callIdx++;
         seenToolNamesPerCall.push((params.tools ?? []).map((t) => t.name));
         seenSystemPrompts.push(params.messages[0]?.content ?? "");
+        const lastUser = [...params.messages].reverse().find((m) => m.role === "user");
+        seenTailUsers.push(lastUser?.content ?? "");
         if (callIdx === 1) {
           // 模拟快车道失败，触发 runSlowEscalation 升档至慢车道
           throw new Error("fast lane transient error");
@@ -313,9 +316,11 @@ describe("防越权写护栏（TurnPosture & WriteGuard）", () => {
       expect(names).not.toContain("write");
       expect(names).not.toContain("edit");
     }
-    // 确认系统提示里注入了防越权护栏提示，且流结束后还原为原系统提示
-    expect(seenSystemPrompts.some((p) => p.includes("防越权护栏"))).toBe(true);
+    // 确认动态防越权护栏提示注入在末尾 user 消息（绝不污染 system 前缀缓存），且流结束后自动还原
+    expect(seenSystemPrompts.every((p) => p === origSystem)).toBe(true);
+    expect(seenTailUsers.some((p) => p.includes("防越权护栏"))).toBe(true);
     expect(messages[0]?.content).toBe(origSystem);
+    expect(messages[1]?.content).toBe("讨论一下缓存方案的利弊，先别改代码");
 
     // 明确执行句则完整保留写工具
     const execPrepared = await prepareRoutedTurn({

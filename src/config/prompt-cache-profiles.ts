@@ -48,6 +48,9 @@ function sanitizeRouteProfile(raw: unknown): PromptCacheRouteProfile | null {
     ...(typeof o.supportsOpenAICacheControl === "boolean"
       ? { supportsOpenAICacheControl: o.supportsOpenAICacheControl }
       : {}),
+    ...(typeof o.supportsPromptCacheKey === "boolean"
+      ? { supportsPromptCacheKey: o.supportsPromptCacheKey }
+      : {}),
     hitCount:
       typeof o.hitCount === "number" && Number.isFinite(o.hitCount) && o.hitCount >= 0
         ? Math.floor(o.hitCount)
@@ -115,6 +118,25 @@ export function createFilePromptCacheProfileStore(
         updatedAt: Date.now(),
         routes: bounded,
       });
+    },
+
+    remove(routeKey?: string): number {
+      const current = this.loadAll();
+      if (!routeKey) {
+        const count = Object.keys(current).length;
+        if (count > 0) {
+          writeAtomic(filePath, { version: 1, updatedAt: Date.now(), routes: {} });
+        }
+        return count;
+      }
+      if (!(routeKey in current)) return 0;
+      delete current[routeKey];
+      writeAtomic(filePath, {
+        version: 1,
+        updatedAt: Date.now(),
+        routes: current,
+      });
+      return 1;
     },
   };
 }

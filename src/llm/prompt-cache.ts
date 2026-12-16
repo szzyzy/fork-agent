@@ -47,6 +47,8 @@ export interface PromptCacheRouteProfile {
   supportsExplicit1h?: boolean;
   /** OpenAI 协议下是否支持向 Claude 注入 cache_control（遇 400/422 自动置 false 并记忆） */
   supportsOpenAICacheControl?: boolean;
+  /** OpenAI 协议下是否支持 prompt_cache_key 粘性路由（遇 400/422 自动置 false 并记忆） */
+  supportsPromptCacheKey?: boolean;
   hitCount: number;
   missCount: number;
   updatedAt: number;
@@ -56,6 +58,7 @@ export interface PromptCacheRouteProfile {
 export interface PromptCacheProfileStore {
   loadAll(): Record<string, PromptCacheRouteProfile>;
   save(profile: PromptCacheRouteProfile): void;
+  remove?(routeKey?: string): number;
 }
 
 export interface PromptCacheRouteDescriptor {
@@ -258,6 +261,7 @@ interface RouteCacheState {
   calibrated: boolean;
   supportsExplicit1h: boolean;
   supportsOpenAICacheControl: boolean;
+  supportsPromptCacheKey: boolean;
   hadCacheActivity: boolean;
   hitCount: number;
   missCount: number;
@@ -285,6 +289,7 @@ export interface PromptCacheSnapshot {
   calibrated: boolean;
   supportsExplicit1h: boolean;
   supportsOpenAICacheControl: boolean;
+  supportsPromptCacheKey: boolean;
   ttlSetting: PromptCacheTtlSetting;
   adaptiveUpgraded: boolean;
   guaranteedUntil: number | null;
@@ -339,6 +344,8 @@ export class PromptCacheManager {
 
   private readonly routes = new Map<string, RouteCacheState>();
   private activeRouteKey: string | null = null;
+  private sessionCacheKey: string;
+  private inFlightTool = false;
 
   // 全局仅维护 1 个活跃路由的保活定时器（切模型时自动取消旧定时器）
   private warmTimer: ReturnType<typeof setTimeout> | null = null;
@@ -352,6 +359,93 @@ export class PromptCacheManager {
     this.profileStore = opts?.profileStore;
     this.persistedProfiles = opts?.profileStore ? opts.profileStore.loadAll() : {};
     this.nowFn = opts?.nowFn ?? (() => Date.now());
+    this.sessionCacheKey = `forkagent-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  setSessionCacheKey(sessionId: string | null | undefined): void {
+    const clean = sessionId?.trim();
+    this.sessionCacheKey = clean
+      ? `forkagent-${clean.slice(0, 48)}`
+      : `forkagent-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  getConfig(): PromptCacheConfig {
+    return { ...this.config };
+  }
+
+  /**
+   * 标记当前是否正处于耗时工具执行期：
+   * 工具执行期间允许 5m 路由提前排程保活，防止长编译/测试期间缓存自然过期。
+   */
+  setInFlightTool(active: boolean): void {
+    if (this.inFlightTool === active) return;
+    this.inFlightTool = active;
+    if (active && this.activeRouteKey) {
+      const slot = this.routes.get(this.activeRouteKey);
+      if (slot && !this.warmTimer) {
+        this.scheduleNextKeepalive(slot);
+      }
+    }
+  }
+
+  /** 列出全部已学习（含持久化）路由画像，供 /cache 与 --doctor 展示 */
+  listRouteProfiles(): PromptCacheRouteProfile[] {
+    const merged: Record<string, PromptCacheRouteProfile> = {
+      ...this.persistedProfiles,
+    };
+    for (const slot of this.routes.values()) {
+      merged[slot.route.routeKey] = {
+        routeKey: slot.route.routeKey,
+        provider: slot.route.provider,
+        api: slot.route.api,
+        model: slot.route.model,
+        ...(slot.observedTtlMs !== null ? { observedTtlMs: slot.observedTtlMs } : {}),
+        ...(slot.calibrated ? { calibrated: true } : {}),
+        supportsExplicit1h: slot.supportsExplicit1h,
+        supportsOpenAICacheControl: slot.supportsOpenAICacheControl,
+        supportsPromptCacheKey: slot.supportsPromptCacheKey,
+        hitCount: slot.hitCount,
+        missCount: slot.missCount,
+        updatedAt: slot.lastTouchedAt ?? this.nowFn(),
+      };
+    }
+    return Object.values(merged).sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  /** 重置指定路由（或全部路由）的学习画像与降级标记 */
+  resetProfiles(routeFilter?: string): number {
+    const filter = routeFilter?.trim().toLowerCase();
+    let removed = 0;
+    for (const key of Object.keys(this.persistedProfiles)) {
+      if (!filter || key.toLowerCase().includes(filter)) {
+        delete this.persistedProfiles[key];
+        this.profileStore?.remove?.(key);
+        removed++;
+      }
+    }
+    if (!filter) {
+      const storeRemoved = this.profileStore?.remove?.();
+      if (typeof storeRemoved === "number" && storeRemoved > removed) {
+        removed = storeRemoved;
+      }
+    }
+    for (const slot of this.routes.values()) {
+      if (filter && !slot.route.routeKey.toLowerCase().includes(filter)) continue;
+      slot.observedTtlMs = null;
+      slot.calibrated = false;
+      slot.supportsExplicit1h = true;
+      slot.supportsOpenAICacheControl = true;
+      slot.supportsPromptCacheKey = true;
+      slot.adaptiveUpgraded = false;
+      slot.consecutiveMisses = 0;
+      slot.disabledReason = null;
+      slot.policy = resolveCachePolicy(slot.route);
+      slot.effectiveTtlMs =
+        slot.policy.kind === "auto_prefix"
+          ? resolveInitialAutoPrefixTtlMs(slot.route)
+          : null;
+    }
+    return removed;
   }
 
   private persistSlotProfile(slot: RouteCacheState): void {
@@ -364,6 +458,7 @@ export class PromptCacheManager {
       ...(slot.calibrated ? { calibrated: true } : {}),
       supportsExplicit1h: slot.supportsExplicit1h,
       supportsOpenAICacheControl: slot.supportsOpenAICacheControl,
+      supportsPromptCacheKey: slot.supportsPromptCacheKey,
       hitCount: slot.hitCount,
       missCount: slot.missCount,
       updatedAt: this.nowFn(),
@@ -401,6 +496,7 @@ export class PromptCacheManager {
       calibrated: Boolean(saved?.calibrated),
       supportsExplicit1h: saved?.supportsExplicit1h !== false,
       supportsOpenAICacheControl: saved?.supportsOpenAICacheControl !== false,
+      supportsPromptCacheKey: saved?.supportsPromptCacheKey !== false,
       hadCacheActivity: false,
       hitCount: saved?.hitCount ?? 0,
       missCount: saved?.missCount ?? 0,
@@ -462,7 +558,35 @@ export class PromptCacheManager {
         model: slot.route.model,
       });
       this.persistSlotProfile(slot);
+      return;
     }
+    if (feature === "openai_prompt_cache_key") {
+      if (!slot.supportsPromptCacheKey) return;
+      slot.supportsPromptCacheKey = false;
+      log.warn("OpenAI 兼容网关不支持 prompt_cache_key，已自动停用该字段并写入画像", {
+        provider: slot.route.provider,
+        model: slot.route.model,
+      });
+      this.persistSlotProfile(slot);
+    }
+  }
+
+  /** 为 OpenAI 隐式前缀路由生成会话级粘性 prompt_cache_key（不支持的网关自动跳过） */
+  resolveRequestPromptCacheKey(options: StreamChatOptions): string | undefined {
+    if (options.promptCacheKey) return options.promptCacheKey;
+    if (this.config.ttl === "off") return undefined;
+    if (options.purpose === "fast" || isOneShotRequest(options.messages, options.tools)) {
+      return undefined;
+    }
+    const slot = this.getOrCreateRoute(options.model);
+    if (
+      slot.policy.kind !== "auto_prefix" ||
+      slot.route.api.trim().toLowerCase() !== "openai" ||
+      !slot.supportsPromptCacheKey
+    ) {
+      return undefined;
+    }
+    return this.sessionCacheKey;
   }
 
   setHumanPaced(humanPaced: boolean): void {
@@ -732,11 +856,13 @@ export class PromptCacheManager {
     if (slot.keepaliveUsed >= this.config.maxIdleWarms) return false;
     if (!slot.tier || !slot.guaranteedUntil) return false;
     if (!slot.lastReplayClient || !slot.lastReplayOptions) return false;
-    // auto 自适应模式对 Anthropic 路由在首次停顿前静默（先观察用户是否真的停顿 >5m），升 1h 后或 auto_prefix(30m) 才发空闲保活
+    // auto 自适应模式对 Anthropic 路由在首次停顿前静默（先观察用户是否真的停顿 >5m），
+    // 但若当前处于长耗时工具执行期（inFlightTool=true），允许 5m 路由提前保活防工具跑完前过期
     if (
       this.config.ttl === "auto" &&
       slot.policy.supportsExplicitTtl &&
-      !slot.adaptiveUpgraded
+      !slot.adaptiveUpgraded &&
+      !this.inFlightTool
     ) {
       return false;
     }
@@ -868,6 +994,7 @@ export class PromptCacheManager {
         calibrated: false,
         supportsExplicit1h: true,
         supportsOpenAICacheControl: true,
+        supportsPromptCacheKey: true,
         ttlSetting: this.config.ttl,
         adaptiveUpgraded: false,
         guaranteedUntil: null,
@@ -910,6 +1037,7 @@ export class PromptCacheManager {
       calibrated: slot.calibrated,
       supportsExplicit1h: slot.supportsExplicit1h,
       supportsOpenAICacheControl: slot.supportsOpenAICacheControl,
+      supportsPromptCacheKey: slot.supportsPromptCacheKey,
       ttlSetting: this.config.ttl,
       adaptiveUpgraded: slot.adaptiveUpgraded,
       guaranteedUntil: slot.guaranteedUntil,
@@ -1003,6 +1131,7 @@ export class PromptCacheObservingLLMClient implements LLMClient {
     const isKeepalive = Boolean(options.isKeepalive);
     const isMain = options.purpose !== "fast" && !isOneShotRequest(options.messages, options.tools);
     const resolvedTtl = this.cacheManager.resolveRequestCacheTtl(options);
+    const resolvedPromptCacheKey = this.cacheManager.resolveRequestPromptCacheKey(options);
 
     if (isMain && !isKeepalive) {
       this.cacheManager.onMainRequestStart(options.model, false);
@@ -1016,6 +1145,7 @@ export class PromptCacheObservingLLMClient implements LLMClient {
     for await (const ev of this.inner.streamChat({
       ...options,
       cacheTtl: resolvedTtl,
+      ...(resolvedPromptCacheKey ? { promptCacheKey: resolvedPromptCacheKey } : {}),
       onCacheFeatureRejected: (feat) => {
         this.cacheManager.recordFeatureRejected(options.model, feat);
         options.onCacheFeatureRejected?.(feat);

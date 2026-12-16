@@ -137,7 +137,10 @@ export function resolveEffortForModel(options: {
   return supportedLevels[supportedLevels.length - 1];
 }
 
-export type PromptCacheRejectedFeature = "explicit_1h" | "openai_cache_control";
+export type PromptCacheRejectedFeature =
+  | "explicit_1h"
+  | "openai_cache_control"
+  | "openai_prompt_cache_key";
 
 export interface StreamChatOptions {
   model: string;
@@ -150,6 +153,8 @@ export interface StreamChatOptions {
   purpose?: "main" | "fast";
   /** 可选 Prompt Cache TTL 提示（由 PromptCacheManager 解析并透传给支持显式 TTL 的协议层） */
   cacheTtl?: "5m" | "1h" | "off";
+  /** OpenAI 协议会话级缓存粘性路由键（遇不支持网关返回 400/422 自动剥离并记忆） */
+  promptCacheKey?: string;
   /** 内部标记：本次请求属于后台轻量保活重放 */
   isKeepalive?: boolean;
   /** 协议层遇 400/422 自动降级缓存扩展字段时通知 PromptCacheManager 持久化记忆 */
