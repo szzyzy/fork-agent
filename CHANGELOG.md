@@ -2,6 +2,9 @@
 
 ## [2026-12-16]
 ### 新增
+- **全套 8 张核心架构与功能实现矢量图（SVG）及单文件内嵌资源同步**（`docs/assets/{how-it-works,goal-eval-loop,context-session-arch,safety-edit-engine,adaptive-routing-brain,plugin-microkernel,subagent-mcp-ecosystem,multi-surface-rpc}.svg`、`README.md`、`docs/{ARCHITECTURE_AND_DESIGN,PLUGIN_DEV,SUBAGENT_GUIDE,MCP_GUIDE,RPC_GUIDE}.md`、`src/embedded-assets.ts`、`tests/session-closure-audit.test.ts`）：
+  - 手写零依赖高保真矢量架构图，完整覆盖核心执行原理全景、Spec→Goal→Eval 自治验收闭环、树形会话与上下文缓存、四级抗漂移 Edit 与权限联防、大小脑自适应路由与容灾、Mini-Cordis 插件微内核、Subagent/MCP/LSP 多代理生态及 Headless RPC 多端接入，并全部嵌入 `README.md` 与对应专题文档；
+  - 将 `docs/assets/*.svg` 全量注册至 `src/embedded-assets.ts` 随单文件二进制解包，同步升级 `tests/session-closure-audit.test.ts` 支持递归子目录内嵌资源校验。
 - **工具协议容错与安全解析同构、插件 Prompt Cache 前缀冻结、Goal L1+L2 双防线验收与抗失忆二次压缩升级**（`src/tools/types.ts`、`src/plugin/{loop-tools-plugin,lsp-plugin}.ts`、`src/agent/{goal-spec,goal-engine,goal-verifier,compactor,error-analyzer,permission-engine,builtin-hooks,context-pipeline,loop}.ts`、`docs/{USER_GUIDE,ARCHITECTURE_AND_DESIGN}.md`、`tests/protocol-goal-compactor-upgrades.test.ts`）：
   - **工具参数容错修复、Schema 类型安全对齐与全链路安全护栏同构解析**：新增 `parseResilientToolArguments` / `tryParseToolArgsObject`（零依赖修复 ` ```json ` 围栏、字符串外尾随逗号、字符串内裸换行/Tab 控制字符与流式重复拼接对象，绝不篡改字符串内部代码）及 `coerceToolArgsBySchema`（递归按 JSON Schema 将 `"false"`/`"true"` 还原为真实布尔值，彻底根除 JS `Boolean("false") === true` 误全量替换隐患，并对齐数字字符串与字符串化 JSON 数组）；同时在 `bash-guard`、`PermissionEngine`、`goal-forbidden-paths-guard`、快照与上下文管线全面复用同一解析器，严防畸形 JSON 绕过前置安全护栏；
   - **插件感知层 Prompt Cache 热前缀冻结（`loop-tools` & `lsp-bridge`）**：`loop-tools-guidance` 与 `lsp-bridge-guidance` 首轮锁定基线写入 `messages[0]`，确保多轮对话 `system` 前缀字节级 100% 恒定不破缓存；会话中途新增的 `specs/*.md` 或新就绪 LSP 语言改以 `<specs_delta>` / `<lsp_delta>` 仅追加至当轮末尾 `user` 消息（兼容 `SessionTree` 干净历史重建与内存态去重）；

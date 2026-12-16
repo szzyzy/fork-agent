@@ -1,0 +1,178 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 660" width="1200" height="660" fill="none">
+  <defs>
+    <linearGradient id="bg-base" x1="0" y1="0" x2="1200" y2="660" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f9f7f4"/>
+      <stop offset="55%" stop-color="#f7f6f5"/>
+      <stop offset="100%" stop-color="#f2f3f8"/>
+    </linearGradient>
+    <radialGradient id="glow-blue" cx="92%" cy="12%" r="48%">
+      <stop offset="0%" stop-color="#dbeafe" stop-opacity="0.62"/>
+      <stop offset="100%" stop-color="#dbeafe" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-peach" cx="8%" cy="88%" r="45%">
+      <stop offset="0%" stop-color="#ffedd5" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#ffedd5" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-teal" cx="86%" cy="82%" r="38%">
+      <stop offset="0%" stop-color="#ccfbf1" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#ccfbf1" stop-opacity="0"/>
+    </radialGradient>
+
+    <filter id="card-shadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="10" stdDeviation="16" flood-color="#18181b" flood-opacity="0.06"/>
+      <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#18181b" flood-opacity="0.03"/>
+    </filter>
+    <filter id="pill-shadow" x="-15%" y="-30%" width="130%" height="180%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#ea580c" flood-opacity="0.14"/>
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#18181b" flood-opacity="0.06"/>
+    </filter>
+    <filter id="orb-glow" x="-40%" y="-40%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#f26b3a" flood-opacity="0.34"/>
+    </filter>
+    <linearGradient id="orb-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ff8a5b"/>
+      <stop offset="100%" stop-color="#ea580c"/>
+    </linearGradient>
+
+    <marker id="arrow-orange" viewBox="0 0 12 12" refX="9" refY="6" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M2 2.2 L9.5 6 L2 9.8" fill="none" stroke="#f26b3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrow-gray" viewBox="0 0 12 12" refX="9" refY="6" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M2 2.2 L9.5 6 L2 9.8" fill="none" stroke="#8b8b96" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+
+    <style>
+      .font-sans { font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Display", "PingFang SC", "Segoe UI", sans-serif; }
+      .font-mono { font-family: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+      .title { font-size: 38px; font-weight: 800; fill: #18181b; letter-spacing: -0.03em; }
+      .subtitle { font-size: 15.5px; font-weight: 400; fill: #52525b; }
+      .card-title { font-size: 16.5px; font-weight: 700; fill: #18181b; letter-spacing: -0.015em; }
+      .card-desc { font-size: 12.5px; font-weight: 400; fill: #71717a; }
+      .edge-label { font-size: 10.5px; font-weight: 500; fill: #71717a; }
+      .metric-num { font-size: 26px; font-weight: 800; fill: #ea580c; letter-spacing: -0.02em; }
+      .metric-sub { font-size: 11.5px; font-weight: 400; fill: #71717a; }
+      .code-ok { font-size: 12.5px; fill: #e4e4e7; }
+      .code-run { font-size: 12.5px; font-weight: 600; fill: #ffffff; }
+      .code-dim { font-size: 12.5px; fill: #71717a; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="660" rx="20" fill="url(#bg-base)"/>
+  <rect width="1200" height="660" rx="20" fill="url(#glow-blue)"/>
+  <rect width="1200" height="660" rx="20" fill="url(#glow-peach)"/>
+  <rect width="1200" height="660" rx="20" fill="url(#glow-teal)"/>
+
+  <text x="52" y="76" class="font-sans title">Subagent, MCP &amp; LSP ecosystem</text>
+  <text x="52" y="108" class="font-sans subtitle">One Meta-Harness orchestrating native &amp; external CLI agents, zero-SDK MCP, and lazy LSP.</text>
+
+  <!-- Connectors -->
+  <path d="M 284 252 L 340 252" stroke="#f26b3a" stroke-width="1.8" marker-end="url(#arrow-orange)"/>
+  <path d="M 284 440 C 314 440, 314 492, 340 492" stroke="#f26b3a" stroke-width="1.8" fill="none" marker-end="url(#arrow-orange)"/>
+  <path d="M 505 436 L 505 396" stroke="#f26b3a" stroke-width="1.8" marker-end="url(#arrow-orange)"/>
+
+  <path d="M 664 282 C 696 282, 696 300, 720 300" stroke="#f26b3a" stroke-width="1.8" fill="none" marker-end="url(#arrow-orange)"/>
+  <text x="694" y="256" text-anchor="middle" class="font-sans edge-label">isolated,</text>
+  <text x="694" y="270" text-anchor="middle" class="font-sans edge-label">redacted</text>
+
+  <path d="M 664 492 C 698 492, 694 358, 720 358" stroke="#f26b3a" stroke-width="1.8" fill="none" marker-end="url(#arrow-orange)"/>
+  <path d="M 926 302 L 982 302" stroke="#f26b3a" stroke-width="1.8" marker-end="url(#arrow-orange)"/>
+
+  <path d="M 1064 452 L 1064 396" stroke="#8b8b96" stroke-width="1.6" stroke-dasharray="4 4" marker-end="url(#arrow-gray)"/>
+  <text x="1074" y="428" class="font-sans edge-label">merge or drop</text>
+
+  <!-- Bottom dotted feedback loop -->
+  <path d="M 1144 302 L 1172 302 Q 1182 302 1182 312 L 1182 606 Q 1182 616 1172 616 L 774 616"
+        stroke="#f26b3a" stroke-width="1.8" stroke-dasharray="2 6" stroke-linecap="round" fill="none"/>
+  <path d="M 426 616 L 28 616 Q 18 616 18 606 L 18 262 Q 18 252 28 252 L 46 252"
+        stroke="#f26b3a" stroke-width="1.8" stroke-dasharray="2 6" stroke-linecap="round" fill="none" marker-end="url(#arrow-orange)"/>
+  <text x="600" y="620" text-anchor="middle" class="font-sans edge-label">Structured summaries, token usage &amp; diffs merge back to main</text>
+
+  <!-- Card 1: MCP Client -->
+  <g filter="url(#card-shadow)">
+    <rect x="52" y="182" width="232" height="140" rx="18" fill="#ffffff" stroke="#eceae6" stroke-width="1"/>
+  </g>
+  <rect x="74" y="202" width="34" height="34" rx="10" fill="#fff1eb"/>
+  <path d="M 84 219 H 98 M 87 214 L 84 219 L 87 224 M 95 214 L 98 219 L 95 224" stroke="#f26b3a" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="74" y="261" class="font-sans card-title">Zero-SDK MCP client</text>
+  <text x="74" y="283" class="font-sans card-desc">Local stdio &amp; remote Streamable</text>
+  <text x="74" y="301" class="font-sans card-desc">HTTP (2025 stateful / 2026).</text>
+
+  <!-- Card 2: Lazy LSP + AST-lite -->
+  <g filter="url(#card-shadow)">
+    <rect x="52" y="370" width="232" height="140" rx="18" fill="#ffffff" stroke="#eceae6" stroke-width="1"/>
+  </g>
+  <rect x="74" y="390" width="34" height="34" rx="10" fill="#fff1eb"/>
+  <path d="M 85 403 L 82 407 L 85 411 M 97 403 L 100 407 L 97 411 M 92.5 401 L 89.5 413" stroke="#f26b3a" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="74" y="449" class="font-sans card-title">Lazy LSP + AST-lite</text>
+  <text x="74" y="471" class="font-sans card-desc">tsserver / pyright / gopls / rust</text>
+  <text x="74" y="489" class="font-sans card-desc">on demand, AST-lite fallback.</text>
+
+  <!-- Card 3: Parallel Subagent Fan-Out -->
+  <g filter="url(#card-shadow)">
+    <rect x="346" y="160" width="318" height="232" rx="20" fill="#ffffff" stroke="#eceae6" stroke-width="1"/>
+  </g>
+  <text x="370" y="194" class="font-sans card-title">Subagent Orchestrator</text>
+  <text x="370" y="215" class="font-sans card-desc">Native loops + external claude / codex / gemini CLI.</text>
+
+  <rect x="370" y="232" width="270" height="136" rx="12" fill="#14171f"/>
+  <text x="386" y="260" class="font-mono" font-size="12.5" fill="#4ade80">✓</text>
+  <text x="403" y="260" class="font-mono code-ok">researcher [readOnly:true]</text>
+  <text x="386" y="286" class="font-mono" font-size="12.5" fill="#4ade80">✓</text>
+  <text x="403" y="286" class="font-mono code-ok">mcp_github_get_pr(42)</text>
+  <text x="386" y="312" class="font-mono" font-size="12.5" fill="#f26b3a">▸</text>
+  <text x="403" y="312" class="font-mono code-run">coder [worktree:true]</text>
+  <text x="626" y="312" text-anchor="end" class="font-mono" font-size="11" fill="#64748b">running</text>
+  <text x="386" y="338" class="font-mono" font-size="12.5" fill="#52525b">·</text>
+  <text x="403" y="338" class="font-mono code-dim">reviewer [readOnly:true]</text>
+  <rect x="598" y="326" width="1.8" height="14" rx="0.9" fill="#f26b3a"/>
+
+  <!-- Card 4: Hard Isolation & Accounting -->
+  <g filter="url(#card-shadow)">
+    <rect x="346" y="436" width="318" height="118" rx="18" fill="#ffffff" stroke="#eceae6" stroke-width="1"/>
+  </g>
+  <text x="370" y="468" class="font-sans card-title">Read-only &amp; Cost Isolation</text>
+  <text x="370" y="489" class="font-sans card-desc">Strips write tools, blocks mutating bash, bills parent.</text>
+  <text x="370" y="532" class="font-sans metric-num">2-mode</text>
+  <text x="480" y="520" class="font-sans metric-sub">native loop + Bun.spawn CLI</text>
+  <text x="480" y="536" class="font-sans metric-sub">zero shell-injection argv</text>
+
+  <!-- Card 5: Output Guard -->
+  <g filter="url(#card-shadow)">
+    <rect x="726" y="206" width="200" height="190" rx="18" fill="#ffffff" stroke="#eceae6" stroke-width="1"/>
+  </g>
+  <text x="748" y="238" class="font-sans card-title">Output &amp; Redact</text>
+  <text x="748" y="260" class="font-sans card-desc">Auto secret redaction &amp;</text>
+  <text x="748" y="278" class="font-sans card-desc">overflow spill-to-disk GC.</text>
+
+  <g filter="url(#pill-shadow)">
+    <rect x="744" y="306" width="164" height="40" rx="20" fill="#ffffff" stroke="#fed7aa" stroke-width="1.2"/>
+  </g>
+  <circle cx="765" cy="326" r="8" stroke="#ffedd5" stroke-width="2.4" fill="none"/>
+  <path d="M 765 318 A 8 8 0 1 1 757.5 329" stroke="#f26b3a" stroke-width="2.4" stroke-linecap="round" fill="none"/>
+  <text x="782" y="330" class="font-sans" font-size="12.5" font-weight="700" fill="#18181b">Worktree</text>
+  <text x="849" y="330" class="font-sans" font-size="11.5" fill="#71717a">· safe</text>
+
+  <!-- Card 6: Git Worktree Sandbox -->
+  <g filter="url(#card-shadow)">
+    <rect x="988" y="206" width="156" height="190" rx="18" fill="#ffffff" stroke="#eceae6" stroke-width="1"/>
+  </g>
+  <g filter="url(#orb-glow)">
+    <rect x="1012" y="230" width="32" height="32" rx="10" fill="url(#orb-grad)"/>
+    <circle cx="1024" cy="240" r="2.5" stroke="#ffffff" stroke-width="1.8"/>
+    <circle cx="1024" cy="252" r="2.5" stroke="#ffffff" stroke-width="1.8"/>
+    <circle cx="1033" cy="244" r="2.5" stroke="#ffffff" stroke-width="1.8"/>
+    <path d="M 1024 242.5 V 249.5 M 1033 246.5 C 1033 250, 1024 248, 1024 249.5" stroke="#ffffff" stroke-width="1.6"/>
+  </g>
+  <text x="1010" y="294" class="font-sans card-title">Git Worktree</text>
+  <text x="1010" y="316" class="font-sans card-desc">Physical branch</text>
+  <text x="1010" y="334" class="font-sans card-desc">isolation for</text>
+  <text x="1010" y="352" class="font-sans card-desc">parallel coders.</text>
+
+  <!-- Card 7: Dirty-Worktree Protection -->
+  <g filter="url(#card-shadow)">
+    <rect x="726" y="452" width="418" height="102" rx="18" fill="#ffffff" stroke="#eceae6" stroke-width="1"/>
+  </g>
+  <text x="748" y="485" class="font-sans card-title">Safe concurrent workspaces</text>
+  <text x="748" y="509" class="font-sans card-desc">Dirty worktrees or new commits are preserved, never silently deleted.</text>
+  <text x="748" y="529" class="font-sans card-desc">Recursive subagent spawning is blocked automatically to prevent loops.</text>
+</svg>

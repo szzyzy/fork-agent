@@ -45,6 +45,38 @@
 
 ## 二、核心架构与关键实现映射（How）
 
+### 1. 核心执行原理全景（Agent Loop · 大小脑路由 · 安全护栏）
+
+![How ForkAgent works](./assets/how-it-works.svg)
+
+### 2. Spec → Goal → Eval 自治验收与进化闭环
+
+![Spec Goal Eval loop](./assets/goal-eval-loop.svg)
+
+### 3. 树形会话、抗失忆上下文与多模型缓存架构
+
+![Session tree and Context pipeline](./assets/context-session-arch.svg)
+
+### 4. 四级抗漂移 Edit 引擎与四端权限联防
+
+![Safety and 4-tier Edit engine](./assets/safety-edit-engine.svg)
+
+### 5. 大小脑自适应路由与多模型容灾
+
+![Fast/Strong brain and Adaptive Routing](./assets/adaptive-routing-brain.svg)
+
+### 6. Mini-Cordis 插件微内核与热重载
+
+![Mini-Cordis Plugin micro-kernel](./assets/plugin-microkernel.svg)
+
+### 7. Subagent、MCP 与按需 LSP 多代理生态
+
+![Subagent, MCP and LSP ecosystem](./assets/subagent-mcp-ecosystem.svg)
+
+### 8. Headless RPC 与多端同内核接入
+
+![Headless RPC and Multi-surface](./assets/multi-surface-rpc.svg)
+
 | 架构层次 | 核心职责 | 关键实现与工程亮点 | 代表源码模块 |
 | :--- | :--- | :--- | :--- |
 | **协议与模型层** | 多厂商直连、流式解析、探测、缓存与容灾 | 手写 SSE 空闲超时分片解析；OpenAI/Anthropic/Gemini 协议注册表；按路由隔离的多模型 Prompt Cache（自适应 `5m→1h`、有界保活、被动 TTL 校准与 400 自动降级）；模型主动能力探测、故障转移链与日预算熔断 | `src/llm/multi-client.ts`<br>`src/llm/prompt-cache.ts`<br>`src/llm/model-probe.ts`<br>`src/llm/fallback-client.ts` |

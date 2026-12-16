@@ -2,6 +2,8 @@
 
 ForkAgent 内置**零第三方 SDK 依赖**的 MCP（Model Context Protocol）客户端插件 `mcp-client`，基于统一接口 `McpClient`（[src/mcp/types.ts](../src/mcp/types.ts)）同时覆盖 **本地 `stdio`** 与 **远程 `Streamable HTTP`** 两大主流传输层。
 
+![Subagent, MCP and LSP ecosystem](./assets/subagent-mcp-ecosystem.svg)
+
 ---
 
 ## 一、MCP 协议版本与传输层选型

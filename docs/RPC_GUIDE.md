@@ -5,6 +5,8 @@
 1. **stdio JSON-RPC 2.0（`--rpc`）**：适合 IDE 插件（VS Code / Neovim / Zed）、Electron/Tauri 桌面端、Python/Go/Node 自动化脚本通过子进程管道直连。
 2. **HTTP / SSE + 零构建 Web UI（`--serve`）**：适合浏览器直接对话、局域网/本机 Web 前端、飞书/企微/Telegram 机器人桥接。
 
+![Headless RPC and Multi-surface](./assets/multi-surface-rpc.svg)
+
 ---
 
 ## 1. 模式一：stdio JSON-RPC 2.0（`--rpc`）

@@ -8,11 +8,19 @@ import changelogMd from "../CHANGELOG.md" with { type: "text" };
 import readmeMd from "../README.md" with { type: "text" };
 import roadmapMd from "../ROADMAP.md" with { type: "text" };
 
+import adaptiveRoutingBrainSvg from "../docs/assets/adaptive-routing-brain.svg" with { type: "text" };
 import architectureAndDesignMd from "../docs/ARCHITECTURE_AND_DESIGN.md" with { type: "text" };
+import contextSessionArchSvg from "../docs/assets/context-session-arch.svg" with { type: "text" };
+import goalEvalLoopSvg from "../docs/assets/goal-eval-loop.svg" with { type: "text" };
+import howItWorksSvg from "../docs/assets/how-it-works.svg" with { type: "text" };
 import mcpGuideMd from "../docs/MCP_GUIDE.md" with { type: "text" };
+import multiSurfaceRpcSvg from "../docs/assets/multi-surface-rpc.svg" with { type: "text" };
 import pluginDevMd from "../docs/PLUGIN_DEV.md" with { type: "text" };
+import pluginMicrokernelSvg from "../docs/assets/plugin-microkernel.svg" with { type: "text" };
 import rpcGuideMd from "../docs/RPC_GUIDE.md" with { type: "text" };
+import safetyEditEngineSvg from "../docs/assets/safety-edit-engine.svg" with { type: "text" };
 import subagentGuideMd from "../docs/SUBAGENT_GUIDE.md" with { type: "text" };
+import subagentMcpEcosystemSvg from "../docs/assets/subagent-mcp-ecosystem.svg" with { type: "text" };
 import userGuideMd from "../docs/USER_GUIDE.md" with { type: "text" };
 
 import codingPrompt from "../prompts/coding.md" with { type: "text" };
@@ -62,6 +70,14 @@ export const EMBEDDED_FILES: Record<string, string> = {
   "AGENTS.md": agentsMd,
   "docs/USER_GUIDE.md": userGuideMd,
   "docs/ARCHITECTURE_AND_DESIGN.md": architectureAndDesignMd,
+  "docs/assets/how-it-works.svg": howItWorksSvg,
+  "docs/assets/goal-eval-loop.svg": goalEvalLoopSvg,
+  "docs/assets/context-session-arch.svg": contextSessionArchSvg,
+  "docs/assets/safety-edit-engine.svg": safetyEditEngineSvg,
+  "docs/assets/adaptive-routing-brain.svg": adaptiveRoutingBrainSvg,
+  "docs/assets/plugin-microkernel.svg": pluginMicrokernelSvg,
+  "docs/assets/subagent-mcp-ecosystem.svg": subagentMcpEcosystemSvg,
+  "docs/assets/multi-surface-rpc.svg": multiSurfaceRpcSvg,
   "docs/PLUGIN_DEV.md": pluginDevMd,
   "docs/MCP_GUIDE.md": mcpGuideMd,
   "docs/SUBAGENT_GUIDE.md": subagentGuideMd,

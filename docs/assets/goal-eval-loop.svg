@@ -1,0 +1,181 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 660" width="1200" height="660" fill="none">
+  <defs>
+    <linearGradient id="bg-base" x1="0" y1="0" x2="1200" y2="660" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f9f7f4"/>
+      <stop offset="55%" stop-color="#f7f6f5"/>
+      <stop offset="100%" stop-color="#f2f3f8"/>
+    </linearGradient>
+    <radialGradient id="glow-blue" cx="92%" cy="12%" r="48%">
+      <stop offset="0%" stop-color="#dbeafe" stop-opacity="0.62"/>
+      <stop offset="100%" stop-color="#dbeafe" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-peach" cx="8%" cy="88%" r="45%">
+      <stop offset="0%" stop-color="#ffedd5" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#ffedd5" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-mint" cx="85%" cy="82%" r="38%">
+      <stop offset="0%" stop-color="#dcfce7" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#dcfce7" stop-opacity="0"/>
+    </radialGradient>
+
+    <filter id="card-shadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="10" stdDeviation="16" flood-color="#18181b" flood-opacity="0.06"/>
+      <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#18181b" flood-opacity="0.03"/>
+    </filter>
+    <filter id="pill-shadow" x="-15%" y="-30%" width="130%" height="180%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#16a34a" flood-opacity="0.14"/>
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#18181b" flood-opacity="0.06"/>
+    </filter>
+    <filter id="orb-glow" x="-40%" y="-40%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#f26b3a" flood-opacity="0.34"/>
+    </filter>
+
+    <linearGradient id="orb-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ff8a5b"/>
+      <stop offset="100%" stop-color="#ea580c"/>
+    </linearGradient>
+
+    <marker id="arrow-orange" viewBox="0 0 12 12" refX="9" refY="6" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M2 2.2 L9.5 6 L2 9.8" fill="none" stroke="#f26b3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrow-gray" viewBox="0 0 12 12" refX="9" refY="6" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M2 2.2 L9.5 6 L2 9.8" fill="none" stroke="#8b8b96" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+
+    <style>
+      .font-sans { font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Display", "PingFang SC", "Segoe UI", sans-serif; }
+      .font-mono { font-family: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+      .title { font-size: 38px; font-weight: 800; fill: #18181b; letter-spacing: -0.03em; }
+      .subtitle { font-size: 15.5px; font-weight: 400; fill: #52525b; }
+      .card-title { font-size: 16.5px; font-weight: 700; fill: #18181b; letter-spacing: -0.015em; }
+      .card-desc { font-size: 12.5px; font-weight: 400; fill: #71717a; }
+      .edge-label { font-size: 10.5px; font-weight: 500; fill: #71717a; }
+      .metric-num { font-size: 26px; font-weight: 800; fill: #ea580c; letter-spacing: -0.02em; }
+      .metric-sub { font-size: 11.5px; font-weight: 400; fill: #71717a; }
+      .code-ok { font-size: 12.5px; fill: #e4e4e7; }
+      .code-run { font-size: 12.5px; font-weight: 600; fill: #ffffff; }
+      .code-dim { font-size: 12.5px; fill: #71717a; }
+    </style>
+  </defs>
+
+  <!-- Canvas Background -->
+  <rect width="1200" height="660" rx="20" fill="url(#bg-base)"/>
+  <rect width="1200" height="660" rx="20" fill="url(#glow-blue)"/>
+  <rect width="1200" height="660" rx="20" fill="url(#glow-peach)"/>
+  <rect width="1200" height="660" rx="20" fill="url(#glow-mint)"/>
+
+  <!-- Header -->
+  <text x="52" y="76" class="font-sans title">Spec → Goal → Eval loop</text>
+  <text x="52" y="108" class="font-sans subtitle">Autonomous delivery bound by hard verify commands, anti-cheat guards, and regression capture.</text>
+
+  <!-- ==================== CONNECTORS ==================== -->
+  <path d="M 284 252 L 340 252" stroke="#f26b3a" stroke-width="1.8" marker-end="url(#arrow-orange)"/>
+  <path d="M 284 440 C 314 440, 314 492, 340 492" stroke="#f26b3a" stroke-width="1.8" fill="none" marker-end="url(#arrow-orange)"/>
+  <path d="M 505 436 L 505 396" stroke="#f26b3a" stroke-width="1.8" marker-end="url(#arrow-orange)"/>
+
+  <path d="M 664 282 C 696 282, 696 300, 720 300" stroke="#f26b3a" stroke-width="1.8" fill="none" marker-end="url(#arrow-orange)"/>
+  <text x="694" y="256" text-anchor="middle" class="font-sans edge-label">each round,</text>
+  <text x="694" y="270" text-anchor="middle" class="font-sans edge-label">verified</text>
+
+  <path d="M 664 492 C 698 492, 694 358, 720 358" stroke="#f26b3a" stroke-width="1.8" fill="none" marker-end="url(#arrow-orange)"/>
+  <path d="M 926 302 L 982 302" stroke="#f26b3a" stroke-width="1.8" marker-end="url(#arrow-orange)"/>
+
+  <path d="M 1064 452 L 1064 396" stroke="#8b8b96" stroke-width="1.6" stroke-dasharray="4 4" marker-end="url(#arrow-gray)"/>
+  <text x="1074" y="428" class="font-sans edge-label">budget or limit</text>
+
+  <!-- Bottom dotted feedback loop -->
+  <path d="M 1144 302 L 1172 302 Q 1182 302 1182 312 L 1182 606 Q 1182 616 1172 616 L 758 616"
+        stroke="#f26b3a" stroke-width="1.8" stroke-dasharray="2 6" stroke-linecap="round" fill="none"/>
+  <path d="M 442 616 L 28 616 Q 18 616 18 606 L 18 262 Q 18 252 28 252 L 46 252"
+        stroke="#f26b3a" stroke-width="1.8" stroke-dasharray="2 6" stroke-linecap="round" fill="none" marker-end="url(#arrow-orange)"/>
+  <text x="600" y="620" text-anchor="middle" class="font-sans edge-label">Failed verify or same-error rollback feeds the next round</text>
+
+  <!-- ==================== CARD 1: SPEC CONTRACT ==================== -->
+  <g filter="url(#card-shadow)">
+    <rect x="52" y="182" width="232" height="140" rx="18" fill="#ffffff" stroke="#eceae6" stroke-width="1"/>
+  </g>
+  <rect x="74" y="202" width="34" height="34" rx="10" fill="#fff1eb"/>
+  <!-- Document spec icon -->
+  <path d="M 85 210 H 94 L 98 214 V 227 H 85 Z M 88 218 H 95 M 88 222 H 93" stroke="#f26b3a" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="74" y="261" class="font-sans card-title">Spec contract</text>
+  <text x="74" y="283" class="font-sans card-desc">/goal --spec or --goal-file</text>
+  <text x="74" y="301" class="font-sans card-desc">with verify, DoD &amp; forbidden paths.</text>
+
+  <!-- ==================== CARD 2: CODEBASE & MEMORY ==================== -->
+  <g filter="url(#card-shadow)">
+    <rect x="52" y="370" width="232" height="140" rx="18" fill="#ffffff" stroke="#eceae6" stroke-width="1"/>
+  </g>
+  <rect x="74" y="390" width="34" height="34" rx="10" fill="#fff1eb"/>
+  <!-- Search/graph icon -->
+  <circle cx="89.5" cy="405.5" r="5.5" stroke="#f26b3a" stroke-width="1.7"/>
+  <path d="M 93.8 409.8 L 98 414" stroke="#f26b3a" stroke-width="1.8" stroke-linecap="round"/>
+  <text x="74" y="449" class="font-sans card-title">Codebase &amp; Memory</text>
+  <text x="74" y="471" class="font-sans card-desc">AST-lite index, optional LSP,</text>
+  <text x="74" y="489" class="font-sans card-desc">and dual-layer /learn ledger.</text>
+
+  <!-- ==================== CARD 3: GOAL ENGINE ==================== -->
+  <g filter="url(#card-shadow)">
+    <rect x="346" y="160" width="318" height="232" rx="20" fill="#ffffff" stroke="#eceae6" stroke-width="1"/>
+  </g>
+  <text x="370" y="194" class="font-sans card-title">Goal Engine · Skill + Loop</text>
+  <text x="370" y="215" class="font-sans card-desc">Multi-round delivery with L1+L2 guards &amp; rollback.</text>
+
+  <rect x="370" y="232" width="270" height="136" rx="12" fill="#14171f"/>
+  <text x="386" y="260" class="font-mono" font-size="12.5" fill="#4ade80">✓</text>
+  <text x="403" y="260" class="font-mono code-ok">round 1  implement auth fix</text>
+  <text x="386" y="286" class="font-mono" font-size="12.5" fill="#fb923c">↺</text>
+  <text x="403" y="286" class="font-mono code-ok">same error → rollback snap</text>
+  <text x="386" y="312" class="font-mono" font-size="12.5" fill="#f26b3a">▸</text>
+  <text x="403" y="312" class="font-mono code-run">round 2  patch &amp; verify</text>
+  <text x="626" y="312" text-anchor="end" class="font-mono" font-size="11" fill="#64748b">running</text>
+  <text x="386" y="338" class="font-mono" font-size="12.5" fill="#52525b">·</text>
+  <text x="403" y="338" class="font-mono code-dim">emit delivery card</text>
+  <rect x="541" y="326" width="1.8" height="14" rx="0.9" fill="#f26b3a"/>
+
+  <!-- ==================== CARD 4: ANTI-CHEAT & DOD ==================== -->
+  <g filter="url(#card-shadow)">
+    <rect x="346" y="436" width="318" height="118" rx="18" fill="#ffffff" stroke="#eceae6" stroke-width="1"/>
+  </g>
+  <text x="370" y="468" class="font-sans card-title">Anti-Cheat &amp; DoD Gate</text>
+  <text x="370" y="489" class="font-sans card-desc">Forbidden paths? Deleted tests? Unmet DoD?</text>
+  <text x="370" y="532" class="font-sans metric-num">L1 + L2</text>
+  <text x="476" y="520" class="font-sans metric-sub">hard shell gates + evidence DoD</text>
+  <text x="476" y="536" class="font-sans metric-sub">zero self-declared false passes</text>
+
+  <!-- ==================== CARD 5: VERIFY GATE ==================== -->
+  <g filter="url(#card-shadow)">
+    <rect x="726" y="206" width="200" height="190" rx="18" fill="#ffffff" stroke="#eceae6" stroke-width="1"/>
+  </g>
+  <text x="748" y="238" class="font-sans card-title">Verify gate</text>
+  <text x="748" y="260" class="font-sans card-desc">Multi --verify commands</text>
+  <text x="748" y="278" class="font-sans card-desc">must exit 0 before finish.</text>
+
+  <g filter="url(#pill-shadow)">
+    <rect x="744" y="306" width="164" height="40" rx="20" fill="#ffffff" stroke="#bbf7d0" stroke-width="1.2"/>
+  </g>
+  <circle cx="765" cy="326" r="8" fill="#dcfce7"/>
+  <path d="M 761.5 326 L 764.2 328.8 L 769 323.5" stroke="#16a34a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="782" y="330" class="font-sans" font-size="12.5" font-weight="700" fill="#18181b">bun test</text>
+  <text x="841" y="330" class="font-sans" font-size="11.5" fill="#16a34a">· pass</text>
+
+  <!-- ==================== CARD 6: DELIVERY & EVAL ==================== -->
+  <g filter="url(#card-shadow)">
+    <rect x="988" y="206" width="156" height="190" rx="18" fill="#ffffff" stroke="#eceae6" stroke-width="1"/>
+  </g>
+  <g filter="url(#orb-glow)">
+    <rect x="1012" y="230" width="32" height="32" rx="10" fill="url(#orb-grad)"/>
+    <path d="M 1021 246 L 1026 251 L 1035 241" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="1010" y="294" class="font-sans card-title">Delivery &amp; Eval</text>
+  <text x="1010" y="316" class="font-sans card-desc">JSON delivery card,</text>
+  <text x="1010" y="334" class="font-sans card-desc">/eval capture &amp;</text>
+  <text x="1010" y="352" class="font-sans card-desc">eval:tasks bench.</text>
+
+  <!-- ==================== CARD 7: ZERO-RISK AUTONOMY ==================== -->
+  <g filter="url(#card-shadow)">
+    <rect x="726" y="452" width="418" height="102" rx="18" fill="#ffffff" stroke="#eceae6" stroke-width="1"/>
+  </g>
+  <text x="748" y="485" class="font-sans card-title">Zero-risk autonomy</text>
+  <text x="748" y="509" class="font-sans card-desc">Daily budget breaker covers main agent and all subagents.</text>
+  <text x="748" y="529" class="font-sans card-desc">Identical consecutive failures auto-rollback workspace snapshots.</text>
+</svg>

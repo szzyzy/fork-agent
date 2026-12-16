@@ -2,6 +2,8 @@
 
 ForkAgent 借鉴 **DeepSeek Harness (DSH) / Cordis** 的微内核思想，提供**零依赖、可逆副作用（Reversible Effects）、原子回滚**的插件扩展体系。借助 Bun 原生执行 TypeScript 的能力，编写插件**无需编译打包**，放入目录即可自动发现。
 
+![Mini-Cordis Plugin micro-kernel](./assets/plugin-microkernel.svg)
+
 ---
 
 ## 一、该用哪种扩展方式？（选型速查）

@@ -7,6 +7,8 @@ ForkAgent 的 Subagent 系统以标准插件 `subagent`（`src/plugin/subagent-p
 
 两类子代理共享同一套 **`git worktree` 独立分支隔离**、超时控制、**并发扇出 (`parallel_subagents`)** 与结果汇总格式。
 
+![Subagent, MCP and LSP ecosystem](./assets/subagent-mcp-ecosystem.svg)
+
 ---
 
 ## 1. 开箱即用的内置角色

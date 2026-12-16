@@ -13,6 +13,10 @@
 
 写一个能调工具的 Agent 只要几十行代码，但要放心让 AI 进真实项目改代码，难的是可控性。**ForkAgent** 用纯 Bun + TypeScript 从零手写（**0 第三方运行时依赖**），把多模型路由、改前快照、会话分叉、长期记忆和工作流都做进了轻量单文件里。
 
+<p align="center">
+  <img src="./docs/assets/how-it-works.svg" alt="How ForkAgent works" width="100%" />
+</p>
+
 ## 为什么用 ForkAgent
 
 - **不锁厂商，又快又省**：自由混搭 DeepSeek / Claude / Gemini / OpenAI / Ollama 或私有网关；支持 `/model-detection` 主动探测模型能力，纯问答自动走无工具极速小脑，改代码走强模型；内置多模型 **Prompt Cache 生命周期管理（`/cache`，自适应 `5m → 1h` 升档、长工具保活、400 自动降级与热前缀保护）** 与日预算熔断（含子代理消耗统一入账）。

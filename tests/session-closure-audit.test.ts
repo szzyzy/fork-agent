@@ -773,9 +773,20 @@ describe("本地改动核查与三端闭环验证", () => {
   test("14. 单文件二进制内嵌资源门禁：prompts/themes/workflows/docs 全量覆盖无遗漏", () => {
     const repoRoot = process.cwd();
     const dirs = ["prompts", "themes", "workflows", "docs"];
+    const collectFiles = (dirRel: string): string[] => {
+      const result: string[] = [];
+      for (const entry of readdirSync(join(repoRoot, dirRel), { withFileTypes: true })) {
+        const rel = `${dirRel}/${entry.name}`;
+        if (entry.isDirectory()) {
+          result.push(...collectFiles(rel));
+        } else {
+          result.push(rel);
+        }
+      }
+      return result;
+    };
     for (const d of dirs) {
-      for (const file of readdirSync(join(repoRoot, d))) {
-        const rel = `${d}/${file}`;
+      for (const rel of collectFiles(d)) {
         expect(EMBEDDED_FILES[rel]).toBeDefined();
       }
     }
