@@ -13,10 +13,13 @@ import type {
   StreamEvent,
   ToolCall,
 } from "../src/llm/types.ts";
+import { shouldUseStagedDeliveryHint } from "../src/agent/routed-turn.ts";
+import { WEB_UI_HTML } from "../src/rpc/web-ui.ts";
 import {
   drainAsyncCompletions,
   pushAsyncCompletion,
 } from "../src/tools/async-inbox.ts";
+import { editTool } from "../src/tools/builtin.ts";
 import { runShellCommand } from "../src/tools/shell-exec.ts";
 import { ToolRegistry } from "../src/tools/types.ts";
 
@@ -220,5 +223,34 @@ describe("长耗时工具活性看门狗、实时进度流与只读并行调度"
       drainAsyncCompletions();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("Web UI 实时事件渲染、editTool 占位符提示与超大一条龙任务分阶段引导闭环", async () => {
+    // 1. Web UI 包含 tool_progress / tool_retry / bg_task_done 事件渲染
+    const html = WEB_UI_HTML;
+    expect(html).toContain('payload.type === "tool_progress"');
+    expect(html).toContain('payload.type === "tool_retry"');
+    expect(html).toContain('payload.type === "bg_task_done"');
+
+    // 2. editTool 在 oldText === newText 时明确提示网关/DLP 脱敏占位符可能已自动还原
+    const dir = mkdtempSync(join(tmpdir(), "forkagent-edit-hint-"));
+    try {
+      const f = join(dir, "store.ts");
+      await Bun.write(f, "const KEY = 'qingdan.todos.v1';\n");
+      const res = await editTool.execute(
+        { path: f, oldText: "const KEY = 'qingdan.todos.v1';", newText: "const KEY = 'qingdan.todos.v1';" },
+        { cwd: dir },
+      );
+      expect(res.isError).toBe(true);
+      expect(res.output).toContain("脱敏占位符");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // 3. 超大一条龙需求触发分阶段引导，短需求不误触
+    expect(
+      shouldUseStagedDeliveryHint("帮我开发一个 todo list 产品，支持 pwa 和 apk，从调研、实现、测试到启动一条龙完成"),
+    ).toBe(true);
+    expect(shouldUseStagedDeliveryHint("把 README 里的拼写错误改一下")).toBe(false);
   });
 });

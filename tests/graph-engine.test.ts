@@ -761,4 +761,82 @@ nodes:
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Graph Saga 逆序补偿：reserve_stock → charge_pay → ship_order 失败时自动按 LIFO 逆序执行 refund_pay → release_stock", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "forkagent-graph-saga-"));
+    try {
+      const yaml = `
+name: order-saga-flow
+description: 多步写 Saga 补偿流
+nodes:
+  - id: reserve_stock
+    kind: fn
+    fn: builtin:noop
+    compensate: release_stock
+  - id: charge_pay
+    kind: fn
+    fn: builtin:noop
+    depends_on: [reserve_stock]
+    compensate: refund_pay
+  - id: ship_order
+    kind: fn
+    fn: builtin:noop
+    depends_on: [charge_pay]
+  - id: release_stock
+    kind: fn
+    fn: builtin:noop
+  - id: refund_pay
+    kind: fn
+    fn: builtin:noop
+`;
+      const graph = compileWorkflowYaml(yaml, join(dir, "saga.yml"));
+      // 仅作补偿目标的节点绝不误入入口节点列表
+      expect(graph.entryNodes).toEqual(["reserve_stock"]);
+
+      const executionOrder: string[] = [];
+      const gen = runGraphEngine({
+        graph,
+        initialState: createInitialGraphState({ input: "order", cwd: dir }),
+        runId: "run_saga_1",
+        executeNode: async (node) => {
+          executionOrder.push(node.id);
+          if (node.id === "ship_order") {
+            return {
+              nodeId: node.id,
+              events: [],
+              update: { stepResult: { id: node.id, ok: false, output: "carrier unavailable" } },
+            };
+          }
+          return {
+            nodeId: node.id,
+            events: [],
+            update: { stepResult: { id: node.id, ok: true, output: `ok:${node.id}` } },
+          };
+        },
+      });
+
+      let summary;
+      while (true) {
+        const n = await gen.next();
+        if (n.done) {
+          summary = n.value;
+          break;
+        }
+      }
+
+      expect(summary.status).toBe("failed");
+      expect(summary.sagaCompensatedNodes).toEqual(["refund_pay", "release_stock"]);
+      expect(executionOrder).toEqual([
+        "reserve_stock",
+        "charge_pay",
+        "ship_order",
+        "refund_pay",
+        "release_stock",
+      ]);
+      expect(summary.state.steps.refund_pay?.ok).toBe(true);
+      expect(summary.state.steps.release_stock?.ok).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

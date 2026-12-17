@@ -293,6 +293,33 @@ export interface ExecuteRoutedTurnOptions {
  * - 快车道异常或模型明确表示无法完成时，自动回滚消息检查点并单次升档至慢车道；
  * - 升档期间暂缓发射快车道 `done`，确保 TraceRecorder 只写 1 条 `turn_end` 且两段 Token/费用全量准确入账。
  */
+const STAGED_DELIVERY_PHASE_PATTERNS: RegExp[] = [
+  /调研|设计|架构|方案|选型|research|architect/i,
+  /开发|实现|编写|搭建|新建|创建.*(?:项目|应用|产品|app)/i,
+  /测试|单测|验证|test|vitest|e2e/i,
+  /打包|构建|发布|部署|pwa|apk|docker|build|bundle/i,
+  /启动|运行|预览|launch|serve|preview/i,
+];
+
+/**
+ * 识别超大「一条龙」多阶段交付任务（命中 ≥3 个生命周期阶段或显式“一条龙/端到端/从零到一”）：
+ * 仅在未指定专用范式时以 Append-Only 尾注引导模型分里程碑推进，防首步长考空转。
+ */
+export function shouldUseStagedDeliveryHint(userQuery: string): boolean {
+  const q = userQuery.trim();
+  if (q.length < 18) return false;
+  if (/一条龙|从零到一|端到端(?:开发|实现|交付)/.test(q)) return true;
+  let hits = 0;
+  for (const re of STAGED_DELIVERY_PHASE_PATTERNS) {
+    if (re.test(q)) hits++;
+    if (hits >= 3) return true;
+  }
+  return false;
+}
+
+const STAGED_DELIVERY_GUIDANCE =
+  "本任务属于多阶段复合交付，请严格按 4 个短里程碑推进：① 最多 1~2 步并行命令查齐环境（禁长考）；② 立刻落盘最小可运行骨架并后台启动耗时依赖安装；③ 分批实现核心模块并边开发边测试；④ 跑通构建、打包与启动实测后再总结。";
+
 export async function* executeRoutedTurnStream(
   options: ExecuteRoutedTurnOptions,
 ): AsyncGenerator<PatternEvent> {
@@ -323,7 +350,15 @@ export async function* executeRoutedTurnStream(
   ): AsyncGenerator<PatternEvent> {
     const tuning = resolveModelTuning(lookupModelProfile(model, options.modelProfiles));
     const stableHints = tuning.systemPromptHints;
-    const dynamicHint = options.prepared.writeGuard?.promptHint?.trim();
+    const latestUserText =
+      [...options.messages].reverse().find((m) => m.role === "user")?.content ?? "";
+    const stagedHint =
+      !options.pattern && shouldUseStagedDeliveryHint(latestUserText)
+        ? STAGED_DELIVERY_GUIDANCE
+        : "";
+    const dynamicHint = [options.prepared.writeGuard?.promptHint?.trim(), stagedHint]
+      .filter(Boolean)
+      .join("\n");
     const origFirst = options.messages[0];
     let swappedSystem = false;
     if (stableHints.length > 0 && origFirst?.role === "system") {

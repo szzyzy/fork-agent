@@ -61,6 +61,11 @@ export interface GraphIdempotencyEntry {
   createdAt: string;
 }
 
+export interface GraphSagaEntry {
+  nodeId: string;
+  compensateNodeId: string;
+}
+
 export interface GraphEvidenceItem {
   source: string;
   ok: boolean;
@@ -244,6 +249,8 @@ export interface GraphNodeDef {
   timeoutMs?: number;
   /** 写操作幂等键表达式（YAML 支持 `idempotency_key` / `idempotency`，缺省为 `runId:nodeId:w<wave>`） */
   idempotencyKey?: string;
+  /** Saga 补偿节点 ID（多步写后续节点失败时按 LIFO 逆序自动执行该节点回滚） */
+  compensate?: string;
   /** 内部聚合标记：由旧版 parallel 语法编译而来 */
   parallelChildrenIds?: string[];
 }
@@ -327,6 +334,8 @@ export interface GraphCheckpointRecord {
   workspaceSnapshotId?: string;
   /** 已成功执行节点的幂等键账本（resume/fork 命中时跳过重执行并复用上次输出） */
   idempotencyLog?: Record<string, GraphIdempotencyEntry>;
+  /** 已成功执行的带 Saga 补偿节点栈（失败时按 LIFO 逆序回滚） */
+  sagaStack?: GraphSagaEntry[];
   /** 检查点对应的波次序号（用于 resume 时精准还原默认幂等键波次计数） */
   waveIndex?: number;
   createdAt: string;
@@ -347,6 +356,8 @@ export interface GraphRunSummary {
   /** 细分终止原因（保持 status 枚举向后兼容的同时精确区分预算熔断与全局超时） */
   terminationReason?: GraphTerminationReason;
   executedNodes: number;
+  /** 失败触发 Saga 回滚时实际逆序执行的补偿节点 ID 列表 */
+  sagaCompensatedNodes?: string[];
   lastCheckpointId?: string;
   state: GraphState;
   finalOutput: string;

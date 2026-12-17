@@ -237,6 +237,9 @@ function parseSingleNode(
     idempotencyKey: asRawStr(
       obj.idempotency_key ?? obj.idempotencyKey ?? obj.idempotency,
     ),
+    compensate: asStr(
+      obj.compensate ?? obj.compensate_node ?? obj.compensateNode,
+    ),
   };
 }
 
@@ -273,12 +276,16 @@ function parseBudget(doc: Record<string, YamlValue>): GraphDef["budget"] {
 
 function deriveEntryNodes(nodes: GraphNodeDef[], edges: GraphEdgeDef[]): string[] {
   const hasDataIncoming = new Set<string>();
+  const compensateOnlyIds = new Set<string>();
+  for (const n of nodes) {
+    if (n.compensate) compensateOnlyIds.add(n.compensate);
+  }
   for (const e of edges) {
     if (e.kind === "feedback" || e.to === "__end__") continue;
     hasDataIncoming.add(e.to);
   }
   const entries = nodes
-    .filter((n) => !hasDataIncoming.has(n.id))
+    .filter((n) => !hasDataIncoming.has(n.id) && !compensateOnlyIds.has(n.id))
     .map((n) => n.id);
   return entries.length > 0 ? entries : nodes.length > 0 ? [nodes[0]!.id] : [];
 }
@@ -429,6 +436,11 @@ export function validateGraphDef(graph: GraphDef): GraphValidationResult {
       errors.push(`存在重复节点 ID: "${n.id}"`);
     }
     nodeIds.add(n.id);
+  }
+  for (const n of graph.nodes) {
+    if (n.compensate && !nodeIds.has(n.compensate)) {
+      errors.push(`节点 "${n.id}" 声明的 Saga 补偿节点不存在: "${n.compensate}"`);
+    }
   }
 
   for (const e of graph.edges) {

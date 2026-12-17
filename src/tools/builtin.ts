@@ -273,7 +273,7 @@ export const editTool: Tool = {
       const item = editItems[i]!;
       if (item.oldText === item.newText) {
         return {
-          output: `Error: 第 ${i + 1} 处修改的 oldText 与 newText 完全相同（无实质修改），已中止写入。`,
+          output: `Error: 第 ${i + 1} 处修改的 oldText 与 newText 完全相同（无实质修改），已中止写入。提示：若你看到的是代理网关或 DLP 脱敏占位符（如 {{...}} / [VAULT:...]），磁盘原文可能已被自动还原且完全正确，请勿重复 edit，可用 read/bash 核对后直接进入下一步。`,
           isError: true,
         };
       }

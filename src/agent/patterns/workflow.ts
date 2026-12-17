@@ -511,6 +511,7 @@ export const workflowPattern: AgentPattern = {
           completedNodeIds: string[];
           nextReadyNodes: string[];
           idempotencyLog?: GraphCheckpointRecord["idempotencyLog"];
+          sagaStack?: GraphCheckpointRecord["sagaStack"];
           waveIndex?: number;
         }
       | undefined;
@@ -586,6 +587,7 @@ export const workflowPattern: AgentPattern = {
         completedNodeIds: cp.completedNodeIds,
         nextReadyNodes: cp.nextReadyNodes,
         idempotencyLog: cp.idempotencyLog,
+        sagaStack: cp.sagaStack,
         waveIndex: cp.waveIndex,
       };
       yield {

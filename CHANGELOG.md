@@ -37,6 +37,11 @@
   - 新增 `async-inbox.ts` 完成通知队列：`bash({ background: true })` 与 `delegate_subagent({ background: true })` 结束后自动上报，主 `runAgentLoop` 在下一轮推理前自动发射 `bg_task_done` 并以 Append-Only `<background_tasks_completed>` 注入上下文（0 破坏 Prompt Cache，子代理不抢占主队列）；
   - `tool-router.ts` 与 `prompts/coding.md` 同步支持「边下载/初始化边开发、边开发模块 B 边后台子代理测试/审查模块 A」的流水线重叠策略。
 - **System Prompt 精简降噪（`prompts/coding.md`）**：去除与 Tool Schema 重复的参数细节和早期补丁示例，合并冗余并行段落，文件体量从 5.0 KB 压缩至 ~2.1 KB（降幅 ~58%）同时保留全部核心硬契约。
+- **最后 4 项遗留短板全量闭环（Graph Saga 补偿 / Web UI 实时事件 / editTool 占位符提示 / 超大任务分阶段引导）**（`src/agent/graph/{saga,types,yaml-compiler,engine,index}.ts`、`src/agent/patterns/workflow.ts`、`src/rpc/web-ui/client-app.ts`、`src/tools/builtin.ts`、`src/agent/routed-turn.ts`、`tests/{graph-engine,tool-watchdog-parallel}.test.ts`）：
+  - **Graph Saga 逆序补偿**：节点支持声明 `compensate: <nodeId>`（静态校验存在性且自动排除出入口节点），多步写失败/中止时严格按 LIFO 逆序执行补偿节点并结合幂等键防重放；
+  - **Web UI 实时渲染**：`client-app.ts` 同步消费并渲染 `tool_progress` 实时计时、`tool_retry` 重试徽章与 `bg_task_done` 后台完成通知；
+  - **`editTool` 占位符冲突提示**：`oldText === newText` 时提示可能是代理网关/DLP 自动还原，避免模型反复重试；
+  - **超大一条龙任务自动分阶段引导**：`routed-turn.ts` 新增 `shouldUseStagedDeliveryHint`，命中多阶段复合交付时以 Append-Only 尾注引导 4 步里程碑推进（0 破坏 Prompt Cache）。
 - **大文件模块化拆分与全仓文件体量棘轮门禁**（`src/cli/commands/{types,candidates,specs-core,specs-general,specs-ops,path-completion}.ts`、`src/cli/prompt-input/{tokens,keys,render,non-tty}.ts`、`src/config/{types,yaml-loader}.ts`、`src/rpc/web-ui/{styles,template,client-core,client-app}.ts`、`tests/code-quality.test.ts`）：
   - 将 4 个超千行核心文件按职责拆分为高内聚子模块并保留 100% 向后兼容导出：`src/cli/commands.ts`（2246→409 行）、`src/cli/prompt-input.ts`（1506→818 行）、`src/config.ts`（1418→591 行）、`src/rpc/web-ui.ts`（1377→26 行）；
   - 在 `tests/code-quality.test.ts` 新增「文件体量棘轮门禁」，强制新增源码文件 `≤850` 行、存量大文件只减不增。

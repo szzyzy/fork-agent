@@ -354,9 +354,36 @@ async function sendMessage() {
               card.dataset.id = payload.call.id;
               card.textContent = "⚙ [" + payload.call.name + "] " + (payload.call.arguments || "").slice(0, 140);
               ui.tools.appendChild(card);
+            } else if (payload.type === "tool_progress") {
+              const card = ui.tools.querySelector('[data-id="' + payload.callId + '"]');
+              if (card) {
+                let prog = card.querySelector(".tool-prog");
+                if (!prog) {
+                  prog = document.createElement("span");
+                  prog.className = "tool-prog";
+                  prog.style.opacity = "0.75";
+                  card.appendChild(prog);
+                }
+                const sec = ((payload.elapsedMs || 0) / 1000).toFixed(1);
+                const tail = payload.lastLine ? " · " + String(payload.lastLine).slice(0, 60) : "";
+                prog.textContent = " ⏳ " + sec + "s" + tail;
+              }
+            } else if (payload.type === "tool_retry") {
+              const card = document.createElement("div");
+              card.className = "tool-card";
+              card.textContent = "↻ [工具重试] " + payload.toolName + " (" + payload.errorClass + ") 第 " + payload.attempt + "/" + payload.maxRetries + " 次";
+              ui.tools.appendChild(card);
+            } else if (payload.type === "bg_task_done" && payload.item) {
+              const card = document.createElement("div");
+              card.className = "tool-card";
+              const ok = payload.item.status === "done";
+              card.textContent = "🔔 [后台完成 " + (ok ? "✓" : "✗") + "] " + payload.item.kind + ":" + payload.item.id + " — " + (payload.item.label || "");
+              ui.tools.appendChild(card);
             } else if (payload.type === "tool_call_end") {
               const card = ui.tools.querySelector('[data-id="' + payload.call.id + '"]');
               if (card) {
+                const prog = card.querySelector(".tool-prog");
+                if (prog) prog.remove();
                 const span = document.createElement("span");
                 span.className = payload.result.isError ? "err" : "ok";
                 span.textContent = (payload.result.isError ? " ✗ " : " ✓ ") + "(" + payload.durationMs + "ms)";

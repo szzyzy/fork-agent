@@ -21,6 +21,7 @@ import {
   evaluateOutgoingRoutes,
   type GraphRouteIndex,
 } from "./router.ts";
+import { pushSagaEntry, runSagaCompensations } from "./saga.ts";
 import type {
   GraphCheckpointRecord,
   GraphDef,
@@ -29,6 +30,7 @@ import type {
   GraphNodeExecutionOutcome,
   GraphRunStatus,
   GraphRunSummary,
+  GraphSagaEntry,
   GraphState,
   GraphTerminationReason,
 } from "./types.ts";
@@ -75,6 +77,7 @@ export interface GraphEngineOptions {
     completedNodeIds: string[];
     nextReadyNodes: string[];
     idempotencyLog?: Record<string, GraphIdempotencyEntry>;
+    sagaStack?: GraphSagaEntry[];
     waveIndex?: number;
   };
 }
@@ -268,6 +271,9 @@ export async function* runGraphEngine(
     ?.idempotencyLog
     ? structuredClone(options.resumeFrom.idempotencyLog)
     : {};
+  const sagaStack: GraphSagaEntry[] = options.resumeFrom?.sagaStack
+    ? structuredClone(options.resumeFrom.sagaStack)
+    : [];
   const pendingQueue: string[] = options.resumeFrom
     ? [...options.resumeFrom.nextReadyNodes]
     : [...graph.entryNodes];
@@ -315,6 +321,7 @@ export async function* runGraphEngine(
         Object.keys(idempotencyLog).length > 0
           ? structuredClone(idempotencyLog)
           : undefined,
+      sagaStack: sagaStack.length > 0 ? structuredClone(sagaStack) : undefined,
       waveIndex: status === "failed" ? Math.max(0, waveIndex - 1) : waveIndex,
       createdAt: new Date().toISOString(),
     };
@@ -481,6 +488,10 @@ export async function* runGraphEngine(
           stepResult: structuredClone(outcome.update.stepResult),
           createdAt: new Date().toISOString(),
         };
+        const executedNodeDef = nodeById.get(outcome.nodeId);
+        if (executedNodeDef) {
+          pushSagaEntry(sagaStack, executedNodeDef);
+        }
       }
       completedNodes.add(outcome.nodeId);
     }
@@ -622,6 +633,34 @@ export async function* runGraphEngine(
     linkedAbort.dispose();
   }
 
+  // 失败/超时/预算熔断终态下，按 LIFO 逆序自动执行已注册的 Saga 补偿节点
+  let sagaCompensatedNodes: string[] | undefined;
+  if (
+    (finalStatus === "failed" || finalStatus === "aborted") &&
+    sagaStack.length > 0
+  ) {
+    const sagaGen = runSagaCompensations({
+      stack: sagaStack,
+      nodeById,
+      state: initialState,
+      runId,
+      waveIndex,
+      idempotencyLog,
+      executeNode,
+      graphReducers: graph.reducers,
+      reducers,
+    });
+    while (true) {
+      const next = await sagaGen.next();
+      if (next.done) {
+        if (next.value.length > 0) sagaCompensatedNodes = next.value;
+        break;
+      }
+      yield next.value;
+    }
+    await persistCheckpoint(finalStatus, []);
+  }
+
   // 非人工暂停终态下自动回收所有残留临时 worktree，防分支泄漏
   if (finalStatus !== "paused_for_human") {
     await cleanupGraphWorktrees(initialState.artifacts);
@@ -633,6 +672,7 @@ export async function* runGraphEngine(
     status: finalStatus,
     terminationReason,
     executedNodes,
+    ...(sagaCompensatedNodes ? { sagaCompensatedNodes } : {}),
     lastCheckpointId,
     state: initialState,
     finalOutput: lastTextOutput,
