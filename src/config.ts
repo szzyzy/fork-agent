@@ -51,6 +51,7 @@ import {
   type ReasoningEffortSetting,
 } from "./llm/types.ts";
 import { UserProfileStore } from "./memory/profile-store.ts";
+import { UNTRUSTED_DATA_SYSTEM_RULE } from "./security/injection-detector.ts";
 import { DEFAULT_DLP_CONFIG } from "./security/types.ts";
 import {
   DEFAULT_SHELL_SANDBOX_CONFIG,
@@ -482,7 +483,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
   );
   const skillsIndex = useRouter ? undefined : formatSkillsIndex(skills);
 
-  const systemPrompt =
+  const baseSystemPrompt =
     process.env.LLM_SYSTEM_PROMPT ||
     yamlCfg.agent?.system_prompt ||
     buildSystemPrompt({
@@ -493,6 +494,9 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
       extraInstructions,
       userProfile: userProfileBlock,
     });
+  const systemPrompt = baseSystemPrompt.includes("<untrusted")
+    ? baseSystemPrompt
+    : `${baseSystemPrompt}\n\n${UNTRUSTED_DATA_SYSTEM_RULE}`;
 
   return {
     apiKey,

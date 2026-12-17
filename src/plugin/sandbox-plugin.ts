@@ -1,8 +1,10 @@
 import {
   getActiveExecBackend,
+  getActiveShellSandboxConfig,
   LocalExecBackend,
   resolveExecBackend,
   setActiveExecBackend,
+  setActiveShellSandboxConfig,
   type ExecBackend,
   type ExecBackendName,
   type ShellSandboxConfig,
@@ -36,16 +38,19 @@ export function createSandboxPlugin(
     source: "builtin",
     setup(ctx) {
       const previous = getActiveExecBackend();
+      const previousCfg = getActiveShellSandboxConfig();
       const resolved = resolveExecBackend(config.backend, {
         dockerImage: config.dockerImage,
       });
       setActiveExecBackend(resolved);
+      setActiveShellSandboxConfig(config);
       ctx.provide<SandboxPluginService>("sandbox", {
         backend: resolved,
         config,
       });
       ctx.onDispose(() => {
         setActiveExecBackend(previous ?? new LocalExecBackend());
+        setActiveShellSandboxConfig(previousCfg);
       });
     },
   });

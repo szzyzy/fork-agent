@@ -29,6 +29,7 @@ import {
   runContextPipeline,
   type ContextFileAttribution,
 } from "./context-pipeline.ts";
+import { collectToolProjectionRules } from "./result-projector.ts";
 import type { ContextBudgetBreakdown } from "./context.ts";
 import { classifyErrorByRules } from "./error-analyzer.ts";
 import type { HookManager } from "./hooks.ts";
@@ -103,6 +104,8 @@ export interface AgentRuntimeOptions {
   permissionHook?: ReturnType<typeof createPermissionHook>;
   /** 可选：统一小脑协作中枢（用于 P1 联合前哨缓存与背压治理） */
   cerebellum?: CerebellumHub;
+  /** 可选：Tool RAG 单轮注入工具预算上限 */
+  toolBudget?: number;
 }
 
 export interface RuntimeContextSnapshot {
@@ -308,6 +311,7 @@ export class AgentRuntime {
       toolDefinitions: toolDefs,
       cwd: this.opts.cwd,
       foldDuplicateReads: this.foldDuplicateReads,
+      toolProjections: collectToolProjectionRules(this.opts.tools),
     });
     const win = resolveContextWindowInfo({
       session: this.session,
@@ -476,6 +480,7 @@ export class AgentRuntime {
       fullTools: this.opts.tools,
       cwd: this.opts.cwd,
       maxTurnTokens: this.budget.maxTokensPerTurn,
+      toolBudget: this.opts.toolBudget,
       hooks: this.opts.hooks,
       signal: params.signal,
       pattern: selectedPattern,

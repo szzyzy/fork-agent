@@ -270,6 +270,10 @@ export interface ExecuteRoutedTurnOptions {
   fullTools: ToolRegistry;
   cwd: string;
   maxTurnTokens?: number;
+  /** 可选：Tool RAG 单轮注入工具预算上限 */
+  toolBudget?: number;
+  /** 可选：本轮恒入的固定工具名 */
+  pinnedTools?: string[];
   hooks?: HookManager;
   signal?: AbortSignal;
   pattern?: AgentPattern;
@@ -355,6 +359,8 @@ export async function* executeRoutedTurnStream(
       cwd: options.cwd,
       maxSteps,
       maxTurnTokens: options.maxTurnTokens,
+      toolBudget: options.toolBudget,
+      pinnedTools: options.pinnedTools,
       reasoningEffort,
       hooks: options.hooks,
       signal: options.signal,

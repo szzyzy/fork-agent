@@ -1,9 +1,22 @@
 import { resolve } from "node:path";
 import type { ToolDefinition } from "../llm/types.ts";
 
+export interface ToolRetryNotice {
+  type: "tool_retry";
+  toolName: string;
+  attempt: number;
+  maxRetries: number;
+  errorClass: string;
+  delayMs: number;
+  reconnected: boolean;
+  reason: string;
+}
+
 export interface ToolContext {
   cwd: string;
   signal?: AbortSignal;
+  /** 可选：工具层传输异常自动重试时的观测回调（供 AgentLoop 透出 tool_retry 事件至 UI） */
+  onToolRetry?: (event: ToolRetryNotice) => void;
 }
 
 export interface ToolResult {

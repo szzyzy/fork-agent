@@ -304,6 +304,13 @@ export function runContextPipeline(
   let savedTokens = 0;
   const fileStats = new Map<string, ContextFileAttribution>();
 
+  const lastToolMsgIdx = (() => {
+    for (let i = options.messages.length - 1; i >= 0; i--) {
+      if (options.messages[i]?.role === "tool") return i;
+    }
+    return -1;
+  })();
+
   const assembled: Message[] = options.messages.map((m, idx) => {
     if (m.role !== "tool") return m;
     const info = m.toolCallId ? readCallMap.get(m.toolCallId) : undefined;
@@ -322,8 +329,11 @@ export function runContextPipeline(
         savedTokens += Math.max(0, origTokens - newTokens);
         return { ...m, content: placeholder };
       }
-      // 保留原文的近期大工具输出：先尝试结构化出参投影（宽 JSON / 长日志），再做 ANSI 噪声节流
-      if (options.projectToolResults !== false && !prefixPreservedForCache) {
+      // 保留原文的近期大工具输出：结构化出参投影（热态保护历史前缀，但最新一条工具输出仍允许投影防大 JSON 撑爆上下文）
+      if (
+        options.projectToolResults !== false &&
+        (!prefixPreservedForCache || idx === lastToolMsgIdx)
+      ) {
         const proj = projectToolResult(m.name, m.content, {
           cwd: options.cwd,
           rulesByTool: options.toolProjections,

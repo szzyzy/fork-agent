@@ -241,6 +241,7 @@ export function createMcpPlugin(
                 return executeToolWithRetry({
                   toolName: localName,
                   signal: toolCtx.signal,
+                  onRetry: (ev) => toolCtx.onToolRetry?.(ev),
                   run: async () => {
                     const res = await client.callTool(rt.name, args);
                     return { output: res.output, isError: res.isError };

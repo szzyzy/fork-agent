@@ -75,6 +75,7 @@ export interface GraphEngineOptions {
     completedNodeIds: string[];
     nextReadyNodes: string[];
     idempotencyLog?: Record<string, GraphIdempotencyEntry>;
+    waveIndex?: number;
   };
 }
 
@@ -275,7 +276,7 @@ export async function* runGraphEngine(
 
   // 记录本轮已收到的激活信号（用于 fan-in 汇聚：必须所有可达上游都已完成或至少有上游激活且无未完成的前置依赖）
   const activatedUpstream = new Map<string, Set<string>>();
-  let waveIndex = 0;
+  let waveIndex = options.resumeFrom?.waveIndex ?? 0;
   let executedNodes = 0;
   let finalStatus: GraphRunStatus = "completed";
   let terminationReason: GraphTerminationReason = "completed";
@@ -314,6 +315,7 @@ export async function* runGraphEngine(
         Object.keys(idempotencyLog).length > 0
           ? structuredClone(idempotencyLog)
           : undefined,
+      waveIndex: status === "failed" ? Math.max(0, waveIndex - 1) : waveIndex,
       createdAt: new Date().toISOString(),
     };
     await checkpointHook.save(record);

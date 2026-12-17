@@ -6,13 +6,19 @@ import {
   workspaceSnapshotHook,
 } from "../agent/builtin-hooks.ts";
 import { outboundDlpBrokerHook } from "../agent/outbound-dlp.ts";
-import { createUntrustedIsolationHook } from "../agent/untrusted-hook.ts";
+import {
+  createUntrustedIsolationHook,
+  type UntrustedIsolationHookOptions,
+} from "../agent/untrusted-hook.ts";
 import { definePlugin, type ForkPlugin } from "./kernel.ts";
 
 /**
  * 内置核心安全与上下文护栏插件（Dogfooding：以标准插件方式挂载，支持 /plugin off core-guardrails 运行时热卸载）
  */
-export function createCoreGuardrailsPlugin(disabledHooks: string[] = []): ForkPlugin {
+export function createCoreGuardrailsPlugin(
+  disabledHooks: string[] = [],
+  untrustedOptions?: UntrustedIsolationHookOptions,
+): ForkPlugin {
   const disabledSet = new Set(disabledHooks.map((n) => n.trim().toLowerCase()));
 
   return definePlugin({
@@ -27,7 +33,7 @@ export function createCoreGuardrailsPlugin(disabledHooks: string[] = []): ForkPl
         outboundDlpBrokerHook,
         llmDlpGuardHook,
         secretRedactorHook,
-        createUntrustedIsolationHook(),
+        createUntrustedIsolationHook(untrustedOptions),
         toolOutputSpillerHook,
         workspaceSnapshotHook,
       ]) {

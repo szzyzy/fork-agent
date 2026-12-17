@@ -219,6 +219,9 @@ export function resolveExecBackend(
 }
 
 let activeExecBackend: ExecBackend = new LocalExecBackend();
+let activeShellSandboxConfig: ShellSandboxConfig = {
+  ...DEFAULT_SHELL_SANDBOX_CONFIG,
+};
 
 export function getActiveExecBackend(): ExecBackend {
   return activeExecBackend;
@@ -226,4 +229,15 @@ export function getActiveExecBackend(): ExecBackend {
 
 export function setActiveExecBackend(backend: ExecBackend): void {
   activeExecBackend = backend;
+}
+
+export function getActiveShellSandboxConfig(): ShellSandboxConfig {
+  return activeShellSandboxConfig;
+}
+
+export function setActiveShellSandboxConfig(config: ShellSandboxConfig): void {
+  activeShellSandboxConfig = {
+    ...config,
+    allowedDomains: [...config.allowedDomains],
+  };
 }

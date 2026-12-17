@@ -241,14 +241,16 @@ describe("slash-handlers 全域命令执行防漏导入回归测试", () => {
           reasoningLevels: ["none", "low", "medium", "high"],
         },
       ];
+      const defaultEffort = state.getCurrentReasoningEffort();
+      const altEffort = defaultEffort === "high" ? "low" : "high";
       await handleSlashCommand("/prompt review", ctx);
       await handleSlashCommand("/gate off", ctx);
-      await handleSlashCommand("/think -s high", ctx);
+      await handleSlashCommand(`/think -s ${altEffort}`, ctx);
       await handleSlashCommand("/mode plan", ctx);
 
       expect(state.config.promptName).toBe("review");
       expect(state.config.intentGateMode).toBe("off");
-      expect(state.getCurrentReasoningEffort()).toBe("high");
+      expect(state.getCurrentReasoningEffort()).toBe(altEffort);
       expect(state.permissionMode).toBe("plan");
 
       // 指纹一致不会误触发热更新，且显式热更新也不冲掉会话覆盖
@@ -256,20 +258,20 @@ describe("slash-handlers 全域命令执行防漏导入回归测试", () => {
       state.applyFreshConfig();
       expect(state.config.promptName).toBe("review");
       expect(state.config.intentGateMode).toBe("off");
-      expect(state.getCurrentReasoningEffort()).toBe("high");
+      expect(state.getCurrentReasoningEffort()).toBe(altEffort);
 
       // /new 切新会话：隔离 prompt / gate / think -s，且 permissionMode 恢复 auto 不卡只读
       await handleSlashCommand("/new 会话C", ctx);
       expect(state.config.promptName).toBe(config.promptName);
       expect(state.config.intentGateMode).toBe(config.intentGateMode);
-      expect(state.getCurrentReasoningEffort()).not.toBe("high");
+      expect(state.getCurrentReasoningEffort()).not.toBe(altEffort);
       expect(state.permissionMode).toBe("auto");
 
       // /resume 切回会话 A：完整还原 prompt / gate / think -s
       await handleSlashCommand(`/resume ${s1.sessionId}`, ctx);
       expect(state.config.promptName).toBe("review");
       expect(state.config.intentGateMode).toBe("off");
-      expect(state.getCurrentReasoningEffort()).toBe("high");
+      expect(state.getCurrentReasoningEffort()).toBe(altEffort);
 
       state.dispose();
     } finally {

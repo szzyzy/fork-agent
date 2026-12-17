@@ -488,6 +488,16 @@ export async function runAgentTurn(options: {
           break;
         }
 
+        case "tool_retry": {
+          stopSpinner();
+          emitActivity(`重试 ${event.toolName} (${event.attempt}/${event.maxRetries})`);
+          const reconnTag = event.reconnected ? " · 已重连" : "";
+          output.write(
+            `${ANSI.yellow}↻ [工具重试] ${event.toolName} (${event.errorClass}${reconnTag}) 第 ${event.attempt}/${event.maxRetries} 次，退避 ${event.delayMs}ms${ANSI.reset}\n`,
+          );
+          break;
+        }
+
         case "usage":
           hasUsage = true;
           totalPrompt += event.usage.promptTokens;

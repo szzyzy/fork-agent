@@ -327,6 +327,8 @@ export interface GraphCheckpointRecord {
   workspaceSnapshotId?: string;
   /** 已成功执行节点的幂等键账本（resume/fork 命中时跳过重执行并复用上次输出） */
   idempotencyLog?: Record<string, GraphIdempotencyEntry>;
+  /** 检查点对应的波次序号（用于 resume 时精准还原默认幂等键波次计数） */
+  waveIndex?: number;
   createdAt: string;
 }
 

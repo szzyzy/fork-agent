@@ -1,6 +1,10 @@
 import { mkdir, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { spillLargeToolOutput } from "./output-spill.ts";
+import {
+  getActiveExecBackend,
+  getActiveShellSandboxConfig,
+} from "./exec-backend.ts";
 import { runShellCommand } from "./shell-exec.ts";
 import {
   findNearestEditHint,
@@ -348,11 +352,22 @@ export const bashTool: Tool = {
       Math.max(1_000, Number(args.timeoutMs) || 30_000),
     );
 
-    const execRes = await runShellCommand(command, {
-      cwd: ctx.cwd,
-      timeoutMs,
-      signal: ctx.signal,
-    });
+    const activeBackend = getActiveExecBackend();
+    const sandboxCfg = getActiveShellSandboxConfig();
+    const execRes =
+      activeBackend.name === "local"
+        ? await runShellCommand(command, {
+            cwd: ctx.cwd,
+            timeoutMs,
+            signal: ctx.signal,
+          })
+        : await activeBackend.spawn(command, {
+            cwd: ctx.cwd,
+            timeoutMs,
+            signal: ctx.signal,
+            network: sandboxCfg.network,
+            allowedDomains: sandboxCfg.allowedDomains,
+          });
 
     const parts: string[] = [];
     if (execRes.stdout.trimEnd()) parts.push(execRes.stdout.trimEnd());

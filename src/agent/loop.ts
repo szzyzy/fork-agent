@@ -482,7 +482,7 @@ export async function* runAgentLoop(
         model: options.model,
         messages: options.messages,
         cwd: options.cwd,
-        toolNames: options.tools.definitions().map((t) => t.name),
+        toolNames: toolDefinitions.map((t) => t.name),
       });
       if (preModel.aborted) {
         yield {
@@ -623,6 +623,7 @@ export async function* runAgentLoop(
         call: ToolCall;
         result: ToolResult;
         durationMs: number;
+        retries: ToolRetryEvent[];
       }>;
       try {
         executed = await runWithBoundedConcurrency(
@@ -630,6 +631,7 @@ export async function* runAgentLoop(
           waveConcurrency,
           async ({ call, blockedReason }) => {
             const startTime = performance.now();
+            const retries: ToolRetryEvent[] = [];
             const execArgs =
               !blockedReason && !isOutboundToolCall(call)
                 ? getDlpService().detokenizeForLocalTool(call.arguments, call.name)
@@ -644,11 +646,13 @@ export async function* runAgentLoop(
                 : await options.tools.execute(call.name, execArgs, {
                     cwd: options.cwd,
                     signal: options.signal,
+                    onToolRetry: (ev) => retries.push(ev as ToolRetryEvent),
                   });
             return {
               call,
               result,
               durationMs: Math.round(performance.now() - startTime),
+              retries,
             };
           },
         );
@@ -656,8 +660,11 @@ export async function* runAgentLoop(
         cacheMgr?.setInFlightTool(false);
       }
 
-      // 3c. 按原始调用顺序运行 afterTool Hook、追加消息并发射 tool_call_end
+      // 3c. 按原始调用顺序运行 afterTool Hook、追加消息并发射 tool_retry / tool_call_end
       for (const item of executed) {
+        for (const retryEv of item.retries) {
+          yield retryEv;
+        }
         let result = item.result;
         let abortedAfterTool = false;
         let abortAfterReason: string | undefined;

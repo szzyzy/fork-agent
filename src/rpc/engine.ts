@@ -207,6 +207,7 @@ export class RpcEngine {
       writeGuardMode: opts.config.writeGuardMode,
       permissionMode: this.currentPermissionMode,
       permissionHook: this.permissionHook,
+      toolBudget: opts.config.toolBudget,
     });
     getFastModelHealthTracker(this.opts.client)?.setFastModelGetter(
       () => this.currentFastModel,

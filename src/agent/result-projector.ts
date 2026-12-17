@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Message } from "../llm/types.ts";
-import type { ToolProjectionRule } from "../tools/types.ts";
+import type { ToolProjectionRule, ToolRegistry } from "../tools/types.ts";
 
 export interface ProjectionOptions {
   /** 工作区根目录（用于将完整原文落盘至 .forkagent/tool-results/） */
@@ -327,4 +327,19 @@ export function projectToolResult(
   options?: ProjectionOptions,
 ): ProjectionOutcome {
   return new ToolResultProjector(options).project(toolName, rawOutput);
+}
+
+/**
+ * 从 ToolRegistry 自动汇总所有声明了 `project` 规则的工具映射表，供 context-pipeline 零损投影使用
+ */
+export function collectToolProjectionRules(
+  tools: ToolRegistry,
+): Record<string, ToolProjectionRule> {
+  const rules: Record<string, ToolProjectionRule> = {};
+  for (const t of tools.list()) {
+    if (t.project) {
+      rules[t.definition.name] = t.project;
+    }
+  }
+  return rules;
 }

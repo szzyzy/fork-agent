@@ -39,6 +39,7 @@ import { createLoopToolsPlugin } from "../plugin/loop-tools-plugin.ts";
 import { createLspPlugin } from "../plugin/lsp-plugin.ts";
 import { createMcpPlugin } from "../plugin/mcp-plugin.ts";
 import { createMemoryPlugin } from "../plugin/memory-plugin.ts";
+import { createSandboxPlugin } from "../plugin/sandbox-plugin.ts";
 import { createSubagentPlugin } from "../plugin/subagent-plugin.ts";
 import { RpcEngine } from "../rpc/engine.ts";
 import { startHttpRpcServer } from "../rpc/http-server.ts";
@@ -179,8 +180,15 @@ export async function bootstrapRuntime(
   });
 
   const allPlugins = [
-    // core-guardrails 必须先于 cerebellum 挂载，确保 afterTool 严格按「脱敏 -> 溢出落盘 -> 小脑感官提纯」顺序执行
-    createCoreGuardrailsPlugin(config.disabledHooks),
+    // core-guardrails 必须先于 cerebellum 挂载，确保 afterTool 严格按「脱敏 -> 隔离 -> 溢出落盘 -> 小脑感官提纯」顺序执行
+    createCoreGuardrailsPlugin(config.disabledHooks, {
+      quarantinedReader: config.quarantinedReader,
+      client,
+      fastModel: config.fastModel,
+    }),
+    ...(config.shellSandbox.backend !== "local"
+      ? [createSandboxPlugin(config.shellSandbox)]
+      : []),
     createCerebellumPlugin({
       hub: cerebellum,
       disabledHooks: config.disabledHooks,

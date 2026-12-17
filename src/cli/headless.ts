@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { BudgetGuard } from "../agent/budget-guard.ts";
 import { runContextPipeline } from "../agent/context-pipeline.ts";
+import { collectToolProjectionRules } from "../agent/result-projector.ts";
 import {
   analyzeErrorWithFastModel,
   formatErrorDiagnosisLines,
@@ -453,6 +454,7 @@ export async function runHeadlessPrintMode(
       toolDefinitions: rt.tools.definitions(),
       cwd: rt.config.cwd,
       foldDuplicateReads: true,
+      toolProjections: collectToolProjectionRules(rt.tools),
     });
     const messages: Message[] = pipeRes.messages;
     const tracer = new TraceRecorder(
@@ -488,6 +490,7 @@ export async function runHeadlessPrintMode(
       fullTools: rt.tools,
       cwd: rt.config.cwd,
       maxTurnTokens: rt.config.budget.maxTokensPerTurn,
+      toolBudget: rt.config.toolBudget,
       hooks: rt.hooks,
       pattern: selectedPattern,
       patternArgs,

@@ -2,6 +2,7 @@ import { basename, join } from "node:path";
 import process, { stdin as input, stdout as output } from "node:process";
 import { compactHistoryWithFastModel } from "../agent/compactor.ts";
 import { runContextPipeline } from "../agent/context-pipeline.ts";
+import { collectToolProjectionRules } from "../agent/result-projector.ts";
 import { classifyErrorByRules } from "../agent/error-analyzer.ts";
 import { classifyIntentClarity, isTrivialInput } from "../agent/intent-gate.ts";
 import { detectMetaIntent } from "../agent/meta-intent.ts";
@@ -586,6 +587,7 @@ export async function executeReplUserTurn(
     cacheWarm,
     contextPressureRatio: pressureRatio,
     contextDeltaText: effectiveDeltaBlock,
+    toolProjections: collectToolProjectionRules(state.opts.tools),
   });
   const turnMessages = pipelineRes.messages;
 
@@ -702,6 +704,7 @@ export async function executeReplUserTurn(
       fullTools: state.opts.tools,
       cwd: state.config.cwd,
       maxTurnTokens: state.config.budget.maxTokensPerTurn,
+      toolBudget: state.config.toolBudget,
       hooks: turnHooks,
       signal: turnAbort.signal,
       pattern: turnPattern,
