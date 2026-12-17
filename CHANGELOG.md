@@ -1,6 +1,8 @@
 # Changelog
 
-## [2026-12-16]
+## [0.3.0] - 2026-12-17
+> 涵盖 2026-12-16 至今全部安全沙箱、统一脱敏与可逆 Vault、Graph 编排、小脑中枢、P0-P2 核心算法及 UI/UX 升级。
+
 ### 新增
 - **全链路统一脱敏与防外泄服务（Unified DLP & Reversible Vault）及配套运维工具**（`src/security/{types,vault,redactor,service,index}.ts`、`src/tools/{dlp-tool,builtin}.ts`、`src/agent/{outbound-dlp,builtin-hooks,loop}.ts`、`src/plugin/builtin-plugins.ts`、`src/session/tree.ts`、`src/memory/store.ts`、`src/logger.ts`、`src/eval/bad-case-capture.ts`、`src/rpc/engine.ts`、`src/config.ts`、`src/cli/{bootstrap,commands,slash-handlers/config}.ts`、`forkagent.yml`、`docs/{DLP_SECURITY_GUIDE,USER_GUIDE}.md`、`README.md`、`tests/dlp-redaction.test.ts`）：
   - **统一脱敏内核收口与热路径优化（`src/security/`）**：将原分散在 4 处的正则收口为零依赖基础层 `DlpService`，补齐 GitHub Fine-Grained PAT、Stripe、阿里云 `LTAI`、腾讯云 `AKID`、飞书/钉钉/企微 Webhook、数据库连接串（Postgres/MySQL/Redis/MongoDB）、裸 JWT、香农高熵未知密钥兜底（`entropy_detection`）与可选 PII（手机号/身份证/邮箱/内网 IP）；引入预编译规则/白名单缓存、`.env*` 2s TTL 节流、防 ReDoS 嵌套量词预检与 `logger.redactMeta` 任意深度递归脱敏（含循环引用保护）；

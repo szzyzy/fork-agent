@@ -18,7 +18,7 @@ jobs:
           - os: macos-14
             target: bun-darwin-arm64
             asset: forkagent-darwin-arm64
-          - os: macos-13
+          - os: macos-15-intel
             target: bun-darwin-x64
             asset: forkagent-darwin-x64
           - os: ubuntu-latest
