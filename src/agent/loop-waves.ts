@@ -69,6 +69,7 @@ export function isToolCallReadOnly(
   if (tool?.readOnly) return true;
   if (call.name === "bash") {
     const parsed = tryParseToolArgsObject(call.arguments);
+    if (parsed?.background === true) return false;
     return Boolean(
       parsed &&
         typeof parsed.command === "string" &&

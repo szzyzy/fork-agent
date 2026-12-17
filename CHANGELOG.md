@@ -26,6 +26,9 @@
   - `runAgentLoop` 新增 `resolveStepReasoningEffort`：第 1 步与工具报错后保持原推理档位（如 `high`），常规后续步骤自动降档至 `low`，解决高推理模型每步长考 2 分钟以上导致多步开发空转的问题；
   - 新增 `security.trusted_mcp_servers`（默认放行 `shared-memory`），避免本地可信个人记忆被误包裹 `<untrusted>`；
   - `prompts/coding.md` 补充短步快跑、尽早落盘纪律。
+- **长耗时构建与后台任务内核支持（`bashTool` 600s 上限 + `bg-jobs` / `bash_job`）**（`src/tools/{bg-jobs,builtin}.ts`、`src/agent/{loop-waves,tool-router}.ts`、`prompts/coding.md`、`tests/bg-jobs.test.ts`）：
+  - 将 `bashTool` 最大 `timeoutMs` 从 120s 放宽至 600s（10 分钟），并新增 `background: true` 真分离后台任务模式（独立日志落盘 `.forkagent/bg-jobs/<jobId>.log` + `unref()`，彻底避免冷启动 Gradle/Android/Docker 构建被进程组超时级联误杀）；
+  - 新增内置 `bash_job` 工具（`status` / `list` / `stop`）并接入 `tool-router` 域路由与 `loop-waves` 只读波次隔离。
 - **大文件模块化拆分与全仓文件体量棘轮门禁**（`src/cli/commands/{types,candidates,specs-core,specs-general,specs-ops,path-completion}.ts`、`src/cli/prompt-input/{tokens,keys,render,non-tty}.ts`、`src/config/{types,yaml-loader}.ts`、`src/rpc/web-ui/{styles,template,client-core,client-app}.ts`、`tests/code-quality.test.ts`）：
   - 将 4 个超千行核心文件按职责拆分为高内聚子模块并保留 100% 向后兼容导出：`src/cli/commands.ts`（2246→409 行）、`src/cli/prompt-input.ts`（1506→818 行）、`src/config.ts`（1418→591 行）、`src/rpc/web-ui.ts`（1377→26 行）；
   - 在 `tests/code-quality.test.ts` 新增「文件体量棘轮门禁」，强制新增源码文件 `≤850` 行、存量大文件只减不增。

@@ -64,6 +64,12 @@ const DOMAIN_ROUTING_RULES: DomainKeywordRule[] = [
     toolRe: /^lsp_/i,
     boost: 6,
   },
+  {
+    domain: "build_bg",
+    queryRe: /gradle|apk|android|docker|编译|构建|后台|job|日志|长耗时|preview|serve|启动/i,
+    toolRe: /^bash_job$/i,
+    boost: 7,
+  },
 ];
 
 export interface ToolRouterOptions {

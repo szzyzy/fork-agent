@@ -18,6 +18,7 @@ import {
   createFindSymbolTool,
   invalidateCodeIndexFile,
 } from "./code-index.ts";
+import { createBashJobTool, startBackgroundJob } from "./bg-jobs.ts";
 import { createBatchReadTool } from "./batch-read.ts";
 import { createDlpManageTool } from "./dlp-tool.ts";
 import { createGitInfoTool } from "./git-info.ts";
@@ -322,7 +323,7 @@ export const bashTool: Tool = {
   definition: {
     name: "bash",
     description:
-      "在当前工作目录下执行 bash 命令（可用于搜索文件、查看 git 状态、运行测试/构建等）。默认超时 30 秒。",
+      "在当前工作目录下执行 bash 命令（可用于搜索文件、查看 git 状态、运行测试/构建等）。默认超时 30 秒，最大支持 600 秒；Gradle/Android/Docker 等超长构建或常驻服务可设 background: true 真后台运行并用 bash_job 查询日志。",
     parameters: {
       type: "object",
       properties: {
@@ -332,7 +333,11 @@ export const bashTool: Tool = {
         },
         timeoutMs: {
           type: "integer",
-          description: "超时时间（毫秒，默认 30000，最大 120000）",
+          description: "超时时间（毫秒，默认 30000，最大 600000）",
+        },
+        background: {
+          type: "boolean",
+          description: "是否以真分离后台任务启动（适合 >2 分钟的冷构建或预览服务，立即返回 jobId/logFile，绝不被超时进程组误杀）",
         },
       },
       required: ["command"],
@@ -347,8 +352,20 @@ export const bashTool: Tool = {
       return { output: "[已中止] 命令已被用户中断", isError: true };
     }
 
+    if (args.background === true) {
+      const rec = startBackgroundJob({ command, cwd: ctx.cwd });
+      return {
+        output: [
+          `已启动后台任务: jobId=${rec.id} (pid=${rec.pid})`,
+          `日志文件: ${rec.logFile}`,
+          `提示: 使用 bash_job({ action: "status", jobId: "${rec.id}" }) 查看进度与日志尾部，或 action: "stop" 终止；无需手写 nohup &。`,
+        ].join("\n"),
+        isError: false,
+      };
+    }
+
     const timeoutMs = Math.min(
-      120_000,
+      600_000,
       Math.max(1_000, Number(args.timeoutMs) || 30_000),
     );
 
@@ -665,6 +682,7 @@ export function createBuiltinRegistry(): ToolRegistry {
     .register(writeTool)
     .register(editTool)
     .register(bashTool)
+    .register(createBashJobTool())
     .register(grepTool)
     .register(globTool)
     .register(createGitInfoTool())
