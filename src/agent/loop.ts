@@ -15,7 +15,7 @@ import type { ToolRetryEvent } from "./tool-retry.ts";
 import {
   isToolCallReadOnly,
   partitionToolCallWaves,
-  runWithBoundedConcurrency,
+  runWaveWithLiveEvents,
   type ToolCallWave,
 } from "./loop-waves.ts";
 import { isOutboundToolCall } from "./outbound-dlp.ts";
@@ -235,6 +235,14 @@ export type AgentEvent =
       count: number;
       fingerprint: string;
       message: string;
+    }
+  | {
+      type: "tool_progress";
+      callId: string;
+      name: string;
+      elapsedMs: number;
+      idleMs: number;
+      lastLine?: string;
     }
   | ToolRetryEvent
   | { type: "usage"; usage: TokenUsage }
@@ -651,48 +659,59 @@ export async function* runAgentLoop(
         call: ToolCall;
         result: ToolResult;
         durationMs: number;
-        retries: ToolRetryEvent[];
       }>;
       try {
-        executed = await runWithBoundedConcurrency(
-          prepared,
-          waveConcurrency,
-          async ({ call, blockedReason }) => {
-            const startTime = performance.now();
-            const retries: ToolRetryEvent[] = [];
-            const execArgs =
-              !blockedReason && !isOutboundToolCall(call)
-                ? getDlpService().detokenizeForLocalTool(call.arguments, call.name)
-                : call.arguments;
-            const result: ToolResult = blockedReason
-              ? { output: blockedReason, isError: true }
-              : call.name === SEARCH_TOOLS_NAME && searchToolsMeta && !options.tools.get(SEARCH_TOOLS_NAME)
-                ? await searchToolsMeta.execute(tryParseToolArgsObject(execArgs) ?? {}, {
-                    cwd: options.cwd,
-                    signal: options.signal,
-                  })
-                : await options.tools.execute(call.name, execArgs, {
-                    cwd: options.cwd,
-                    signal: options.signal,
-                    onToolRetry: (ev) => retries.push(ev as ToolRetryEvent),
-                  });
-            return {
-              call,
-              result,
-              durationMs: Math.round(performance.now() - startTime),
-              retries,
-            };
-          },
-        );
+        const waveGen = runWaveWithLiveEvents<
+          { call: ToolCall; blockedReason?: string },
+          { call: ToolCall; result: ToolResult; durationMs: number },
+          AgentEvent
+        >(prepared, waveConcurrency, async ({ call, blockedReason }, emit) => {
+          const startTime = performance.now();
+          const execArgs =
+            !blockedReason && !isOutboundToolCall(call)
+              ? getDlpService().detokenizeForLocalTool(call.arguments, call.name)
+              : call.arguments;
+          const result: ToolResult = blockedReason
+            ? { output: blockedReason, isError: true }
+            : call.name === SEARCH_TOOLS_NAME && searchToolsMeta && !options.tools.get(SEARCH_TOOLS_NAME)
+              ? await searchToolsMeta.execute(tryParseToolArgsObject(execArgs) ?? {}, {
+                  cwd: options.cwd,
+                  signal: options.signal,
+                })
+              : await options.tools.execute(call.name, execArgs, {
+                  cwd: options.cwd,
+                  signal: options.signal,
+                  onToolRetry: (ev) => emit(ev as ToolRetryEvent),
+                  onProgress: (info) =>
+                    emit({
+                      type: "tool_progress",
+                      callId: call.id,
+                      name: call.name,
+                      elapsedMs: info.elapsedMs,
+                      idleMs: info.idleMs,
+                      lastLine: info.lastLine,
+                    }),
+                });
+          return {
+            call,
+            result,
+            durationMs: Math.round(performance.now() - startTime),
+          };
+        });
+        while (true) {
+          const next = await waveGen.next();
+          if (next.done) {
+            executed = next.value;
+            break;
+          }
+          yield next.value;
+        }
       } finally {
         cacheMgr?.setInFlightTool(false);
       }
 
-      // 3c. 按原始调用顺序运行 afterTool Hook、追加消息并发射 tool_retry / tool_call_end
+      // 3c. 按原始调用顺序运行 afterTool Hook、追加消息并发射 tool_call_end
       for (const item of executed) {
-        for (const retryEv of item.retries) {
-          yield retryEv;
-        }
         let result = item.result;
         let abortedAfterTool = false;
         let abortAfterReason: string | undefined;

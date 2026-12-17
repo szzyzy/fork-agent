@@ -16,6 +16,9 @@ export interface ExecSpawnOptions {
   /** 允许访问的白名单域名（留作策略透传与审计） */
   allowedDomains?: string[];
   timeoutMs?: number;
+  idleTimeoutMs?: number;
+  maxTimeoutMs?: number;
+  onProgress?: (info: { elapsedMs: number; idleMs: number; lastLine?: string }) => void;
   signal?: AbortSignal;
   maxOutputBytes?: number;
   stdinText?: string;
@@ -83,6 +86,9 @@ export class LocalExecBackend implements ExecBackend {
       cwd: options.cwd,
       env: options.env,
       timeoutMs: options.timeoutMs,
+      idleTimeoutMs: options.idleTimeoutMs,
+      maxTimeoutMs: options.maxTimeoutMs,
+      onProgress: options.onProgress,
       signal: options.signal,
       maxOutputBytes: options.maxOutputBytes,
       stdinText: options.stdinText,
@@ -138,6 +144,9 @@ export class BunSandboxExecBackend implements ExecBackend {
       cwd: options.cwd,
       env: options.env,
       timeoutMs: options.timeoutMs,
+      idleTimeoutMs: options.idleTimeoutMs,
+      maxTimeoutMs: options.maxTimeoutMs,
+      onProgress: options.onProgress,
       signal: options.signal,
       maxOutputBytes: options.maxOutputBytes,
       stdinText: options.stdinText,

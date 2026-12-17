@@ -12,11 +12,22 @@ export interface ToolRetryNotice {
   reason: string;
 }
 
+export interface ToolProgressNotice {
+  type: "tool_progress";
+  callId?: string;
+  toolName?: string;
+  elapsedMs: number;
+  idleMs: number;
+  lastLine?: string;
+}
+
 export interface ToolContext {
   cwd: string;
   signal?: AbortSignal;
   /** 可选：工具层传输异常自动重试时的观测回调（供 AgentLoop 透出 tool_retry 事件至 UI） */
   onToolRetry?: (event: ToolRetryNotice) => void;
+  /** 可选：长耗时工具活性进度回调（实时上报已耗时、静默时长与最新输出行） */
+  onProgress?: (event: ToolProgressNotice) => void;
 }
 
 export interface ToolResult {

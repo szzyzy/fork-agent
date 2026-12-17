@@ -57,9 +57,50 @@ function hasPathOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean
 }
 
 /**
+ * 判定复合只读 bash 命令（如 `bun --version && node -v; ls -la`）：
+ * 按引号外 `&&` / `;` 拆分子命令，仅当每一段都通过 `isReadOnlyBashCommand` 白名单校验时才允许并行调度。
+ */
+function isCompoundReadOnlyBashForWave(command: string): boolean {
+  if (isReadOnlyBashCommand(command)) return true;
+  if (/[\r\n`|<>]/.test(command)) return false;
+  const parts: string[] = [];
+  let quote: '"' | "'" | null = null;
+  let start = 0;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (quote) {
+      if (ch === "\\" && quote === '"') {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "&" && command[i + 1] === "&") {
+      parts.push(command.slice(start, i).trim());
+      i++;
+      start = i + 1;
+      continue;
+    }
+    if (ch === ";") {
+      parts.push(command.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  parts.push(command.slice(start).trim());
+  const nonEmpty = parts.filter(Boolean);
+  return nonEmpty.length > 1 && nonEmpty.every((seg) => isReadOnlyBashCommand(seg));
+}
+
+/**
  * 判定单次工具调用是否具备无副作用只读语义：
- * - 工具本身显式声明 `readOnly: true`（如 read / grep / glob / lsp_*）；
- * - 或 `bash` 工具且其命令通过 `isReadOnlyBashCommand` 白名单无副作用校验。
+ * - 工具本身显式声明 `readOnly: true`（如 read / grep / glob / lsp_* / 只读 MCP）；
+ * - `bash_job` 的 `status` / `list` 查询动作；
+ * - 或 `bash` 工具且其（单个或 `&&`/`;` 复合）命令均通过 `isReadOnlyBashCommand` 白名单校验。
  */
 export function isToolCallReadOnly(
   call: ToolCall,
@@ -67,13 +108,18 @@ export function isToolCallReadOnly(
 ): boolean {
   const tool = tools.get(call.name);
   if (tool?.readOnly) return true;
+  if (call.name === "bash_job") {
+    const parsed = tryParseToolArgsObject(call.arguments);
+    const action = typeof parsed?.action === "string" ? parsed.action.toLowerCase() : "list";
+    return action === "status" || action === "list";
+  }
   if (call.name === "bash") {
     const parsed = tryParseToolArgsObject(call.arguments);
     if (parsed?.background === true) return false;
     return Boolean(
       parsed &&
         typeof parsed.command === "string" &&
-        isReadOnlyBashCommand(parsed.command),
+        isCompoundReadOnlyBashForWave(parsed.command),
     );
   }
   return false;
@@ -158,5 +204,62 @@ export async function runWithBoundedConcurrency<T, R>(
       }
     }),
   );
+  return results;
+}
+
+/**
+ * 带实时事件流的并发波次执行器：
+ * 并发运行波次内全部工具，同时实时向外 yield `tool_progress` / `tool_retry` 事件（不阻塞等待整波结束）。
+ */
+export async function* runWaveWithLiveEvents<T, R, E>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, emit: (ev: E) => void) => Promise<R>,
+): AsyncGenerator<E, R[]> {
+  const queue: E[] = [];
+  let wake: (() => void) | null = null;
+  let finished = false;
+  let runError: unknown = null;
+  let results: R[] = [];
+
+  const push = (ev: E) => {
+    queue.push(ev);
+    if (wake) {
+      const fn = wake;
+      wake = null;
+      fn();
+    }
+  };
+
+  const task = runWithBoundedConcurrency(items, concurrency, (item) =>
+    worker(item, push),
+  )
+    .then((res) => {
+      results = res;
+    })
+    .catch((err) => {
+      runError = err;
+    })
+    .finally(() => {
+      finished = true;
+      if (wake) {
+        const fn = wake;
+        wake = null;
+        fn();
+      }
+    });
+
+  while (!finished || queue.length > 0) {
+    if (queue.length > 0) {
+      yield queue.shift()!;
+      continue;
+    }
+    await new Promise<void>((resolve) => {
+      wake = resolve;
+    });
+  }
+
+  await task;
+  if (runError) throw runError;
   return results;
 }

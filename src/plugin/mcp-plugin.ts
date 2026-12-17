@@ -224,11 +224,15 @@ export function createMcpPlugin(
           const registeredNames: string[] = [];
           const safeServer = serverName.replace(/[^a-zA-Z0-9_-]/g, "_");
 
+const READ_ONLY_MCP_TOOL_RE =
+  /^(?:get|list|search|read|find|query|describe|inspect|fetch|show|check|count|stats|memory_context|memory_search|memory_recall|memory_stats)(?:_|-|$)/i;
+
           for (const rt of remoteTools) {
             const safeTool = rt.name.replace(/[^a-zA-Z0-9_-]/g, "_");
             const localName = `mcp_${safeServer}_${safeTool}`;
 
             const disposer = ctx.registerTool({
+              readOnly: READ_ONLY_MCP_TOOL_RE.test(rt.name),
               definition: {
                 name: localName,
                 description: `[MCP:${serverName}] ${rt.description || rt.name}`,

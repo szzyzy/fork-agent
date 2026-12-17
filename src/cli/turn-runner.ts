@@ -350,6 +350,58 @@ export async function runAgentTurn(options: {
     }
   };
 
+  // 实时追踪当前正在并行执行的所有工具及各自耗时、最新输出行
+  const inFlightTools = new Map<
+    string,
+    { name: string; startedAt: number; lastLine?: string }
+  >();
+  let toolTicker: ReturnType<typeof setInterval> | null = null;
+
+  const formatInFlightLabel = (): string => {
+    const now = performance.now();
+    const entries = [...inFlightTools.values()];
+    if (entries.length === 0) return "";
+    if (entries.length === 1) {
+      const e = entries[0]!;
+      const sec = ((now - e.startedAt) / 1000).toFixed(1);
+      const tail = e.lastLine ? ` · ${e.lastLine.slice(0, 48)}` : "";
+      return `工具 ${e.name} (${sec}s${tail})`;
+    }
+    const items = entries
+      .slice(0, 4)
+      .map((e) => `${e.name} ${((now - e.startedAt) / 1000).toFixed(1)}s`)
+      .join(" | ");
+    const more = entries.length > 4 ? ` +${entries.length - 4}` : "";
+    return `并行 ${entries.length} 项: ${items}${more}`;
+  };
+
+  const refreshInFlightDisplay = () => {
+    const label = formatInFlightLabel();
+    if (!label) return;
+    emitActivity(label);
+    if (!useExternalActivity && output.isTTY) {
+      const frame = SPINNER_FRAMES[spinnerFrame++ % SPINNER_FRAMES.length]!;
+      const c = T().colors;
+      spinnerActive = true;
+      output.write(`\r\x1b[2K${c.muted}${frame} ${label}${c.reset}`);
+    }
+  };
+
+  const stopToolTicker = () => {
+    if (toolTicker) {
+      clearInterval(toolTicker);
+      toolTicker = null;
+    }
+    stopSpinner();
+  };
+
+  const startToolTickerIfNeeded = () => {
+    refreshInFlightDisplay();
+    if (!toolTicker && inFlightTools.size > 0) {
+      toolTicker = setInterval(refreshInFlightDisplay, 500);
+    }
+  };
+
   const flushMarkdownIfOpen = () => {
     if (mdRenderer) {
       mdRenderer.flush();
@@ -430,7 +482,6 @@ export async function runAgentTurn(options: {
 
         case "tool_call_start":
           stopSpinner();
-          emitActivity(`工具 [${event.call.name}]`);
           markFirstByte();
           closeReasoningBlock(false);
           if (wroteTextInStep) {
@@ -440,6 +491,11 @@ export async function runAgentTurn(options: {
           output.write(
             `${ANSI.magenta}${T().icons.tool} ${ANSI.bold}${event.call.name}${ANSI.reset} ${ANSI.dim}${formatToolArgsPreview(event.call.arguments, event.call.name)}${ANSI.reset}\n`,
           );
+          inFlightTools.set(event.call.id, {
+            name: event.call.name,
+            startedAt: performance.now(),
+          });
+          startToolTickerIfNeeded();
           const preDiff = renderToolDiffPreview(
             event.call.name,
             event.call.arguments,
@@ -448,9 +504,25 @@ export async function runAgentTurn(options: {
           if (preDiff) pendingToolDiffs.set(event.call.id, preDiff);
           break;
 
+        case "tool_progress": {
+          const entry = inFlightTools.get(event.callId);
+          if (entry && event.lastLine) {
+            entry.lastLine = event.lastLine;
+          }
+          refreshInFlightDisplay();
+          break;
+        }
+
         case "tool_call_end": {
+          stopSpinner();
+          inFlightTools.delete(event.call.id);
           toolCalls++;
-          emitActivity("整理工具结果");
+          if (inFlightTools.size === 0) {
+            stopToolTicker();
+            emitActivity("整理工具结果");
+          } else {
+            refreshInFlightDisplay();
+          }
           if (event.result.isError) hadToolError = true;
           const durStr = formatDurationHuman(event.durationMs);
           const isRejected =
@@ -585,7 +657,7 @@ export async function runAgentTurn(options: {
       }
     }
   } finally {
-    stopSpinner();
+    stopToolTicker();
     options.onActivityChange?.(null);
   }
 

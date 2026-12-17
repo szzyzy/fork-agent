@@ -21,6 +21,12 @@ export type { OsSandboxMode, OsSandboxPolicy };
 export interface ShellExecOptions {
   cwd: string;
   timeoutMs?: number;
+  /** 可选：静默停滞看门狗阈值（毫秒）。只要 stdout/stderr 持续产出新数据即自动续期不中断，仅连续静默超过该时长才判定卡死终止 */
+  idleTimeoutMs?: number;
+  /** 可选：配合 idleTimeoutMs 使用的绝对安全硬顶（毫秒，默认 max(timeoutMs, 600_000)） */
+  maxTimeoutMs?: number;
+  /** 可选：长耗时执行期间的实时活性进度回调（每 ~1s 上报已耗时、静默时长与最新一行输出） */
+  onProgress?: (info: { elapsedMs: number; idleMs: number; lastLine?: string }) => void;
   signal?: AbortSignal;
   /** 单路（stdout 或 stderr）最大采集字节数，默认 2MB */
   maxOutputBytes?: number;
@@ -36,6 +42,8 @@ export interface ShellExecResult {
   stderr: string;
   exitCode: number;
   timedOut: boolean;
+  /** true 表示因连续无输出静默停滞被看门狗中断（区别于绝对硬顶超时） */
+  idleTimedOut?: boolean;
   aborted: boolean;
   truncated: boolean;
 }
@@ -68,6 +76,13 @@ export function runExecProcess(
   options: ShellExecOptions,
 ): Promise<ShellExecResult> {
   const timeoutMs = Math.max(100, options.timeoutMs ?? 30_000);
+  const idleTimeoutMs =
+    options.idleTimeoutMs && options.idleTimeoutMs > 0
+      ? Math.max(100, options.idleTimeoutMs)
+      : undefined;
+  const hardTimeoutMs = idleTimeoutMs
+    ? Math.max(timeoutMs, options.maxTimeoutMs ?? 600_000)
+    : timeoutMs;
   const maxBytes = Math.max(4096, options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES);
 
   if (options.signal?.aborted) {
@@ -115,15 +130,23 @@ export function runExecProcess(
     let stderrBytes = 0;
     let truncated = false;
     let timedOut = false;
+    let idleTimedOut = false;
     let aborted = false;
     let settled = false;
     let escalationTimer: ReturnType<typeof setTimeout> | null = null;
     let forceFinishTimer: ReturnType<typeof setTimeout> | null = null;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let progressTimer: ReturnType<typeof setInterval> | null = null;
+    const startedAt = performance.now();
+    let lastActivityAt = startedAt;
+    let lastLine = "";
 
     const finish = (exitCode: number) => {
       if (settled) return;
       settled = true;
       clearTimeout(timeoutTimer);
+      if (idleTimer) clearTimeout(idleTimer);
+      if (progressTimer) clearInterval(progressTimer);
       if (escalationTimer) clearTimeout(escalationTimer);
       if (forceFinishTimer) clearTimeout(forceFinishTimer);
       options.signal?.removeEventListener("abort", onAbort);
@@ -133,6 +156,7 @@ export function runExecProcess(
         stderr: Buffer.concat(stderrChunks).toString("utf-8"),
         exitCode,
         timedOut,
+        ...(idleTimedOut ? { idleTimedOut: true } : {}),
         aborted,
         truncated,
       });
@@ -174,11 +198,33 @@ export function runExecProcess(
       return currentBytes + chunk.byteLength;
     };
 
+    const armIdleWatchdog = () => {
+      if (!idleTimeoutMs) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        timedOut = true;
+        idleTimedOut = true;
+        killWithEscalation();
+      }, idleTimeoutMs);
+    };
+
+    const recordOutputActivity = (chunk: Buffer) => {
+      lastActivityAt = performance.now();
+      armIdleWatchdog();
+      const text = chunk.toString("utf-8").replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "");
+      const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      if (lines.length > 0) {
+        lastLine = lines[lines.length - 1]!.slice(0, 100);
+      }
+    };
+
     child.stdout?.on("data", (chunk: Buffer) => {
       stdoutBytes = appendBounded(stdoutChunks, stdoutBytes, chunk);
+      recordOutputActivity(chunk);
     });
     child.stderr?.on("data", (chunk: Buffer) => {
       stderrBytes = appendBounded(stderrChunks, stderrBytes, chunk);
+      recordOutputActivity(chunk);
     });
 
     child.on("error", (err) => {
@@ -193,7 +239,20 @@ export function runExecProcess(
     const timeoutTimer = setTimeout(() => {
       timedOut = true;
       killWithEscalation();
-    }, timeoutMs);
+    }, hardTimeoutMs);
+    armIdleWatchdog();
+
+    if (options.onProgress) {
+      progressTimer = setInterval(() => {
+        if (settled) return;
+        const now = performance.now();
+        options.onProgress?.({
+          elapsedMs: Math.round(now - startedAt),
+          idleMs: Math.round(now - lastActivityAt),
+          lastLine: lastLine || undefined,
+        });
+      }, 1000);
+    }
 
     const onAbort = () => {
       aborted = true;

@@ -29,6 +29,10 @@
 - **长耗时构建与后台任务内核支持（`bashTool` 600s 上限 + `bg-jobs` / `bash_job`）**（`src/tools/{bg-jobs,builtin}.ts`、`src/agent/{loop-waves,tool-router}.ts`、`prompts/coding.md`、`tests/bg-jobs.test.ts`）：
   - 将 `bashTool` 最大 `timeoutMs` 从 120s 放宽至 600s（10 分钟），并新增 `background: true` 真分离后台任务模式（独立日志落盘 `.forkagent/bg-jobs/<jobId>.log` + `unref()`，彻底避免冷启动 Gradle/Android/Docker 构建被进程组超时级联误杀）；
   - 新增内置 `bash_job` 工具（`status` / `list` / `stop`）并接入 `tool-router` 域路由与 `loop-waves` 只读波次隔离。
+- **活性看门狗、CLI 多工具并行实时耗时与只读并发解禁**（`src/tools/{shell-exec,exec-backend,builtin,types}.ts`、`src/agent/{loop-waves,loop}.ts`、`src/plugin/mcp-plugin.ts`、`src/cli/turn-runner.ts`、`tests/tool-watchdog-parallel.test.ts`）：
+  - `shell-exec.ts` / `bashTool` 引入静默停滞看门狗（`idleTimeoutMs` + `maxTimeoutMs`）：只要子进程持续产出 stdout/stderr 即自动续期绝不误杀，仅真正静默卡死才触发 `idleTimedOut` 安全中断；
+  - 新增实时 `tool_progress` 事件流（`runWaveWithLiveEvents` 并发执行期间实时透出），`turn-runner.ts` 动态展示当前并行执行的全部工具名、实时耗时与最新输出行；
+  - `loop-waves.ts` 与 `mcp-plugin.ts` 解禁只读 MCP 工具、`bash_job(status|list)` 及 `&&`/`;` 复合只读 `bash` 命令的并发调度，消除非必要的串行屏障。
 - **大文件模块化拆分与全仓文件体量棘轮门禁**（`src/cli/commands/{types,candidates,specs-core,specs-general,specs-ops,path-completion}.ts`、`src/cli/prompt-input/{tokens,keys,render,non-tty}.ts`、`src/config/{types,yaml-loader}.ts`、`src/rpc/web-ui/{styles,template,client-core,client-app}.ts`、`tests/code-quality.test.ts`）：
   - 将 4 个超千行核心文件按职责拆分为高内聚子模块并保留 100% 向后兼容导出：`src/cli/commands.ts`（2246→409 行）、`src/cli/prompt-input.ts`（1506→818 行）、`src/config.ts`（1418→591 行）、`src/rpc/web-ui.ts`（1377→26 行）；
   - 在 `tests/code-quality.test.ts` 新增「文件体量棘轮门禁」，强制新增源码文件 `≤850` 行、存量大文件只减不增。

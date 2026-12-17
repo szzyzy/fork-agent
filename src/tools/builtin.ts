@@ -364,10 +364,26 @@ export const bashTool: Tool = {
       };
     }
 
+    const hasExplicitTimeout =
+      typeof args.timeoutMs === "number" && Number.isFinite(args.timeoutMs);
     const timeoutMs = Math.min(
       600_000,
-      Math.max(1_000, Number(args.timeoutMs) || 30_000),
+      Math.max(1_000, hasExplicitTimeout ? Number(args.timeoutMs) : 60_000),
     );
+    // 活性看门狗：只要持续有输出就自动续期不中断，仅连续静默超过 idleTimeoutMs 或达到安全硬顶才终止
+    const idleTimeoutMs = timeoutMs;
+    const maxTimeoutMs = hasExplicitTimeout
+      ? Math.max(timeoutMs, 600_000)
+      : 600_000;
+    const onProgress = ctx.onProgress
+      ? (info: { elapsedMs: number; idleMs: number; lastLine?: string }) => {
+          ctx.onProgress?.({
+            type: "tool_progress",
+            toolName: "bash",
+            ...info,
+          });
+        }
+      : undefined;
 
     const activeBackend = getActiveExecBackend();
     const sandboxCfg = getActiveShellSandboxConfig();
@@ -376,11 +392,17 @@ export const bashTool: Tool = {
         ? await runShellCommand(command, {
             cwd: ctx.cwd,
             timeoutMs,
+            idleTimeoutMs,
+            maxTimeoutMs,
+            onProgress,
             signal: ctx.signal,
           })
         : await activeBackend.spawn(command, {
             cwd: ctx.cwd,
             timeoutMs,
+            idleTimeoutMs,
+            maxTimeoutMs,
+            onProgress,
             signal: ctx.signal,
             network: sandboxCfg.network,
             allowedDomains: sandboxCfg.allowedDomains,
@@ -393,8 +415,10 @@ export const bashTool: Tool = {
       parts.push("[输出上限] 原始流超过 2MB 已安全截断");
     }
 
-    if (execRes.timedOut) {
-      parts.push(`[超时] 命令超过 ${timeoutMs}ms 已被终止`);
+    if (execRes.idleTimedOut) {
+      parts.push(`[静默停滞超时] 连续 ${idleTimeoutMs}ms 无任何新输出（疑似卡死/等待交互输入），已安全终止`);
+    } else if (execRes.timedOut) {
+      parts.push(`[超时] 命令达到安全硬顶 ${maxTimeoutMs}ms 已被终止`);
     } else if (execRes.aborted) {
       parts.push("[已中止] 命令已被用户中断");
     }
