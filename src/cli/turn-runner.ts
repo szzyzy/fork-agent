@@ -520,6 +520,7 @@ export async function runAgentTurn(options: {
               string
             > = {
               doom_loop: `检测到重复调用死循环（${event.stopDetail ?? "相同工具重复触发"}），本轮提前收尾。`,
+              error_loop: `检测到同参同错循环（${event.stopDetail ?? "连续同参报错"}），已降级停止；可换策略、输入 /goal 持续验证或人工确认后继续。`,
               error_streak: `检测到连续工具报错（${event.stopDetail ?? "连续报错达到阈值"}），本轮提前收尾。`,
               no_progress: `检测到连续无进展空转（${event.stopDetail ?? "未产生新信息或写入"}），本轮提前收尾。`,
               budget_exceeded: `${event.stopDetail ?? "已达单轮 Token 预算上限"}，已输出阶段性结果并收尾。`,

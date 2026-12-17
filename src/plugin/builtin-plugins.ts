@@ -6,6 +6,7 @@ import {
   workspaceSnapshotHook,
 } from "../agent/builtin-hooks.ts";
 import { outboundDlpBrokerHook } from "../agent/outbound-dlp.ts";
+import { createUntrustedIsolationHook } from "../agent/untrusted-hook.ts";
 import { definePlugin, type ForkPlugin } from "./kernel.ts";
 
 /**
@@ -18,7 +19,7 @@ export function createCoreGuardrailsPlugin(disabledHooks: string[] = []): ForkPl
     name: "core-guardrails",
     version: "0.4.0",
     description:
-      "内置安全与上下文护栏包（bash-guard / outbound-dlp / llm-dlp-guard / secret-redactor / tool-output-spiller / workspace-snapshot）",
+      "内置安全与上下文护栏包（bash-guard / outbound-dlp / llm-dlp-guard / secret-redactor / untrusted-data-isolation / tool-output-spiller / workspace-snapshot）",
     source: "builtin",
     setup(ctx) {
       for (const hook of [
@@ -26,6 +27,7 @@ export function createCoreGuardrailsPlugin(disabledHooks: string[] = []): ForkPl
         outboundDlpBrokerHook,
         llmDlpGuardHook,
         secretRedactorHook,
+        createUntrustedIsolationHook(),
         toolOutputSpillerHook,
         workspaceSnapshotHook,
       ]) {

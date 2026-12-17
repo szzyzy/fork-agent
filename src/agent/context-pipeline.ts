@@ -1,11 +1,12 @@
 import type { Message, ToolDefinition } from "../llm/types.ts";
 import { compressToolOutputNoise } from "../tools/output-spill.ts";
-import { tryParseToolArgsObject } from "../tools/types.ts";
+import { tryParseToolArgsObject, type ToolProjectionRule } from "../tools/types.ts";
 import {
   analyzeContextBudget,
   estimateTokens,
   type ContextBudgetBreakdown,
 } from "./context.ts";
+import { projectToolResult } from "./result-projector.ts";
 
 export interface ContextFileAttribution {
   path: string;
@@ -39,6 +40,10 @@ export interface ContextPipelineOptions {
   injectedSkillsText?: string;
   /** 可选：会话中途增量变更（如 USER.md / AGENTS.md 刷新）以 <context_delta> 后置到末尾 user 消息，绝不改写 system */
   contextDeltaText?: string;
+  /** 可选：工具出参投影开关（默认开启：对大 JSON/宽表与长日志在送模型前结构化投影，原文无损落盘） */
+  projectToolResults?: boolean;
+  /** 可选：按工具名或 server.tool 索引的出参投影规则表 */
+  toolProjections?: Record<string, ToolProjectionRule>;
 }
 
 export interface ContextSlackStatus {
@@ -317,7 +322,20 @@ export function runContextPipeline(
         savedTokens += Math.max(0, origTokens - newTokens);
         return { ...m, content: placeholder };
       }
-      // 保留原文的近期大工具输出：仅在显式开启或包含 ANSI 脏码时做二次噪声节流，尊重“最近 N 条干净原文保留”契约
+      // 保留原文的近期大工具输出：先尝试结构化出参投影（宽 JSON / 长日志），再做 ANSI 噪声节流
+      if (options.projectToolResults !== false && !prefixPreservedForCache) {
+        const proj = projectToolResult(m.name, m.content, {
+          cwd: options.cwd,
+          rulesByTool: options.toolProjections,
+        });
+        if (proj.projected) {
+          const origTokens = estimateTokens(m.content);
+          const newTokens = estimateTokens(proj.output);
+          throttledToolCount++;
+          savedTokens += Math.max(0, origTokens - newTokens);
+          return { ...m, content: proj.output };
+        }
+      }
       const hasAnsiNoise = m.content.includes("\x1b[");
       if (
         (options.throttleNoisyToolOutputs === true ||

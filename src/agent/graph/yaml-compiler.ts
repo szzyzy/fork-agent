@@ -234,6 +234,9 @@ function parseSingleNode(
     continueOnError:
       obj.continue_on_error === true || obj.continueOnError === true,
     timeoutMs: asPosInt(obj.timeout_ms ?? obj.timeoutMs),
+    idempotencyKey: asRawStr(
+      obj.idempotency_key ?? obj.idempotencyKey ?? obj.idempotency,
+    ),
   };
 }
 

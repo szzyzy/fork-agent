@@ -1,4 +1,5 @@
 import { getPromptCacheManager } from "../llm/prompt-cache.ts";
+import { repairDanglingToolCalls } from "../llm/protocol-repair.ts";
 import type {
   LLMClient,
   Message,
@@ -8,14 +9,29 @@ import type {
 } from "../llm/types.ts";
 import { getDlpService } from "../security/service.ts";
 import { tryParseToolArgsObject, type ToolRegistry, type ToolResult } from "../tools/types.ts";
+import { ErrorLoopTracker } from "./error-loop-guard.ts";
 import type { HookManager } from "./hooks.ts";
+import type { ToolRetryEvent } from "./tool-retry.ts";
+import {
+  isToolCallReadOnly,
+  partitionToolCallWaves,
+  runWithBoundedConcurrency,
+  type ToolCallWave,
+} from "./loop-waves.ts";
 import { isOutboundToolCall } from "./outbound-dlp.ts";
-import { isReadOnlyBashCommand } from "./permission.ts";
+import {
+  createSearchToolsTool,
+  SEARCH_TOOLS_NAME,
+  SessionToolRouter,
+} from "./tool-router.ts";
 
-/** AgentLoop 结束原因：正常完成 / 重复调用死循环 / 连续报错 / 连续无新信息进展空转 / Token 预算熔断 / 绝对步数硬顶 / 中止 */
+export { isToolCallReadOnly, partitionToolCallWaves, type ToolCallWave };
+
+/** AgentLoop 结束原因：正常完成 / 重复调用死循环 / 同参同错熔断 / 连续报错 / 连续无新信息进展空转 / Token 预算熔断 / 绝对步数硬顶 / 中止 */
 export type AgentStopReason =
   | "completed"
   | "doom_loop"
+  | "error_loop"
   | "error_streak"
   | "no_progress"
   | "budget_exceeded"
@@ -26,6 +42,8 @@ export type AgentStopReason =
 export interface LoopGuardOptions {
   /** 相同 tool + arguments 在最近窗口内重复达到此次数即熔断（默认 3） */
   doomLoopThreshold?: number;
+  /** 连续 N 次同工具 + 同参数 + 同错误类别即触发同参同错熔断（默认 2，0 关闭） */
+  errorLoopThreshold?: number;
   /** 连续 N 步工具全部报错即熔断（默认 5） */
   maxErrorStreak?: number;
   /** 连续 N 步既无成功写操作、又无任何新的非空工具输出（如重复空匹配/原地兜圈）即熔断（默认 6） */
@@ -41,171 +59,6 @@ const DEFAULT_MAX_ERROR_STREAK = 5;
 const DEFAULT_MAX_NO_PROGRESS_STEPS = 6;
 const DEFAULT_SAME_ERROR_ESCALATE_THRESHOLD = 2;
 const DOOM_LOOP_WINDOW = 12;
-
-export interface ToolCallWave {
-  readOnly: boolean;
-  /** true 表示波次内所有调用虽含写操作但文件路径互不相交，可安全并发执行 */
-  parallelSafe?: boolean;
-  calls: ToolCall[];
-}
-
-const FILE_SCOPED_TOOLS = new Set(["read", "write", "edit", "batch_read"]);
-
-function normalizeWavePath(raw: string): string {
-  return raw.trim().replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\.\//, "");
-}
-
-/**
- * 提取文件级工具的目标路径集合；返回 null 表示该工具具备全局作用域（如 bash/grep/未知自定义工具），需走屏障隔离。
- */
-function extractCallFilePaths(call: ToolCall): Set<string> | null {
-  if (!FILE_SCOPED_TOOLS.has(call.name)) return null;
-  const parsed = tryParseToolArgsObject(call.arguments);
-  if (!parsed) return null;
-  const out = new Set<string>();
-  const single =
-    typeof parsed.path === "string"
-      ? parsed.path
-      : typeof parsed.file_path === "string"
-        ? parsed.file_path
-        : "";
-  if (single.trim()) {
-    out.add(normalizeWavePath(single));
-  }
-  if (Array.isArray(parsed.paths)) {
-    for (const item of parsed.paths) {
-      if (typeof item === "string" && item.trim()) out.add(normalizeWavePath(item));
-    }
-  }
-  if (Array.isArray(parsed.files)) {
-    for (const item of parsed.files) {
-      if (item && typeof item === "object" && typeof (item as { path?: unknown }).path === "string") {
-        const fp = (item as { path: string }).path;
-        if (fp.trim()) out.add(normalizeWavePath(fp));
-      }
-    }
-  }
-  return out.size > 0 ? out : null;
-}
-
-function hasPathOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
-  for (const p of a) {
-    if (b.has(p)) return true;
-  }
-  return false;
-}
-
-/**
- * 判定单次工具调用是否具备无副作用只读语义：
- * - 工具本身显式声明 `readOnly: true`（如 read / grep / glob / lsp_*）；
- * - 或 `bash` 工具且其命令通过 `isReadOnlyBashCommand` 白名单无副作用校验（如 `git status` / `git diff` / `rg`）。
- */
-export function isToolCallReadOnly(
-  call: ToolCall,
-  tools: ToolRegistry,
-): boolean {
-  const tool = tools.get(call.name);
-  if (tool?.readOnly) return true;
-  if (call.name === "bash") {
-    const parsed = tryParseToolArgsObject(call.arguments);
-    return Boolean(
-      parsed &&
-        typeof parsed.command === "string" &&
-        isReadOnlyBashCommand(parsed.command),
-    );
-  }
-  return false;
-}
-
-/**
- * 路径感知波次屏障调度切分（Path-Aware Wave-Barrier Partitioning）：
- * - 连续只读调用合并为同一并发波次（Read-Only Wave）；
- * - 带明确文件路径的读写调用（read/write/edit/batch_read）若与当前波次已有文件路径完全无交集，
- *   可安全合并为 `parallelSafe: true` 并发波次（如同时编辑互不相关的 a.ts 与 b.ts，或读 a.ts 同时写 b.ts）；
- * - 存在同路径冲突，或遇到全局作用域写工具（如非只读 bash / 未知写工具），严格切分独立屏障波次保因果序。
- */
-export function partitionToolCallWaves(
-  calls: ToolCall[],
-  tools: ToolRegistry,
-): ToolCallWave[] {
-  const waves: Array<{
-    wave: ToolCallWave;
-    /** 当前波次内所有调用是否均具备明确文件路径；null 表示包含全局作用域工具 */
-    scopedPaths: Set<string> | null;
-    hasWrite: boolean;
-  }> = [];
-
-  for (const call of calls) {
-    const ro = isToolCallReadOnly(call, tools);
-    const callPaths = extractCallFilePaths(call);
-    const prev = waves[waves.length - 1];
-
-    // 1. 连续纯只读波次：无条件合并
-    if (ro && prev && prev.wave.readOnly && !prev.hasWrite) {
-      prev.wave.calls.push(call);
-      if (prev.scopedPaths && callPaths) {
-        for (const p of callPaths) prev.scopedPaths.add(p);
-      } else {
-        prev.scopedPaths = null;
-      }
-      continue;
-    }
-
-    // 2. 路径级无冲突并发：双方均有明确文件路径且完全不相交（如 read A + edit B 或 edit A + edit B）
-    if (
-      prev &&
-      prev.scopedPaths !== null &&
-      callPaths !== null &&
-      !hasPathOverlap(prev.scopedPaths, callPaths)
-    ) {
-      prev.wave.calls.push(call);
-      prev.wave.readOnly = prev.wave.readOnly && ro;
-      prev.wave.parallelSafe = true;
-      prev.hasWrite = prev.hasWrite || !ro;
-      for (const p of callPaths) prev.scopedPaths.add(p);
-      continue;
-    }
-
-    // 3. 否则开启新波次（有冲突或全局屏障）
-    waves.push({
-      wave: {
-        readOnly: ro,
-        ...(ro ? { parallelSafe: true } : {}),
-        calls: [call],
-      },
-      scopedPaths: callPaths ? new Set(callPaths) : null,
-      hasWrite: !ro,
-    });
-  }
-
-  return waves.map((w) => w.wave);
-}
-
-async function runWithBoundedConcurrency<T, R>(
-  items: T[],
-  concurrency: number,
-  worker: (item: T) => Promise<R>,
-): Promise<R[]> {
-  if (items.length <= 1 || concurrency <= 1) {
-    const serial: R[] = [];
-    for (const item of items) {
-      serial.push(await worker(item));
-    }
-    return serial;
-  }
-  const results = new Array<R>(items.length);
-  let nextIdx = 0;
-  const laneCount = Math.min(concurrency, items.length);
-  await Promise.all(
-    Array.from({ length: laneCount }, async () => {
-      while (nextIdx < items.length) {
-        const cur = nextIdx++;
-        results[cur] = await worker(items[cur]!);
-      }
-    }),
-  );
-  return results;
-}
 
 function canonicalizeJson(val: unknown): unknown {
   if (Array.isArray(val)) return val.map(canonicalizeJson);
@@ -312,6 +165,8 @@ const STOP_REASON_WRAPUP_HINTS: Record<
 > = {
   doom_loop: (detail) =>
     `[系统提示] 检测到重复调用未产生新进展（${detail}），请立即停止重试，直接基于已有信息总结当前阻塞点与下一步建议。`,
+  error_loop: (detail) =>
+    `[系统提示] 检测到同参同错循环（${detail}），请立即停止重试并换策略/换参数或请求人工介入。`,
   error_streak: (detail) =>
     `[系统提示] 检测到连续多步工具执行报错（${detail}），请立即停止继续尝试，直接向用户汇报已排查出的问题与解决建议。`,
   no_progress: (detail) =>
@@ -359,6 +214,7 @@ export type AgentEvent =
       fingerprint: string;
       message: string;
     }
+  | ToolRetryEvent
   | { type: "usage"; usage: TokenUsage }
   | {
       type: "done";
@@ -392,6 +248,10 @@ export interface AgentLoopOptions {
   /** 可选独立缓存路由键（供 subagent 绑定独立 OpenAI 粘性槽位） */
   promptCacheKey?: string;
   signal?: AbortSignal;
+  /** 可选：Tool RAG 单轮注入工具预算上限（>0 且总工具数超过预算时启用域路由 + search_tools 兜底） */
+  toolBudget?: number;
+  /** 可选：本轮恒入的固定工具名（如激活技能的 allowed_tools） */
+  pinnedTools?: string[];
   /** 可插拔上下文 Hook 管道（安全护栏、脱敏、落盘截断、/debug 单步调试统一走这里） */
   hooks?: HookManager;
 }
@@ -419,6 +279,9 @@ export async function* runAgentLoop(
   );
   const doomLoopThreshold =
     options.guard?.doomLoopThreshold ?? DEFAULT_DOOM_LOOP_THRESHOLD;
+  const errorLoopTracker = new ErrorLoopTracker(
+    options.guard?.errorLoopThreshold ?? 2,
+  );
   const maxErrorStreak =
     options.guard?.maxErrorStreak ?? DEFAULT_MAX_ERROR_STREAK;
   const maxNoProgressSteps =
@@ -430,7 +293,30 @@ export async function* runAgentLoop(
     options.maxTurnTokens && options.maxTurnTokens > 0
       ? options.maxTurnTokens
       : 0;
-  const toolDefinitions = options.tools.definitions();
+  const allToolDefs = options.tools.definitions();
+  const useToolRouter =
+    typeof options.toolBudget === "number" &&
+    options.toolBudget > 0 &&
+    allToolDefs.length > options.toolBudget;
+  const firstUserQuery =
+    [...options.messages].reverse().find((m) => m.role === "user")?.content ?? "";
+  let toolRouter: SessionToolRouter | null = null;
+  let searchToolsMeta: ReturnType<typeof createSearchToolsTool> | null = null;
+  if (useToolRouter) {
+    const withMetaDefs = allToolDefs.some((t) => t.name === SEARCH_TOOLS_NAME)
+      ? allToolDefs
+      : [...allToolDefs, createSearchToolsTool(allToolDefs).definition];
+    toolRouter = new SessionToolRouter(withMetaDefs, {
+      budget: options.toolBudget,
+      pinnedTools: options.pinnedTools,
+    });
+    searchToolsMeta = createSearchToolsTool(allToolDefs, (unlocked) => {
+      toolRouter?.unlock(unlocked);
+    });
+  }
+  let toolDefinitions = toolRouter
+    ? toolRouter.getDefinitions(firstUserQuery).selected
+    : allToolDefs;
   let lastFinishReason: string | null = null;
   let turnTotalTokens = 0;
 
@@ -444,6 +330,8 @@ export async function* runAgentLoop(
     reason: Exclude<AgentStopReason, "completed" | "aborted">;
     detail: string;
     steps: number;
+    skipWrapUp?: boolean;
+    degradeMessage?: string;
   } | null = null;
 
   const collectStepEscalations = (
@@ -492,6 +380,18 @@ export async function* runAgentLoop(
     step: number,
     stepOutcomes: Array<{ call: ToolCall; result: ToolResult }>,
   ): typeof earlyStop => {
+    // 0. 同参同错指纹熔断（error_loop）：连续 2 次同工具 + 同参数 + 同错误类别即停并提示换策略/转人工
+    const errLoopHit = errorLoopTracker.observeStep(stepOutcomes, canonicalizeToolArguments);
+    if (errLoopHit) {
+      return {
+        reason: "error_loop",
+        detail: errLoopHit.detail,
+        steps: step,
+        skipWrapUp: true,
+        degradeMessage: errLoopHit.degradeMessage,
+      };
+    }
+
     // 1. 重复调用检测（doom_loop）：规范化后的 tool + args 在近窗内出现 >= 阈值（覆盖 A-A-A、A-B-A-B 与 JSON 键乱序变体）
     if (doomLoopThreshold > 0) {
       for (const { call } of stepOutcomes) {
@@ -596,6 +496,9 @@ export async function* runAgentLoop(
       }
     }
 
+    if (toolRouter) {
+      toolDefinitions = toolRouter.getDefinitions(firstUserQuery).selected;
+    }
     yield { type: "step_start", step };
 
     let assistantText = "";
@@ -664,31 +567,18 @@ export async function* runAgentLoop(
       ...(toolCalls.length > 0 ? { toolCalls } : {}),
     });
 
-    // 2. 没有工具调用 -> 模型已完成本轮任务，退出循环
-    if (toolCalls.length === 0) {
-      yield {
-        type: "done",
-        steps: step,
-        finishReason: lastFinishReason,
-        hitMaxSteps: false,
-        stopReason: "completed",
-      };
+    // 1.5 流式中止（Ctrl-C / Esc / 子代理 stop）：立即补齐协议不变量并退出
+    if (options.signal?.aborted) {
+      repairDanglingToolCalls(options.messages, "用户中止");
+      yield { type: "done", steps: step, finishReason: "aborted", hitMaxSteps: false, stopReason: "aborted" };
       return;
     }
 
-    // 补全未产出 tool 结果的 tool_call_id，防止 Hook 中止后历史消息残留孤立 tool_calls 导致后续 API 400
-    const backfillAbortedToolCalls = (answeredIds: Set<string>, reason?: string) => {
-      const note = `[已中止] ${reason || "由 Hook 中止，未执行"}`;
-      for (const tc of toolCalls) {
-        if (answeredIds.has(tc.id)) continue;
-        options.messages.push({
-          role: "tool",
-          toolCallId: tc.id,
-          name: tc.name,
-          content: note,
-        });
-      }
-    };
+    // 2. 没有工具调用 -> 模型已完成本轮任务，退出循环
+    if (toolCalls.length === 0) {
+      yield { type: "done", steps: step, finishReason: lastFinishReason, hitMaxSteps: false, stopReason: "completed" };
+      return;
+    }
 
     // 3. 波次屏障工具执行：连续只读波次有界并发提速，写操作独占屏障严格保序
     const waves = partitionToolCallWaves(toolCalls, options.tools);
@@ -698,7 +588,13 @@ export async function* runAgentLoop(
         ? undefined
         : getPromptCacheManager(options.client);
 
+    try {
     for (const wave of waves) {
+      if (options.signal?.aborted) {
+        repairDanglingToolCalls(options.messages, "用户中止");
+        yield { type: "done", steps: step, finishReason: "aborted", hitMaxSteps: false, stopReason: "aborted" };
+        return;
+      }
       // 3a. 当前波次依次经过 beforeTool Hook（保持安全护栏与 /debug 单步断点确定性顺序）
       const prepared: Array<{ call: ToolCall; blockedReason?: string }> = [];
       for (const call of wave.calls) {
@@ -710,17 +606,8 @@ export async function* runAgentLoop(
             cwd: options.cwd,
           });
           if (preTool.aborted) {
-            backfillAbortedToolCalls(
-              new Set(stepOutcomes.map((o) => o.call.id)),
-              preTool.reason,
-            );
-            yield {
-              type: "done",
-              steps: step,
-              finishReason: preTool.reason || "aborted_by_hook",
-              hitMaxSteps: false,
-              stopReason: "aborted",
-            };
+            repairDanglingToolCalls(options.messages, preTool.reason || "由 Hook 中止，未执行");
+            yield { type: "done", steps: step, finishReason: preTool.reason || "aborted_by_hook", hitMaxSteps: false, stopReason: "aborted" };
             return;
           }
           if (preTool.blocked) blockedReason = preTool.reason;
@@ -749,10 +636,15 @@ export async function* runAgentLoop(
                 : call.arguments;
             const result: ToolResult = blockedReason
               ? { output: blockedReason, isError: true }
-              : await options.tools.execute(call.name, execArgs, {
-                  cwd: options.cwd,
-                  signal: options.signal,
-                });
+              : call.name === SEARCH_TOOLS_NAME && searchToolsMeta && !options.tools.get(SEARCH_TOOLS_NAME)
+                ? await searchToolsMeta.execute(tryParseToolArgsObject(execArgs) ?? {}, {
+                    cwd: options.cwd,
+                    signal: options.signal,
+                  })
+                : await options.tools.execute(call.name, execArgs, {
+                    cwd: options.cwd,
+                    signal: options.signal,
+                  });
             return {
               call,
               result,
@@ -799,20 +691,14 @@ export async function* runAgentLoop(
         };
 
         if (abortedAfterTool) {
-          backfillAbortedToolCalls(
-            new Set(stepOutcomes.map((o) => o.call.id)),
-            abortAfterReason,
-          );
-          yield {
-            type: "done",
-            steps: step,
-            finishReason: abortAfterReason || "aborted_by_hook",
-            hitMaxSteps: false,
-            stopReason: "aborted",
-          };
+          repairDanglingToolCalls(options.messages, abortAfterReason || "由 Hook 中止，未执行");
+          yield { type: "done", steps: step, finishReason: abortAfterReason || "aborted_by_hook", hitMaxSteps: false, stopReason: "aborted" };
           return;
         }
       }
+    }
+    } finally {
+      repairDanglingToolCalls(options.messages, "用户中止");
     }
 
     if (maxTurnTokens > 0 && turnTotalTokens >= maxTurnTokens) {
@@ -839,8 +725,11 @@ export async function* runAgentLoop(
     steps: maxSteps,
   };
 
-  // 触发护栏熔断或步数硬顶保护：追加 1 次无工具收尾收敛，强制模型基于已有信息输出完整结论/计划
-  if (!options.signal?.aborted) {
+  // 触发护栏熔断或步数硬顶保护：若要求直接降级（如 error_loop）则不再请求模型，直接输出换策略/转人工指引
+  if (earlyStop?.skipWrapUp && earlyStop.degradeMessage) {
+    options.messages.push({ role: "assistant", content: earlyStop.degradeMessage });
+    yield { type: "text_delta", text: `${earlyStop.degradeMessage}\n` };
+  } else if (!options.signal?.aborted) {
     yield { type: "step_start", step: finalStop.steps + 1 };
     let finalText = "";
     const wrapUpHint = STOP_REASON_WRAPUP_HINTS[finalStop.reason](

@@ -10,6 +10,7 @@ import {
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { formatCompactionBoundaryMessage } from "./compaction-format.ts";
+import { repairDanglingToolCalls } from "../llm/protocol-repair.ts";
 import type { Message } from "../llm/types.ts";
 import { getDlpService } from "../security/service.ts";
 
@@ -905,11 +906,13 @@ export class SessionTree {
     }
 
     afterCompaction.reverse();
-    return [
+    const assembled: Message[] = [
       { role: "system", content: systemPrompt },
       ...(compactionPrefix ?? []),
       ...afterCompaction,
     ];
+    repairDanglingToolCalls(assembled, "历史会话中断恢复");
+    return assembled;
   }
 
   /**

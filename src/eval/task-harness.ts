@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { getActiveExecBackend, type ExecBackend } from "../tools/exec-backend.ts";
 import {
   existsSync,
   mkdirSync,
@@ -233,17 +234,46 @@ export function createLiveCliTaskRunner(params: {
 export async function runEvalTask(
   task: EvalTaskSpec,
   runner: TaskSandboxRunner,
-  opts?: { keepSandbox?: boolean },
+  opts?: { keepSandbox?: boolean; execBackend?: ExecBackend },
 ): Promise<TaskEvalOutcome> {
   const t0 = performance.now();
   const sandboxDir = createTaskSandbox(task);
+
+  const verifyRunner = opts?.execBackend
+    ? async (command: string, cwd: string, signal?: AbortSignal, timeoutMs = 60_000) => {
+        const res = await opts.execBackend!.spawn(command, {
+          cwd,
+          signal,
+          timeoutMs,
+          network: false,
+        });
+        const output = [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join("\n");
+        return {
+          ok: !res.timedOut && !res.aborted && res.exitCode === 0,
+          exitCode: res.exitCode,
+          output: output || "(无输出)",
+        };
+      }
+    : async (command: string, cwd: string, signal?: AbortSignal, timeoutMs = 60_000) => {
+        const backend = getActiveExecBackend();
+        if (backend.name === "local") {
+          return runGoalVerifyCommand(command, cwd, signal, timeoutMs);
+        }
+        const res = await backend.spawn(command, { cwd, signal, timeoutMs, network: false });
+        const output = [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join("\n");
+        return {
+          ok: !res.timedOut && !res.aborted && res.exitCode === 0,
+          exitCode: res.exitCode,
+          output: output || "(无输出)",
+        };
+      };
 
   try {
     const baseline = captureWorkspaceBaseline(sandboxDir);
     const initialSuite = await runGoalVerifySuite({
       commands: task.verifyCmds,
       cwd: sandboxDir,
-      runner: runGoalVerifyCommand,
+      runner: verifyRunner,
     });
     const initialFailed = !initialSuite.ok;
 
@@ -251,7 +281,7 @@ export async function runEvalTask(
     const finalSuite = await runGoalVerifySuite({
       commands: task.verifyCmds,
       cwd: sandboxDir,
-      runner: runGoalVerifyCommand,
+      runner: verifyRunner,
     });
     const evidence = captureWorkspaceEvidence(sandboxDir, baseline);
     const passed =

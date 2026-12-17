@@ -23,6 +23,10 @@ import type {
   DlpMode,
 } from "../security/types.ts";
 import type { SubagentConfigEntry } from "../subagent/types.ts";
+import type {
+  ExecBackendName,
+  ShellSandboxConfig,
+} from "../tools/exec-backend.ts";
 import type { YamlValue } from "./yaml.ts";
 
 export interface AppConfig {
@@ -89,6 +93,8 @@ export interface AppConfig {
   sessionRetentionDays: number;
   /** Plan 方案文件保留天数（未理睬/已拒绝方案超时自动清理，默认 3 天） */
   planRetentionDays: number;
+  /** 单轮按需注入工具 Schema 预算（默认 12，来自 llm.tool_budget；<=0 表示全量注入） */
+  toolBudget: number;
   /** 上下文 Token 预算上限（默认 64000） */
   contextMaxTokens: number;
   /** 自动触发小脑压缩的预算占比阈值（默认 0.75） */
@@ -103,6 +109,10 @@ export interface AppConfig {
   permissions: PermissionRulesConfig;
   /** 统一脱敏与防外泄网关配置（forkagent.yml 的 security.dlp） */
   dlp: DlpConfig;
+  /** 高敏隔离阅读模式：外部内容先交无工具小脑提纯摘要（forkagent.yml 的 security.quarantined_reader） */
+  quarantinedReader: boolean;
+  /** Shell 执行隔离后端配置（forkagent.yml 的 tools.shell） */
+  shellSandbox: ShellSandboxConfig;
   /** 被禁用的插件名称列表 */
   disabledPlugins: string[];
   /** 插件专属配置映射（来自 forkagent.yml 的 plugins.<name> 对象，透传给 ctx.config） */
@@ -155,6 +165,7 @@ export interface YamlConfigShape {
     client_name?: string;
     model?: string;
     fast_model?: string;
+    tool_budget?: number;
     reasoning_effort?: ReasoningEffortSetting;
     model_reasoning?: Record<string, ReasoningEffortSetting>;
     default_provider?: string;
@@ -239,6 +250,7 @@ export interface YamlConfigShape {
     cooldown_minutes?: number;
   };
   security?: {
+    quarantined_reader?: boolean;
     dlp?: {
       enabled?: boolean;
       mode?: DlpMode;
@@ -252,6 +264,14 @@ export interface YamlConfigShape {
       allowlist?: string[];
       disabled_rules?: string[];
       custom_rules?: DlpCustomRuleConfig[];
+    };
+  };
+  tools?: {
+    shell?: {
+      backend?: ExecBackendName;
+      network?: boolean;
+      allowed_domains?: string[];
+      docker_image?: string;
     };
   };
   pricing?: Record<string, ModelPricing>;

@@ -11,6 +11,7 @@ import {
   evaluateGraphCondition,
   GraphCheckpointStore,
   resolveIsolationMode,
+  runGraphEngine,
   validateGraphDef,
 } from "../src/agent/graph/index.ts";
 import { HookManager } from "../src/agent/hooks.ts";
@@ -636,6 +637,126 @@ describe("Graph Engineering 状态机内核（Stage 1–3）", () => {
       expect(msgs[0]!.content).toContain("工具路由决策矩阵");
       expect(msgs[1]!.content).toContain("<pending_workflow_checkpoint>");
       expect(msgs[1]!.content).toContain("run_pause_1");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("T1 写操作幂等键：节点成功后模拟崩溃，resume 命中幂等键跳过重执行并复用上次输出", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "forkagent-graph-idemp-"));
+    try {
+      const yaml = `
+name: order-pay-flow
+description: 订单支付幂等流
+nodes:
+  - id: charge
+    kind: tool
+    tool: mcp_pay_charge
+    idempotency_key: "\${state.order_id}"
+  - id: notify
+    kind: fn
+    fn: builtin:noop
+    depends_on: [charge]
+`;
+      const graph = compileWorkflowYaml(yaml, join(dir, "order-pay-flow.yml"));
+      expect(graph.nodes[0]!.idempotencyKey).toBe("${state.order_id}");
+
+      const store = new GraphCheckpointStore(join(dir, ".forkagent", "graphs"));
+      let chargeCalls = 0;
+      let notifyCalls = 0;
+
+      const state1 = createInitialGraphState({ input: "pay", cwd: dir });
+      state1.data.order_id = "ORD-2026-001";
+
+      // 1. 首次运行：charge 成功，notify 模拟崩溃失败
+      const gen1 = runGraphEngine({
+        graph,
+        initialState: state1,
+        runId: "run_order_1",
+        checkpointHook: store.createEngineHook(null),
+        executeNode: async (node) => {
+          if (node.id === "charge") {
+            chargeCalls++;
+            return {
+              nodeId: node.id,
+              events: [],
+              update: {
+                stepResult: { id: node.id, ok: true, output: "charged:tx_998" },
+              },
+            };
+          }
+          notifyCalls++;
+          return {
+            nodeId: node.id,
+            events: [],
+            update: {
+              stepResult: { id: node.id, ok: false, output: "simulated crash" },
+            },
+          };
+        },
+      });
+      let res1;
+      while (true) {
+        const n = await gen1.next();
+        if (n.done) {
+          res1 = n.value;
+          break;
+        }
+      }
+      expect(res1.status).toBe("failed");
+      expect(chargeCalls).toBe(1);
+      expect(notifyCalls).toBe(1);
+
+      const latestCp = store.getLatestCheckpoint("run_order_1");
+      expect(latestCp?.idempotencyLog?.["ORD-2026-001"]?.stepResult.output).toBe("charged:tx_998");
+
+      // 2. 模拟崩溃后从 charge 重新入队 resume：命中幂等键，charge 执行计数仍为 1 且复用上次输出
+      const resumedState = structuredClone(latestCp!.state);
+      const gen2 = runGraphEngine({
+        graph,
+        initialState: resumedState,
+        runId: "run_order_1",
+        checkpointHook: store.createEngineHook(null),
+        resumeFrom: {
+          parentCheckpointId: latestCp!.checkpointId,
+          completedNodeIds: [],
+          nextReadyNodes: ["charge"],
+          idempotencyLog: latestCp!.idempotencyLog,
+        },
+        executeNode: async (node) => {
+          if (node.id === "charge") {
+            chargeCalls++;
+            return {
+              nodeId: node.id,
+              events: [],
+              update: {
+                stepResult: { id: node.id, ok: true, output: "SHOULD_NOT_RUN" },
+              },
+            };
+          }
+          notifyCalls++;
+          return {
+            nodeId: node.id,
+            events: [],
+            update: {
+              stepResult: { id: node.id, ok: true, output: "notified" },
+            },
+          };
+        },
+      });
+      let res2;
+      while (true) {
+        const n = await gen2.next();
+        if (n.done) {
+          res2 = n.value;
+          break;
+        }
+      }
+      expect(res2.status).toBe("completed");
+      expect(chargeCalls).toBe(1);
+      expect(notifyCalls).toBe(2);
+      expect(res2.state.steps.charge?.output).toContain("[skipped: idempotent replay]");
+      expect(res2.state.steps.charge?.output).toContain("charged:tx_998");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

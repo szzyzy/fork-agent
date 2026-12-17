@@ -15,6 +15,7 @@ import {
   renderBudgetBar,
 } from "../../agent/context.ts";
 import { runContextPipeline } from "../../agent/context-pipeline.ts";
+import { selectTools } from "../../agent/tool-router.ts";
 import { parseSkillFrontmatter } from "../../agent/skills.ts";
 import {
   formatTraceBottleneckReport,
@@ -507,7 +508,12 @@ export async function handleSessionSlashCommand(
       const cfg = ctx.getConfig();
       const msgs = session.getActiveMessages(cfg.systemPrompt);
       const toolDefs = ctx.tools.list().map((t) => t.definition);
-      const toolBreakdown = estimateToolsSchemaTokens(toolDefs);
+      const lastUserText =
+        [...msgs].reverse().find((m) => m.role === "user")?.content ?? "";
+      const routedTools = selectTools(lastUserText, toolDefs, {
+        budget: cfg.toolBudget,
+      });
+      const toolBreakdown = estimateToolsSchemaTokens(routedTools.selected);
       const effMax = ctx.getEffectiveContextMaxTokens();
       const pipe = runContextPipeline({
         messages: msgs,
@@ -565,7 +571,7 @@ export async function handleSessionSlashCommand(
       const lines: string[] = [
         `${ANSI.cyan}当前会话上下文总览${ANSI.reset}  ${bar}  ${ANSI.dim}(${headerMetric})${ANSI.reset}`,
         `  System Prompt:   ~${b.systemTokens} tokens ${ANSI.dim}(/prompt: ${cfg.promptName} · ${agentsLabel} · ${skillsIndexHint})${ANSI.reset}`,
-        `  工具定义 Schema: ~${toolBreakdown.totalTokens} tokens ${ANSI.dim}(共 ${toolBreakdown.totalCount} 个：内置/插件 ${toolBreakdown.builtinCount} · MCP ${toolBreakdown.mcpCount})${ANSI.reset}`,
+        `  工具定义 Schema: ~${toolBreakdown.totalTokens} tokens ${ANSI.dim}(注入 ${routedTools.selectedCount} / 总 ${routedTools.totalCount} 个工具：内置/插件 ${toolBreakdown.builtinCount} · MCP ${toolBreakdown.mcpCount}${routedTools.omittedCount > 0 ? ` · 按需省略 ${routedTools.omittedCount} 个` : ""})${ANSI.reset}`,
         `  对话消息:        ~${b.conversationTokens} tokens`,
         `  工具输出:        ~${b.toolOutputTokens} tokens`,
         `  活跃消息数:      ${b.messageCount} 条 ${ANSI.dim}(自动压缩阈值: ~${autoAt} tokens，保留最近 ${cfg.contextKeepRecent} 条)${ANSI.reset}`,

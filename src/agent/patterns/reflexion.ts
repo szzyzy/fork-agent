@@ -1,3 +1,8 @@
+/**
+ * Reflexion 自我反思执行范式。
+ * 注意：纯模型自我反思 Token 开销高且存在幻觉收敛风险；
+ * 涉及代码修改、测试验证或可自动化判定任务，**优先使用 `/goal --verify "<cmd>"` 挂载外部真值校验器**。
+ */
 import { completeText } from "../../llm/complete.ts";
 import { resolveHealthyFastModel } from "../../llm/health.ts";
 import type { Message, ToolCall } from "../../llm/types.ts";

@@ -53,6 +53,14 @@ export interface GraphStepResult {
   data?: unknown;
 }
 
+export interface GraphIdempotencyEntry {
+  key: string;
+  nodeId: string;
+  waveIndex: number;
+  stepResult: GraphStepResult;
+  createdAt: string;
+}
+
 export interface GraphEvidenceItem {
   source: string;
   ok: boolean;
@@ -234,6 +242,8 @@ export interface GraphNodeDef {
   /** 失败时是否继续后续无条件边（默认 false） */
   continueOnError?: boolean;
   timeoutMs?: number;
+  /** 写操作幂等键表达式（YAML 支持 `idempotency_key` / `idempotency`，缺省为 `runId:nodeId:w<wave>`） */
+  idempotencyKey?: string;
   /** 内部聚合标记：由旧版 parallel 语法编译而来 */
   parallelChildrenIds?: string[];
 }
@@ -315,6 +325,8 @@ export interface GraphCheckpointRecord {
   state: GraphState;
   /** 关联的工作区快照 ID（由 SnapshotManager 生成，支持状态+磁盘联动回滚） */
   workspaceSnapshotId?: string;
+  /** 已成功执行节点的幂等键账本（resume/fork 命中时跳过重执行并复用上次输出） */
+  idempotencyLog?: Record<string, GraphIdempotencyEntry>;
   createdAt: string;
 }
 

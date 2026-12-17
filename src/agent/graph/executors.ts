@@ -21,6 +21,7 @@ import {
   interpolateGraphTemplate,
 } from "./expr.ts";
 import { executeFanoutTasks } from "./fanout.ts";
+import { buildIdempotentReplayStep } from "./idempotency.ts";
 import { acquireWorkspaceIsolation } from "./isolation.ts";
 import { buildScopedLoopTools, validateNodeOutputSchema } from "./loop-helpers.ts";
 import type { GraphFnRegistry } from "./reducers.ts";
@@ -73,7 +74,7 @@ async function runShellCapture(
   return { ok, output };
 }
 
-const executeToolNode: NodeKindHandler = async (node, state, _wave, attempt, deps) => {
+const executeToolNode: NodeKindHandler = async (node, state, wave, attempt, deps) => {
   const events: PatternEvent[] = [];
   if (!node.tool) {
     return {
@@ -86,6 +87,16 @@ const executeToolNode: NodeKindHandler = async (node, state, _wave, attempt, dep
         ],
       },
     };
+  }
+  const replayStep = buildIdempotentReplayStep(
+    node,
+    state,
+    wave.runId ?? "run",
+    wave.waveIndex,
+    wave.idempotencyLog,
+  );
+  if (replayStep) {
+    return { nodeId: node.id, events, update: { phase: node.id, stepResult: replayStep } };
   }
   const renderedArgs = node.args ? interpolateGraphArgs(node.args, state) : {};
   const call: ToolCall = {

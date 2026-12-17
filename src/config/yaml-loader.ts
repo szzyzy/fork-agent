@@ -121,6 +121,8 @@ export function readYamlFile(filePath: string): YamlConfigShape {
   const routingObj = asObject(parsed.routing);
   const budgetObj = asObject(parsed.budget);
   const securityObj = asObject(parsed.security);
+  const toolsObj = asObject(parsed.tools);
+  const shellObj = asObject(toolsObj.shell);
   const dlpObj = asObject(securityObj.dlp);
   const pricingObj = asObject(parsed.pricing);
 
@@ -261,6 +263,7 @@ export function readYamlFile(filePath: string): YamlConfigShape {
       client_name: asString(llmObj.client_name),
       model: asString(llmObj.model),
       fast_model: asString(llmObj.fast_model),
+      tool_budget: asNumber(llmObj.tool_budget),
       reasoning_effort: parseReasoningEffortSetting(
         asString(llmObj.reasoning_effort),
       ),
@@ -374,6 +377,10 @@ export function readYamlFile(filePath: string): YamlConfigShape {
       cooldown_minutes: asNumber(budgetObj.cooldown_minutes),
     },
     security: {
+      quarantined_reader:
+        typeof securityObj.quarantined_reader === "boolean"
+          ? securityObj.quarantined_reader
+          : undefined,
       dlp: {
         enabled: typeof dlpObj.enabled === "boolean" ? dlpObj.enabled : undefined,
         mode: parseDlpMode(dlpObj.mode),
@@ -393,6 +400,20 @@ export function readYamlFile(filePath: string): YamlConfigShape {
         allowlist: asStringArray(dlpObj.allowlist),
         disabled_rules: asStringArray(dlpObj.disabled_rules),
         custom_rules: dlpCustomRules.length > 0 ? dlpCustomRules : undefined,
+      },
+    },
+    tools: {
+      shell: {
+        backend: asString(shellObj.backend) as
+          | "auto"
+          | "local"
+          | "bun-sandbox"
+          | "docker"
+          | undefined,
+        network:
+          typeof shellObj.network === "boolean" ? shellObj.network : undefined,
+        allowed_domains: asStringArray(shellObj.allowed_domains),
+        docker_image: asString(shellObj.docker_image),
       },
     },
     pricing: Object.keys(pricingMap).length > 0 ? pricingMap : undefined,
@@ -424,6 +445,7 @@ export function mergeYamlConfigs(
       client_name: override.llm?.client_name ?? base.llm?.client_name,
       model: override.llm?.model ?? base.llm?.model,
       fast_model: override.llm?.fast_model ?? base.llm?.fast_model,
+      tool_budget: override.llm?.tool_budget ?? base.llm?.tool_budget,
       reasoning_effort:
         override.llm?.reasoning_effort ?? base.llm?.reasoning_effort,
       model_reasoning:
@@ -563,6 +585,9 @@ export function mergeYamlConfigs(
         override.budget?.cooldown_minutes ?? base.budget?.cooldown_minutes,
     },
     security: {
+      quarantined_reader:
+        override.security?.quarantined_reader ??
+        base.security?.quarantined_reader,
       dlp: {
         enabled: override.security?.dlp?.enabled ?? base.security?.dlp?.enabled,
         mode: override.security?.dlp?.mode ?? base.security?.dlp?.mode,
@@ -591,6 +616,20 @@ export function mergeYamlConfigs(
         custom_rules:
           override.security?.dlp?.custom_rules ??
           base.security?.dlp?.custom_rules,
+      },
+    },
+    tools: {
+      shell: {
+        backend:
+          override.tools?.shell?.backend ?? base.tools?.shell?.backend,
+        network:
+          override.tools?.shell?.network ?? base.tools?.shell?.network,
+        allowed_domains:
+          override.tools?.shell?.allowed_domains ??
+          base.tools?.shell?.allowed_domains,
+        docker_image:
+          override.tools?.shell?.docker_image ??
+          base.tools?.shell?.docker_image,
       },
     },
     pricing: {

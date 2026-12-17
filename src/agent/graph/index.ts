@@ -5,6 +5,7 @@ export * from "./contract.ts";
 export * from "./assertions.ts";
 export * from "./fanout.ts";
 export * from "./expr.ts";
+export * from "./idempotency.ts";
 export * from "./reducers.ts";
 export * from "./yaml-compiler.ts";
 export * from "./router.ts";

@@ -11,12 +11,25 @@ export interface ToolResult {
   isError?: boolean;
 }
 
+export interface ToolProjectionRule {
+  /** JSON 出参字段白名单（仅保留列出的字段） */
+  keep?: string[];
+  /** JSON 出参字段黑名单（剔除列出的字段） */
+  drop?: string[];
+  /** JSON 数组最多保留前 N 条（默认 10） */
+  maxArrayItems?: number;
+  /** 未配置 keep/drop 时，宽 JSON 对象最多保留字段数（默认 16） */
+  maxFields?: number;
+}
+
 export interface Tool {
   definition: ToolDefinition;
   /** 标记为纯只读无副作用工具：当模型单步返回多个只读工具调用时，AgentLoop 自动并发执行 */
   readOnly?: boolean;
   /** 标记为高风险写入/自治闭环工具（如 run_goal），供权限引擎识别 */
   dangerous?: boolean;
+  /** 可选：工具出参投影规则（JSON 字段白名单/黑名单与数组截断） */
+  project?: ToolProjectionRule;
   execute(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult>;
 }
 

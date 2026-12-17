@@ -3,6 +3,11 @@ import { createLogger } from "../../logger.ts";
 import type { PatternEvent } from "../patterns/types.ts";
 import { createLinkedAbortController, runWithConcurrency } from "./concurrency.ts";
 import { evaluateGraphCondition } from "./expr.ts";
+import {
+  findIdempotentReplay,
+  formatIdempotentReplayOutput,
+  resolveNodeIdempotencyKey,
+} from "./idempotency.ts";
 import { cleanupGraphWorktrees } from "./isolation.ts";
 import {
   applyGraphUpdates,
@@ -19,6 +24,7 @@ import {
 import type {
   GraphCheckpointRecord,
   GraphDef,
+  GraphIdempotencyEntry,
   GraphNodeDef,
   GraphNodeExecutionOutcome,
   GraphRunStatus,
@@ -38,6 +44,8 @@ export interface GraphWaveContext {
   runId?: string;
   signal?: AbortSignal;
   maxConcurrency?: number;
+  /** 本次运行累计的幂等键账本（供执行器在副作用工具调用前二次校验） */
+  idempotencyLog?: Readonly<Record<string, GraphIdempotencyEntry>>;
 }
 
 export type GraphNodeExecutor = (
@@ -66,6 +74,7 @@ export interface GraphEngineOptions {
     parentCheckpointId: string;
     completedNodeIds: string[];
     nextReadyNodes: string[];
+    idempotencyLog?: Record<string, GraphIdempotencyEntry>;
   };
 }
 
@@ -254,6 +263,10 @@ export async function* runGraphEngine(
   }
 
   const completedNodes = new Set<string>(options.resumeFrom?.completedNodeIds ?? []);
+  const idempotencyLog: Record<string, GraphIdempotencyEntry> = options.resumeFrom
+    ?.idempotencyLog
+    ? structuredClone(options.resumeFrom.idempotencyLog)
+    : {};
   const pendingQueue: string[] = options.resumeFrom
     ? [...options.resumeFrom.nextReadyNodes]
     : [...graph.entryNodes];
@@ -297,6 +310,10 @@ export async function* runGraphEngine(
       status,
       state: cloneStateForCheckpoint(initialState),
       workspaceSnapshotId: snapshotId,
+      idempotencyLog:
+        Object.keys(idempotencyLog).length > 0
+          ? structuredClone(idempotencyLog)
+          : undefined,
       createdAt: new Date().toISOString(),
     };
     await checkpointHook.save(record);
@@ -357,10 +374,12 @@ export async function* runGraphEngine(
       runId,
       signal: effectiveSignal,
       maxConcurrency,
+      idempotencyLog,
     };
 
-    // 1. 拆分被 `when` 跳过的节点与需要实际执行的节点
+    // 1. 拆分被 `when` 跳过、幂等命中复用与需要实际执行的节点
     const runnableNodes: GraphNodeDef[] = [];
+    const runnableIdempotencyKeys = new Map<string, string>();
     const waveOutcomes: GraphNodeExecutionOutcome[] = [];
 
     for (const node of waveNodes) {
@@ -381,6 +400,34 @@ export async function* runGraphEngine(
         continue;
       }
 
+      const idempKey = resolveNodeIdempotencyKey(node, initialState, runId, waveIndex);
+      const cachedReplay = findIdempotentReplay(idempotencyLog, idempKey);
+      if (cachedReplay) {
+        const replayOutput = formatIdempotentReplayOutput(cachedReplay);
+        yield {
+          type: "pattern_phase",
+          pattern: "workflow",
+          phase: `⏭ 幂等命中跳过节点 [${node.id}] (${node.kind})`,
+          detail: `key=${idempKey}`,
+        };
+        waveOutcomes.push({
+          nodeId: node.id,
+          update: {
+            phase: node.id,
+            stepResult: {
+              ...structuredClone(cachedReplay.stepResult),
+              id: node.id,
+              ok: true,
+              skipped: true,
+              output: replayOutput,
+            },
+          },
+          events: [],
+        });
+        continue;
+      }
+
+      runnableIdempotencyKeys.set(node.id, idempKey);
       initialState.budget.nodeVisits[node.id] =
         (initialState.budget.nodeVisits[node.id] ?? 0) + 1;
       executedNodes++;
@@ -417,6 +464,21 @@ export async function* runGraphEngine(
       for (const ev of outcome.events) yield ev;
       if (outcome.update.stepResult.output) {
         lastTextOutput = outcome.update.stepResult.output;
+      }
+      const executedKey = runnableIdempotencyKeys.get(outcome.nodeId);
+      if (
+        executedKey &&
+        outcome.update.stepResult.ok &&
+        !outcome.update.stepResult.skipped &&
+        !outcome.update.pauseForHuman
+      ) {
+        idempotencyLog[executedKey] = {
+          key: executedKey,
+          nodeId: outcome.nodeId,
+          waveIndex,
+          stepResult: structuredClone(outcome.update.stepResult),
+          createdAt: new Date().toISOString(),
+        };
       }
       completedNodes.add(outcome.nodeId);
     }

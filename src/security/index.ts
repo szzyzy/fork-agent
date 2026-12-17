@@ -37,3 +37,13 @@ export {
   type VaultMaskedEntry,
 } from "./types.ts";
 export { ReversibleVault } from "./vault.ts";
+export {
+  UNTRUSTED_DATA_SYSTEM_RULE,
+  detectPromptInjection,
+  quarantineReadWithFastModel,
+  resolveUntrustedSource,
+  wrapUntrustedContent,
+  type InjectionDetectionResult,
+  type InjectionMatch,
+  type QuarantinedReaderOptions,
+} from "./injection-detector.ts";

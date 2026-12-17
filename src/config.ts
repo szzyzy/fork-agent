@@ -52,6 +52,10 @@ import {
 } from "./llm/types.ts";
 import { UserProfileStore } from "./memory/profile-store.ts";
 import { DEFAULT_DLP_CONFIG } from "./security/types.ts";
+import {
+  DEFAULT_SHELL_SANDBOX_CONFIG,
+  type ExecBackendName,
+} from "./tools/exec-backend.ts";
 import type { MemoryConfig } from "./memory/types.ts";
 import {
   isPlaceholderApiKey,
@@ -338,6 +342,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     yamlCfg.session?.plan_retention_days ?? DEFAULT_PLAN_RETENTION_DAYS;
   const contextMaxTokens =
     yamlCfg.context?.max_tokens ?? DEFAULT_CONTEXT_MAX_TOKENS;
+  const toolBudget = yamlCfg.llm?.tool_budget ?? 12;
   const contextCompactThreshold =
     yamlCfg.context?.compact_threshold ?? DEFAULT_CONTEXT_COMPACT_THRESHOLD;
   const contextKeepRecent =
@@ -524,6 +529,7 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
     skillExtraDirs,
     sessionRetentionDays,
     planRetentionDays,
+    toolBudget,
     contextMaxTokens,
     contextCompactThreshold,
     contextKeepRecent,
@@ -536,6 +542,18 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
       deny: Array.isArray(yamlCfg.permissions?.deny)
         ? yamlCfg.permissions.deny.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
         : [],
+    },
+    quarantinedReader: yamlCfg.security?.quarantined_reader === true,
+    shellSandbox: {
+      backend:
+        (yamlCfg.tools?.shell?.backend as ExecBackendName | undefined) ??
+        DEFAULT_SHELL_SANDBOX_CONFIG.backend,
+      network:
+        yamlCfg.tools?.shell?.network ?? DEFAULT_SHELL_SANDBOX_CONFIG.network,
+      allowedDomains:
+        yamlCfg.tools?.shell?.allowed_domains ??
+        DEFAULT_SHELL_SANDBOX_CONFIG.allowedDomains,
+      dockerImage: yamlCfg.tools?.shell?.docker_image,
     },
     dlp: {
       enabled: yamlCfg.security?.dlp?.enabled ?? DEFAULT_DLP_CONFIG.enabled,

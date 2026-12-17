@@ -1,3 +1,4 @@
+import { executeToolWithRetry } from "../agent/tool-retry.ts";
 import type { YamlValue } from "../config/yaml.ts";
 import { StdioMcpClient } from "../mcp/client.ts";
 import { StreamableHttpMcpClient } from "../mcp/http-client.ts";
@@ -236,9 +237,18 @@ export function createMcpPlugin(
                   properties: {},
                 },
               },
-              async execute(args) {
-                const res = await client.callTool(rt.name, args);
-                return { output: res.output, isError: res.isError };
+              async execute(args, toolCtx) {
+                return executeToolWithRetry({
+                  toolName: localName,
+                  signal: toolCtx.signal,
+                  run: async () => {
+                    const res = await client.callTool(rt.name, args);
+                    return { output: res.output, isError: res.isError };
+                  },
+                  onReconnect: async () => {
+                    await client.listTools();
+                  },
+                });
               },
             });
             entry.toolDisposers.push(disposer);

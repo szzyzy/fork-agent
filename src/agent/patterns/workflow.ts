@@ -510,6 +510,7 @@ export const workflowPattern: AgentPattern = {
           parentCheckpointId: string;
           completedNodeIds: string[];
           nextReadyNodes: string[];
+          idempotencyLog?: GraphCheckpointRecord["idempotencyLog"];
         }
       | undefined;
 
@@ -583,6 +584,7 @@ export const workflowPattern: AgentPattern = {
         parentCheckpointId: cp.checkpointId,
         completedNodeIds: cp.completedNodeIds,
         nextReadyNodes: cp.nextReadyNodes,
+        idempotencyLog: cp.idempotencyLog,
       };
       yield {
         type: "pattern_phase",
