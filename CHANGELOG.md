@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### 优化
+- **大文件模块化拆分与全仓文件体量棘轮门禁**（`src/cli/commands/{types,candidates,specs-core,specs-general,specs-ops,path-completion}.ts`、`src/cli/prompt-input/{tokens,keys,render,non-tty}.ts`、`src/config/{types,yaml-loader}.ts`、`src/rpc/web-ui/{styles,template,client-core,client-app}.ts`、`tests/code-quality.test.ts`）：
+  - 将 4 个超千行核心文件按职责拆分为高内聚子模块并保留 100% 向后兼容导出：`src/cli/commands.ts`（2246→409 行）、`src/cli/prompt-input.ts`（1506→818 行）、`src/config.ts`（1418→591 行）、`src/rpc/web-ui.ts`（1377→26 行）；
+  - 在 `tests/code-quality.test.ts` 新增「文件体量棘轮门禁」，强制新增源码文件 `≤850` 行、存量大文件只减不增。
+
 ### 修复
 - **发布流水线与 Windows 跨平台兼容性修复**（`.github/workflows/release.yml`、`src/snapshot/fs-store.ts`、`src/agent/skills.ts`、`src/tools/builtin.ts`、`src/cli/clipboard.ts`、`tests/{snapshot,graph-engine,updater,task-eval-harness}.test.ts`）：
   - 将 `.github/workflows/release.yml` 中已停用的 `macos-14` runner 升级为 `macos-15`（Apple Silicon），解决 `darwin-arm64` 构建 0 秒被取消的问题；

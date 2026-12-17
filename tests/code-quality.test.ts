@@ -23,8 +23,8 @@ function scanIfElseChains(rootDir: string): BranchChain[] {
   const hits: BranchChain[] = [];
   for (const file of walkTsFiles(rootDir)) {
     const rel = relative(process.cwd(), file);
-    // web-ui.ts 内嵌浏览器端模板字符串，单独跳过
-    if (rel === "src/rpc/web-ui.ts") continue;
+    // web-ui 内嵌浏览器端模板字符串，单独跳过
+    if (rel === "src/rpc/web-ui.ts" || rel.startsWith("src/rpc/web-ui/")) continue;
 
     const lines = readFileSync(file, "utf-8").split("\n");
     const activeByIndent = new Map<number, { startLine: number; count: number }>();
@@ -128,7 +128,7 @@ describe("架构与代码质量自动门禁（AGENTS.md 强制落地）", () => 
     const violations: string[] = [];
     for (const file of walkTsFiles("src")) {
       const rel = relative(process.cwd(), file);
-      if (rel === "src/rpc/web-ui.ts") continue;
+      if (rel === "src/rpc/web-ui.ts" || rel.startsWith("src/rpc/web-ui/")) continue;
       const lines = readFileSync(file, "utf-8").split("\n");
       lines.forEach((line, idx) => {
         if (/\bprocess\.exit\s*\(/.test(line)) {
@@ -142,6 +142,37 @@ describe("架构与代码质量自动门禁（AGENTS.md 强制落地）", () => 
   test("入口瘦身门禁：src/cli/repl.ts 行数严格不超过 500 行", () => {
     const replLines = readFileSync("src/cli/repl.ts", "utf-8").split("\n").length;
     expect(replLines).toBeLessThanOrEqual(500);
+  });
+
+  test("文件体量棘轮门禁：新增源码文件 ≤ 850 行，存量大文件只减不增", () => {
+    const DEFAULT_MAX_LINES = 850;
+    const LEGACY_LINE_RATCHET: Record<string, number> = {
+      "src/llm/prompt-cache.ts": 1375,
+      "src/cli/slash-handlers/config.ts": 1330,
+      "src/session/tree.ts": 1105,
+      "src/rpc/engine.ts": 1065,
+      "src/llm/model-probe.ts": 1060,
+      "src/plugin/lsp-plugin.ts": 1055,
+      "src/plugin/subagent-plugin.ts": 1005,
+      "src/subagent/runner.ts": 1005,
+      "src/agent/goal-engine.ts": 990,
+      "src/agent/cerebellum/hub.ts": 970,
+      "src/cli/repl-turn-pipeline.ts": 955,
+      "src/cli/repl-state.ts": 925,
+      "src/tools/code-index.ts": 920,
+      "src/agent/loop.ts": 900,
+    };
+
+    const violations: string[] = [];
+    for (const file of walkTsFiles("src")) {
+      const rel = relative(process.cwd(), file).replace(/\\/g, "/");
+      const lineCount = readFileSync(file, "utf-8").split("\n").length;
+      const limit = LEGACY_LINE_RATCHET[rel] ?? DEFAULT_MAX_LINES;
+      if (lineCount > limit) {
+        violations.push(`${rel}: ${lineCount} 行（超过上限 ${limit} 行）`);
+      }
+    }
+    expect(violations).toEqual([]);
   });
 
   test("统一日志门禁：非 CLI 核心层与引擎层禁止裸调用 console.*（必须使用 src/logger.ts）", () => {

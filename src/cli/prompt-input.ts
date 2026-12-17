@@ -1,5 +1,8 @@
-import * as readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
+import {
+  closeInteractiveInput,
+  readNonTtyLine,
+} from "./prompt-input/non-tty.ts";
 import type { ImageAttachment } from "../llm/types.ts";
 import {
   computeSlashCompletions,
@@ -7,16 +10,80 @@ import {
   type CompletionContext,
 } from "./commands.ts";
 import {
-  formatTokenPreviewLines,
   openImageExternally,
 } from "./preview.ts";
+import { renderPromptFrame } from "./prompt-input/render.ts";
 import {
-  getBottomDockRepaintSequence,
-  isBottomDockActive,
-} from "./bottom-dock.ts";
-import { getActiveTheme } from "./theme.ts";
+  applyCompletionToLine,
+  clipByTerminalWidth,
+  getMultilineCursorInfo,
+  highlightQueryMatch,
+  isNewlineKeySequence,
+  isPasteShortcutSequence,
+  isSubmitKeySequence,
+  moveCursorVertical,
+  moveMenuSelection,
+  padByTerminalWidth,
+  parseArrowKey,
+  parseTerminalKey,
+  searchInputHistory,
+  shouldAutoOpenMenuOnInsert,
+  terminalWidth,
+  type MultilineCursorInfo,
+  type ParsedTerminalKey,
+} from "./prompt-input/keys.ts";
+import {
+  expandTokensForSubmit,
+  findAtomicTokenSpan,
+  findClickedTokenByColumn,
+  formatCollapsedTextToken,
+  formatImageToken,
+  LONG_PASTE_MAX_CHARS,
+  LONG_PASTE_MAX_LINES,
+  parseSgrMouseEvent,
+  shouldCollapsePastedText,
+  unfoldTextTokensInBuffer,
+  type ClipboardPastePayload,
+  type PasteToken,
+  type ResolvedInteractiveInput,
+  type SgrMouseEvent,
+} from "./prompt-input/tokens.ts";
 
-const CLEAR_TO_END = "\x1b[J";
+export {
+  applyCompletionToLine,
+  clipByTerminalWidth,
+  closeInteractiveInput,
+  expandTokensForSubmit,
+  findAtomicTokenSpan,
+  findClickedTokenByColumn,
+  formatCollapsedTextToken,
+  formatImageToken,
+  getMultilineCursorInfo,
+  highlightQueryMatch,
+  isNewlineKeySequence,
+  isPasteShortcutSequence,
+  isSubmitKeySequence,
+  LONG_PASTE_MAX_CHARS,
+  LONG_PASTE_MAX_LINES,
+  moveCursorVertical,
+  moveMenuSelection,
+  padByTerminalWidth,
+  parseArrowKey,
+  parseSgrMouseEvent,
+  parseTerminalKey,
+  searchInputHistory,
+  shouldAutoOpenMenuOnInsert,
+  shouldCollapsePastedText,
+  terminalWidth,
+  unfoldTextTokensInBuffer,
+  type ClipboardPastePayload,
+  type MultilineCursorInfo,
+  type ParsedTerminalKey,
+  type PasteToken,
+  type ResolvedInteractiveInput,
+  type SgrMouseEvent,
+};
+
 const ENABLE_BRACKETED_PASTE = "\x1b[?2004h";
 const DISABLE_BRACKETED_PASTE = "\x1b[?2004l";
 const ENABLE_KITTY_KEYBOARD = "\x1b[>1u";
@@ -25,525 +92,6 @@ const ENABLE_SGR_MOUSE = "\x1b[?1000h\x1b[?1006h";
 const DISABLE_SGR_MOUSE = "\x1b[?1006l\x1b[?1000l";
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
-
-const MAX_VISIBLE_MENU_ITEMS = 8;
-
-/** 粘贴文本超过该行数或字符数时，自动折叠为紧凑原子标记，支持一键 Backspace/Delete 删除 */
-export const LONG_PASTE_MAX_LINES = 6;
-export const LONG_PASTE_MAX_CHARS = 400;
-
-export interface PasteToken {
-  id: number;
-  kind: "image" | "text";
-  /** 在输入框中展示的原子标记文本，如 "[🖼 #1 paste-xxxx.png]" 或 "[📋 #1 18行/1.2k字]" */
-  token: string;
-  /** 当 kind === "text" 时保存完整原始长文本 */
-  text?: string;
-  /** 当 kind === "image" 时保存多模态图片附件 */
-  image?: ImageAttachment;
-}
-
-export interface ClipboardPastePayload {
-  kind: "image" | "text";
-  text?: string;
-  image?: ImageAttachment;
-}
-
-export interface ResolvedInteractiveInput {
-  /** 展开所有仍保留的折叠长文本令牌后的完整文本 */
-  text: string;
-  /** 仅包含输入框中仍保留（未被用户删除）的图片附件 */
-  images: ImageAttachment[];
-}
-
-/**
- * 纯函数：判断本次输入字符后是否应自动弹出交互式补全菜单（免按 Tab）：
- * - 行首输入 `/` -> 立即弹出「最近使用 + 常用命令」
- * - 词边界输入 `$` 或 `@` -> 立即弹出技能 / 子代理候选
- */
-export function shouldAutoOpenMenuOnInsert(
-  lineBeforeCursor: string,
-  inserted: string,
-): boolean {
-  if (inserted === "/" && lineBeforeCursor === "/") return true;
-  if (inserted === " " && lineBeforeCursor.startsWith("/")) return true;
-  if (inserted === "$" && /(?:^|\s)\$$/.test(lineBeforeCursor)) return true;
-  if (inserted === "@" && /(?:^|\s)@$/.test(lineBeforeCursor)) return true;
-  if (inserted === "/" && /(?:^|\s)@[^\s]*\/$/.test(lineBeforeCursor)) return true;
-  return false;
-}
-
-/**
- * 纯函数：按终端显示列宽精确截断字符串（兼容中英文宽字符，避免自动换行破坏光标定位）
- */
-export function clipByTerminalWidth(text: string, maxCols: number): string {
-  if (maxCols <= 1) return "";
-  if (terminalWidth(text) <= maxCols) return text;
-  let out = "";
-  let used = 0;
-  for (const ch of text) {
-    const w = terminalWidth(ch);
-    if (used + w > maxCols - 1) break;
-    out += ch;
-    used += w;
-  }
-  return `${out}…`;
-}
-
-/**
- * 纯函数：统一解析主流终端方向键序列（兼容普通 CSI \x1b[A、SS3 应用模式 \x1bOA、
- * Kitty Keyboard Protocol \x1b[1;1A / \x1b[1;1:2A，并自动忽略 key release :3 事件）
- */
-export function parseArrowKey(
-  seq: string,
-): "up" | "down" | "left" | "right" | null {
-  const m = seq.match(/^\x1b(?:\[(?:1;\d+(?::(\d+))?)?|O)([ABCD])$/);
-  if (!m) return null;
-  if (m[1] === "3") return null; // 忽略 Kitty key-release
-  switch (m[2]) {
-    case "A":
-      return "up";
-    case "B":
-      return "down";
-    case "C":
-      return "right";
-    case "D":
-      return "left";
-  }
-  return null;
-}
-
-/**
- * 估算字符串在终端里的显示列宽（处理中英文宽字符，剥离 ANSI 转义序列）
- */
-export function terminalWidth(text: string): number {
-  const plain = text.replace(/\x1b\[[0-9;]*m/g, "");
-  let width = 0;
-  for (const ch of plain) {
-    const code = ch.codePointAt(0) ?? 0;
-    const isWide =
-      (code >= 0x1100 && code <= 0x115f) ||
-      (code >= 0x2e80 && code <= 0xa4cf) ||
-      (code >= 0xac00 && code <= 0xd7a3) ||
-      (code >= 0xf900 && code <= 0xfaff) ||
-      (code >= 0xfe10 && code <= 0xfe6f) ||
-      (code >= 0xff00 && code <= 0xff60) ||
-      (code >= 0x1f300 && code <= 0x1f9ff);
-    width += isWide ? 2 : 1;
-  }
-  return width;
-}
-
-/**
- * 纯函数：判断粘贴文本是否应折叠为紧凑令牌（>6 行或 >400 字）
- */
-export function shouldCollapsePastedText(text: string): boolean {
-  const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-  if (normalized.length > LONG_PASTE_MAX_CHARS) return true;
-  const lineCount = normalized.split("\n").length;
-  return lineCount > LONG_PASTE_MAX_LINES;
-}
-
-/**
- * 纯函数：格式化折叠长文本的原子标记（如 "[📋 #1 18行/1.2k字]"）
- */
-export function formatCollapsedTextToken(id: number, text: string): string {
-  const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-  const lines = normalized.split("\n").length;
-  const chars = [...normalized].length;
-  const charStr =
-    chars >= 1000 ? `${(chars / 1000).toFixed(1)}k字` : `${chars}字`;
-  return `[📋 #${id} ${lines}行/${charStr}]`;
-}
-
-/**
- * 纯函数：格式化粘贴图片的原子标记（如 "[🖼 #1 paste-xxxx.png]"）
- */
-export function formatImageToken(id: number, label?: string): string {
-  return `[🖼 #${id} ${label || "image.png"}]`;
-}
-
-/**
- * 纯函数：检测 Backspace / Delete 时光标是否落在某个原子令牌边界或内部；
- * 若命中则返回该令牌在 chars 数组中的 [start, end) 索引范围以便整块原子删除。
- */
-export function findAtomicTokenSpan(
-  chars: string[],
-  cursor: number,
-  tokens: PasteToken[],
-  direction: "backspace" | "delete",
-): { start: number; end: number; token: PasteToken } | null {
-  if (tokens.length === 0) return null;
-
-  for (const tk of tokens) {
-    const tkChars = [...tk.token];
-    const len = tkChars.length;
-    if (len === 0) continue;
-
-    // 扫描 chars 中该令牌出现的位置
-    for (let i = 0; i <= chars.length - len; i++) {
-      let match = true;
-      for (let j = 0; j < len; j++) {
-        if (chars[i + j] !== tkChars[j]) {
-          match = false;
-          break;
-        }
-      }
-      if (!match) continue;
-
-      const start = i;
-      const end = i + len;
-      if (direction === "backspace") {
-        // 光标在令牌末尾 (cursor === end) 或令牌内部 (start < cursor <= end)
-        if (cursor > start && cursor <= end) {
-          return { start, end, token: tk };
-        }
-      } else {
-        // Delete: 光标在令牌开头 (cursor === start) 或令牌内部 (start <= cursor < end)
-        if (cursor >= start && cursor < end) {
-          return { start, end, token: tk };
-        }
-      }
-    }
-  }
-  return null;
-}
-
-/**
- * 纯函数：将输入框中折叠的长文本令牌原地展开为可自由修改的多行原文（支持指定单个 targetId 或展开全部）
- */
-export function unfoldTextTokensInBuffer(
-  rawText: string,
-  tokens: PasteToken[],
-  targetId?: number,
-): { text: string; remainingTokens: PasteToken[]; unfoldedCount: number } {
-  let text = rawText;
-  const remainingTokens: PasteToken[] = [];
-  let unfoldedCount = 0;
-
-  for (const tk of tokens) {
-    const matchTarget = targetId === undefined || tk.id === targetId;
-    if (
-      matchTarget &&
-      tk.kind === "text" &&
-      tk.text !== undefined &&
-      text.includes(tk.token)
-    ) {
-      text = text.replace(tk.token, () => tk.text!);
-      unfoldedCount++;
-    } else {
-      remainingTokens.push(tk);
-    }
-  }
-  return { text, remainingTokens, unfoldedCount };
-}
-
-export interface SgrMouseEvent {
-  button: number;
-  col: number;
-  row: number;
-  pressed: boolean;
-}
-
-/**
- * 纯函数：解析 SGR 鼠标事件序列（\x1b[<button;col;rowM 或 m）
- */
-export function parseSgrMouseEvent(seq: string): SgrMouseEvent | null {
-  const m = seq.match(/\x1b\[<(\d+);(\d+);(\d+)([Mm])/);
-  if (!m) return null;
-  return {
-    button: Number(m[1]),
-    col: Number(m[2]),
-    row: Number(m[3]),
-    pressed: m[4] === "M",
-  };
-}
-
-/**
- * 纯函数：根据鼠标左键点击的 1-based 终端列号，定位命中的附件令牌
- */
-export function findClickedTokenByColumn(
-  lines: string[],
-  promptCols: number,
-  contCols: number,
-  tokens: PasteToken[],
-  clickCol1Based: number,
-): PasteToken | null {
-  if (tokens.length === 0) return null;
-  const col0 = Math.max(0, clickCol1Based - 1);
-
-  for (let rowIdx = 0; rowIdx < lines.length; rowIdx++) {
-    const line = lines[rowIdx]!;
-    const prefixCols = rowIdx === 0 ? promptCols : contCols;
-    for (const tk of tokens) {
-      const pos = line.indexOf(tk.token);
-      if (pos < 0) continue;
-      const startCol = prefixCols + terminalWidth(line.slice(0, pos));
-      const endCol = startCol + terminalWidth(tk.token);
-      if (col0 >= startCol && col0 < endCol) {
-        return tk;
-      }
-    }
-  }
-
-  // 若点击在下方预览提示条区域且只有一个令牌，默认命中该唯一令牌
-  if (tokens.length === 1) {
-    return tokens[0]!;
-  }
-  return null;
-}
-
-/**
- * 纯函数：提交输入时展开仍保留的折叠长文本令牌，并仅保留未被删除的图片附件
- */
-export function expandTokensForSubmit(
-  rawText: string,
-  tokens: PasteToken[],
-): ResolvedInteractiveInput {
-  let text = rawText;
-  const images: ImageAttachment[] = [];
-
-  for (const tk of tokens) {
-    if (!text.includes(tk.token)) {
-      // 该令牌已被用户手动删除，不参与提交
-      continue;
-    }
-    if (tk.kind === "text" && tk.text !== undefined) {
-      text = text.replace(tk.token, () => tk.text!);
-    } else if (tk.kind === "image" && tk.image) {
-      images.push(tk.image);
-    }
-  }
-
-  return { text, images };
-}
-
-export interface ParsedTerminalKey {
-  codepoint: number;
-  shift: boolean;
-  alt: boolean;
-  ctrl: boolean;
-  super: boolean;
-  isRelease: boolean;
-}
-
-/**
- * 借鉴 pi-tui 的完整终端扩展按键解析器：
- * - Kitty Keyboard Protocol (CSI-u): \x1b[<codepoint>[:<shifted>[:<base>]];<modifiers>[:<event>]u
- * - xterm modifyOtherKeys:           \x1b[27;<modifiers>;<codepoint>~
- * 自动剥离 CapsLock(64) / NumLock(128) 干扰位，并识别 key release (:3) 事件以便安全忽略。
- */
-export function parseTerminalKey(seq: string): ParsedTerminalKey | null {
-  const csiU = seq.match(
-    /^\x1b\[(\d+)(?::\d*)?(?::(\d+))?(?:;(\d+)(?::(\d+))?)?u$/,
-  );
-  if (csiU) {
-    const codepoint = Number(csiU[2] || csiU[1]);
-    const rawMod = Number(csiU[3] || 1);
-    const eventType = Number(csiU[4] || 1);
-    const modMask = Math.max(0, rawMod - 1) & ~(64 | 128);
-    return {
-      codepoint,
-      shift: Boolean(modMask & 1),
-      alt: Boolean(modMask & 2),
-      ctrl: Boolean(modMask & 4),
-      super: Boolean(modMask & 8),
-      isRelease: eventType === 3,
-    };
-  }
-
-  const modOther = seq.match(/^\x1b\[27;(\d+);(\d+)~$/);
-  if (modOther) {
-    const rawMod = Number(modOther[1]);
-    const codepoint = Number(modOther[2]);
-    const modMask = Math.max(0, rawMod - 1) & ~(64 | 128);
-    return {
-      codepoint,
-      shift: Boolean(modMask & 1),
-      alt: Boolean(modMask & 2),
-      ctrl: Boolean(modMask & 4),
-      super: Boolean(modMask & 8),
-      isRelease: false,
-    };
-  }
-
-  return null;
-}
-
-/**
- * 纯函数：识别主流终端的「换行不发送」按键序列（Shift+Enter / Alt+Enter / Ctrl+J）
- */
-export function isNewlineKeySequence(seq: string): boolean {
-  if (seq === "\x1b\r" || seq === "\x1b\n" || seq === "\n") return true;
-  const parsed = parseTerminalKey(seq);
-  if (!parsed || parsed.isRelease) return false;
-  if (parsed.codepoint === 13 && (parsed.shift || parsed.alt)) return true;
-  if (
-    (parsed.codepoint === 106 || parsed.codepoint === 74) &&
-    parsed.ctrl &&
-    !parsed.alt &&
-    !parsed.super
-  ) {
-    return true;
-  }
-  return false;
-}
-
-/**
- * 纯函数：识别纯 Enter 提交键（含 Kitty CSI-u 无修饰 Enter，自动屏蔽 CapsLock/NumLock）
- */
-export function isSubmitKeySequence(seq: string): boolean {
-  if (seq === "\r") return true;
-  const parsed = parseTerminalKey(seq);
-  if (!parsed || parsed.isRelease) return false;
-  return (
-    parsed.codepoint === 13 &&
-    !parsed.shift &&
-    !parsed.alt &&
-    !parsed.ctrl &&
-    !parsed.super
-  );
-}
-
-/**
- * 纯函数：识别 Ctrl+V / Cmd+V 粘贴快捷键（兼容传统终端、Kitty CSI-u 位掩码与 xterm modifyOtherKeys）
- */
-export function isPasteShortcutSequence(seq: string): boolean {
-  if (seq === "\x16") return true;
-  const parsed = parseTerminalKey(seq);
-  if (!parsed || parsed.isRelease) return false;
-  const isV = parsed.codepoint === 118 || parsed.codepoint === 86;
-  return isV && (parsed.ctrl || parsed.super);
-}
-
-export interface MultilineCursorInfo {
-  lines: string[];
-  lineStarts: number[];
-  row: number;
-  col: number;
-}
-
-/**
- * 纯函数：计算多行字符数组中的逻辑行列表与当前光标的 (row, col)
- */
-export function getMultilineCursorInfo(
-  chars: string[],
-  cursor: number,
-): MultilineCursorInfo {
-  const lines: string[] = [];
-  const lineStarts: number[] = [0];
-  let current = "";
-  let row = 0;
-  let col = 0;
-
-  for (let i = 0; i < chars.length; i++) {
-    if (i === cursor) {
-      row = lines.length;
-      col = [...current].length;
-    }
-    const ch = chars[i]!;
-    if (ch === "\n") {
-      lines.push(current);
-      current = "";
-      lineStarts.push(i + 1);
-    } else {
-      current += ch;
-    }
-  }
-  if (cursor >= chars.length) {
-    row = lines.length;
-    col = [...current].length;
-  }
-  lines.push(current);
-
-  return { lines, lineStarts, row, col };
-}
-
-/**
- * 纯函数：在多行输入内部上下移动光标。
- * 若已在第 0 行按 ↑ 或已在最后一行按 ↓，返回 null（交给上层翻阅整条输入历史）。
- */
-export function moveCursorVertical(
-  chars: string[],
-  cursor: number,
-  delta: -1 | 1,
-): number | null {
-  const info = getMultilineCursorInfo(chars, cursor);
-  const targetRow = info.row + delta;
-  if (targetRow < 0 || targetRow >= info.lines.length) {
-    return null;
-  }
-  const targetLineLen = [...info.lines[targetRow]!].length;
-  const targetCol = Math.min(info.col, targetLineLen);
-  return info.lineStarts[targetRow]! + targetCol;
-}
-
-/**
- * 纯函数：计算选中菜单项后的新输入行内容
- */
-export function applyCompletionToLine(
-  line: string,
-  substring: string,
-  selected: CompletionCandidate,
-): string {
-  const prefix =
-    substring.length > 0 && line.endsWith(substring)
-      ? line.slice(0, line.length - substring.length)
-      : line;
-  return `${prefix}${selected.value}`;
-}
-
-/**
- * 纯函数：上下方向键循环移动选中索引
- */
-export function moveMenuSelection(
-  current: number,
-  delta: number,
-  total: number,
-): number {
-  if (total <= 0) return 0;
-  return (current + delta + total) % total;
-}
-
-/** 按终端视觉列宽右侧补齐空格（兼容中文双宽字符与 ANSI 序列，修复 .padEnd() 错位） */
-export function padByTerminalWidth(text: string, targetCols: number): string {
-  const width = terminalWidth(text);
-  if (width >= targetCols) return text;
-  return text + " ".repeat(targetCols - width);
-}
-
-/** 在纯文本中对查询词做不区分大小写的高亮标记 */
-export function highlightQueryMatch(
-  text: string,
-  query: string,
-  highlightStyle: string,
-  resetStyle: string,
-): string {
-  const q = query.trim();
-  if (!q || !highlightStyle) return text;
-  const idx = text.toLowerCase().indexOf(q.toLowerCase());
-  if (idx < 0) return text;
-  const before = text.slice(0, idx);
-  const hit = text.slice(idx, idx + q.length);
-  const after = text.slice(idx + q.length);
-  return `${before}${highlightStyle}${hit}${resetStyle}${after}`;
-}
-
-/** 从最新到最旧按关键字过滤输入历史（去重，用于 Ctrl+R 增量反向搜索） */
-export function searchInputHistory(history: string[], query: string): string[] {
-  const q = query.trim().toLowerCase();
-  const seen = new Set<string>();
-  const matches: string[] = [];
-  for (let i = history.length - 1; i >= 0; i--) {
-    const entry = history[i]!;
-    if (seen.has(entry)) continue;
-    if (!q || entry.toLowerCase().includes(q)) {
-      seen.add(entry);
-      matches.push(entry);
-    }
-  }
-  return matches;
-}
 
 export interface InteractivePromptOptions {
   prompt: string;
@@ -557,41 +105,6 @@ export interface InteractivePromptOptions {
   readClipboard?: () => Promise<ClipboardPastePayload | null>;
   /** 可选解析拖拽进终端的图片路径为 ImageAttachment，转为原子图片标记 */
   resolveDroppedImage?: (rawText: string) => ImageAttachment | null;
-}
-
-let pipedReadline: readline.Interface | null = null;
-let pipedLineIterator: AsyncIterator<string> | null = null;
-
-/** 关闭非 TTY 管道模式复用中的 readline（REPL 退出时释放 stdin） */
-export function closeInteractiveInput(): void {
-  if (pipedReadline) {
-    pipedReadline.close();
-    pipedReadline = null;
-    pipedLineIterator = null;
-  }
-}
-
-async function readNonTtyLine(promptText: string): Promise<string | null> {
-  if (!pipedLineIterator) {
-    pipedReadline = readline.createInterface({
-      input,
-      crlfDelay: Infinity,
-      terminal: false,
-    });
-    pipedLineIterator = pipedReadline[Symbol.asyncIterator]();
-  }
-  output.write(promptText);
-  try {
-    const next = await pipedLineIterator!.next();
-    if (next.done) {
-      closeInteractiveInput();
-      return null;
-    }
-    return next.value;
-  } catch {
-    closeInteractiveInput();
-    return null;
-  }
 }
 
 /**
@@ -762,224 +275,27 @@ export async function readInteractiveInput(
     };
 
     const render = () => {
-      const theme = getActiveTheme();
-      const c = theme.colors;
-      const termCols = Math.max(20, output.columns || 100);
-      const info = getMultilineCursorInfo(chars, cursor);
-
-      const promptCols = terminalWidth(opts.prompt);
-      const isMultiline = info.lines.length > 1;
-      const lineNoWidth = Math.max(2, String(info.lines.length).length);
-      const makeContPrompt = (rowIdx: number) =>
-        isMultiline
-          ? `${c.muted}${String(rowIdx + 1).padStart(lineNoWidth)} │ ${c.reset}`
-          : `${c.muted}  │ ${c.reset}`;
-      const contCols = terminalWidth(makeContPrompt(1));
-
-      let buf = "";
-      if (lastCursorVisualRow > 0) {
-        buf += `\x1b[${lastCursorVisualRow}A`;
-      }
-      buf += `\r${CLEAR_TO_END}`;
-
-      let totalInputVisualRows = 0;
-      let cursorVisualRow = 0;
-      let cursorVisualCol = 0;
-
-      for (let i = 0; i < info.lines.length; i++) {
-        const lineText = info.lines[i]!;
-        const prefix = i === 0 ? opts.prompt : makeContPrompt(i);
-        const prefixCols = i === 0 ? promptCols : contCols;
-
-        if (i > 0) buf += "\n";
-        // 空输入时在光标右侧渲染柔和幽灵占位提示（不改变光标列位置）
-        if (
-          i === 0 &&
-          chars.length === 0 &&
-          opts.placeholder &&
-          !menuOpen &&
-          !historySearchOpen &&
-          renderedStatusVisible
-        ) {
-          const placeholderBudget = Math.max(0, termCols - promptCols - 1);
-          const ghost =
-            placeholderBudget >= 8
-              ? `${c.muted}${clipByTerminalWidth(opts.placeholder, placeholderBudget)}${c.reset}`
-              : "";
-          buf += `${prefix}${ghost}`;
-        } else {
-          buf += `${prefix}${lineText}`;
-        }
-
-        const lineVisualWidth = prefixCols + terminalWidth(lineText);
-        const wrappedRows = Math.max(
-          1,
-          Math.ceil(Math.max(1, lineVisualWidth) / termCols),
-        );
-
-        if (i === info.row) {
-          const lineChars = [...lineText];
-          const beforeColWidth =
-            prefixCols + terminalWidth(lineChars.slice(0, info.col).join(""));
-          cursorVisualRow =
-            totalInputVisualRows + Math.floor(beforeColWidth / termCols);
-          cursorVisualCol = beforeColWidth % termCols;
-        }
-
-        totalInputVisualRows += wrappedRows;
-      }
-
-      let renderedMenuLines = 0;
-      if (historySearchOpen) {
-        const maxCols = Math.max(40, termCols - 2);
-        const total = historySearchMatches.length;
-        const countTag =
-          total > 0 ? `${historySearchIdx + 1}/${total}` : "无匹配";
-        const queryView = historySearchQuery
-          ? `${c.primary}${c.bold}${historySearchQuery}${c.reset}`
-          : `${c.muted}输入关键词过滤历史…${c.reset}`;
-        const header = clipByTerminalWidth(
-          `  ${c.primary}⌕ 历史搜索${c.reset} ${queryView}  ${c.muted}(${countTag} · Ctrl+R 下一条 · Enter 填入 · Esc 取消)${c.reset}`,
-          maxCols,
-        );
-        buf += `\n${header}`;
-        renderedMenuLines++;
-
-        const visibleHits = Math.min(total, 5);
-        const start = Math.max(
-          0,
-          Math.min(historySearchIdx - 2, Math.max(0, total - visibleHits)),
-        );
-        for (let i = 0; i < visibleHits; i++) {
-          const absIdx = start + i;
-          const rawEntry = historySearchMatches[absIdx]!;
-          const singleLine = rawEntry.replace(/\r?\n/g, " ↵ ");
-          const clipped = clipByTerminalWidth(singleLine, Math.max(16, maxCols - 6));
-          const isSel = absIdx === historySearchIdx;
-          if (isSel) {
-            const hl = highlightQueryMatch(
-              clipped,
-              historySearchQuery,
-              `${c.underline}`,
-              `${c.reset}${c.highlightBg}${c.primary}${c.bold}`,
-            );
-            buf += `\n${c.highlightBg}${c.primary}${c.bold} ${theme.icons.selected} ${hl}${c.reset}`;
-          } else {
-            const hl = highlightQueryMatch(
-              clipped,
-              historySearchQuery,
-              `${c.primary}${c.bold}`,
-              `${c.reset}${c.muted}`,
-            );
-            buf += `\n   ${c.muted}${hl}${c.reset}`;
-          }
-          renderedMenuLines++;
-        }
-      } else if (menuOpen && menuCandidates.length > 0) {
-        const total = menuCandidates.length;
-        const visibleCount = Math.min(total, MAX_VISIBLE_MENU_ITEMS);
-        const start = Math.max(
-          0,
-          Math.min(
-            menuIndex - Math.floor(visibleCount / 2),
-            total - visibleCount,
-          ),
-        );
-        const slice = menuCandidates.slice(start, start + visibleCount);
-
-        const maxCols = Math.max(40, termCols - 2);
-        const currentItem = menuCandidates.find((it) => it.isCurrent);
-        const currentHint = currentItem ? ` · 当前: ${currentItem.label}` : "";
-        let headerLine = `  ↑/↓ 选择 · Enter 确认 · Tab 补全 · Esc 关闭 (${menuIndex + 1}/${total})${currentHint}`;
-        if (terminalWidth(headerLine) > maxCols) {
-          const compact = `  ↑/↓ 选择 · Enter 确认 (${menuIndex + 1}/${total})${currentHint}`;
-          headerLine =
-            terminalWidth(compact) <= maxCols
-              ? compact
-              : clipByTerminalWidth(`  (${menuIndex + 1}/${total})${currentHint}`, maxCols);
-        }
-        buf += `\n${c.muted}${headerLine}${c.reset}`;
-        renderedMenuLines++;
-
-        const labelColWidth = Math.min(
-          28,
-          Math.max(18, ...slice.map((it) => Math.min(28, terminalWidth(it.label) + 2))),
-        );
-        const descBudget = Math.max(12, maxCols - labelColWidth - 6);
-        const matchNeedle = menuSubstring.replace(/^[/$\-@]+/, "");
-
-        for (let i = 0; i < slice.length; i++) {
-          const item = slice[i]!;
-          const absIdx = start + i;
-          const isSelected = absIdx === menuIndex;
-          const clippedLabel = clipByTerminalWidth(item.label, labelColWidth);
-          const paddedLabel = padByTerminalWidth(clippedLabel, labelColWidth);
-          const desc = clipByTerminalWidth(item.desc, descBudget);
-
-          if (isSelected) {
-            const hlLabel = highlightQueryMatch(
-              paddedLabel,
-              matchNeedle,
-              c.underline,
-              `${c.reset}${c.highlightBg}${c.primary}${c.bold}`,
-            );
-            buf += `\n${c.highlightBg}${c.primary}${c.bold} ${theme.icons.selected} ${hlLabel}${c.reset}${c.highlightBg} ${desc}${c.reset}`;
-          } else if (item.isCurrent) {
-            buf += `\n ${c.success}✓${c.reset} ${c.success}${c.bold}${paddedLabel}${c.reset} ${c.muted}${desc}${c.reset}`;
-          } else {
-            const hlLabel = highlightQueryMatch(
-              paddedLabel,
-              matchNeedle,
-              `${c.bold}${c.assistant}`,
-              `${c.reset}${c.primary}`,
-            );
-            buf += `\n   ${c.primary}${hlLabel}${c.reset} ${c.muted}${desc}${c.reset}`;
-          }
-          renderedMenuLines++;
-        }
-      } else if (renderedStatusVisible) {
-        if (tokens.length > 0) {
-          if (previewOpen) {
-            for (const pLine of formatTokenPreviewLines(tokens, termCols)) {
-              buf += `\n${pLine}`;
-              renderedMenuLines++;
-            }
-          } else {
-            const hasText = tokens.some((t) => t.kind === "text");
-            const hasImage = tokens.some((t) => t.kind === "image");
-            const hints = [
-              "点击标记或 Ctrl+O 预览",
-              ...(hasText ? ["再点或 Ctrl+X 编辑文字"] : []),
-              ...(hasImage ? ["点图或 Ctrl+P 看原图"] : []),
-              "Backspace 整块删除",
-            ].join(" · ");
-            buf += `\n${c.muted}  📎 已挂载 ${tokens.length} 个附件（${hints}）${c.reset}`;
-            renderedMenuLines++;
-          }
-        }
-        if (opts.statusLine && !isBottomDockActive()) {
-          const footer = opts.statusLine(termCols);
-          if (footer) {
-            buf += `\n${footer}`;
-            renderedMenuLines++;
-          }
-        }
-      }
-
-      const bottomVisualRow = totalInputVisualRows - 1 + renderedMenuLines;
-      const moveUp = bottomVisualRow - cursorVisualRow;
-      if (moveUp > 0) {
-        buf += `\x1b[${moveUp}A`;
-      }
-      buf += "\r";
-      if (cursorVisualCol > 0) {
-        buf += `\x1b[${cursorVisualCol}C`;
-      }
-
-      lastCursorVisualRow = cursorVisualRow;
-      lastInputVisualRows = totalInputVisualRows;
-      buf += getBottomDockRepaintSequence();
-      output.write(buf);
+      const res = renderPromptFrame({
+        prompt: opts.prompt,
+        placeholder: opts.placeholder,
+        statusLine: opts.statusLine,
+        chars,
+        cursor,
+        lastCursorVisualRow,
+        historySearchOpen,
+        historySearchQuery,
+        historySearchMatches,
+        historySearchIdx,
+        menuOpen,
+        menuCandidates,
+        menuIndex,
+        menuSubstring,
+        renderedStatusVisible,
+        tokens,
+        previewOpen,
+      });
+      lastCursorVisualRow = res.cursorVisualRow;
+      lastInputVisualRows = res.totalInputVisualRows;
     };
 
     const cleanupAndResolve = (result: ResolvedInteractiveInput | null) => {
