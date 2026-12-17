@@ -183,6 +183,7 @@ export async function bootstrapRuntime(
     // core-guardrails 必须先于 cerebellum 挂载，确保 afterTool 严格按「脱敏 -> 隔离 -> 溢出落盘 -> 小脑感官提纯」顺序执行
     createCoreGuardrailsPlugin(config.disabledHooks, {
       quarantinedReader: config.quarantinedReader,
+      trustedMcpServers: config.trustedMcpServers,
       client,
       fastModel: config.fastModel,
     }),

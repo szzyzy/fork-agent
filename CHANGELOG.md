@@ -22,6 +22,10 @@
   - 在原有 6 题基础上新增 24 道覆盖 Bugfix、特性实现、安全防护（路径沙箱/密钥脱敏/SSRF/XSS）、多文件与表驱动重构、异步并发（Debounce/Singleflight/EventBus）及 Cron 匹配的隔离沙箱基准题，全量 30 题均通过「初始必失败 + `goldPatch` 100% 通过 + 0 防作弊告警」验收。
 
 ### 优化
+- **实战狗食调优（步级动态推理降档 + 可信本地 MCP 白名单 + 短步快跑纪律）**（`src/agent/loop.ts`、`src/security/injection-detector.ts`、`src/agent/untrusted-hook.ts`、`src/config/{types,yaml-loader}.ts`、`src/config.ts`、`src/cli/bootstrap.ts`、`prompts/coding.md`、`tests/five-layer-closed-loop.test.ts`）：
+  - `runAgentLoop` 新增 `resolveStepReasoningEffort`：第 1 步与工具报错后保持原推理档位（如 `high`），常规后续步骤自动降档至 `low`，解决高推理模型每步长考 2 分钟以上导致多步开发空转的问题；
+  - 新增 `security.trusted_mcp_servers`（默认放行 `shared-memory`），避免本地可信个人记忆被误包裹 `<untrusted>`；
+  - `prompts/coding.md` 补充短步快跑、尽早落盘纪律。
 - **大文件模块化拆分与全仓文件体量棘轮门禁**（`src/cli/commands/{types,candidates,specs-core,specs-general,specs-ops,path-completion}.ts`、`src/cli/prompt-input/{tokens,keys,render,non-tty}.ts`、`src/config/{types,yaml-loader}.ts`、`src/rpc/web-ui/{styles,template,client-core,client-app}.ts`、`tests/code-quality.test.ts`）：
   - 将 4 个超千行核心文件按职责拆分为高内聚子模块并保留 100% 向后兼容导出：`src/cli/commands.ts`（2246→409 行）、`src/cli/prompt-input.ts`（1506→818 行）、`src/config.ts`（1418→591 行）、`src/rpc/web-ui.ts`（1377→26 行）；
   - 在 `tests/code-quality.test.ts` 新增「文件体量棘轮门禁」，强制新增源码文件 `≤850` 行、存量大文件只减不增。

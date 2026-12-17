@@ -111,6 +111,8 @@ export interface AppConfig {
   dlp: DlpConfig;
   /** 高敏隔离阅读模式：外部内容先交无工具小脑提纯摘要（forkagent.yml 的 security.quarantined_reader） */
   quarantinedReader: boolean;
+  /** 可信本地 MCP 服务白名单（不包裹 <untrusted>，默认 ["shared-memory"]） */
+  trustedMcpServers: string[];
   /** Shell 执行隔离后端配置（forkagent.yml 的 tools.shell） */
   shellSandbox: ShellSandboxConfig;
   /** 被禁用的插件名称列表 */
@@ -251,6 +253,7 @@ export interface YamlConfigShape {
   };
   security?: {
     quarantined_reader?: boolean;
+    trusted_mcp_servers?: string[];
     dlp?: {
       enabled?: boolean;
       mode?: DlpMode;

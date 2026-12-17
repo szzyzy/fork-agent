@@ -381,6 +381,7 @@ export function readYamlFile(filePath: string): YamlConfigShape {
         typeof securityObj.quarantined_reader === "boolean"
           ? securityObj.quarantined_reader
           : undefined,
+      trusted_mcp_servers: asStringArray(securityObj.trusted_mcp_servers),
       dlp: {
         enabled: typeof dlpObj.enabled === "boolean" ? dlpObj.enabled : undefined,
         mode: parseDlpMode(dlpObj.mode),
@@ -588,6 +589,9 @@ export function mergeYamlConfigs(
       quarantined_reader:
         override.security?.quarantined_reader ??
         base.security?.quarantined_reader,
+      trusted_mcp_servers:
+        override.security?.trusted_mcp_servers ??
+        base.security?.trusted_mcp_servers,
       dlp: {
         enabled: override.security?.dlp?.enabled ?? base.security?.dlp?.enabled,
         mode: override.security?.dlp?.mode ?? base.security?.dlp?.mode,

@@ -17,6 +17,8 @@ export interface UntrustedIsolationHookOptions {
   quarantinedReader?: boolean;
   /** 是否对 read / batch_read 文件内容也包裹 <untrusted> 标签（默认 false，仅隔离 web/mcp） */
   wrapFileReads?: boolean;
+  /** 可信本地 MCP 服务白名单（如 shared-memory），命中后不包裹 <untrusted> */
+  trustedMcpServers?: string[];
   client?: LLMClient;
   fastModel?: string;
   onInjectionDetected?: (info: {
@@ -44,6 +46,7 @@ export function createUntrustedIsolationHook(
         call.name,
         args,
         options.wrapFileReads === true,
+        options.trustedMcpServers,
       );
       if (!source || !result.output) return;
 

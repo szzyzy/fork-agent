@@ -51,7 +51,10 @@ import {
   type ReasoningEffortSetting,
 } from "./llm/types.ts";
 import { UserProfileStore } from "./memory/profile-store.ts";
-import { UNTRUSTED_DATA_SYSTEM_RULE } from "./security/injection-detector.ts";
+import {
+  DEFAULT_TRUSTED_MCP_SERVERS,
+  UNTRUSTED_DATA_SYSTEM_RULE,
+} from "./security/injection-detector.ts";
 import { DEFAULT_DLP_CONFIG } from "./security/types.ts";
 import {
   DEFAULT_SHELL_SANDBOX_CONFIG,
@@ -548,6 +551,11 @@ export function loadConfig(overrides?: LoadConfigOverrides): AppConfig {
         : [],
     },
     quarantinedReader: yamlCfg.security?.quarantined_reader === true,
+    trustedMcpServers:
+      yamlCfg.security?.trusted_mcp_servers &&
+      yamlCfg.security.trusted_mcp_servers.length > 0
+        ? yamlCfg.security.trusted_mcp_servers
+        : [...DEFAULT_TRUSTED_MCP_SERVERS],
     shellSandbox: {
       backend:
         (yamlCfg.tools?.shell?.backend as ExecBackendName | undefined) ??

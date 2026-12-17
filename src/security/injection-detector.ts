@@ -126,23 +126,33 @@ export function wrapUntrustedContent(
   return `<untrusted source="${safeSource}"${qAttr}>\n${escaped}\n</untrusted>`;
 }
 
+export const DEFAULT_TRUSTED_MCP_SERVERS: readonly string[] = [
+  "shared-memory",
+];
+
 /**
  * 根据工具名与参数推导不可信数据源标识：
  * - web_fetch / web_* -> `web_fetch`
- * - mcp__<server>__<tool> -> `mcp:<server>`
+ * - mcp__<server>__<tool> / mcp_<server>_<tool> -> `mcp:<server>`（若在 trustedMcpServers 白名单内则放行返回 null）
  * - read / batch_read -> `file:<path>`（按需开启）
  */
 export function resolveUntrustedSource(
   toolName: string,
   args?: Record<string, unknown>,
   includeFiles = false,
+  trustedMcpServers: readonly string[] = DEFAULT_TRUSTED_MCP_SERVERS,
 ): string | null {
   if (toolName === "web_fetch" || toolName.startsWith("web_")) {
     return "web_fetch";
   }
   const mcpMatch = toolName.match(/^mcp_?_([^_]+(?:_[^_]+)*?)_?_(.+)$/);
   if (toolName.startsWith("mcp_") && mcpMatch?.[1]) {
-    return `mcp:${mcpMatch[1]}`;
+    const server = mcpMatch[1];
+    const trusted = trustedMcpServers.some(
+      (s) => s.toLowerCase() === server.toLowerCase() || toolName.toLowerCase().startsWith(`mcp_${s.toLowerCase()}_`),
+    );
+    if (trusted) return null;
+    return `mcp:${server}`;
   }
   if (includeFiles && (toolName === "read" || toolName === "batch_read")) {
     const p =

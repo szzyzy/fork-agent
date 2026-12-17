@@ -52,6 +52,28 @@ export interface LoopGuardOptions {
   sameErrorEscalateThreshold?: number;
 }
 
+const STEP_REASONING_DOWNSHIFT: Record<ReasoningEffort, ReasoningEffort> = {
+  xhigh: "low",
+  high: "low",
+  medium: "low",
+  low: "low",
+  none: "none",
+};
+
+/**
+ * 步级动态推理降档：
+ * - 第 1 步（顶层规划）与上一步工具报错后（根因诊断）保持原推理档位；
+ * - 后续常规工具调用/批量落盘步骤自动降档至 `low`，避免 `high` 档位每步思考 2+ 分钟拖垮端到端耗时。
+ */
+export function resolveStepReasoningEffort(
+  base: ReasoningEffort | undefined,
+  step: number,
+  prevStepHadError: boolean,
+): ReasoningEffort | undefined {
+  if (!base || step <= 1 || prevStepHadError) return base;
+  return STEP_REASONING_DOWNSHIFT[base] ?? base;
+}
+
 const DEFAULT_MAX_STEPS = 50;
 const DEFAULT_MAX_PARALLEL_TOOLS = 6;
 const DEFAULT_DOOM_LOOP_THRESHOLD = 3;
@@ -326,6 +348,7 @@ export async function* runAgentLoop(
   const sameErrorCounts = new Map<string, number>();
   let errorStreak = 0;
   let noProgressSteps = 0;
+  let prevStepHadError = false;
   let earlyStop: {
     reason: Exclude<AgentStopReason, "completed" | "aborted">;
     detail: string;
@@ -505,12 +528,17 @@ export async function* runAgentLoop(
     // OpenAI SSE 里 tool_calls 的 id / name / arguments 是按 index 分片到达的，需要用 Map 拼装
     const pendingToolCalls = new Map<number, ToolCall>();
 
+    const stepReasoningEffort = resolveStepReasoningEffort(
+      options.reasoningEffort,
+      step,
+      prevStepHadError,
+    );
     for await (const event of options.client.streamChat({
       model: options.model,
       messages: options.messages,
       tools: toolDefinitions,
-      ...(options.reasoningEffort
-        ? { reasoningEffort: options.reasoningEffort }
+      ...(stepReasoningEffort
+        ? { reasoningEffort: stepReasoningEffort }
         : {}),
       ...(options.maxTokens ? { maxTokens: options.maxTokens } : {}),
       ...(options.purpose ? { purpose: options.purpose } : {}),
@@ -717,6 +745,7 @@ export async function* runAgentLoop(
       break;
     }
 
+    prevStepHadError = stepOutcomes.some((o) => o.result.isError);
     earlyStop = evaluateStepGuard(step, stepOutcomes);
     if (earlyStop) break;
     const escalations = collectStepEscalations(stepOutcomes);

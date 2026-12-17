@@ -10,7 +10,12 @@ import {
   runGraphEngine,
 } from "../src/agent/graph/index.ts";
 import { HookManager } from "../src/agent/hooks.ts";
-import { runAgentLoop, type AgentEvent } from "../src/agent/loop.ts";
+import {
+  resolveStepReasoningEffort,
+  runAgentLoop,
+  type AgentEvent,
+} from "../src/agent/loop.ts";
+import { resolveUntrustedSource } from "../src/security/injection-detector.ts";
 import { collectToolProjectionRules } from "../src/agent/result-projector.ts";
 import { executeToolWithRetry } from "../src/agent/tool-retry.ts";
 import { loadConfig } from "../src/config.ts";
@@ -260,5 +265,17 @@ nodes:
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("实战调优回归：步级动态推理降档（Step 1 / 报错后保持 high，常规后续步降为 low）+ trustedMcpServers 放行 shared-memory", () => {
+    expect(resolveStepReasoningEffort("high", 1, false)).toBe("high");
+    expect(resolveStepReasoningEffort("high", 2, false)).toBe("low");
+    expect(resolveStepReasoningEffort("high", 3, true)).toBe("high");
+    expect(resolveStepReasoningEffort("none", 2, false)).toBe("none");
+    expect(resolveStepReasoningEffort(undefined, 2, false)).toBeUndefined();
+
+    // 默认放行 shared-memory，仍隔离第三方 MCP
+    expect(resolveUntrustedSource("mcp_shared-memory_memory_context")).toBeNull();
+    expect(resolveUntrustedSource("mcp_github_get_issue")).toBe("mcp:github");
   });
 });
