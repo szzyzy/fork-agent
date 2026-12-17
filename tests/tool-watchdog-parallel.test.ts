@@ -13,6 +13,10 @@ import type {
   StreamEvent,
   ToolCall,
 } from "../src/llm/types.ts";
+import {
+  drainAsyncCompletions,
+  pushAsyncCompletion,
+} from "../src/tools/async-inbox.ts";
 import { runShellCommand } from "../src/tools/shell-exec.ts";
 import { ToolRegistry } from "../src/tools/types.ts";
 
@@ -158,5 +162,63 @@ describe("长耗时工具活性看门狗、实时进度流与只读并行调度"
     expect(waves[0]!.calls.map((c) => c.id)).toEqual(["1", "2", "3", "4"]);
     expect(waves[1]!.readOnly).toBe(false);
     expect(waves[1]!.calls.map((c) => c.id)).toEqual(["5"]);
+  });
+
+  test("重叠流水线闭环：后台任务完成自动回推 bg_task_done 与 <background_tasks_completed>，且子代理不抢占主队列", async () => {
+    drainAsyncCompletions();
+    const dir = mkdtempSync(join(tmpdir(), "forkagent-overlap-"));
+    try {
+      pushAsyncCompletion({
+        id: "bg_install_1",
+        kind: "bash",
+        label: "bun install",
+        status: "done",
+        summary: "installed 42 packages",
+        completedAt: new Date().toISOString(),
+      });
+
+      const noopClient: LLMClient = {
+        async *streamChat(): AsyncGenerator<StreamEvent> {
+          yield { type: "text_delta", text: "ack" };
+          yield { type: "done", finishReason: "stop" };
+        },
+      };
+
+      // 1. 子代理（purpose="subagent"）绝不抢占主会话的后台完成通知
+      const subMsgs: Message[] = [{ role: "user", content: "sub task" }];
+      for await (const _ev of runAgentLoop({
+        client: noopClient,
+        model: "mock",
+        messages: subMsgs,
+        tools: new ToolRegistry(),
+        cwd: dir,
+        purpose: "subagent",
+      })) {
+        // drain
+      }
+      expect(subMsgs.some((m) => m.content.includes("<background_tasks_completed>"))).toBe(false);
+
+      // 2. 主会话下一轮自动收到 bg_task_done 事件与 Append-Only <background_tasks_completed>
+      const mainMsgs: Message[] = [
+        { role: "system", content: "SYS_LOCKED" },
+        { role: "user", content: "继续开发模块 B" },
+      ];
+      const mainEvents: AgentEvent[] = [];
+      for await (const ev of runAgentLoop({
+        client: noopClient,
+        model: "mock",
+        messages: mainMsgs,
+        tools: new ToolRegistry(),
+        cwd: dir,
+      })) {
+        mainEvents.push(ev);
+      }
+      expect(mainEvents.some((e) => e.type === "bg_task_done" && e.item.id === "bg_install_1")).toBe(true);
+      expect(mainMsgs[0]!.content).toBe("SYS_LOCKED");
+      expect(mainMsgs.some((m) => m.content.includes("<background_tasks_completed>") && m.content.includes("bun install"))).toBe(true);
+    } finally {
+      drainAsyncCompletions();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

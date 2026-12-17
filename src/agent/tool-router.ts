@@ -66,8 +66,8 @@ const DOMAIN_ROUTING_RULES: DomainKeywordRule[] = [
   },
   {
     domain: "build_bg",
-    queryRe: /gradle|apk|android|docker|编译|构建|后台|job|日志|长耗时|preview|serve|启动/i,
-    toolRe: /^bash_job$/i,
+    queryRe: /gradle|apk|android|docker|编译|构建|后台|job|日志|长耗时|preview|serve|启动|安装|下载|初始化|测试|开发/i,
+    toolRe: /^(bash_job|delegate_subagent|parallel_subagents|manage_subagent)$/i,
     boost: 7,
   },
 ];

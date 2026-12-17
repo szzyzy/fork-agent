@@ -12,6 +12,7 @@ import {
 } from "../subagent/store.ts";
 import type { SubagentConfigEntry } from "../subagent/types.ts";
 import type { ToolRegistry } from "../tools/types.ts";
+import { notifyBackgroundSubagentDone } from "../tools/async-inbox.ts";
 import { definePlugin, type ForkPlugin } from "./kernel.ts";
 
 export interface SubagentPluginOptions {
@@ -131,16 +132,12 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
           }
 
           if (args.background === true) {
-            const job = manager.startBackground({
-              agent,
-              task,
-              model,
-              context: typeof args.context === "string" ? args.context : undefined,
-              worktree: typeof args.worktree === "boolean" ? args.worktree : undefined,
-              cwd: toolCtx.cwd,
-            });
+            const job = manager.startBackground(
+              { agent, task, model, context: typeof args.context === "string" ? args.context : undefined, worktree: typeof args.worktree === "boolean" ? args.worktree : undefined, cwd: toolCtx.cwd },
+              notifyBackgroundSubagentDone,
+            );
             return {
-              output: `已后台启动子代理 [${job.agent}]，runId=${job.runId}。可用 manage_subagent(action="logs", run_id="${job.runId}") 查看结果，或 action="stop" 中止。`,
+              output: `已后台启动子代理 [${job.agent}]，runId=${job.runId}（完成后将自动推送通知至主对话，也可用 manage_subagent 查询/终止）。`,
               isError: false,
             };
           }

@@ -8,6 +8,11 @@ import type {
   ToolCall,
 } from "../llm/types.ts";
 import { getDlpService } from "../security/service.ts";
+import {
+  drainAsyncCompletions,
+  formatAsyncCompletionsBlock,
+  type AsyncTaskCompletion,
+} from "../tools/async-inbox.ts";
 import { tryParseToolArgsObject, type ToolRegistry, type ToolResult } from "../tools/types.ts";
 import { ErrorLoopTracker } from "./error-loop-guard.ts";
 import type { HookManager } from "./hooks.ts";
@@ -244,6 +249,7 @@ export type AgentEvent =
       idleMs: number;
       lastLine?: string;
     }
+  | { type: "bg_task_done"; item: AsyncTaskCompletion }
   | ToolRetryEvent
   | { type: "usage"; usage: TokenUsage }
   | {
@@ -529,6 +535,18 @@ export async function* runAgentLoop(
 
     if (toolRouter) {
       toolDefinitions = toolRouter.getDefinitions(firstUserQuery).selected;
+    }
+    if (options.purpose !== "subagent") {
+      const completedBg = drainAsyncCompletions();
+      if (completedBg.length > 0) {
+        for (const item of completedBg) {
+          yield { type: "bg_task_done", item };
+        }
+        options.messages.push({
+          role: "user",
+          content: formatAsyncCompletionsBlock(completedBg),
+        });
+      }
     }
     yield { type: "step_start", step };
 

@@ -12,6 +12,9 @@
 - **错误自纠**：工具返回错误时，先分析原因修正参数重试，再给出最终结论。
 - **短步快跑、尽早落盘（防长考空转）**：开发新项目或复合任务时，环境探测最多用 1~2 步并行命令一次性查齐，**严禁在调研阶段反复推演全套 CSS/命名/细枝末节**；查清环境后立刻落地最小可运行骨架（`package.json` + 入口 + 核心页面），边实现边跑构建与测试验证，再迭代完善。
 - **长耗时构建与后台服务规范**：Gradle/Android/Docker 等超过 2 分钟的构建或本地预览服务，请直接使用 `bash({ command, timeoutMs: 600000 })` 或 `bash({ command, background: true })` 配合 `bash_job` 查询日志与终止，**禁止手写 `nohup ... &`**（普通 `bash` 超时会级联回收进程组）。
+- **重叠流水线并行（边下载/初始化边开发、边开发边测试）**：
+  - 遇到耗时下载/初始化/构建（如 `bun install`、下载 JDK、冷启动 Gradle），优先 `bash({ command, background: true })` 丢进后台，**主 Agent 立刻并行继续写其他不依赖该产物的代码/组件/测试**，后台完成后系统会自动以 `<background_tasks_completed>` 通知下一轮；
+  - 多模块开发中，写完模块 A 即可调用 `delegate_subagent({ agent: "coder"|"reviewer", background: true, worktree: true })` 在后台独立测试或审查模块 A，同时主 Agent 继续开发模块 B，实现真正的流水线重叠推进。
 
 # 子任务与多代理协作（Subagents）
 

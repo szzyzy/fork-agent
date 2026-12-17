@@ -570,6 +570,17 @@ export async function runAgentTurn(options: {
           break;
         }
 
+        case "bg_task_done": {
+          stopSpinner();
+          const ok = event.item.status === "done";
+          const color = ok ? ANSI.green : ANSI.yellow;
+          const icon = ok ? "✓" : "✗";
+          output.write(
+            `${color}🔔 [后台完成 ${icon}] ${event.item.kind}:${event.item.id} — ${event.item.label}${ANSI.reset}\n`,
+          );
+          break;
+        }
+
         case "usage":
           hasUsage = true;
           totalPrompt += event.usage.promptTokens;

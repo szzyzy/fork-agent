@@ -8,6 +8,7 @@ import {
   readFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { pushAsyncCompletion } from "./async-inbox.ts";
 import type { Tool } from "./types.ts";
 
 export type BackgroundJobStatus = "running" | "done" | "failed" | "stopped";
@@ -92,6 +93,14 @@ export function startBackgroundJob(options: {
     record.exitCode = typeof code === "number" ? code : -1;
     record.status = record.exitCode === 0 ? "done" : "failed";
     record.finishedAt = new Date().toISOString();
+    pushAsyncCompletion({
+      id: record.id,
+      kind: "bash",
+      label: record.command.slice(0, 80),
+      status: record.status === "done" ? "done" : "failed",
+      summary: `exitCode=${record.exitCode} · log=${record.logFile}\n${readLogTail(record.logFile, 12)}`,
+      completedAt: record.finishedAt,
+    });
   });
 
   child.on("error", () => {
@@ -99,6 +108,14 @@ export function startBackgroundJob(options: {
     record.exitCode = -1;
     record.status = "failed";
     record.finishedAt = new Date().toISOString();
+    pushAsyncCompletion({
+      id: record.id,
+      kind: "bash",
+      label: record.command.slice(0, 80),
+      status: "failed",
+      summary: `进程启动异常 · log=${record.logFile}`,
+      completedAt: record.finishedAt,
+    });
   });
 
   child.unref();

@@ -33,6 +33,9 @@
   - `shell-exec.ts` / `bashTool` 引入静默停滞看门狗（`idleTimeoutMs` + `maxTimeoutMs`）：只要子进程持续产出 stdout/stderr 即自动续期绝不误杀，仅真正静默卡死才触发 `idleTimedOut` 安全中断；
   - 新增实时 `tool_progress` 事件流（`runWaveWithLiveEvents` 并发执行期间实时透出），`turn-runner.ts` 动态展示当前并行执行的全部工具名、实时耗时与最新输出行；
   - `loop-waves.ts` 与 `mcp-plugin.ts` 解禁只读 MCP 工具、`bash_job(status|list)` 及 `&&`/`;` 复合只读 `bash` 命令的并发调度，消除非必要的串行屏障。
+- **异步重叠流水线并行与后台完成自动回推**（`src/tools/{async-inbox,bg-jobs}.ts`、`src/plugin/subagent-plugin.ts`、`src/agent/{loop,tool-router}.ts`、`src/cli/turn-runner.ts`、`prompts/coding.md`、`tests/tool-watchdog-parallel.test.ts`）：
+  - 新增 `async-inbox.ts` 完成通知队列：`bash({ background: true })` 与 `delegate_subagent({ background: true })` 结束后自动上报，主 `runAgentLoop` 在下一轮推理前自动发射 `bg_task_done` 并以 Append-Only `<background_tasks_completed>` 注入上下文（0 破坏 Prompt Cache，子代理不抢占主队列）；
+  - `tool-router.ts` 与 `prompts/coding.md` 同步支持「边下载/初始化边开发、边开发模块 B 边后台子代理测试/审查模块 A」的流水线重叠策略。
 - **大文件模块化拆分与全仓文件体量棘轮门禁**（`src/cli/commands/{types,candidates,specs-core,specs-general,specs-ops,path-completion}.ts`、`src/cli/prompt-input/{tokens,keys,render,non-tty}.ts`、`src/config/{types,yaml-loader}.ts`、`src/rpc/web-ui/{styles,template,client-core,client-app}.ts`、`tests/code-quality.test.ts`）：
   - 将 4 个超千行核心文件按职责拆分为高内聚子模块并保留 100% 向后兼容导出：`src/cli/commands.ts`（2246→409 行）、`src/cli/prompt-input.ts`（1506→818 行）、`src/config.ts`（1418→591 行）、`src/rpc/web-ui.ts`（1377→26 行）；
   - 在 `tests/code-quality.test.ts` 新增「文件体量棘轮门禁」，强制新增源码文件 `≤850` 行、存量大文件只减不增。
