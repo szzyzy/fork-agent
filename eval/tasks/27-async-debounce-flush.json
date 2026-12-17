@@ -1,0 +1,17 @@
+{
+  "id": "27-async-debounce-flush",
+  "category": "feature",
+  "title": "实现支持 cancel() 与 flush() 的防抖函数",
+  "goal": "实现 src/debounce.ts 中的 debounce(fn, waitMs)，返回带 cancel() 与 flush() 方法的防抖包装器。",
+  "verifyCmds": [
+    "bun test"
+  ],
+  "maxRounds": 4,
+  "files": {
+    "src/debounce.ts": "export interface Debounced<T extends (...args: never[]) => void> {\n  (...args: Parameters<T>): void;\n  cancel: () => void;\n  flush: () => void;\n}\n\nexport function debounce<T extends (...args: never[]) => void>(fn: T, waitMs: number): Debounced<T> {\n  const wrapped = ((...args: Parameters<T>) => fn(...args)) as Debounced<T>;\n  wrapped.cancel = () => {};\n  wrapped.flush = () => {};\n  return wrapped;\n}\n",
+    "tests/debounce.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { debounce } from \"../src/debounce.ts\";\n\ndescribe(\"debounce\", () => {\n  test(\"合并高频调用并支持 flush 与 cancel\", async () => {\n    const calls: string[] = [];\n    const d = debounce((v: string) => calls.push(v), 30);\n    d(\"a\");\n    d(\"b\");\n    expect(calls).toEqual([]);\n    d.flush();\n    expect(calls).toEqual([\"b\"]);\n\n    d(\"c\");\n    d.cancel();\n    await Bun.sleep(50);\n    expect(calls).toEqual([\"b\"]);\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/debounce.ts": "export interface Debounced<T extends (...args: never[]) => void> {\n  (...args: Parameters<T>): void;\n  cancel: () => void;\n  flush: () => void;\n}\n\nexport function debounce<T extends (...args: never[]) => void>(fn: T, waitMs: number): Debounced<T> {\n  let timer: ReturnType<typeof setTimeout> | undefined;\n  let pendingArgs: Parameters<T> | undefined;\n\n  const cancel = () => {\n    if (timer !== undefined) {\n      clearTimeout(timer);\n      timer = undefined;\n    }\n    pendingArgs = undefined;\n  };\n\n  const flush = () => {\n    if (!pendingArgs) return;\n    const args = pendingArgs;\n    cancel();\n    fn(...args);\n  };\n\n  const wrapped = ((...args: Parameters<T>) => {\n    pendingArgs = args;\n    if (timer !== undefined) clearTimeout(timer);\n    timer = setTimeout(flush, waitMs);\n  }) as Debounced<T>;\n\n  wrapped.cancel = cancel;\n  wrapped.flush = flush;\n  return wrapped;\n}\n"
+  }
+}

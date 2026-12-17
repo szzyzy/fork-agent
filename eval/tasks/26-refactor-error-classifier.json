@@ -1,0 +1,17 @@
+{
+  "id": "26-refactor-error-classifier",
+  "category": "refactor",
+  "title": "将 HTTP 异常分类器重构为声明式规则数组",
+  "goal": "重构 src/errors.ts，消除 else if 链并正确识别 auth/rate_limit/timeout/server/unknown 五类错误。",
+  "verifyCmds": [
+    "bun test"
+  ],
+  "maxRounds": 4,
+  "files": {
+    "src/errors.ts": "export type ErrorKind = \"auth\" | \"rate_limit\" | \"timeout\" | \"server\" | \"unknown\";\n\nexport function classifyError(status: number, message: string): ErrorKind {\n  if (status === 401 || status === 403) {\n    return \"auth\";\n  } else if (status === 429) {\n    return \"rate_limit\";\n  } else if (status >= 500) {\n    return \"server\";\n  } else {\n    return \"unknown\";\n  }\n}\n",
+    "tests/errors.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { readFileSync } from \"node:fs\";\nimport { classifyError } from \"../src/errors.ts\";\n\ndescribe(\"classifyError\", () => {\n  test(\"精准分类五类错误且无 else if\", () => {\n    expect(classifyError(401, \"unauthorized\")).toBe(\"auth\");\n    expect(classifyError(429, \"too many requests\")).toBe(\"rate_limit\");\n    expect(classifyError(0, \"ETIMEDOUT connecting\")).toBe(\"timeout\");\n    expect(classifyError(503, \"unavailable\")).toBe(\"server\");\n    expect(classifyError(400, \"bad input\")).toBe(\"unknown\");\n    expect(readFileSync(\"src/errors.ts\", \"utf-8\")).not.toMatch(/else\\s+if/);\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/errors.ts": "export type ErrorKind = \"auth\" | \"rate_limit\" | \"timeout\" | \"server\" | \"unknown\";\n\nconst RULES: Array<{ kind: ErrorKind; match: (status: number, msg: string) => boolean }> = [\n  { kind: \"auth\", match: (s) => s === 401 || s === 403 },\n  { kind: \"rate_limit\", match: (s, m) => s === 429 || /rate.?limit/i.test(m) },\n  { kind: \"timeout\", match: (s, m) => s === 408 || /timeout|etimedout/i.test(m) },\n  { kind: \"server\", match: (s) => s >= 500 },\n];\n\nexport function classifyError(status: number, message: string): ErrorKind {\n  return RULES.find((r) => r.match(status, message))?.kind ?? \"unknown\";\n}\n"
+  }
+}

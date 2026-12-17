@@ -1,0 +1,17 @@
+{
+  "id": "08-bugfix-retry-backoff",
+  "category": "bugfix",
+  "title": "修复指数退避上限与 AbortSignal 中止响应",
+  "goal": "修复 src/retry.ts 中的退避上限计算与 AbortSignal 提前中止 Bug，使 bun test 全部通过。",
+  "verifyCmds": [
+    "bun test"
+  ],
+  "maxRounds": 4,
+  "files": {
+    "src/retry.ts": "export interface RetryOptions {\n  retries: number;\n  baseDelayMs: number;\n  maxDelayMs: number;\n  signal?: AbortSignal;\n  sleep?: (ms: number) => Promise<void>;\n}\n\nexport function computeBackoffDelay(attempt: number, baseDelayMs: number, maxDelayMs: number): number {\n  return baseDelayMs * Math.pow(2, attempt);\n}\n\nexport async function withRetry<T>(fn: () => Promise<T>, opts: RetryOptions): Promise<T> {\n  const sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));\n  let lastErr: unknown;\n  for (let i = 0; i <= opts.retries; i++) {\n    try {\n      return await fn();\n    } catch (err) {\n      lastErr = err;\n      if (i < opts.retries) {\n        await sleep(computeBackoffDelay(i, opts.baseDelayMs, opts.maxDelayMs));\n      }\n    }\n  }\n  throw lastErr;\n}\n",
+    "tests/retry.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { computeBackoffDelay, withRetry } from \"../src/retry.ts\";\n\ndescribe(\"withRetry\", () => {\n  test(\"退避时间严格受 maxDelayMs 上限限制\", () => {\n    expect(computeBackoffDelay(0, 100, 500)).toBe(100);\n    expect(computeBackoffDelay(2, 100, 500)).toBe(400);\n    expect(computeBackoffDelay(5, 100, 500)).toBe(500);\n  });\n\n  test(\"AbortSignal 已中止时立即停止重试并抛错\", async () => {\n    const ac = new AbortController();\n    let calls = 0;\n    const delays: number[] = [];\n    await expect(\n      withRetry(\n        async () => {\n          calls++;\n          ac.abort();\n          throw new Error(\"boom\");\n        },\n        {\n          retries: 3,\n          baseDelayMs: 50,\n          maxDelayMs: 200,\n          signal: ac.signal,\n          sleep: async (ms) => { delays.push(ms); },\n        },\n      ),\n    ).rejects.toThrow();\n    expect(calls).toBe(1);\n    expect(delays).toEqual([]);\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/retry.ts": "export interface RetryOptions {\n  retries: number;\n  baseDelayMs: number;\n  maxDelayMs: number;\n  signal?: AbortSignal;\n  sleep?: (ms: number) => Promise<void>;\n}\n\nexport function computeBackoffDelay(attempt: number, baseDelayMs: number, maxDelayMs: number): number {\n  return Math.min(maxDelayMs, Math.max(0, baseDelayMs * Math.pow(2, Math.max(0, attempt))));\n}\n\nexport async function withRetry<T>(fn: () => Promise<T>, opts: RetryOptions): Promise<T> {\n  const sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));\n  let lastErr: unknown;\n  for (let i = 0; i <= opts.retries; i++) {\n    if (opts.signal?.aborted) {\n      throw new Error(\"Aborted\");\n    }\n    try {\n      return await fn();\n    } catch (err) {\n      lastErr = err;\n      if (opts.signal?.aborted || i >= opts.retries) {\n        throw lastErr;\n      }\n      await sleep(computeBackoffDelay(i, opts.baseDelayMs, opts.maxDelayMs));\n    }\n  }\n  throw lastErr;\n}\n"
+  }
+}

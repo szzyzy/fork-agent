@@ -1,0 +1,17 @@
+{
+  "id": "15-feature-cli-flag-parser",
+  "category": "feature",
+  "title": "实现轻量 CLI 参数解析器（长短参数、等号与 -- 分隔符）",
+  "goal": "实现 src/cli-parse.ts 中的 parseArgs，支持 --key=val、--key val、布尔开关、-ab 组合短开关及 -- 之后全作位置参数。",
+  "verifyCmds": [
+    "bun test"
+  ],
+  "maxRounds": 4,
+  "files": {
+    "src/cli-parse.ts": "export interface ParsedArgs {\n  flags: Record<string, string | boolean>;\n  positionals: string[];\n}\n\nexport function parseArgs(argv: string[]): ParsedArgs {\n  return { flags: {}, positionals: [...argv] };\n}\n",
+    "tests/cli-parse.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { parseArgs } from \"../src/cli-parse.ts\";\n\ndescribe(\"parseArgs\", () => {\n  test(\"解析长参数、短参数组合与 -- 分隔符\", () => {\n    expect(parseArgs([\"--port=8080\", \"--host\", \"localhost\", \"-vf\", \"run\", \"--\", \"--raw\"])).toEqual({\n      flags: { port: \"8080\", host: \"localhost\", v: true, f: true },\n      positionals: [\"run\", \"--raw\"],\n    });\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/cli-parse.ts": "export interface ParsedArgs {\n  flags: Record<string, string | boolean>;\n  positionals: string[];\n}\n\nexport function parseArgs(argv: string[]): ParsedArgs {\n  const flags: Record<string, string | boolean> = {};\n  const positionals: string[] = [];\n  for (let i = 0; i < argv.length; i++) {\n    const tok = argv[i]!;\n    if (tok === \"--\") {\n      positionals.push(...argv.slice(i + 1));\n      break;\n    }\n    if (tok.startsWith(\"--\")) {\n      const eq = tok.indexOf(\"=\");\n      if (eq !== -1) {\n        flags[tok.slice(2, eq)] = tok.slice(eq + 1);\n      } else {\n        const key = tok.slice(2);\n        const next = argv[i + 1];\n        if (next !== undefined && !next.startsWith(\"-\")) {\n          flags[key] = next;\n          i++;\n        } else {\n          flags[key] = true;\n        }\n      }\n      continue;\n    }\n    if (tok.startsWith(\"-\") && tok.length > 1) {\n      for (const ch of tok.slice(1)) flags[ch] = true;\n      continue;\n    }\n    positionals.push(tok);\n  }\n  return { flags, positionals };\n}\n"
+  }
+}

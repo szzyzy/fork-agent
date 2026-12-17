@@ -1,0 +1,17 @@
+{
+  "id": "13-feature-dag-toposort",
+  "category": "feature",
+  "title": "实现带环检测与字典序确定性输出的 Kahn 拓扑排序",
+  "goal": "实现 src/topo.ts 中的 topoSort(nodes, edges)，存在环时抛出包含 cycle 的错误，无环时同层按字典序输出。",
+  "verifyCmds": [
+    "bun test"
+  ],
+  "maxRounds": 4,
+  "files": {
+    "src/topo.ts": "export function topoSort(nodes: string[], edges: Array<[string, string]>): string[] {\n  return [...nodes];\n}\n",
+    "tests/topo.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { topoSort } from \"../src/topo.ts\";\n\ndescribe(\"topoSort\", () => {\n  test(\"按依赖顺序输出且同层字典序确定\", () => {\n    expect(topoSort([\"c\", \"b\", \"a\", \"d\"], [[\"a\", \"c\"], [\"b\", \"c\"], [\"c\", \"d\"]])).toEqual([\"a\", \"b\", \"c\", \"d\"]);\n  });\n  test(\"存在有向环时抛错\", () => {\n    expect(() => topoSort([\"a\", \"b\"], [[\"a\", \"b\"], [\"b\", \"a\"]])).toThrow(/cycle/i);\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/topo.ts": "export function topoSort(nodes: string[], edges: Array<[string, string]>): string[] {\n  const inDeg = new Map<string, number>();\n  const adj = new Map<string, string[]>();\n  for (const n of nodes) {\n    inDeg.set(n, 0);\n    adj.set(n, []);\n  }\n  for (const [u, v] of edges) {\n    adj.get(u)?.push(v);\n    inDeg.set(v, (inDeg.get(v) ?? 0) + 1);\n  }\n  const ready = [...inDeg.entries()].filter(([, d]) => d === 0).map(([n]) => n).sort();\n  const out: string[] = [];\n  while (ready.length > 0) {\n    const cur = ready.shift()!;\n    out.push(cur);\n    for (const nxt of adj.get(cur) ?? []) {\n      const nd = (inDeg.get(nxt) ?? 1) - 1;\n      inDeg.set(nxt, nd);\n      if (nd === 0) {\n        ready.push(nxt);\n        ready.sort();\n      }\n    }\n  }\n  if (out.length !== inDeg.size) {\n    throw new Error(\"Detected cycle in DAG\");\n  }\n  return out;\n}\n"
+  }
+}

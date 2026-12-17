@@ -1,0 +1,17 @@
+{
+  "id": "29-data-event-emitter",
+  "category": "feature",
+  "title": "实现支持 once、off 与通配符 * 的轻量事件总线",
+  "goal": "实现 src/emitter.ts 中的 EventBus，支持 on/once/off/emit 与 * 通配监听器，且在 emit 期间取消订阅不会跳过其他监听器。",
+  "verifyCmds": [
+    "bun test"
+  ],
+  "maxRounds": 4,
+  "files": {
+    "src/emitter.ts": "type Listener = (payload: unknown, event: string) => void;\n\nexport class EventBus {\n  on(_event: string, _fn: Listener): () => void { return () => {}; }\n  once(_event: string, _fn: Listener): () => void { return () => {}; }\n  off(_event: string, _fn: Listener): void {}\n  emit(_event: string, _payload?: unknown): void {}\n}\n",
+    "tests/emitter.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { EventBus } from \"../src/emitter.ts\";\n\ndescribe(\"EventBus\", () => {\n  test(\"支持 once、通配 * 与 emit 期间安全移除监听器\", () => {\n    const bus = new EventBus();\n    const log: string[] = [];\n    bus.once(\"ping\", (p) => log.push(\"once:\" + String(p)));\n    bus.on(\"ping\", (p) => log.push(\"on:\" + String(p)));\n    bus.on(\"*\", (p, ev) => log.push(\"*:\" + ev + \":\" + String(p)));\n    bus.emit(\"ping\", 1);\n    bus.emit(\"ping\", 2);\n    expect(log).toEqual([\"once:1\", \"on:1\", \"*:ping:1\", \"on:2\", \"*:ping:2\"]);\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/emitter.ts": "type Listener = (payload: unknown, event: string) => void;\n\nexport class EventBus {\n  private map = new Map<string, Set<Listener>>();\n\n  on(event: string, fn: Listener): () => void {\n    let set = this.map.get(event);\n    if (!set) {\n      set = new Set();\n      this.map.set(event, set);\n    }\n    set.add(fn);\n    return () => this.off(event, fn);\n  }\n\n  once(event: string, fn: Listener): () => void {\n    const wrapper: Listener = (payload, ev) => {\n      this.off(event, wrapper);\n      fn(payload, ev);\n    };\n    return this.on(event, wrapper);\n  }\n\n  off(event: string, fn: Listener): void {\n    this.map.get(event)?.delete(fn);\n  }\n\n  emit(event: string, payload?: unknown): void {\n    const direct = [...(this.map.get(event) ?? [])];\n    for (const fn of direct) fn(payload, event);\n    if (event !== \"*\") {\n      const wild = [...(this.map.get(\"*\") ?? [])];\n      for (const fn of wild) fn(payload, event);\n    }\n  }\n}\n"
+  }
+}

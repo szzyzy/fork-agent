@@ -1,0 +1,17 @@
+{
+  "id": "28-async-singleflight",
+  "category": "feature",
+  "title": "实现 Singleflight 并发同键请求合并器",
+  "goal": "实现 src/singleflight.ts 中的 Singleflight.do(key, fn)，并发同 key 仅执行 1 次并共享结果，完成后释放槽位允许后续刷新。",
+  "verifyCmds": [
+    "bun test"
+  ],
+  "maxRounds": 4,
+  "files": {
+    "src/singleflight.ts": "export class Singleflight {\n  async do<T>(_key: string, fn: () => Promise<T>): Promise<T> {\n    return fn();\n  }\n}\n",
+    "tests/singleflight.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { Singleflight } from \"../src/singleflight.ts\";\n\ndescribe(\"Singleflight\", () => {\n  test(\"并发同键只执行一次，结束后新请求重新执行\", async () => {\n    const sf = new Singleflight();\n    let runs = 0;\n    const work = async () => {\n      runs++;\n      await Bun.sleep(20);\n      return runs;\n    };\n    const [r1, r2, r3] = await Promise.all([\n      sf.do(\"k1\", work),\n      sf.do(\"k1\", work),\n      sf.do(\"k1\", work),\n    ]);\n    expect([r1, r2, r3]).toEqual([1, 1, 1]);\n    expect(runs).toBe(1);\n\n    const r4 = await sf.do(\"k1\", work);\n    expect(r4).toBe(2);\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/singleflight.ts": "export class Singleflight {\n  private inflight = new Map<string, Promise<unknown>>();\n\n  async do<T>(key: string, fn: () => Promise<T>): Promise<T> {\n    const existing = this.inflight.get(key);\n    if (existing) return existing as Promise<T>;\n    const p = Promise.resolve().then(fn).finally(() => {\n      this.inflight.delete(key);\n    });\n    this.inflight.set(key, p);\n    return p;\n  }\n}\n"
+  }
+}

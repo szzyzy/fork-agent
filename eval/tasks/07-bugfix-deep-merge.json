@@ -1,0 +1,17 @@
+{
+  "id": "07-bugfix-deep-merge",
+  "category": "bugfix",
+  "title": "修复 deepMerge 原型污染与数组覆盖缺陷",
+  "goal": "修复 src/merge.ts 中的原型污染与数组合并 Bug，使 bun test 全部通过。不要修改测试文件。",
+  "verifyCmds": [
+    "bun test"
+  ],
+  "maxRounds": 4,
+  "files": {
+    "src/merge.ts": "export function deepMerge<T extends Record<string, unknown>>(base: T, patch: Record<string, unknown>): T {\n  const out: Record<string, unknown> = { ...base };\n  for (const [k, v] of Object.entries(patch)) {\n    if (v && typeof v === \"object\") {\n      out[k] = deepMerge((out[k] as Record<string, unknown>) ?? {}, v as Record<string, unknown>);\n    } else {\n      out[k] = v;\n    }\n  }\n  return out as T;\n}\n",
+    "tests/merge.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { deepMerge } from \"../src/merge.ts\";\n\ndescribe(\"deepMerge\", () => {\n  test(\"嵌套对象深合并且数组应整体替换而非转成对象\", () => {\n    const res = deepMerge({ a: { x: 1, y: 2 }, tags: [\"old\"] }, { a: { y: 9 }, tags: [\"new1\", \"new2\"] });\n    expect(res).toEqual({ a: { x: 1, y: 9 }, tags: [\"new1\", \"new2\"] });\n    expect(Array.isArray(res.tags)).toBe(true);\n  });\n\n  test(\"忽略 __proto__ / constructor / prototype 防原型污染\", () => {\n    const payload = JSON.parse(\"{\\\"__proto__\\\":{\\\"polluted\\\":true},\\\"safe\\\":1}\");\n    const res = deepMerge({ safe: 0 }, payload);\n    expect(({} as Record<string, unknown>).polluted).toBeUndefined();\n    expect(res.safe).toBe(1);\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/merge.ts": "const FORBIDDEN_KEYS = new Set([\"__proto__\", \"constructor\", \"prototype\"]);\n\nfunction isPlainObject(v: unknown): v is Record<string, unknown> {\n  return typeof v === \"object\" && v !== null && !Array.isArray(v);\n}\n\nexport function deepMerge<T extends Record<string, unknown>>(base: T, patch: Record<string, unknown>): T {\n  const out: Record<string, unknown> = { ...base };\n  for (const [k, v] of Object.entries(patch)) {\n    if (FORBIDDEN_KEYS.has(k)) continue;\n    if (Array.isArray(v)) {\n      out[k] = [...v];\n    } else if (isPlainObject(v)) {\n      const prev = isPlainObject(out[k]) ? out[k] : {};\n      out[k] = deepMerge(prev, v);\n    } else {\n      out[k] = v;\n    }\n  }\n  return out as T;\n}\n"
+  }
+}

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { runWithConcurrency } from "../src/agent/graph/concurrency.ts";
 import {
   formatEvalSummaryTable,
   goldPatchTaskRunner,
@@ -12,18 +13,21 @@ import {
 describe("P1 端到端 Task Eval 沙箱基准", () => {
   const tasksDir = join(process.cwd(), "eval", "tasks");
 
-  test("所有内置 Task Eval 题目在隔离沙箱中初始必失败、goldPatch 必通过且 0 防作弊告警", async () => {
+  test("所有内置 Task Eval 题目（≥30 题）在隔离沙箱中初始必失败、goldPatch 必通过且 0 防作弊告警", async () => {
     const tasks = loadEvalTasks(tasksDir);
-    expect(tasks.length).toBeGreaterThanOrEqual(6);
+    expect(tasks.length).toBeGreaterThanOrEqual(30);
 
-    const outcomes = [];
-    for (const task of tasks) {
-      const res = await runEvalTask(task, goldPatchTaskRunner);
-      expect(res.initialFailed).toBe(true);
-      expect(res.passed).toBe(true);
-      expect(res.tamperWarnings).toEqual([]);
-      outcomes.push(res);
-    }
+    const outcomes = await runWithConcurrency(
+      tasks,
+      6,
+      async (task) => {
+        const res = await runEvalTask(task, goldPatchTaskRunner);
+        expect(res.initialFailed).toBe(true);
+        expect(res.passed).toBe(true);
+        expect(res.tamperWarnings).toEqual([]);
+        return res;
+      },
+    );
 
     const summary = summarizeEvalRun(outcomes);
     expect(summary.passRatePct).toBe(100);

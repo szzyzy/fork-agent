@@ -1,0 +1,17 @@
+{
+  "id": "12-bugfix-ttl-cache",
+  "category": "bugfix",
+  "title": "修复 TTL 缓存在 has/size 中的过期清理漏洞",
+  "goal": "修复 src/ttl-cache.ts，使过期条目在 get/has/size 时均被正确判定为过期并清理。",
+  "verifyCmds": [
+    "bun test"
+  ],
+  "maxRounds": 4,
+  "files": {
+    "src/ttl-cache.ts": "export class TtlCache<K, V> {\n  private map = new Map<K, { value: V; expiresAt: number }>();\n  constructor(private readonly now: () => number = Date.now) {}\n\n  set(key: K, value: V, ttlMs: number): void {\n    this.map.set(key, { value, expiresAt: this.now() + ttlMs });\n  }\n\n  get(key: K): V | undefined {\n    const entry = this.map.get(key);\n    if (!entry) return undefined;\n    if (this.now() >= entry.expiresAt) {\n      this.map.delete(key);\n      return undefined;\n    }\n    return entry.value;\n  }\n\n  has(key: K): boolean {\n    return this.map.has(key);\n  }\n\n  size(): number {\n    return this.map.size;\n  }\n}\n",
+    "tests/ttl-cache.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { TtlCache } from \"../src/ttl-cache.ts\";\n\ndescribe(\"TtlCache\", () => {\n  test(\"过期条目在 has() 和 size() 中不计入存活\", () => {\n    let t = 1000;\n    const cache = new TtlCache<string, number>(() => t);\n    cache.set(\"a\", 1, 50);\n    cache.set(\"b\", 2, 200);\n    expect(cache.has(\"a\")).toBe(true);\n    expect(cache.size()).toBe(2);\n    t = 1060;\n    expect(cache.has(\"a\")).toBe(false);\n    expect(cache.size()).toBe(1);\n    expect(cache.get(\"b\")).toBe(2);\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/ttl-cache.ts": "export class TtlCache<K, V> {\n  private map = new Map<K, { value: V; expiresAt: number }>();\n  constructor(private readonly now: () => number = Date.now) {}\n\n  private purgeExpired(): void {\n    const cur = this.now();\n    for (const [k, entry] of this.map.entries()) {\n      if (cur >= entry.expiresAt) this.map.delete(k);\n    }\n  }\n\n  set(key: K, value: V, ttlMs: number): void {\n    if (ttlMs <= 0) {\n      this.map.delete(key);\n      return;\n    }\n    this.map.set(key, { value, expiresAt: this.now() + ttlMs });\n  }\n\n  get(key: K): V | undefined {\n    const entry = this.map.get(key);\n    if (!entry) return undefined;\n    if (this.now() >= entry.expiresAt) {\n      this.map.delete(key);\n      return undefined;\n    }\n    return entry.value;\n  }\n\n  has(key: K): boolean {\n    const entry = this.map.get(key);\n    if (!entry) return false;\n    if (this.now() >= entry.expiresAt) {\n      this.map.delete(key);\n      return false;\n    }\n    return true;\n  }\n\n  size(): number {\n    this.purgeExpired();\n    return this.map.size;\n  }\n}\n"
+  }
+}

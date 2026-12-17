@@ -1,0 +1,17 @@
+{
+  "id": "17-feature-diff-summary",
+  "category": "feature",
+  "title": "实现行级 LCS Diff 统计与变更行输出",
+  "goal": "实现 src/line-diff.ts 中的 diffLines，返回每行的 +/-/空格 标记与增删统计。",
+  "verifyCmds": [
+    "bun test"
+  ],
+  "maxRounds": 4,
+  "files": {
+    "src/line-diff.ts": "export interface DiffOp {\n  type: \"equal\" | \"add\" | \"del\";\n  line: string;\n}\n\nexport function diffLines(before: string, after: string): { ops: DiffOp[]; added: number; removed: number } {\n  return { ops: [], added: 0, removed: 0 };\n}\n",
+    "tests/line-diff.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { diffLines } from \"../src/line-diff.ts\";\n\ndescribe(\"diffLines\", () => {\n  test(\"精确识别保留、删除与新增行\", () => {\n    const res = diffLines(\"a\\nb\\nc\", \"a\\nx\\nc\\nd\");\n    expect(res.added).toBe(2);\n    expect(res.removed).toBe(1);\n    expect(res.ops).toEqual([\n      { type: \"equal\", line: \"a\" },\n      { type: \"del\", line: \"b\" },\n      { type: \"add\", line: \"x\" },\n      { type: \"equal\", line: \"c\" },\n      { type: \"add\", line: \"d\" },\n    ]);\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/line-diff.ts": "export interface DiffOp {\n  type: \"equal\" | \"add\" | \"del\";\n  line: string;\n}\n\nexport function diffLines(before: string, after: string): { ops: DiffOp[]; added: number; removed: number } {\n  const a = before ? before.split(\"\\n\") : [];\n  const b = after ? after.split(\"\\n\") : [];\n  const n = a.length;\n  const m = b.length;\n  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));\n  for (let i = n - 1; i >= 0; i--) {\n    for (let j = m - 1; j >= 0; j--) {\n      dp[i]![j] = a[i] === b[j] ? dp[i + 1]![j + 1]! + 1 : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);\n    }\n  }\n  const ops: DiffOp[] = [];\n  let i = 0, j = 0, added = 0, removed = 0;\n  while (i < n && j < m) {\n    if (a[i] === b[j]) {\n      ops.push({ type: \"equal\", line: a[i]! });\n      i++; j++;\n    } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {\n      ops.push({ type: \"del\", line: a[i]! });\n      removed++; i++;\n    } else {\n      ops.push({ type: \"add\", line: b[j]! });\n      added++; j++;\n    }\n  }\n  while (i < n) { ops.push({ type: \"del\", line: a[i++]! }); removed++; }\n  while (j < m) { ops.push({ type: \"add\", line: b[j++]! }); added++; }\n  return { ops, added, removed };\n}\n"
+  }
+}

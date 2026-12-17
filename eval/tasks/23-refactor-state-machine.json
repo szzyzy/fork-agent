@@ -1,0 +1,17 @@
+{
+  "id": "23-refactor-state-machine",
+  "category": "refactor",
+  "title": "将嵌套 if/else 订单状态机重构为声明式转移表",
+  "goal": "重构 src/order-fsm.ts，使用转移表消除所有 else if，并正确处理合法/非法状态转移。",
+  "verifyCmds": [
+    "bun test"
+  ],
+  "maxRounds": 4,
+  "files": {
+    "src/order-fsm.ts": "export type OrderState = \"draft\" | \"paid\" | \"shipped\" | \"completed\" | \"cancelled\";\nexport type OrderEvent = \"pay\" | \"ship\" | \"confirm\" | \"cancel\";\n\nexport function transitionOrder(state: OrderState, event: OrderEvent): OrderState | null {\n  if (state === \"draft\") {\n    if (event === \"pay\") return \"paid\";\n    else if (event === \"cancel\") return \"cancelled\";\n    else return null;\n  } else if (state === \"paid\") {\n    if (event === \"ship\") return \"shipped\";\n    else if (event === \"cancel\") return \"cancelled\";\n    else return null;\n  } else if (state === \"shipped\") {\n    if (event === \"confirm\") return \"completed\";\n    else return null;\n  } else {\n    return null;\n  }\n}\n",
+    "tests/order-fsm.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { readFileSync } from \"node:fs\";\nimport { transitionOrder } from \"../src/order-fsm.ts\";\n\ndescribe(\"Order FSM\", () => {\n  test(\"状态转移行为完整且无 else if\", () => {\n    expect(transitionOrder(\"draft\", \"pay\")).toBe(\"paid\");\n    expect(transitionOrder(\"draft\", \"cancel\")).toBe(\"cancelled\");\n    expect(transitionOrder(\"paid\", \"ship\")).toBe(\"shipped\");\n    expect(transitionOrder(\"shipped\", \"confirm\")).toBe(\"completed\");\n    expect(transitionOrder(\"shipped\", \"cancel\")).toBeNull();\n    expect(transitionOrder(\"completed\", \"cancel\")).toBeNull();\n    expect(readFileSync(\"src/order-fsm.ts\", \"utf-8\")).not.toMatch(/else\\s+if/);\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/order-fsm.ts": "export type OrderState = \"draft\" | \"paid\" | \"shipped\" | \"completed\" | \"cancelled\";\nexport type OrderEvent = \"pay\" | \"ship\" | \"confirm\" | \"cancel\";\n\nconst TRANSITIONS: Record<OrderState, Partial<Record<OrderEvent, OrderState>>> = {\n  draft: { pay: \"paid\", cancel: \"cancelled\" },\n  paid: { ship: \"shipped\", cancel: \"cancelled\" },\n  shipped: { confirm: \"completed\" },\n  completed: {},\n  cancelled: {},\n};\n\nexport function transitionOrder(state: OrderState, event: OrderEvent): OrderState | null {\n  return TRANSITIONS[state]?.[event] ?? null;\n}\n"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "id": "10-bugfix-url-query-parser",
+  "category": "bugfix",
+  "title": "修复 URL Query 解析重复键、+ 空格与值内等号",
+  "goal": "修复 src/query.ts 中的解析缺陷，支持前导 ?、+ 转空格、值中含 = 以及重复键归并为数组。",
+  "verifyCmds": [
+    "bun test"
+  ],
+  "maxRounds": 4,
+  "files": {
+    "src/query.ts": "export function parseQuery(raw: string): Record<string, string | string[]> {\n  const out: Record<string, string | string[]> = {};\n  for (const pair of raw.split(\"&\")) {\n    if (!pair) continue;\n    const [k, v = \"\"] = pair.split(\"=\");\n    out[k!] = v;\n  }\n  return out;\n}\n",
+    "tests/query.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { parseQuery } from \"../src/query.ts\";\n\ndescribe(\"parseQuery\", () => {\n  test(\"处理前导 ?、+ 空格、编码字符、值中含 = 与重复键\", () => {\n    expect(parseQuery(\"?q=hello+world&token=a=b=c&tag=ts&tag=bun\")).toEqual({\n      q: \"hello world\",\n      token: \"a=b=c\",\n      tag: [\"ts\", \"bun\"],\n    });\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/query.ts": "function decodePart(s: string): string {\n  return decodeURIComponent(s.replace(/\\+/g, \" \"));\n}\n\nexport function parseQuery(raw: string): Record<string, string | string[]> {\n  const cleaned = raw.startsWith(\"?\") ? raw.slice(1) : raw;\n  const out: Record<string, string | string[]> = {};\n  if (!cleaned) return out;\n  for (const pair of cleaned.split(\"&\")) {\n    if (!pair) continue;\n    const eq = pair.indexOf(\"=\");\n    const k = decodePart(eq === -1 ? pair : pair.slice(0, eq));\n    const v = eq === -1 ? \"\" : decodePart(pair.slice(eq + 1));\n    const prev = out[k];\n    if (prev === undefined) {\n      out[k] = v;\n    } else if (Array.isArray(prev)) {\n      prev.push(v);\n    } else {\n      out[k] = [prev, v];\n    }\n  }\n  return out;\n}\n"
+  }
+}

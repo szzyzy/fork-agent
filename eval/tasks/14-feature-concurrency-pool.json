@@ -1,0 +1,17 @@
+{
+  "id": "14-feature-concurrency-pool",
+  "category": "feature",
+  "title": "实现有界并发池 mapWithConcurrency",
+  "goal": "实现 src/pool.ts 的 mapWithConcurrency，严格限制并发度且保持输出数组顺序与输入一致。",
+  "verifyCmds": [
+    "bun test"
+  ],
+  "maxRounds": 4,
+  "files": {
+    "src/pool.ts": "export async function mapWithConcurrency<T, R>(\n  items: T[],\n  limit: number,\n  worker: (item: T, index: number) => Promise<R>,\n): Promise<R[]> {\n  return Promise.all(items.map(worker));\n}\n",
+    "tests/pool.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { mapWithConcurrency } from \"../src/pool.ts\";\n\ndescribe(\"mapWithConcurrency\", () => {\n  test(\"并发度不超上限且保持输入顺序\", async () => {\n    let active = 0;\n    let peak = 0;\n    const out = await mapWithConcurrency([30, 10, 20, 5, 15], 2, async (ms, idx) => {\n      active++;\n      peak = Math.max(peak, active);\n      await Bun.sleep(ms);\n      active--;\n      return idx * 100 + ms;\n    });\n    expect(peak).toBeLessThanOrEqual(2);\n    expect(out).toEqual([30, 110, 220, 305, 415]);\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/pool.ts": "export async function mapWithConcurrency<T, R>(\n  items: T[],\n  limit: number,\n  worker: (item: T, index: number) => Promise<R>,\n): Promise<R[]> {\n  if (items.length === 0) return [];\n  const cap = Math.max(1, Math.min(items.length, Math.floor(limit) || 1));\n  const results = new Array<R>(items.length);\n  let next = 0;\n  const run = async () => {\n    while (next < items.length) {\n      const idx = next++;\n      results[idx] = await worker(items[idx]!, idx);\n    }\n  };\n  await Promise.all(Array.from({ length: cap }, () => run()));\n  return results;\n}\n"
+  }
+}

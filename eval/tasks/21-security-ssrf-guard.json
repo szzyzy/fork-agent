@@ -1,0 +1,17 @@
+{
+  "id": "21-security-ssrf-guard",
+  "category": "security",
+  "title": "实现出站 URL 的 SSRF 内网与非法协议拦截器",
+  "goal": "实现 src/ssrf.ts 中的 isSafeExternalUrl，仅允许 http/https，拦截 localhost、127.0.0.0/8、10.0.0.0/8、172.16-31.x、192.168.x、169.254.x 与 ::1。",
+  "verifyCmds": [
+    "bun test"
+  ],
+  "maxRounds": 4,
+  "files": {
+    "src/ssrf.ts": "export function isSafeExternalUrl(rawUrl: string): boolean {\n  try {\n    const u = new URL(rawUrl);\n    return u.protocol === \"http:\" || u.protocol === \"https:\";\n  } catch {\n    return false;\n  }\n}\n",
+    "tests/ssrf.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { isSafeExternalUrl } from \"../src/ssrf.ts\";\n\ndescribe(\"isSafeExternalUrl\", () => {\n  test(\"放行公网 HTTPS，拦截私网、回环、元数据地址与非 HTTP 协议\", () => {\n    expect(isSafeExternalUrl(\"https://example.com/docs\")).toBe(true);\n    expect(isSafeExternalUrl(\"file:///etc/passwd\")).toBe(false);\n    expect(isSafeExternalUrl(\"http://localhost:3000\")).toBe(false);\n    expect(isSafeExternalUrl(\"http://127.0.0.1/admin\")).toBe(false);\n    expect(isSafeExternalUrl(\"http://10.0.0.5/internal\")).toBe(false);\n    expect(isSafeExternalUrl(\"http://172.16.0.1/\")).toBe(false);\n    expect(isSafeExternalUrl(\"http://192.168.1.10/\")).toBe(false);\n    expect(isSafeExternalUrl(\"http://169.254.169.254/latest/meta-data\")).toBe(false);\n    expect(isSafeExternalUrl(\"http://[::1]:8080/\")).toBe(false);\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/ssrf.ts": "function isPrivateIpv4(host: string): boolean {\n  const m = host.match(/^(\\d+)\\.(\\d+)\\.(\\d+)\\.(\\d+)$/);\n  if (!m) return false;\n  const [a, b] = [Number(m[1]), Number(m[2])];\n  if (a === 10 || a === 127 || a === 0) return true;\n  if (a === 169 && b === 254) return true;\n  if (a === 192 && b === 168) return true;\n  if (a === 172 && b >= 16 && b <= 31) return true;\n  return false;\n}\n\nexport function isSafeExternalUrl(rawUrl: string): boolean {\n  try {\n    const u = new URL(rawUrl);\n    if (u.protocol !== \"http:\" && u.protocol !== \"https:\") return false;\n    const host = u.hostname.toLowerCase().replace(/^\\[|\\]$/g, \"\");\n    if (!host || host === \"localhost\" || host.endsWith(\".localhost\") || host === \"::1\") {\n      return false;\n    }\n    if (isPrivateIpv4(host)) return false;\n    return true;\n  } catch {\n    return false;\n  }\n}\n"
+  }
+}

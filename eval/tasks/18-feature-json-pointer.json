@@ -1,0 +1,17 @@
+{
+  "id": "18-feature-json-pointer",
+  "category": "feature",
+  "title": "实现 RFC 6901 JSON Pointer 读取与转义解码",
+  "goal": "实现 src/pointer.ts 中的 getByPointer，支持空指针、数组下标与 ~1(/) / ~0(~) 反转义。",
+  "verifyCmds": [
+    "bun test"
+  ],
+  "maxRounds": 4,
+  "files": {
+    "src/pointer.ts": "export function getByPointer(doc: unknown, pointer: string): unknown {\n  return undefined;\n}\n",
+    "tests/pointer.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { getByPointer } from \"../src/pointer.ts\";\n\ndescribe(\"getByPointer\", () => {\n  test(\"支持对象、数组与 ~1 / ~0 转义键\", () => {\n    const doc = { items: [{ \"a/b\": { \"m~n\": 42 } }] };\n    expect(getByPointer(doc, \"\")).toEqual(doc);\n    expect(getByPointer(doc, \"/items/0/a~1b/m~0n\")).toBe(42);\n    expect(getByPointer(doc, \"/items/9/x\")).toBeUndefined();\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/pointer.ts": "export function getByPointer(doc: unknown, pointer: string): unknown {\n  if (pointer === \"\") return doc;\n  if (!pointer.startsWith(\"/\")) return undefined;\n  const tokens = pointer\n    .slice(1)\n    .split(\"/\")\n    .map((t) => t.replace(/~1/g, \"/\").replace(/~0/g, \"~\"));\n  let cur: unknown = doc;\n  for (const tok of tokens) {\n    if (cur === null || cur === undefined || typeof cur !== \"object\") return undefined;\n    if (Array.isArray(cur)) {\n      const idx = Number(tok);\n      if (!Number.isInteger(idx) || idx < 0 || idx >= cur.length) return undefined;\n      cur = cur[idx];\n    } else {\n      cur = (cur as Record<string, unknown>)[tok];\n    }\n  }\n  return cur;\n}\n"
+  }
+}

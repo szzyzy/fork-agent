@@ -1,0 +1,17 @@
+{
+  "id": "11-bugfix-glob-matcher",
+  "category": "bugfix",
+  "title": "修复简易 Glob 匹配器的 ** 跨目录与正则元字符转义",
+  "goal": "修复 src/glob.ts，正确支持 *、**、? 并转义 . + () 等正则特殊字符。",
+  "verifyCmds": [
+    "bun test"
+  ],
+  "maxRounds": 4,
+  "files": {
+    "src/glob.ts": "export function matchGlob(pattern: string, path: string): boolean {\n  const re = new RegExp(\"^\" + pattern.replace(/\\*/g, \".*\") + \"$\");\n  return re.test(path);\n}\n",
+    "tests/glob.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { matchGlob } from \"../src/glob.ts\";\n\ndescribe(\"matchGlob\", () => {\n  test(\"单星号不跨目录，双星号可跨目录，点号按字面匹配\", () => {\n    expect(matchGlob(\"src/*.ts\", \"src/app.ts\")).toBe(true);\n    expect(matchGlob(\"src/*.ts\", \"src/sub/app.ts\")).toBe(false);\n    expect(matchGlob(\"src/**/*.ts\", \"src/a/b/app.ts\")).toBe(true);\n    expect(matchGlob(\"src/**/*.ts\", \"src/app.ts\")).toBe(true);\n    expect(matchGlob(\"a.b\", \"axb\")).toBe(false);\n    expect(matchGlob(\"a.b\", \"a.b\")).toBe(true);\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/glob.ts": "export function matchGlob(pattern: string, path: string): boolean {\n  let out = \"^\";\n  let i = 0;\n  while (i < pattern.length) {\n    if (pattern.slice(i, i + 3) === \"**/\") {\n      out += \"(?:.*/)?\";\n      i += 3;\n      continue;\n    }\n    if (pattern.slice(i, i + 2) === \"**\") {\n      out += \".*\";\n      i += 2;\n      continue;\n    }\n    const ch = pattern[i]!;\n    if (ch === \"*\") {\n      out += \"[^/]*\";\n    } else if (ch === \"?\") {\n      out += \"[^/]\";\n    } else {\n      out += ch.replace(/[.+^$|()\\[\\]{}\\\\]/g, \"\\\\$&\");\n    }\n    i++;\n  }\n  out += \"$\";\n  return new RegExp(out).test(path);\n}\n"
+  }
+}

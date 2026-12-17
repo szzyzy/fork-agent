@@ -1,0 +1,17 @@
+{
+  "id": "09-bugfix-ring-buffer",
+  "category": "bugfix",
+  "title": "修复环形缓冲区覆盖写顺序与出队边界",
+  "goal": "修复 src/ring.ts 中的环形缓冲区覆盖与顺序输出 Bug，使 bun test 全部通过。",
+  "verifyCmds": [
+    "bun test"
+  ],
+  "maxRounds": 4,
+  "files": {
+    "src/ring.ts": "export class RingBuffer<T> {\n  private buf: Array<T | undefined>;\n  private head = 0;\n  private count = 0;\n\n  constructor(private readonly capacity: number) {\n    this.buf = new Array<T | undefined>(Math.max(1, capacity));\n  }\n\n  push(item: T): void {\n    const idx = (this.head + this.count) % this.capacity;\n    this.buf[idx] = item;\n    if (this.count < this.capacity) {\n      this.count++;\n    }\n  }\n\n  shift(): T | undefined {\n    if (this.count === 0) return undefined;\n    const item = this.buf[this.head];\n    this.head = (this.head + 1) % this.capacity;\n    this.count--;\n    return item;\n  }\n\n  toArray(): T[] {\n    const out: T[] = [];\n    for (let i = 0; i < this.count; i++) {\n      out.push(this.buf[(this.head + i) % this.capacity]!);\n    }\n    return out;\n  }\n}\n",
+    "tests/ring.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { RingBuffer } from \"../src/ring.ts\";\n\ndescribe(\"RingBuffer\", () => {\n  test(\"超出容量时覆盖最老元素并保持 FIFO 顺序\", () => {\n    const rb = new RingBuffer<number>(3);\n    rb.push(1);\n    rb.push(2);\n    rb.push(3);\n    rb.push(4);\n    rb.push(5);\n    expect(rb.toArray()).toEqual([3, 4, 5]);\n    expect(rb.shift()).toBe(3);\n    expect(rb.toArray()).toEqual([4, 5]);\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/ring.ts": "export class RingBuffer<T> {\n  private buf: Array<T | undefined>;\n  private head = 0;\n  private count = 0;\n\n  constructor(private readonly capacity: number) {\n    this.buf = new Array<T | undefined>(Math.max(1, capacity));\n  }\n\n  push(item: T): void {\n    if (this.count < this.capacity) {\n      const idx = (this.head + this.count) % this.capacity;\n      this.buf[idx] = item;\n      this.count++;\n    } else {\n      this.buf[this.head] = item;\n      this.head = (this.head + 1) % this.capacity;\n    }\n  }\n\n  shift(): T | undefined {\n    if (this.count === 0) return undefined;\n    const item = this.buf[this.head];\n    this.buf[this.head] = undefined;\n    this.head = (this.head + 1) % this.capacity;\n    this.count--;\n    return item;\n  }\n\n  toArray(): T[] {\n    const out: T[] = [];\n    for (let i = 0; i < this.count; i++) {\n      out.push(this.buf[(this.head + i) % this.capacity]!);\n    }\n    return out;\n  }\n}\n"
+  }
+}

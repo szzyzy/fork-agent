@@ -1,0 +1,17 @@
+{
+  "id": "22-security-html-sanitizer",
+  "category": "security",
+  "title": "实现防 XSS 的 HTML 实体转义与安全链接净化器",
+  "goal": "实现 src/sanitize.ts 中的 escapeHtml 与 sanitizeHref，拦截 javascript:/data:/vbscript: 危险链接。",
+  "verifyCmds": [
+    "bun test"
+  ],
+  "maxRounds": 4,
+  "files": {
+    "src/sanitize.ts": "export function escapeHtml(s: string): string {\n  return s;\n}\n\nexport function sanitizeHref(url: string): string {\n  return url;\n}\n",
+    "tests/sanitize.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { escapeHtml, sanitizeHref } from \"../src/sanitize.ts\";\n\ndescribe(\"HTML Sanitizer\", () => {\n  test(\"转义 HTML 特殊字符并净化危险协议链接\", () => {\n    expect(escapeHtml(`<img src=\"x\" onerror='alert(1)'> & ok`)).toBe(\n      \"&lt;img src=&quot;x&quot; onerror=&#39;alert(1)&#39;&gt; &amp; ok\",\n    );\n    expect(sanitizeHref(\"https://github.com/a\")).toBe(\"https://github.com/a\");\n    expect(sanitizeHref(\"  JaVaScRiPt:alert(1)\")).toBe(\"#\");\n    expect(sanitizeHref(\"data:text/html,<script>1</script>\")).toBe(\"#\");\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/sanitize.ts": "const HTML_ENTITIES: Record<string, string> = {\n  \"&\": \"&amp;\",\n  \"<\": \"&lt;\",\n  \">\": \"&gt;\",\n  '\"': \"&quot;\",\n  \"'\": \"&#39;\",\n};\n\nexport function escapeHtml(s: string): string {\n  return s.replace(/[&<>\"']/g, (ch) => HTML_ENTITIES[ch] ?? ch);\n}\n\nexport function sanitizeHref(url: string): string {\n  const trimmed = url.trim();\n  const lower = trimmed.toLowerCase();\n  if (lower.startsWith(\"javascript:\") || lower.startsWith(\"data:\") || lower.startsWith(\"vbscript:\")) {\n    return \"#\";\n  }\n  return trimmed || \"#\";\n}\n"
+  }
+}

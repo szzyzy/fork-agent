@@ -1,0 +1,17 @@
+{
+  "id": "30-test-cron-matcher",
+  "category": "test",
+  "title": "实现 5 段标准 Cron 表达式时间匹配器",
+  "goal": "实现 src/cron.ts 中的 matchesCron(expr, date)，支持 *、*/n、a-b、a,b 四种语法（基于 UTC 时间字段）。",
+  "verifyCmds": [
+    "bun test"
+  ],
+  "maxRounds": 4,
+  "files": {
+    "src/cron.ts": "export function matchesCron(_expr: string, _date: Date): boolean {\n  return false;\n}\n",
+    "tests/cron.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { matchesCron } from \"../src/cron.ts\";\n\ndescribe(\"matchesCron\", () => {\n  test(\"匹配通配、步长、范围与枚举列表\", () => {\n    const d = new Date(\"2026-06-15T09:15:00Z\");\n    expect(matchesCron(\"*/15 9-17 * * 1-5\", d)).toBe(true);\n    expect(matchesCron(\"0,15,30 9 15 6 1\", d)).toBe(true);\n    expect(matchesCron(\"*/10 9 * * *\", d)).toBe(false);\n    expect(matchesCron(\"15 10 * * *\", d)).toBe(false);\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/cron.ts": "function matchField(field: string, value: number): boolean {\n  for (const part of field.split(\",\")) {\n    if (part === \"*\") return true;\n    if (part.startsWith(\"*/\")) {\n      const step = Number(part.slice(2));\n      if (step > 0 && value % step === 0) return true;\n      continue;\n    }\n    const dash = part.indexOf(\"-\");\n    if (dash !== -1) {\n      const start = Number(part.slice(0, dash));\n      const end = Number(part.slice(dash + 1));\n      if (value >= start && value <= end) return true;\n      continue;\n    }\n    if (Number(part) === value) return true;\n  }\n  return false;\n}\n\nexport function matchesCron(expr: string, date: Date): boolean {\n  const parts = expr.trim().split(/\\s+/);\n  if (parts.length !== 5) return false;\n  const values = [\n    date.getUTCMinutes(),\n    date.getUTCHours(),\n    date.getUTCDate(),\n    date.getUTCMonth() + 1,\n    date.getUTCDay(),\n  ];\n  return parts.every((field, i) => matchField(field, values[i]!));\n}\n"
+  }
+}

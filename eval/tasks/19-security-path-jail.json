@@ -1,0 +1,17 @@
+{
+  "id": "19-security-path-jail",
+  "category": "security",
+  "title": "修复工作区路径沙箱逃逸与前缀碰撞漏洞",
+  "goal": "修复 src/jail.ts 中的 resolveInJail，拦截 ../ 穿越、空字节注入以及 /app 与 /app2 的前缀碰撞漏洞。",
+  "verifyCmds": [
+    "bun test"
+  ],
+  "maxRounds": 4,
+  "files": {
+    "src/jail.ts": "import { resolve } from \"node:path\";\n\nexport function resolveInJail(root: string, target: string): string {\n  const absRoot = resolve(root);\n  const absTarget = resolve(absRoot, target);\n  if (!absTarget.startsWith(absRoot)) {\n    throw new Error(\"Path escapes root\");\n  }\n  return absTarget;\n}\n",
+    "tests/jail.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { resolveInJail } from \"../src/jail.ts\";\n\ndescribe(\"resolveInJail\", () => {\n  test(\"放行合法子路径，拦截前缀碰撞、穿越与空字节\", () => {\n    expect(resolveInJail(\"/tmp/app\", \"src/index.ts\")).toBe(\"/tmp/app/src/index.ts\");\n    expect(() => resolveInJail(\"/tmp/app\", \"../app2/secret.txt\")).toThrow();\n    expect(() => resolveInJail(\"/tmp/app\", \"a\\0b.txt\")).toThrow();\n    expect(resolveInJail(\"/tmp/app\", \".\")).toBe(\"/tmp/app\");\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/jail.ts": "import { isAbsolute, relative, resolve } from \"node:path\";\n\nexport function resolveInJail(root: string, target: string): string {\n  if (target.includes(\"\\0\")) {\n    throw new Error(\"Null byte in path\");\n  }\n  const absRoot = resolve(root);\n  const absTarget = resolve(absRoot, target);\n  const rel = relative(absRoot, absTarget);\n  if (rel.startsWith(\"..\") || isAbsolute(rel)) {\n    throw new Error(\"Path escapes root\");\n  }\n  return absTarget;\n}\n"
+  }
+}

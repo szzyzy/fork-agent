@@ -1,0 +1,17 @@
+{
+  "id": "25-refactor-strategy-registry",
+  "category": "refactor",
+  "title": "将阶梯折扣 else if 链重构为策略注册表",
+  "goal": "重构 src/pricing.ts，用策略表替代 else if 链，并修正 vip 满 200 折上减 20 的边界。",
+  "verifyCmds": [
+    "bun test"
+  ],
+  "maxRounds": 4,
+  "files": {
+    "src/pricing.ts": "export type Tier = \"guest\" | \"member\" | \"vip\" | \"staff\";\n\nexport function calcPrice(tier: Tier, subtotal: number): number {\n  if (tier === \"guest\") {\n    return subtotal;\n  } else if (tier === \"member\") {\n    return Math.round(subtotal * 0.9);\n  } else if (tier === \"vip\") {\n    return Math.round(subtotal * 0.8);\n  } else if (tier === \"staff\") {\n    return Math.round(subtotal * 0.5);\n  } else {\n    return subtotal;\n  }\n}\n",
+    "tests/pricing.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { readFileSync } from \"node:fs\";\nimport { calcPrice } from \"../src/pricing.ts\";\n\ndescribe(\"策略注册表定价\", () => {\n  test(\"各等级折扣正确（vip 满 200 折后再减 20）且无 else if\", () => {\n    expect(calcPrice(\"guest\", 100)).toBe(100);\n    expect(calcPrice(\"member\", 100)).toBe(90);\n    expect(calcPrice(\"vip\", 100)).toBe(80);\n    expect(calcPrice(\"vip\", 200)).toBe(140);\n    expect(calcPrice(\"staff\", 100)).toBe(50);\n    expect(readFileSync(\"src/pricing.ts\", \"utf-8\")).not.toMatch(/else\\s+if/);\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/pricing.ts": "export type Tier = \"guest\" | \"member\" | \"vip\" | \"staff\";\n\nconst STRATEGIES: Record<Tier, (subtotal: number) => number> = {\n  guest: (s) => s,\n  member: (s) => Math.round(s * 0.9),\n  vip: (s) => Math.max(0, Math.round(s * 0.8) - (s >= 200 ? 20 : 0)),\n  staff: (s) => Math.round(s * 0.5),\n};\n\nexport function calcPrice(tier: Tier, subtotal: number): number {\n  return (STRATEGIES[tier] ?? STRATEGIES.guest)(subtotal);\n}\n"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "id": "24-refactor-multi-file-pipeline",
+  "category": "refactor",
+  "title": "跨文件联动修复：日志解析器与聚合报表格式化器",
+  "goal": "同时修复 src/parser.ts（支持含空格消息体与忽略空行）与 src/report.ts（按级别统计计数），使 bun test 通过。",
+  "verifyCmds": [
+    "bun test"
+  ],
+  "maxRounds": 4,
+  "files": {
+    "src/parser.ts": "export interface LogEntry {\n  level: string;\n  message: string;\n}\n\nexport function parseLogs(raw: string): LogEntry[] {\n  return raw.split(\"\\n\").map((line) => {\n    const [level, message] = line.split(\" \");\n    return { level: level ?? \"\", message: message ?? \"\" };\n  });\n}\n",
+    "src/report.ts": "import { parseLogs } from \"./parser.ts\";\n\nexport function summarizeLogs(raw: string): Record<string, number> {\n  const entries = parseLogs(raw);\n  return { total: entries.length };\n}\n",
+    "tests/pipeline.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { parseLogs } from \"../src/parser.ts\";\nimport { summarizeLogs } from \"../src/report.ts\";\n\ndescribe(\"多文件日志流水线\", () => {\n  test(\"保留完整消息体、跳过空行并按级别聚合计数\", () => {\n    const raw = \"\\nINFO server started on 8080\\nERROR disk full now\\nINFO health ok\\n\";\n    const entries = parseLogs(raw);\n    expect(entries).toEqual([\n      { level: \"INFO\", message: \"server started on 8080\" },\n      { level: \"ERROR\", message: \"disk full now\" },\n      { level: \"INFO\", message: \"health ok\" },\n    ]);\n    expect(summarizeLogs(raw)).toEqual({ INFO: 2, ERROR: 1 });\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/parser.ts": "export interface LogEntry {\n  level: string;\n  message: string;\n}\n\nexport function parseLogs(raw: string): LogEntry[] {\n  const out: LogEntry[] = [];\n  for (const line of raw.split(/\\r?\\n/)) {\n    const trimmed = line.trim();\n    if (!trimmed) continue;\n    const sp = trimmed.indexOf(\" \");\n    if (sp === -1) {\n      out.push({ level: trimmed, message: \"\" });\n    } else {\n      out.push({ level: trimmed.slice(0, sp), message: trimmed.slice(sp + 1).trim() });\n    }\n  }\n  return out;\n}\n",
+    "src/report.ts": "import { parseLogs } from \"./parser.ts\";\n\nexport function summarizeLogs(raw: string): Record<string, number> {\n  const counts: Record<string, number> = {};\n  for (const entry of parseLogs(raw)) {\n    counts[entry.level] = (counts[entry.level] ?? 0) + 1;\n  }\n  return counts;\n}\n"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "id": "16-feature-template-engine",
+  "category": "feature",
+  "title": "实现嵌套路径模板插值与默认值回退",
+  "goal": "实现 src/tpl.ts 中的 renderTemplate，支持 {{a.b.c}} 路径取值与 {{a.b ?? \"fallback\"}} 默认值。",
+  "verifyCmds": [
+    "bun test"
+  ],
+  "maxRounds": 4,
+  "files": {
+    "src/tpl.ts": "export function renderTemplate(tpl: string, data: Record<string, unknown>): string {\n  return tpl;\n}\n",
+    "tests/tpl.test.ts": "import { describe, expect, test } from \"bun:test\";\nimport { renderTemplate } from \"../src/tpl.ts\";\n\ndescribe(\"renderTemplate\", () => {\n  test(\"支持嵌套路径取值、默认值与缺失键空串\", () => {\n    const out = renderTemplate(\n      \"Hi {{ user.name }}, role={{ user.role ?? 'guest' }}, missing={{ none.x }}!\",\n      { user: { name: \"Alice\" } },\n    );\n    expect(out).toBe(\"Hi Alice, role=guest, missing=!\");\n  });\n});\n"
+  },
+  "goldPatch": {
+    "src/tpl.ts": "function resolvePath(data: Record<string, unknown>, path: string): unknown {\n  let cur: unknown = data;\n  for (const part of path.split(\".\")) {\n    if (cur === null || cur === undefined || typeof cur !== \"object\") return undefined;\n    cur = (cur as Record<string, unknown>)[part];\n  }\n  return cur;\n}\n\nexport function renderTemplate(tpl: string, data: Record<string, unknown>): string {\n  return tpl.replace(/\\{\\{\\s*([^}]+?)\\s*\\}\\}/g, (_m, expr: string) => {\n    const parts = expr.split(\"??\").map((s) => s.trim());\n    const val = resolvePath(data, parts[0]!);\n    if (val !== undefined && val !== null) return String(val);\n    if (parts[1] !== undefined) {\n      return parts[1].replace(/^[\"']|[\"']$/g, \"\");\n    }\n    return \"\";\n  });\n}\n"
+  }
+}

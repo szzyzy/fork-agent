@@ -8,6 +8,8 @@
   - **统一只读沙箱与 Ref 溯源契约**：`executeLoopNode` 接入 `SubagentManager` 与只读工具过滤 + `bash` 命令拦截；新增 `HandoffBrief`/`SubagentDigest` 契约、`.forkagent/runs/<runId>/refs/<refId>.json` 完整输出落盘及内置只读回查工具 `inspect_ref`；
   - **零依赖 JSON Schema 校验与声明式断言门禁**：新增 `schema.ts`（支持 `outputSchema` 校验与失败后 `schemaRetries` 轮定向纠错重试）与 `assertions.ts`（`verify.assertions` 支持 `all_upstream_ok`/`min_evidence`/`all_schemas_valid`/`patches_clean` 及自定义 `expr`）；
   - **动态 DAG 扇出（`kind: "fanout"`）**：支持从上游 Planner 输出动态展开子任务 DAG，执行 Kahn 环检测与任务上限门禁，按 `dependsOn` 分波次有界并发执行并汇总 `SubagentDigest[]`；附带示例工作流 `workflows/multi-agent-audit.yml`。
+- **Eval 端到端沙箱回归基准扩充至 30 题**（`eval/tasks/07-*.json` ~ `30-*.json`、`tests/task-eval-harness.test.ts`）：
+  - 在原有 6 题基础上新增 24 道覆盖 Bugfix、特性实现、安全防护（路径沙箱/密钥脱敏/SSRF/XSS）、多文件与表驱动重构、异步并发（Debounce/Singleflight/EventBus）及 Cron 匹配的隔离沙箱基准题，全量 30 题均通过「初始必失败 + `goldPatch` 100% 通过 + 0 防作弊告警」验收。
 
 ### 优化
 - **大文件模块化拆分与全仓文件体量棘轮门禁**（`src/cli/commands/{types,candidates,specs-core,specs-general,specs-ops,path-completion}.ts`、`src/cli/prompt-input/{tokens,keys,render,non-tty}.ts`、`src/config/{types,yaml-loader}.ts`、`src/rpc/web-ui/{styles,template,client-core,client-app}.ts`、`tests/code-quality.test.ts`）：
