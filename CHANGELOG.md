@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### 修复
+- **发布流水线与 Windows 跨平台兼容性修复**（`.github/workflows/release.yml`、`src/snapshot/fs-store.ts`、`src/agent/skills.ts`、`src/tools/builtin.ts`、`src/cli/clipboard.ts`、`tests/{snapshot,graph-engine,updater,task-eval-harness}.test.ts`）：
+  - 将 `.github/workflows/release.yml` 中已停用的 `macos-14` runner 升级为 `macos-15`（Apple Silicon），解决 `darwin-arm64` 构建 0 秒被取消的问题；
+  - 修复 `FsSnapshotStore` 在 Windows 下以 `/` 拼接前缀导致 `relDirPath` 误返回绝对路径进而拼接非法路径的缺陷，改用 `node:path.relative` + `isAbsolute` 统一处理；
+  - 统一 `discoverSkills` 附带资源路径与内置 `glob`/`grep` 工具输出为 POSIX `/` 分隔符；扩展 `extractImageAttachmentsFromText` 正则兼容 Windows 盘符与反斜杠路径；
+  - 兼容 Windows Git `core.autocrlf` 导致的 `\r\n` 换行符差异与 8.3 短路径（`realpathSync.native`），并放宽端到端 Task Eval 沙箱测试超时至 60s。
+
 ## [0.3.0] - 2026-12-17
 > 涵盖 2026-12-16 至今全部安全沙箱、统一脱敏与可逆 Vault、Graph 编排、小脑中枢、P0-P2 核心算法及 UI/UX 升级。
 

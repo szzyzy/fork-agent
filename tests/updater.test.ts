@@ -93,8 +93,8 @@ describe("自升级系统 (--upgrade / /upgrade)", () => {
         cachePath,
       });
       expect(upgraded.ok).toBe(true);
-      expect(readFileSync(join(clientDir, "app.txt"), "utf-8")).toBe("v2\n");
-      expect(readFileSync(join(clientDir, "local-note.txt"), "utf-8")).toBe(
+      expect(readFileSync(join(clientDir, "app.txt"), "utf-8").replace(/\r\n/g, "\n")).toBe("v2\n");
+      expect(readFileSync(join(clientDir, "local-note.txt"), "utf-8").replace(/\r\n/g, "\n")).toBe(
         "keep-me\n",
       );
 
@@ -102,7 +102,7 @@ describe("自升级系统 (--upgrade / /upgrade)", () => {
       rmSync(join(clientDir, "local-note.txt"));
       const rolled = await rollbackUpgrade({ repoRoot: clientDir, statePath });
       expect(rolled.ok).toBe(true);
-      expect(readFileSync(join(clientDir, "app.txt"), "utf-8")).toBe("v1\n");
+      expect(readFileSync(join(clientDir, "app.txt"), "utf-8").replace(/\r\n/g, "\n")).toBe("v1\n");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

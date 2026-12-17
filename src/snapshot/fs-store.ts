@@ -9,7 +9,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { formatUnifiedPatch } from "../text/diff.ts";
 import {
   fingerprintFiles,
@@ -44,12 +44,16 @@ interface Manifest {
   files: Record<string, ManifestFile>;
 }
 
+function resolveDir(root: string, dirPath: string): string {
+  return isAbsolute(dirPath) ? dirPath : join(root, dirPath);
+}
+
 function manifestPath(root: string, dirPath: string): string {
-  return join(root, dirPath, "manifest.json");
+  return join(resolveDir(root, dirPath), "manifest.json");
 }
 
 function filesDir(root: string, dirPath: string): string {
-  return join(root, dirPath, "files");
+  return join(resolveDir(root, dirPath), "files");
 }
 
 function readManifest(root: string, dirPath: string): Manifest | null {
@@ -139,8 +143,11 @@ export class FsSnapshotStore implements SnapshotStore {
   /** 快照目录相对工作区根的路径（存进 entry.dirPath，跨机器/跨目录依然可定位） */
   private relDirPath(id: string): string {
     const abs = join(this.snapshotDir, id);
-    const prefix = this.root.endsWith("/") ? this.root : `${this.root}/`;
-    return abs.startsWith(prefix) ? abs.slice(prefix.length) : abs;
+    const rel = relative(this.root, abs);
+    if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
+      return rel.replace(/\\/g, "/");
+    }
+    return abs;
   }
 
   async capture(id: string, parent: SnapshotRef | null): Promise<CaptureResult | null> {
@@ -197,7 +204,7 @@ export class FsSnapshotStore implements SnapshotStore {
     }
 
     const relDirPath = this.relDirPath(id);
-    mkdirSync(join(this.root, relDirPath), { recursive: true });
+    mkdirSync(resolveDir(this.root, relDirPath), { recursive: true });
     writeFileSync(
       manifestPath(this.root, relDirPath),
       `${JSON.stringify(manifest, null, 2)}\n`,
@@ -332,7 +339,7 @@ export class FsSnapshotStore implements SnapshotStore {
   dispose(entry: { dirPath?: string }): void {
     if (!entry.dirPath) return;
     try {
-      rmSync(join(this.root, entry.dirPath), { recursive: true, force: true });
+      rmSync(resolveDir(this.root, entry.dirPath), { recursive: true, force: true });
     } catch {
       // 忽略
     }

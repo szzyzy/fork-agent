@@ -58,7 +58,7 @@ describe("SnapshotManager / git 后端", () => {
     const cwd = repo();
     const mgr = new SnapshotManager({ cwd });
     expect(mgr.backend).toBe("git");
-    expect(realpathSync(mgr.workRoot)).toBe(realpathSync(cwd));
+    expect(realpathSync.native(mgr.workRoot)).toBe(realpathSync.native(cwd));
   });
 
   test("惰性捕获：无变化不建点，有变化才建点并正确统计", async () => {
@@ -121,17 +121,17 @@ describe("SnapshotManager / git 后端", () => {
     expect(undo1.applied).toBe(1);
     expect(undo1.target!.id).toBe(s2!.id);
     expect(existsSync(join(cwd, "c.txt"))).toBe(false);
-    expect(readFileSync(join(cwd, "a.txt"), "utf-8")).toBe("v2\n");
+    expect(readFileSync(join(cwd, "a.txt"), "utf-8").replace(/\r\n/g, "\n")).toBe("v2\n");
     expect(mgr.head()!.id).toBe(s2!.id);
 
     const undo2 = await mgr.undo(1);
     expect(undo2.target!.id).not.toBe(s3!.id);
-    expect(readFileSync(join(cwd, "a.txt"), "utf-8")).toBe("hello\n");
+    expect(readFileSync(join(cwd, "a.txt"), "utf-8").replace(/\r\n/g, "\n")).toBe("hello\n");
 
     // 回退不会删除历史快照：仍可用 /restore 救回
     expect(mgr.list().length).toBeGreaterThanOrEqual(3);
     await mgr.restore(s3!.id);
-    expect(readFileSync(join(cwd, "a.txt"), "utf-8")).toBe("v2\n");
+    expect(readFileSync(join(cwd, "a.txt"), "utf-8").replace(/\r\n/g, "\n")).toBe("v2\n");
     expect(existsSync(join(cwd, "c.txt"))).toBe(true);
   });
 
@@ -280,7 +280,7 @@ describe("SnapshotManager / 开关与清理", () => {
     expect(diff.files.map((f) => f.path).sort()).toEqual(["中文说明.md", "新增草稿.md"].sort());
 
     await mgr.undo(1);
-    expect(readFileSync(cnFile, "utf-8")).toBe("第一版中文内容\n");
+    expect(readFileSync(cnFile, "utf-8").replace(/\r\n/g, "\n")).toBe("第一版中文内容\n");
     expect(existsSync(extraCnFile)).toBe(false);
   });
 });

@@ -385,7 +385,7 @@ describe("Graph Engineering 状态机内核（Stage 1–3）", () => {
       expect(mergeRes.ok).toBe(true);
       expect(mergeRes.appliedIds).toEqual(["patch:code"]);
       // 主工作区真实收到隔离分支的改动
-      expect(readFileSync(join(dir, "app.txt"), "utf-8")).toBe("v2-from-worktree\n");
+      expect(readFileSync(join(dir, "app.txt"), "utf-8").replace(/\r\n/g, "\n")).toBe("v2-from-worktree\n");
       // 临时 worktree 已被自动清理，无残留
       expect(existsSync(wt.path)).toBe(false);
       expect(await listSubagentWorktrees(dir)).toEqual([]);

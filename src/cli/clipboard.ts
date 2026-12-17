@@ -90,9 +90,9 @@ export function extractImageAttachmentsFromText(
   const attachments: ImageAttachment[] = [];
   const seen = new Set<string>();
 
-  // 匹配：带引号路径 OR 连续路径（含 `\ ` 转义空格）以常见图片后缀结尾
+  // 匹配：带引号路径 OR 连续路径（含 `\ ` 转义空格，兼容 POSIX 与 Windows 盘符路径）以常见图片后缀结尾
   const pattern =
-    /(?:"([^"\n]+\.(?:png|jpe?g|webp|gif))"|'([^'\n]+\.(?:png|jpe?g|webp|gif))'|((?:~\/|\.\.?\/|\/|[a-zA-Z0-9_.-]+\/)(?:\\ |[^\s"'<>|])+\.(?:png|jpe?g|webp|gif)))/gi;
+    /(?:"([^"\n]+\.(?:png|jpe?g|webp|gif))"|'([^'\n]+\.(?:png|jpe?g|webp|gif))'|((?:~[\\/]|(?:\.\.?|[a-zA-Z0-9_.-]+)[\\/]|[\\/]|[A-Za-z]:[\\/])(?:\\ |[^\s"'<>|])+\.(?:png|jpe?g|webp|gif)))/gi;
 
   let m: RegExpExecArray | null;
   while ((m = pattern.exec(text)) !== null) {

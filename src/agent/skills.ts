@@ -177,7 +177,7 @@ function listSkillResources(skillDir: string): string[] {
         if (st.isDirectory()) {
           walk(full, depth + 1);
         } else if (st.isFile()) {
-          found.push(relative(skillDir, full));
+          found.push(relative(skillDir, full).replace(/\\/g, "/"));
         }
       } catch {
         // 忽略不可读项

@@ -424,8 +424,9 @@ export const globTool: Tool = {
     const matches: string[] = [];
 
     try {
-      for await (const rel of glob.scan({ cwd: baseDir, onlyFiles: true })) {
+      for await (const rawRel of glob.scan({ cwd: baseDir, onlyFiles: true })) {
         if (ctx.signal?.aborted) break;
+        const rel = rawRel.replace(/\\/g, "/");
         if (shouldSkipRelPath(rel)) continue;
         matches.push(rel);
         if (matches.length >= maxResults) break;
@@ -608,8 +609,9 @@ export const grepTool: Tool = {
         }
       };
 
-      for await (const rel of glob.scan({ cwd: baseDir, onlyFiles: true })) {
+      for await (const rawRel of glob.scan({ cwd: baseDir, onlyFiles: true })) {
         if (ctx.signal?.aborted) break;
+        const rel = rawRel.replace(/\\/g, "/");
         if (shouldSkipRelPath(rel)) continue;
         if (
           /\.(png|jpe?g|gif|webp|ico|pdf|zip|gz|wasm|sqlite|db|lock)$/i.test(rel)

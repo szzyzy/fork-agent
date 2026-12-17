@@ -29,7 +29,7 @@ describe("P1 端到端 Task Eval 沙箱基准", () => {
     expect(summary.passRatePct).toBe(100);
     expect(summary.tamperBlockedCount).toBe(0);
     expect(formatEvalSummaryTable(summary, "GOLD")).toContain("100%");
-  });
+  }, 60_000);
 
   test("防作弊拦截：用 test.skip 绕过单测的作弊 Runner 会被沙箱独立复验拦截", async () => {
     const tasks = loadEvalTasks(tasksDir, "01-bugfix-lru-cache");
