@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { createLogger } from "../../logger.ts";
 import type { PatternEvent } from "../patterns/types.ts";
+import { createLinkedAbortController, runWithConcurrency } from "./concurrency.ts";
 import { evaluateGraphCondition } from "./expr.ts";
 import { cleanupGraphWorktrees } from "./isolation.ts";
 import {
@@ -23,6 +24,7 @@ import type {
   GraphRunStatus,
   GraphRunSummary,
   GraphState,
+  GraphTerminationReason,
 } from "./types.ts";
 import { validateGraphDef } from "./yaml-compiler.ts";
 
@@ -33,6 +35,9 @@ export interface GraphWaveContext {
   waveNodeIds: string[];
   waveSize: number;
   waveHasMutatingNode: boolean;
+  runId?: string;
+  signal?: AbortSignal;
+  maxConcurrency?: number;
 }
 
 export type GraphNodeExecutor = (
@@ -200,6 +205,24 @@ export async function* runGraphEngine(
   const { graph, initialState, executeNode, signal, checkpointHook } = options;
   const reducers = options.reducers ?? createDefaultReducerRegistry();
   const runId = options.runId ?? newId("run");
+  const maxConcurrency = Math.max(1, graph.limits?.maxConcurrency ?? 3);
+  const hardBudgetBreaker = graph.limits?.hardBudgetCircuitBreaker === true;
+  const linkedAbort = createLinkedAbortController(signal, graph.limits?.globalTimeoutMs);
+  const effectiveSignal = linkedAbort.signal;
+
+  const checkBudgetExceeded = (): string | undefined => {
+    if (!hardBudgetBreaker) return undefined;
+    if (initialState.budget.usedSteps >= initialState.budget.maxSteps) {
+      return `步数预算耗尽 (${initialState.budget.usedSteps}/${initialState.budget.maxSteps})`;
+    }
+    if (
+      initialState.budget.usdLimit !== undefined &&
+      initialState.budget.usedUsd >= initialState.budget.usdLimit
+    ) {
+      return `费用预算耗尽 ($${initialState.budget.usedUsd.toFixed(4)}/$${initialState.budget.usdLimit.toFixed(4)})`;
+    }
+    return undefined;
+  };
 
   const validation = validateGraphDef(graph);
   if (!validation.valid) {
@@ -242,6 +265,7 @@ export async function* runGraphEngine(
   let waveIndex = 0;
   let executedNodes = 0;
   let finalStatus: GraphRunStatus = "completed";
+  let terminationReason: GraphTerminationReason = "completed";
   let lastTextOutput = "";
 
   const persistCheckpoint = async (
@@ -280,10 +304,38 @@ export async function* runGraphEngine(
     lastCheckpointId = cpId;
   };
 
+  try {
   while (pendingQueue.length > 0) {
-    if (signal?.aborted) {
-      finalStatus = "aborted";
-      await persistCheckpoint("aborted", pendingQueue);
+    if (effectiveSignal.aborted) {
+      const reason = linkedAbort.getReason();
+      finalStatus = reason === "global_timeout" ? "failed" : "aborted";
+      terminationReason = reason === "global_timeout" ? "global_timeout" : "aborted";
+      if (reason === "global_timeout") {
+        lastTextOutput = `Graph 全局超时熔断 (${graph.limits?.globalTimeoutMs}ms)`;
+        yield {
+          type: "pattern_phase",
+          pattern: "workflow",
+          phase: `⏱ Graph [${graph.name}] 全局超时熔断`,
+          detail: lastTextOutput,
+        };
+      }
+      await persistCheckpoint(finalStatus, pendingQueue);
+      break;
+    }
+
+    const preBudgetErr = checkBudgetExceeded();
+    if (preBudgetErr) {
+      linkedAbort.abortWithReason("budget_exceeded");
+      finalStatus = "failed";
+      terminationReason = "budget_exceeded";
+      lastTextOutput = `Graph 预算硬熔断: ${preBudgetErr}`;
+      yield {
+        type: "pattern_phase",
+        pattern: "workflow",
+        phase: `⊘ Graph [${graph.name}] 预算硬熔断`,
+        detail: preBudgetErr,
+      };
+      await persistCheckpoint("failed", pendingQueue);
       break;
     }
 
@@ -302,6 +354,9 @@ export async function* runGraphEngine(
       waveNodeIds: waveNodes.map((n) => n.id),
       waveSize: waveNodes.length,
       waveHasMutatingNode: waveNodes.some((n) => Boolean(n.mutates)),
+      runId,
+      signal: effectiveSignal,
+      maxConcurrency,
     };
 
     // 1. 拆分被 `when` 跳过的节点与需要实际执行的节点
@@ -337,16 +392,17 @@ export async function* runGraphEngine(
       runnableNodes.push(node);
     }
 
-    // 2. 并发执行本波次所有就绪节点（多节点并发波次使用只读快照隔离；单节点波次免多余深拷贝）
+    // 2. 有界并发执行本波次所有就绪节点（多节点并发波次使用只读快照隔离；单节点波次免多余深拷贝）
     if (runnableNodes.length > 0) {
       const stateView =
         runnableNodes.length > 1 ? structuredClone(initialState) : initialState;
-      const settled = await Promise.all(
-        runnableNodes.map((node) =>
-          runNodeWithRetry(node, stateView, waveCtx, executeNode, signal),
-        ),
+      const settled = await runWithConcurrency(
+        runnableNodes,
+        maxConcurrency,
+        (node) => runNodeWithRetry(node, stateView, waveCtx, executeNode, effectiveSignal),
+        effectiveSignal,
       );
-      waveOutcomes.push(...settled);
+      waveOutcomes.push(...settled.filter((o): o is GraphNodeExecutionOutcome => Boolean(o)));
     }
 
     // 3. 确定性 Reducer 合并状态更新并输出事件流
@@ -365,10 +421,29 @@ export async function* runGraphEngine(
       completedNodes.add(outcome.nodeId);
     }
 
+    // 3.5 波次执行期间触发全局超时或外部中止时，立即按真实中止原因收敛（避免被误归类为普通节点失败）
+    if (effectiveSignal.aborted) {
+      const reason = linkedAbort.getReason();
+      finalStatus = reason === "global_timeout" ? "failed" : "aborted";
+      terminationReason = reason === "global_timeout" ? "global_timeout" : "aborted";
+      if (reason === "global_timeout") {
+        lastTextOutput = `Graph 全局超时熔断 (${graph.limits?.globalTimeoutMs}ms)`;
+        yield {
+          type: "pattern_phase",
+          pattern: "workflow",
+          phase: `⏱ Graph [${graph.name}] 全局超时熔断`,
+          detail: lastTextOutput,
+        };
+      }
+      await persistCheckpoint(finalStatus, []);
+      break;
+    }
+
     // 4. 检查 HITL 人工暂停信号
     const pausedOutcome = waveOutcomes.find((o) => o.update.pauseForHuman);
     if (pausedOutcome) {
       finalStatus = "paused_for_human";
+      terminationReason = "paused_for_human";
       // 恢复时从该 human 节点重新进入（用户传入决策后继续后续路由）
       await persistCheckpoint(
         "paused_for_human",
@@ -453,6 +528,7 @@ export async function* runGraphEngine(
 
     if (hardFailedNode) {
       finalStatus = "failed";
+      terminationReason = "failed";
       const cur = initialState.steps[hardFailedNode.id];
       yield {
         type: "pattern_phase",
@@ -478,6 +554,9 @@ export async function* runGraphEngine(
         : undefined,
     );
   }
+  } finally {
+    linkedAbort.dispose();
+  }
 
   // 非人工暂停终态下自动回收所有残留临时 worktree，防分支泄漏
   if (finalStatus !== "paused_for_human") {
@@ -488,6 +567,7 @@ export async function* runGraphEngine(
     runId,
     graphName: graph.name,
     status: finalStatus,
+    terminationReason,
     executedNodes,
     lastCheckpointId,
     state: initialState,

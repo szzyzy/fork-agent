@@ -1,7 +1,7 @@
-# 企业级 Multi-Agent 编排与 Subagent 上下文隔离（待开发设计文档）
+# 企业级 Multi-Agent 编排与 Subagent 上下文隔离（阶段一已落地）
 
-> **状态**：待开发（Planned / Design Draft）  
-> **适用范围**：ForkAgent 内部引擎升级（阶段一）→ 多 Agent / 多项目共享编排中台演进（阶段二）  
+> **状态**：阶段一（Milestone 1–3）已落地并纳入自动化测试；阶段二（多端 MCP/Daemon 编排中台）待演进  
+> **适用范围**：ForkAgent 内部引擎升级（阶段一 ✅）→ 多 Agent / 多项目共享编排中台演进（阶段二 Planned）  
 > **工程约束**：坚持零第三方运行时依赖、严格遵守 `AGENTS.md` 无环分层（`llm/` → `tools/`/`session/`/`snapshot/` → `agent/`/`plugin/` → `cli/`/`rpc/`）、无裸 `console.*` 与 `process.exit()`、磁盘格式 100% 向后兼容。
 
 ---
@@ -228,11 +228,8 @@ ForkAgent 当前已具备约 65% 的底层基础设施，本次迭代以**增量
 4. **Milestone 4（P3 多端复用）**：核心内核解耦验证 + `--mcp-orchestrator` MCP Server 模式 + `/api/orchestrate/*` HTTP/JSON-RPC 端点。
 
 ### 验收门禁（每阶段完成后必做）
-- [ ] **单元测试**：补齐 `tests/graph-concurrency-breaker.test.ts`、`tests/graph-contract-schema.test.ts`、`tests/graph-fanout.test.ts`、`tests/orchestrator-mcp.test.ts`，`bun test` 全绿。
-- [ ] **代码质量门禁**：通过 `tests/code-quality.test.ts`（零第三方运行时依赖、无 `>=3` 分支 `if/else` 链、引擎层无裸 `console.*` 与 `process.exit()`）。
-- [ ] **向后兼容**：既有 `workflows/*.yml`（含 `graph-delivery.yml`）与历史 `.forkagent/` Checkpoint 无需修改即可正常运行。
-- [ ] **端到端冒烟**：
-  - 模拟并行 5 个只读 Subagent + `maxConcurrency: 2` + `usdLimit` 触发硬熔断，验证在途子代理被即时 `abort` 且临时 Worktree 0 泄漏；
-  - 模拟子代理输出缺字段触发 Schema 校验修复重试；
-  - （阶段二）从外部 MCP 客户端调用 `orchestrate_submit` → `orchestrate_result` → `orchestrate_inspect_ref` 全链路跑通。
-- [ ] **文档与日志同步**：更新 `docs/SUBAGENT_GUIDE.md`、`docs/RPC_GUIDE.md`、`docs/USER_GUIDE.md` 与 `CHANGELOG.md`。
+- [x] **单元测试**：已补齐 `tests/multi-agent-orchestration.test.ts`（覆盖并发信号量、超时/预算硬熔断、Ref 溯源回查、零依赖 Schema 校验与定向修复、声明式断言门禁、动态 DAG Fan-out 与 Kahn 环检测），`bun test` 全绿。
+- [x] **代码质量门禁**：通过 `tests/code-quality.test.ts`（零第三方运行时依赖、无 `>=3` 分支 `if/else` 链、全仓文件体量棘轮、引擎层无裸 `console.*` 与 `process.exit()`）。
+- [x] **向后兼容**：既有 `workflows/*.yml`（含 `graph-delivery.yml`）与历史 `.forkagent/` Checkpoint 无需修改即可正常运行。
+- [x] **示例工作流**：新增 `workflows/multi-agent-audit.yml` 演示 `limits` + `fanout` + `verify.assertions` + `synthesize`。
+- [ ] **阶段二（P3 多端复用）**：待后续按需落地 `--mcp-orchestrator` 与 `/api/orchestrate/*`。

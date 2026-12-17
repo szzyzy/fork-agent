@@ -1,8 +1,13 @@
 import { basename } from "node:path";
 import { parseYaml, type YamlValue } from "../../config/yaml.ts";
+import type { GraphVerifyAssertion } from "./assertions.ts";
+import type { HandoffBrief } from "./contract.ts";
+import type { JsonSchemaLite } from "./schema.ts";
 import type {
   GraphDef,
   GraphEdgeDef,
+  GraphExecutionLimits,
+  GraphFanoutNodeConfig,
   GraphHumanNodeConfig,
   GraphLoopNodeConfig,
   GraphNodeDef,
@@ -49,6 +54,7 @@ const VALID_NODE_KINDS = new Set<GraphNodeKind>([
   "llm",
   "gate",
   "loop",
+  "fanout",
   "verify",
   "human",
 ]);
@@ -65,6 +71,7 @@ function inferNodeKind(obj: Record<string, YamlValue>): GraphNodeKind {
   if (VALID_NODE_KINDS.has(raw as GraphNodeKind)) {
     return raw as GraphNodeKind;
   }
+  if (obj.fanout) return "fanout";
   if (obj.loop) return "loop";
   if (obj.verify) return "verify";
   if (obj.human) return "human";
@@ -97,6 +104,59 @@ function parseLoopConfig(obj: Record<string, YamlValue>): GraphLoopNodeConfig | 
   };
 }
 
+function parseVerifyAssertions(raw: YamlValue | undefined): GraphVerifyAssertion[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: GraphVerifyAssertion[] = [];
+  for (const item of raw) {
+    const obj = asObj(item);
+    if (!obj) continue;
+    const name = asStr(obj.name) ?? asStr(obj.builtin) ?? "assertion";
+    const builtin = asStr(obj.builtin) as GraphVerifyAssertion["builtin"];
+    const expr = asRawStr(obj.expr);
+    const params = asObj(obj.params) as Record<string, unknown> | undefined;
+    if (builtin || expr) {
+      out.push({ name, builtin, expr, params });
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function parseFanoutConfig(obj: Record<string, YamlValue>): GraphFanoutNodeConfig | undefined {
+  const raw = asObj(obj.fanout);
+  if (!raw) return undefined;
+  const rawTasks = Array.isArray(raw.tasks)
+    ? (raw.tasks as unknown as HandoffBrief[])
+    : undefined;
+  return {
+    sourceExpr: asStr(raw.source_expr ?? raw.sourceExpr),
+    tasks: rawTasks,
+    maxConcurrency: asPosInt(raw.max_concurrency ?? raw.maxConcurrency, 16),
+    maxTasks: asPosInt(raw.max_tasks ?? raw.maxTasks, 32),
+    profile: asStr(raw.profile),
+    readOnly: raw.read_only !== false && raw.readOnly !== false,
+    outputChannel: asStr(raw.output_channel ?? raw.outputChannel),
+    outputSchema: asObj(raw.output_schema ?? raw.outputSchema) as JsonSchemaLite | undefined,
+  };
+}
+
+function parseLimits(doc: Record<string, YamlValue>): GraphExecutionLimits | undefined {
+  const stateObj = asObj(doc.state);
+  const raw = asObj(doc.limits) ?? asObj(stateObj?.limits);
+  if (!raw) return undefined;
+  const maxConcurrency = asPosInt(raw.max_concurrency ?? raw.maxConcurrency, 32);
+  const globalTimeoutMs = asPosInt(raw.global_timeout_ms ?? raw.globalTimeoutMs);
+  const hardRaw = raw.hard_budget_circuit_breaker ?? raw.hardBudgetCircuitBreaker;
+  const hardBudgetCircuitBreaker = typeof hardRaw === "boolean" ? hardRaw : undefined;
+  if (
+    maxConcurrency === undefined &&
+    globalTimeoutMs === undefined &&
+    hardBudgetCircuitBreaker === undefined
+  ) {
+    return undefined;
+  }
+  return { maxConcurrency, globalTimeoutMs, hardBudgetCircuitBreaker };
+}
+
 function parseVerifyConfig(obj: Record<string, YamlValue>): GraphVerifyNodeConfig | undefined {
   const raw = asObj(obj.verify);
   if (!raw) return undefined;
@@ -105,6 +165,7 @@ function parseVerifyConfig(obj: Record<string, YamlValue>): GraphVerifyNodeConfi
   if (singleCmd && commands.length === 0) commands.push(singleCmd);
   return {
     commands,
+    assertions: parseVerifyAssertions(raw.assertions),
     detectTampering:
       raw.detect_tampering === false || raw.detectTampering === false
         ? false
@@ -135,8 +196,11 @@ function parseSingleNode(
   const kind = inferNodeKind(obj);
   const id = asStr(obj.id) ?? fallbackId;
   const loop = parseLoopConfig(obj);
+  const fanout = parseFanoutConfig(obj);
   const verify = parseVerifyConfig(obj);
   const human = parseHumanConfig(obj);
+  const outputSchema = asObj(obj.output_schema ?? obj.outputSchema) as JsonSchemaLite | undefined;
+  const schemaRetries = asNonNegNum(obj.schema_retries ?? obj.schemaRetries);
   const rawMutates = obj.mutates;
   const inferredMutates =
     typeof rawMutates === "boolean"
@@ -157,8 +221,11 @@ function parseSingleNode(
     fn: asStr(obj.fn),
     fnArgs: asObj(obj.fn_args ?? obj.fnArgs) as Record<string, unknown> | undefined,
     loop,
+    fanout,
     verify,
     human,
+    outputSchema,
+    schemaRetries,
     mutates: inferredMutates,
     isolation: parseIsolation(obj.isolation) ?? loop?.isolation,
     maxVisits: asPosInt(obj.max_visits ?? obj.maxVisits, 20),
@@ -449,6 +516,7 @@ export function compileWorkflowYaml(
     entryNodes: compiled.entryNodes,
     reducers: parseReducers(doc),
     budget: parseBudget(doc),
+    limits: parseLimits(doc),
     triggers: triggers.length > 0 ? triggers : undefined,
   };
 }

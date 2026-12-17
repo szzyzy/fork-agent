@@ -27,7 +27,7 @@ import type { AgentPattern, PatternEvent, PatternRunContext } from "./types.ts";
 
 export interface WorkflowStepDef {
   id: string;
-  type: "tool" | "shell" | "llm" | "gate" | "parallel" | "fn" | "loop" | "verify" | "human";
+  type: "tool" | "shell" | "llm" | "gate" | "parallel" | "fn" | "loop" | "fanout" | "verify" | "human";
   when?: string;
   tool?: string;
   args?: Record<string, YamlValue>;

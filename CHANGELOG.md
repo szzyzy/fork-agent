@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### 新增
+- **多代理确定性编排与上下文隔离引擎（Milestone 1–3 全量落地）**（`src/agent/graph/{concurrency,schema,contract,assertions,fanout,loop-helpers,types,engine,executors,yaml-compiler,index}.ts`、`src/subagent/runner.ts`、`workflows/multi-agent-audit.yml`、`tests/multi-agent-orchestration.test.ts`）：
+  - **并发信号量与全局硬熔断**：新增零依赖 `runWithConcurrency`（统一供 `runGraphEngine` 波次调度、动态 Fan-out 与 `SubagentManager.runParallel` 共用）与 `createLinkedAbortController`，支持 `limits.maxConcurrency`、`limits.globalTimeoutMs` 全局超时与 `limits.hardBudgetCircuitBreaker` 预算硬熔断（精确返回 `terminationReason` 并落盘 Checkpoint）；
+  - **统一只读沙箱与 Ref 溯源契约**：`executeLoopNode` 接入 `SubagentManager` 与只读工具过滤 + `bash` 命令拦截；新增 `HandoffBrief`/`SubagentDigest` 契约、`.forkagent/runs/<runId>/refs/<refId>.json` 完整输出落盘及内置只读回查工具 `inspect_ref`；
+  - **零依赖 JSON Schema 校验与声明式断言门禁**：新增 `schema.ts`（支持 `outputSchema` 校验与失败后 `schemaRetries` 轮定向纠错重试）与 `assertions.ts`（`verify.assertions` 支持 `all_upstream_ok`/`min_evidence`/`all_schemas_valid`/`patches_clean` 及自定义 `expr`）；
+  - **动态 DAG 扇出（`kind: "fanout"`）**：支持从上游 Planner 输出动态展开子任务 DAG，执行 Kahn 环检测与任务上限门禁，按 `dependsOn` 分波次有界并发执行并汇总 `SubagentDigest[]`；附带示例工作流 `workflows/multi-agent-audit.yml`。
+
 ### 优化
 - **大文件模块化拆分与全仓文件体量棘轮门禁**（`src/cli/commands/{types,candidates,specs-core,specs-general,specs-ops,path-completion}.ts`、`src/cli/prompt-input/{tokens,keys,render,non-tty}.ts`、`src/config/{types,yaml-loader}.ts`、`src/rpc/web-ui/{styles,template,client-core,client-app}.ts`、`tests/code-quality.test.ts`）：
   - 将 4 个超千行核心文件按职责拆分为高内聚子模块并保留 100% 向后兼容导出：`src/cli/commands.ts`（2246→409 行）、`src/cli/prompt-input.ts`（1506→818 行）、`src/config.ts`（1418→591 行）、`src/rpc/web-ui.ts`（1377→26 行）；

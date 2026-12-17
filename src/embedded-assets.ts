@@ -52,6 +52,7 @@ import tokyoNightTheme from "../themes/tokyo-night.yml" with { type: "text" };
 
 import ciTriageWorkflow from "../workflows/ci-triage.yml" with { type: "text" };
 import graphDeliveryWorkflow from "../workflows/graph-delivery.yml" with { type: "text" };
+import multiAgentAuditWorkflow from "../workflows/multi-agent-audit.yml" with { type: "text" };
 import prReviewWorkflow from "../workflows/pr-review.yml" with { type: "text" };
 import releaseCheckWorkflow from "../workflows/release-check.yml" with { type: "text" };
 import repoCheckWorkflow from "../workflows/repo-check.yml" with { type: "text" };
@@ -113,6 +114,7 @@ export const EMBEDDED_FILES: Record<string, string> = {
   "themes/nord.yml": nordTheme,
   "workflows/ci-triage.yml": ciTriageWorkflow,
   "workflows/graph-delivery.yml": graphDeliveryWorkflow,
+  "workflows/multi-agent-audit.yml": multiAgentAuditWorkflow,
   "workflows/pr-review.yml": prReviewWorkflow,
   "workflows/release-check.yml": releaseCheckWorkflow,
   "workflows/repo-check.yml": repoCheckWorkflow,

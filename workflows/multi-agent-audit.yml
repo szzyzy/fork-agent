@@ -1,0 +1,53 @@
+name: multi-agent-audit
+description: 确定性多代理动态扇出审计工作流（Planner 拆解 → 有界并发只读扇出 → 断言门禁 → 合成报告）
+triggers:
+  - multi-agent-audit
+  - 多代理审计
+
+state:
+  budget:
+    max_steps: 30
+    usd_limit: 0.50
+
+limits:
+  max_concurrency: 3
+  global_timeout_ms: 300000
+  hard_budget_circuit_breaker: true
+
+nodes:
+  - id: plan
+    kind: llm
+    prompt: |
+      你负责为以下目标拆解 2~4 个互不重叠的只读调研子任务，必须输出严格 JSON 对象 `{"tasks": [{"taskId": "...", "goal": "...", "scopeFiles": [...]}]}`（可带 `dependsOn` 表达依赖，禁止成环）：
+      目标：{{input}}
+
+  - id: fanout_audit
+    kind: fanout
+    depends_on: [plan]
+    fanout:
+      source_expr: steps.plan.output
+      max_concurrency: 3
+      max_tasks: 8
+      profile: researcher
+      read_only: true
+      output_channel: audit_digests
+
+  - id: verify_gate
+    kind: verify
+    depends_on: [fanout_audit]
+    verify:
+      commands: []
+      assertions:
+        - name: all_upstream_ok
+          builtin: all_upstream_ok
+        - name: min_evidence
+          builtin: min_evidence
+          params:
+            min: 2
+
+  - id: synthesize
+    kind: llm
+    depends_on: [verify_gate]
+    prompt: |
+      请基于以下已通过确定性门禁的多代理精简摘要（含 refId 溯源）合成最终结构化审计报告，严禁编造未出现的事实：
+      {{steps.fanout_audit.output}}

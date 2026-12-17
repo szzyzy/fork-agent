@@ -1,8 +1,11 @@
 import type { YamlValue } from "../../config/yaml.ts";
 import type { PatternEvent } from "../patterns/types.ts";
+import type { GraphVerifyAssertion } from "./assertions.ts";
+import type { HandoffBrief } from "./contract.ts";
+import type { JsonSchemaLite } from "./schema.ts";
 
 /**
- * Graph 节点类型：涵盖纯函数、工具、Shell、单次 LLM、门禁、局部 Loop、确定性验证器、人工介入
+ * Graph 节点类型：涵盖纯函数、工具、Shell、单次 LLM、门禁、局部 Loop、动态 Fan-out、确定性验证器、人工介入
  */
 export type GraphNodeKind =
   | "fn"
@@ -11,6 +14,7 @@ export type GraphNodeKind =
   | "llm"
   | "gate"
   | "loop"
+  | "fanout"
   | "verify"
   | "human";
 
@@ -53,6 +57,12 @@ export interface GraphEvidenceItem {
   source: string;
   ok: boolean;
   summary: string;
+  /** 溯源存储 ID（完整轨迹落盘于 .forkagent/runs/<runId>/refs/<refId>.json） */
+  refId?: string;
+  /** 通过 outputSchema 校验后的结构化数据载荷 */
+  structuredData?: Record<string, unknown>;
+  /** 节点配置 outputSchema 时的校验结果 */
+  schemaValid?: boolean;
   data?: unknown;
 }
 
@@ -131,9 +141,39 @@ export interface GraphLoopNodeConfig {
   model?: string;
 }
 
+export interface GraphExecutionLimits {
+  /** 单波次/动态扇出最大并发数（默认 3） */
+  maxConcurrency?: number;
+  /** 整图全局硬超时毫秒数（默认不限制） */
+  globalTimeoutMs?: number;
+  /** 超预算时是否立即熔断中止（默认 true） */
+  hardBudgetCircuitBreaker?: boolean;
+}
+
+export interface GraphFanoutNodeConfig {
+  /** 从上游某节点输出的 JSON 读取 tasks（如 `steps.plan.output`） */
+  sourceExpr?: string;
+  /** 或直接声明静态 HandoffBrief[] 任务列表 */
+  tasks?: HandoffBrief[];
+  /** 动态扇出最大并发数（默认继承 Graph.limits.maxConcurrency 或 3） */
+  maxConcurrency?: number;
+  /** 最大子任务数门禁（默认 12） */
+  maxTasks?: number;
+  /** 默认子代理角色名（默认 researcher） */
+  profile?: string;
+  /** 默认只读模式（默认 true） */
+  readOnly?: boolean;
+  /** 汇总结果写入 state.data 的通道名（默认 `<nodeId>_digests`） */
+  outputChannel?: string;
+  /** 子任务输出统一 Schema 校验 */
+  outputSchema?: JsonSchemaLite;
+}
+
 export interface GraphVerifyNodeConfig {
   /** 待运行的确定性校验命令列表（如 ["bun test"]） */
   commands: string[];
+  /** 基于 GraphState 的声明式确定性断言门禁（无需起 Shell 或 LLM） */
+  assertions?: GraphVerifyAssertion[];
   /** 是否启用测试防作弊扫描（默认 true） */
   detectTampering?: boolean;
   /** 单命令超时毫秒数（默认 120000） */
@@ -172,10 +212,16 @@ export interface GraphNodeDef {
   fnArgs?: Record<string, unknown>;
   /** kind=loop */
   loop?: GraphLoopNodeConfig;
+  /** kind=fanout */
+  fanout?: GraphFanoutNodeConfig;
   /** kind=verify */
   verify?: GraphVerifyNodeConfig;
   /** kind=human */
   human?: GraphHumanNodeConfig;
+  /** 可选：节点输出强类型 JSON Schema 校验 */
+  outputSchema?: JsonSchemaLite;
+  /** Schema 校验失败时的定向修复重试次数（默认 1） */
+  schemaRetries?: number;
   /** 该节点是否可能修改工作区文件（用于并发隔离策略自动判定） */
   mutates?: boolean;
   /** 工作区隔离模式（默认 auto） */
@@ -221,6 +267,8 @@ export interface GraphDef {
     maxSteps?: number;
     usdLimit?: number;
   };
+  /** 并发度、全局超时与预算硬熔断执行限制 */
+  limits?: GraphExecutionLimits;
   /** 声明式触发短语（供路由防误杀与跨状态自动发现，默认隐式包含 name） */
   triggers?: string[];
 }
@@ -270,10 +318,20 @@ export interface GraphCheckpointRecord {
   createdAt: string;
 }
 
+export type GraphTerminationReason =
+  | "completed"
+  | "failed"
+  | "paused_for_human"
+  | "aborted"
+  | "budget_exceeded"
+  | "global_timeout";
+
 export interface GraphRunSummary {
   runId: string;
   graphName: string;
   status: GraphRunStatus;
+  /** 细分终止原因（保持 status 枚举向后兼容的同时精确区分预算熔断与全局超时） */
+  terminationReason?: GraphTerminationReason;
   executedNodes: number;
   lastCheckpointId?: string;
   state: GraphState;

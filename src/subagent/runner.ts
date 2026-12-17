@@ -7,6 +7,7 @@ import type { HookManager } from "../agent/hooks.ts";
 import { TraceRecorder } from "../agent/trace.ts";
 import type { LLMClient, Message } from "../llm/types.ts";
 import { ToolRegistry, type Tool } from "../tools/types.ts";
+import { runWithConcurrency } from "../agent/graph/concurrency.ts";
 import { isCliCommandAvailable, runCliSubagent } from "./cli-backend.ts";
 import {
   getSubagentStorePath,
@@ -633,29 +634,33 @@ export class SubagentManager {
   }
 
   /**
-   * 并行扇出执行多个子代理任务（支持 native 与外部 CLI 混排并发）
+   * 有界并行扇出执行多个子代理任务（支持 native 与外部 CLI 混排并发，共享 runWithConcurrency 信号量）
    */
   async runParallel(
     requests: SubagentRunRequest[],
+    opts?: { maxConcurrency?: number; signal?: AbortSignal },
   ): Promise<SubagentRunResult[]> {
-    const settled = await Promise.allSettled(
-      requests.map((req) => this.run(req)),
+    const limit = opts?.maxConcurrency ?? 3;
+    const results = await runWithConcurrency(
+      requests,
+      limit,
+      async (req): Promise<SubagentRunResult> => {
+        try {
+          return await this.run({ ...req, signal: req.signal ?? opts?.signal });
+        } catch (err) {
+          return {
+            agent: req.agent,
+            backend: this.profiles.get(req.agent)?.backend ?? "native",
+            ok: false,
+            output: "",
+            error: err instanceof Error ? err.message : String(err),
+            durationMs: 0,
+          };
+        }
+      },
+      opts?.signal,
     );
-    return settled.map((item, idx) => {
-      if (item.status === "fulfilled") return item.value;
-      const req = requests[idx]!;
-      return {
-        agent: req.agent,
-        backend: this.profiles.get(req.agent)?.backend ?? "native",
-        ok: false,
-        output: "",
-        error:
-          item.reason instanceof Error
-            ? item.reason.message
-            : String(item.reason),
-        durationMs: 0,
-      };
-    });
+    return results.filter((r): r is SubagentRunResult => Boolean(r));
   }
 
   private resolveModel(spec?: string): string {

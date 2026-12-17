@@ -2,20 +2,29 @@ import { completeText } from "../../llm/complete.ts";
 import { resolveHealthyFastModel } from "../../llm/health.ts";
 import { estimateTokenCostUsd } from "../../llm/pricing.ts";
 import type { Message, ToolCall } from "../../llm/types.ts";
-import { BUILTIN_SUBAGENT_PROFILES } from "../../subagent/runner.ts";
+import { BUILTIN_SUBAGENT_PROFILES, type SubagentManager } from "../../subagent/runner.ts";
 import { runShellCommand } from "../../tools/shell-exec.ts";
 import { captureWorkspaceEvidence, runGoalVerifySuite } from "../goal-verifier.ts";
 import { createHeadlessInteractionPort, type InteractionPort } from "../interaction.ts";
 import { runAgentLoop } from "../loop.ts";
 import type { PatternEvent, PatternRunContext } from "../patterns/types.ts";
+import { evaluateGraphAssertions } from "./assertions.ts";
+import {
+  buildCompactSummary,
+  saveGraphRef,
+  type HandoffBrief,
+} from "./contract.ts";
 import type { GraphWaveContext } from "./engine.ts";
 import {
   evaluateGraphCondition,
   interpolateGraphArgs,
   interpolateGraphTemplate,
 } from "./expr.ts";
+import { executeFanoutTasks } from "./fanout.ts";
 import { acquireWorkspaceIsolation } from "./isolation.ts";
+import { buildScopedLoopTools, validateNodeOutputSchema } from "./loop-helpers.ts";
 import type { GraphFnRegistry } from "./reducers.ts";
+import { extractJsonFromText } from "./schema.ts";
 import type {
   GraphArtifactItem,
   GraphEvidenceItem,
@@ -29,6 +38,8 @@ export interface GraphExecutionDeps {
   patternCtx: PatternRunContext;
   fns: GraphFnRegistry;
   interaction?: InteractionPort;
+  /** 可选：接入 SubagentManager 统一解析自定义与外部 CLI 子代理 */
+  subagentManager?: SubagentManager;
 }
 
 type NodeKindHandler = (
@@ -265,32 +276,38 @@ const executeLlmNode: NodeKindHandler = async (node, state, _wave, attempt, deps
 const executeLoopNode: NodeKindHandler = async (node, state, wave, attempt, deps) => {
   const events: PatternEvent[] = [];
   const ctx = deps.patternCtx;
+  const effectiveSignal = wave.signal ?? ctx.signal;
   const loopCfg = node.loop ?? {};
   const profile = loopCfg.profile
-    ? BUILTIN_SUBAGENT_PROFILES.find((p) => p.name === loopCfg.profile)
+    ? (deps.subagentManager?.get(loopCfg.profile) ??
+        BUILTIN_SUBAGENT_PROFILES.find((p) => p.name === loopCfg.profile))
     : undefined;
 
   const lease = await acquireWorkspaceIsolation(node, state.cwd, wave);
+  const isReadOnly =
+    node.mutates !== true ||
+    lease.mode === "readonly" ||
+    profile?.readOnly === true;
   const allowedTools = loopCfg.allowedTools ?? profile?.tools;
-  // 局部 Loop 节点始终剔除 run_workflow/run_goal 防止递归套娃
-  const baseScoped = ctx.tools.filter(
-    (t) =>
-      t.definition.name !== "run_workflow" && t.definition.name !== "run_goal",
+  const scopedTools = buildScopedLoopTools(
+    ctx.tools,
+    node.id,
+    allowedTools,
+    isReadOnly,
   );
-  const scopedTools =
-    allowedTools && allowedTools.length > 0
-      ? baseScoped.filter((t) => allowedTools.includes(t.definition.name))
-      : baseScoped;
 
   const rawPrompt = loopCfg.prompt ?? node.prompt ?? state.input;
   const renderedPrompt = interpolateGraphTemplate(rawPrompt, state);
+  const schemaPromptSuffix = node.outputSchema
+    ? `\n\n必须输出合法 JSON 并严格满足以下 Schema：\n\`\`\`json\n${JSON.stringify(node.outputSchema, null, 2)}\n\`\`\``
+    : "";
   const sysPrompt =
     profile?.systemPrompt ??
     `你是 Graph 节点 [${node.id}] 的局部执行 Agent，请聚焦本节点任务并输出简明客观的结果。`;
 
   const messages: Message[] = [
     { role: "system", content: sysPrompt },
-    { role: "user", content: renderedPrompt },
+    { role: "user", content: `${renderedPrompt}${schemaPromptSuffix}` },
   ];
 
   const targetModel =
@@ -305,9 +322,11 @@ const executeLoopNode: NodeKindHandler = async (node, state, wave, attempt, deps
   let usedUsdDelta = 0;
   let hadToolError = false;
 
-  try {
+  const runOnce = async (): Promise<string> => {
+    let roundText = "";
     for await (const ev of runAgentLoop({
       ...ctx,
+      signal: effectiveSignal,
       cwd: lease.workingCwd,
       model: targetModel,
       tools: scopedTools,
@@ -331,13 +350,18 @@ const executeLoopNode: NodeKindHandler = async (node, state, wave, attempt, deps
         );
       }
       if (ev.type === "text_delta") {
-        textOut += ev.text;
+        roundText += ev.text;
       }
       if (ev.type === "tool_call_end" && ev.result.isError) {
         hadToolError = true;
       }
       events.push(ev);
     }
+    return roundText;
+  };
+
+  try {
+    textOut = await runOnce();
   } catch (err) {
     const errMsg = `局部 Loop 节点 [${node.id}] 异常: ${err instanceof Error ? err.message : String(err)}`;
     await lease.finalize();
@@ -353,28 +377,91 @@ const executeLoopNode: NodeKindHandler = async (node, state, wave, attempt, deps
     };
   }
 
+  let schemaValid: boolean | undefined;
+  let structuredData: Record<string, unknown> | undefined;
+  let schemaErrors: string[] = [];
+
+  if (node.outputSchema && !effectiveSignal?.aborted) {
+    const maxRepairs = Math.max(0, node.schemaRetries ?? 1);
+    for (let repairIdx = 0; repairIdx <= maxRepairs; repairIdx++) {
+      const checked = validateNodeOutputSchema(textOut, node.outputSchema);
+      schemaValid = checked.valid;
+      structuredData = checked.data;
+      schemaErrors = checked.errors;
+      if (checked.valid || repairIdx >= maxRepairs || effectiveSignal?.aborted) {
+        break;
+      }
+      messages.push({ role: "assistant", content: textOut });
+      messages.push({
+        role: "user",
+        content: `你的上一次输出未通过 JSON Schema 校验，请仅输出修正后的合法 JSON：\n${checked.errors.map((e) => `- ${e}`).join("\n")}`,
+      });
+      try {
+        textOut = await runOnce();
+      } catch {
+        break;
+      }
+    }
+  }
+
   const finalized = await lease.finalize();
   const artifacts: GraphArtifactItem[] = [...finalized.artifacts];
   const combinedOut = [textOut.trim(), finalized.summary].filter(Boolean).join("\n\n");
-  const ok = !ctx.signal?.aborted && !(hadToolError && !textOut.trim());
+  const ok =
+    !effectiveSignal?.aborted &&
+    !(hadToolError && !textOut.trim()) &&
+    schemaValid !== false;
+
+  const compactSummary = buildCompactSummary(
+    schemaValid === false
+      ? `Schema 校验失败: ${schemaErrors.join("; ")}`
+      : combinedOut || "(局部 Loop 已完成)",
+  );
+  const refId = wave.runId
+    ? saveGraphRef(state.cwd, wave.runId, {
+        source: node.id,
+        ok,
+        summary: compactSummary,
+        fullOutput: combinedOut || "(局部 Loop 已完成)",
+        structuredData,
+        schemaValid,
+        schemaErrors: schemaErrors.length > 0 ? schemaErrors : undefined,
+        metadata: { isolation: lease.mode, readOnly: isReadOnly, usedSteps },
+      })
+    : undefined;
 
   return {
     nodeId: node.id,
     events,
     update: {
       phase: node.id,
-      stepResult: { id: node.id, ok, output: combinedOut || "(局部 Loop 已完成)" },
+      stepResult: {
+        id: node.id,
+        ok,
+        output: combinedOut || "(局部 Loop 已完成)",
+        data: structuredData,
+      },
       evidence: [
         {
           source: node.id,
           ok,
-          summary: (combinedOut || "(已完成)").slice(0, 300),
-          data: { isolation: lease.mode, usedSteps },
+          summary: compactSummary,
+          refId,
+          structuredData,
+          schemaValid,
+          data: { isolation: lease.mode, readOnly: isReadOnly, usedSteps },
         },
       ],
       artifacts: artifacts.length > 0 ? artifacts : undefined,
       errors: !ok
-        ? [{ nodeId: node.id, attempt, message: combinedOut.slice(0, 300), recoverable: true }]
+        ? [
+            {
+              nodeId: node.id,
+              attempt,
+              message: (schemaValid === false ? `Schema 校验失败: ${schemaErrors.join("; ")}` : combinedOut).slice(0, 300),
+              recoverable: true,
+            },
+          ]
         : undefined,
       usedStepsDelta: Math.max(1, usedSteps),
       usedUsdDelta,
@@ -382,38 +469,177 @@ const executeLoopNode: NodeKindHandler = async (node, state, wave, attempt, deps
   };
 };
 
-const executeVerifyNode: NodeKindHandler = async (node, state, _wave, attempt, deps) => {
-  const verifyCfg = node.verify ?? { commands: [] };
-  const commands = verifyCfg.commands.map((c) => interpolateGraphTemplate(c, state));
-  const suite = await runGoalVerifySuite({
-    commands,
+const executeFanoutNode: NodeKindHandler = async (node, state, wave, attempt, deps) => {
+  const cfg = node.fanout ?? {};
+  const ctx = deps.patternCtx;
+  const effectiveSignal = wave.signal ?? ctx.signal;
+  const runId = wave.runId ?? `fanout_${Date.now().toString(36)}`;
+
+  let tasks: HandoffBrief[] = cfg.tasks ? [...cfg.tasks] : [];
+  if (tasks.length === 0 && cfg.sourceExpr) {
+    const rawText = interpolateGraphTemplate(`{{${cfg.sourceExpr}}}`, state);
+    const extracted = extractJsonFromText(rawText);
+    if (extracted.ok) {
+      const val = extracted.value;
+      if (Array.isArray(val)) {
+        tasks = val as HandoffBrief[];
+      } else if (val && typeof val === "object" && Array.isArray((val as Record<string, unknown>).tasks)) {
+        tasks = (val as { tasks: HandoffBrief[] }).tasks;
+      }
+    }
+  }
+
+  const maxConcurrency = cfg.maxConcurrency ?? wave.maxConcurrency ?? 3;
+  const defaultProfile = cfg.profile ?? "researcher";
+  const defaultReadOnly = cfg.readOnly !== false;
+
+  const fanoutRes = await executeFanoutTasks({
     cwd: state.cwd,
-    signal: deps.patternCtx.signal,
-    timeoutMs: verifyCfg.timeoutMs ?? 120_000,
-    runner: async (cmd, cwd, signal, timeoutMs) => {
-      const execRes = await runShellCommand(cmd, { cwd, signal, timeoutMs });
-      const output = [execRes.stdout.trim(), execRes.stderr.trim()]
-        .filter(Boolean)
-        .join("\n");
-      return {
-        ok: !execRes.timedOut && !execRes.aborted && execRes.exitCode === 0,
-        exitCode: execRes.exitCode ?? (execRes.timedOut ? 124 : 1),
-        output: output || "(无输出)",
-      };
+    runId,
+    nodeId: node.id,
+    tasks,
+    maxConcurrency,
+    maxTasks: cfg.maxTasks,
+    defaultSchema: cfg.outputSchema ?? node.outputSchema,
+    signal: effectiveSignal,
+    runTask: async (brief, renderedPrompt, taskSignal) => {
+      const profileName = brief.profile ?? defaultProfile;
+      const profile =
+        deps.subagentManager?.get(profileName) ??
+        BUILTIN_SUBAGENT_PROFILES.find((p) => p.name === profileName);
+      const readOnly = brief.readOnly ?? defaultReadOnly;
+      const scopedTools = buildScopedLoopTools(
+        ctx.tools,
+        `${node.id}:${brief.taskId}`,
+        profile?.tools,
+        readOnly,
+      );
+      const targetModel =
+        profile?.model === "fast"
+          ? resolveHealthyFastModel(ctx.client, ctx.fastModel, ctx.model)
+          : ctx.model;
+
+      let outText = "";
+      let steps = 0;
+      let usd = 0;
+      try {
+        for await (const ev of runAgentLoop({
+          ...ctx,
+          signal: taskSignal,
+          cwd: state.cwd,
+          model: targetModel,
+          tools: scopedTools,
+          messages: [
+            {
+              role: "system",
+              content:
+                profile?.systemPrompt ??
+                `你是动态扇出子代理 [${brief.taskId}]，请严格遵循任务简报返回客观结论。`,
+            },
+            { role: "user", content: renderedPrompt },
+          ],
+          maxSteps: brief.budgetSlice?.maxSteps ?? profile?.maxSteps ?? 6,
+        })) {
+          if (ev.type === "done") steps += ev.steps;
+          if (ev.type === "text_delta") outText += ev.text;
+          if (ev.type === "usage") {
+            usd += estimateTokenCostUsd(
+              targetModel,
+              ev.usage.promptTokens,
+              ev.usage.completionTokens,
+            );
+          }
+        }
+        return { ok: !taskSignal?.aborted, output: outText.trim(), steps: Math.max(1, steps), usd };
+      } catch (err) {
+        return {
+          ok: false,
+          output: `子任务 [${brief.taskId}] 异常: ${err instanceof Error ? err.message : String(err)}`,
+          steps: Math.max(1, steps),
+          usd,
+        };
+      }
     },
   });
+
+  const channel = cfg.outputChannel ?? `${node.id}_digests`;
+  const summaryLines = fanoutRes.digests.map(
+    (d) => `${d.ok ? "✓" : "✗"} [${d.source}] (ref=${d.refId}): ${d.summary}`,
+  );
+  const output =
+    fanoutRes.errors.length > 0 && summaryLines.length === 0
+      ? fanoutRes.errors.join("\n")
+      : summaryLines.join("\n") || "动态扇出无产出";
+
+  return {
+    nodeId: node.id,
+    events: [],
+    update: {
+      phase: node.id,
+      stepResult: { id: node.id, ok: fanoutRes.ok, output, data: fanoutRes.digests },
+      data: { [channel]: fanoutRes.digests },
+      evidence: fanoutRes.digests.map((d) => ({
+        source: d.source,
+        ok: d.ok,
+        summary: d.summary,
+        refId: d.refId,
+        structuredData: d.structuredData,
+        schemaValid: d.schemaValid,
+      })),
+      errors: !fanoutRes.ok
+        ? [{ nodeId: node.id, attempt, message: fanoutRes.errors.join("; ").slice(0, 400), recoverable: true }]
+        : undefined,
+      usedStepsDelta: Math.max(1, fanoutRes.usedStepsDelta),
+      usedUsdDelta: fanoutRes.usedUsdDelta,
+    },
+  };
+};
+
+const executeVerifyNode: NodeKindHandler = async (node, state, wave, attempt, deps) => {
+  const verifyCfg = node.verify ?? { commands: [] };
+  const commands = (verifyCfg.commands ?? []).map((c) => interpolateGraphTemplate(c, state));
+  const suite =
+    commands.length > 0
+      ? await runGoalVerifySuite({
+          commands,
+          cwd: state.cwd,
+          signal: wave.signal ?? deps.patternCtx.signal,
+          timeoutMs: verifyCfg.timeoutMs ?? 120_000,
+          runner: async (cmd, cwd, signal, timeoutMs) => {
+            const execRes = await runShellCommand(cmd, { cwd, signal, timeoutMs });
+            const output = [execRes.stdout.trim(), execRes.stderr.trim()]
+              .filter(Boolean)
+              .join("\n");
+            return {
+              ok: !execRes.timedOut && !execRes.aborted && execRes.exitCode === 0,
+              exitCode: execRes.exitCode ?? (execRes.timedOut ? 124 : 1),
+              output: output || "(无输出)",
+            };
+          },
+        })
+      : { ok: true, results: [], combinedFailureOutput: "" };
+
   const wsEvidence =
-    verifyCfg.detectTampering !== false
+    commands.length > 0 && verifyCfg.detectTampering !== false
       ? captureWorkspaceEvidence(state.cwd)
       : undefined;
   const tamperWarnings = wsEvidence?.tamperWarnings ?? [];
-  const ok = suite.ok && tamperWarnings.length === 0;
+
+  const assertionEval =
+    verifyCfg.assertions && verifyCfg.assertions.length > 0
+      ? evaluateGraphAssertions(verifyCfg.assertions, state)
+      : { ok: true, results: [] };
+
+  const ok = suite.ok && tamperWarnings.length === 0 && assertionEval.ok;
 
   const summaryParts: string[] = [];
   for (const r of suite.results) {
     summaryParts.push(
       `${r.ok ? "✓" : "✗"} \`${r.command}\` (exit=${r.exitCode}, ${r.durationMs}ms)`,
     );
+  }
+  for (const a of assertionEval.results) {
+    summaryParts.push(`${a.ok ? "✓" : "✗"} [断言:${a.name}] ${a.detail}`);
   }
   if (tamperWarnings.length > 0) {
     summaryParts.push(`⚠ 防作弊告警:\n${tamperWarnings.map((w) => `- ${w}`).join("\n")}`);
@@ -422,7 +648,7 @@ const executeVerifyNode: NodeKindHandler = async (node, state, _wave, attempt, d
     summaryParts.push(suite.combinedFailureOutput.slice(0, 1500));
   }
 
-  const output = summaryParts.join("\n") || "验证通过（无待执行命令）";
+  const output = summaryParts.join("\n") || "验证通过（无待执行命令或断言）";
   const evidence: GraphEvidenceItem[] = [
     {
       source: node.id,
@@ -435,6 +661,7 @@ const executeVerifyNode: NodeKindHandler = async (node, state, _wave, attempt, d
           exitCode: r.exitCode,
           testCounts: r.testCounts,
         })),
+        assertions: assertionEval.results,
         tamperWarnings,
       },
     },
@@ -577,6 +804,7 @@ const BUILTIN_NODE_HANDLERS: Record<GraphNodeKind, NodeKindHandler> = {
   fn: executeFnNode,
   llm: executeLlmNode,
   loop: executeLoopNode,
+  fanout: executeFanoutNode,
   verify: executeVerifyNode,
   human: executeHumanNode,
 };
