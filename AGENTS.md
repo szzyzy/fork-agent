@@ -31,6 +31,7 @@
 5. **外部生态接入**：MCP 服务器（stdio / Streamable HTTP）与外部 CLI Subagent（`claude`/`codex`/`gemini`/自定义）统一在 `forkagent.yml` 配置，详见 `docs/MCP_GUIDE.md`、`docs/SUBAGENT_GUIDE.md`、`docs/RPC_GUIDE.md`。
 
 ## 3. 验证与质量门禁（改完必做）
+- **提交前闭环自检（硬性门禁）**：凡修改、新增功能或较大改动，在 `git commit` 之前**必须先自查四件事**：① 实现质量与是否真正端到端闭环（REPL / `-p` / RPC / `bootstrap.ts` / `config.ts` 主入口是否全部接线，禁止只写模块和单测）；② 是否存在边界 Bug 或漏透传；③ 是否有可简化的调整优化点；④ 发现问题当场修完并补端到端回归测试后，再提交 commit。
 - **单元测试**：每次修改后务必运行 `bun test` 确保全部用例通过；新增模块或修复 Bug 须同步补齐 `tests/*.test.ts`。
 - **CLI 端到端冒烟**：凡修改 `src/cli/repl.ts`、`src/cli/commands.ts` 或 `src/index.ts`，除 `bun test` 外**必须实际执行被改动的 CLI 参数或斜杠命令**（例如 `printf '/help\n/pattern\n/exit\n' | bun run src/index.ts`），防止漏导入或运行时 `ReferenceError`。
 - **文档同步**：新增命令/参数须同步补齐 `src/cli/commands.ts` Tab 补全、`README.md` / `docs/USER_GUIDE.md`（本地可通过 `npm run start -- --doc` 实时预览）。
