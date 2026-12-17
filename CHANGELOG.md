@@ -36,6 +36,7 @@
 - **异步重叠流水线并行与后台完成自动回推**（`src/tools/{async-inbox,bg-jobs}.ts`、`src/plugin/subagent-plugin.ts`、`src/agent/{loop,tool-router}.ts`、`src/cli/turn-runner.ts`、`prompts/coding.md`、`tests/tool-watchdog-parallel.test.ts`）：
   - 新增 `async-inbox.ts` 完成通知队列：`bash({ background: true })` 与 `delegate_subagent({ background: true })` 结束后自动上报，主 `runAgentLoop` 在下一轮推理前自动发射 `bg_task_done` 并以 Append-Only `<background_tasks_completed>` 注入上下文（0 破坏 Prompt Cache，子代理不抢占主队列）；
   - `tool-router.ts` 与 `prompts/coding.md` 同步支持「边下载/初始化边开发、边开发模块 B 边后台子代理测试/审查模块 A」的流水线重叠策略。
+- **System Prompt 精简降噪（`prompts/coding.md`）**：去除与 Tool Schema 重复的参数细节和早期补丁示例，合并冗余并行段落，文件体量从 5.0 KB 压缩至 ~2.1 KB（降幅 ~58%）同时保留全部核心硬契约。
 - **大文件模块化拆分与全仓文件体量棘轮门禁**（`src/cli/commands/{types,candidates,specs-core,specs-general,specs-ops,path-completion}.ts`、`src/cli/prompt-input/{tokens,keys,render,non-tty}.ts`、`src/config/{types,yaml-loader}.ts`、`src/rpc/web-ui/{styles,template,client-core,client-app}.ts`、`tests/code-quality.test.ts`）：
   - 将 4 个超千行核心文件按职责拆分为高内聚子模块并保留 100% 向后兼容导出：`src/cli/commands.ts`（2246→409 行）、`src/cli/prompt-input.ts`（1506→818 行）、`src/config.ts`（1418→591 行）、`src/rpc/web-ui.ts`（1377→26 行）；
   - 在 `tests/code-quality.test.ts` 新增「文件体量棘轮门禁」，强制新增源码文件 `≤850` 行、存量大文件只减不增。
