@@ -13,7 +13,10 @@ import type {
   StreamEvent,
   ToolCall,
 } from "../src/llm/types.ts";
-import { shouldUseStagedDeliveryHint } from "../src/agent/routed-turn.ts";
+import {
+  resolveEffectiveMaxSteps,
+  shouldUseStagedDeliveryHint,
+} from "../src/agent/routed-turn.ts";
 import { WEB_UI_HTML } from "../src/rpc/web-ui.ts";
 import {
   drainAsyncCompletions,
@@ -247,10 +250,14 @@ describe("长耗时工具活性看门狗、实时进度流与只读并行调度"
       rmSync(dir, { recursive: true, force: true });
     }
 
-    // 3. 超大一条龙需求触发分阶段引导，短需求不误触
+    // 3. 超大一条龙需求触发分阶段引导，短需求不误触；慢车道默认 50 步自动放宽至 80 步
     expect(
       shouldUseStagedDeliveryHint("帮我开发一个 todo list 产品，支持 pwa 和 apk，从调研、实现、测试到启动一条龙完成"),
     ).toBe(true);
     expect(shouldUseStagedDeliveryHint("把 README 里的拼写错误改一下")).toBe(false);
+    expect(resolveEffectiveMaxSteps(50, true)).toBe(80);
+    expect(resolveEffectiveMaxSteps(100, true)).toBe(100);
+    expect(resolveEffectiveMaxSteps(10, true)).toBe(10);
+    expect(resolveEffectiveMaxSteps(50, false)).toBe(50);
   });
 });

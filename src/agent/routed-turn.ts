@@ -320,6 +320,18 @@ export function shouldUseStagedDeliveryHint(userQuery: string): boolean {
 const STAGED_DELIVERY_GUIDANCE =
   "本任务属于多阶段复合交付，请严格按 4 个短里程碑推进：① 最多 1~2 步并行命令查齐环境（禁长考）；② 立刻落盘最小可运行骨架并后台启动耗时依赖安装；③ 分批实现核心模块并边开发边测试；④ 跑通构建、打包与启动实测后再总结。";
 
+/**
+ * 慢车道超大一条龙多阶段交付任务自动放宽步数上限（50 → 80），避免在 95% 收尾前被默认 50 步硬顶截断；
+ * 快车道或显式收窄的较小上限（< 50）保持原值不变。
+ */
+export function resolveEffectiveMaxSteps(
+  baseMaxSteps: number,
+  isStagedDelivery: boolean,
+): number {
+  if (!isStagedDelivery || baseMaxSteps < 50) return baseMaxSteps;
+  return Math.max(baseMaxSteps, 80);
+}
+
 export async function* executeRoutedTurnStream(
   options: ExecuteRoutedTurnOptions,
 ): AsyncGenerator<PatternEvent> {
@@ -392,7 +404,7 @@ export async function* executeRoutedTurnStream(
       messages: options.messages,
       tools: tuning.disableTools ? tools.filter(() => false) : tools,
       cwd: options.cwd,
-      maxSteps,
+      maxSteps: resolveEffectiveMaxSteps(maxSteps, Boolean(stagedHint)),
       maxTurnTokens: options.maxTurnTokens,
       toolBudget: options.toolBudget,
       pinnedTools: options.pinnedTools,
