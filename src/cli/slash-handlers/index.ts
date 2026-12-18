@@ -4,6 +4,7 @@ import { handleCacheSlashCommand } from "./cache.ts";
 import { handleConfigSlashCommand } from "./config.ts";
 import { handleEvalSlashCommand } from "./eval.ts";
 import { handleExtensionsSlashCommand } from "./extensions.ts";
+import { handleLogsSlashCommand } from "./logs.ts";
 import { handleModelDetectionCommand } from "./model-detection.ts";
 import { handleProjectsSlashCommand } from "./projects.ts";
 import { handleSessionSlashCommand } from "./session.ts";
@@ -49,6 +50,9 @@ export async function handleSlashCommand(
 
   const projectsRes = await handleProjectsSlashCommand(parsed, ctx);
   if (projectsRes !== null) return projectsRes;
+
+  const logsRes = await handleLogsSlashCommand(parsed, ctx);
+  if (logsRes !== null) return logsRes;
 
   return handleExtensionsSlashCommand(parsed, ctx);
 }

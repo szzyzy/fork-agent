@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,13 +14,25 @@ import {
   pruneExpiredLogDirs,
   redactLogText,
   resetLoggerConfig,
+  setLoggerContext,
   type LogRecord,
 } from "../src/logger.ts";
 
 const tempDirs: string[] = [];
 
+beforeEach(() => {
+  delete process.env.FORKAGENT_LOG_DIR;
+  delete process.env.FORKAGENT_PROJECT_ID;
+  delete process.env.FORKAGENT_SESSION_ID;
+  delete process.env.FORKAGENT_LOG_SCOPE;
+  resetLoggerConfig();
+});
+
 afterEach(() => {
   delete process.env.FORKAGENT_LOG_DIR;
+  delete process.env.FORKAGENT_PROJECT_ID;
+  delete process.env.FORKAGENT_SESSION_ID;
+  delete process.env.FORKAGENT_LOG_SCOPE;
   resetLoggerConfig();
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true });
@@ -195,5 +207,25 @@ describe("统一零依赖日志内核 (src/logger.ts)", () => {
     expect(existsSync(join(dir, "2026-12-12"))).toBe(true);
     expect(existsSync(join(dir, "2026-12-18"))).toBe(true);
     expect(existsSync(join(dir, "keep-custom"))).toBe(true);
+  });
+
+  test("日志上下文自动注入 projectId / sessionId，且透传 FORKAGENT_LOG_SCOPE 归档至 sub_<agent>-<runId>.jsonl", () => {
+    const dir = mkdtempSync(join(tmpdir(), "forkagent-logctx-"));
+    tempDirs.push(dir);
+    configureLogger({ level: "warn", logDir: dir, sink: () => {} });
+    setLoggerContext({ projectId: "ForkAgent-12345678", sessionId: "sess-abc" });
+
+    // 模拟嵌套 CLI 子进程通过 FORKAGENT_LOG_SCOPE 继承子代理归档文件
+    process.env.FORKAGENT_LOG_SCOPE = "subagent:codex:r9";
+    const childCliLog = createLogger("cli");
+    childCliLog.info("child_started", { step: 1 });
+
+    const dayDir = getDailyLogDir(dir)!;
+    const subFile = join(dayDir, "sub_codex-r9.jsonl");
+    expect(existsSync(subFile)).toBe(true);
+    const rec = JSON.parse(readFileSync(subFile, "utf-8").trim()) as LogRecord;
+    expect(rec.meta?.projectId).toBe("ForkAgent-12345678");
+    expect(rec.meta?.sessionId).toBe("sess-abc");
+    expect(rec.meta?.step).toBe(1);
   });
 });

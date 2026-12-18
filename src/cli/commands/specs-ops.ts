@@ -277,9 +277,13 @@ export const GENERAL_COMMANDS_OPS: CommandNode[] = [
   },
   {
     name: "/projects",
-    usage: "/projects",
-    desc: "列出 ~/.forkagent/projects/ 下已收纳的全部项目、占用空间与工作区路径",
+    usage: "/projects [--disk]",
+    desc: "列出 ~/.forkagent/projects/ 下已收纳的全部项目，或加 --disk 查看全局磁盘占用",
     group: "general",
+    takesArgs: true,
+    options: [
+      { flag: "--disk", desc: "汇总 ~/.forkagent/ 整棵目录树占用（projects/logs/runtime-assets 等）与僵尸项目统计" },
+    ],
   },
   {
     name: "/project-show",
@@ -304,10 +308,14 @@ export const GENERAL_COMMANDS_OPS: CommandNode[] = [
   },
   {
     name: "/project-clean",
-    usage: "/project-clean <项目id>",
-    desc: "清理指定项目在 ~/.forkagent/projects/ 下的全部运行态数据（会话/快照/记忆/缓存）",
+    usage: "/project-clean <项目id | --orphans [--dry-run]>",
+    desc: "清理指定项目运行态数据，或加 --orphans 一键清理所有原目录已删的僵尸项目",
     group: "general",
     takesArgs: true,
+    options: [
+      { flag: "--orphans", desc: "一键清理所有原工作区目录已不存在的僵尸项目", suggestWithoutDash: true },
+      { flag: "--dry-run", desc: "仅预演展示将释放的空间，不实际删除" },
+    ],
     args: [
       {
         name: "项目id",
@@ -321,6 +329,31 @@ export const GENERAL_COMMANDS_OPS: CommandNode[] = [
             submitOnEnter: false,
           })),
       },
+    ],
+  },
+  {
+    name: "/project-migrate",
+    usage: "/project-migrate [--dry-run] [--remove-old]",
+    desc: "将当前项目遗留的 .forkagent/ 运行态数据无损迁入 ~/.forkagent/projects/<id>/",
+    group: "general",
+    takesArgs: true,
+    options: [
+      { flag: "--dry-run", desc: "仅预览将迁移与保留的目录，不写入磁盘", suggestWithoutDash: true },
+      { flag: "--remove-old", desc: "迁移完成后同步清理旧 .forkagent/ 运行态子项（保留仓库扩展目录）" },
+    ],
+  },
+  {
+    name: "/logs",
+    usage: "/logs [today|errors|agent|sub|list|<文件名前缀>] [条数]",
+    desc: "在终端快速查看今日结构化运行日志（支持报错筛选、子代理独立日志与文件列表）",
+    group: "general",
+    takesArgs: true,
+    subcommands: [
+      { name: "today", desc: "查看今日统一时间线 forkagent.jsonl 最近日志" },
+      { name: "errors", desc: "仅筛选今日 warn / error 级别日志" },
+      { name: "agent", desc: "仅查看主 Agent / CLI 日志 (agent.jsonl)" },
+      { name: "sub", desc: "仅查看全部 Subagent 汇总日志 (subagent.jsonl)" },
+      { name: "list", desc: "列出可用日期目录与今日全部日志文件（含 sub_<agent>-<runId>.jsonl）" },
     ],
   },
   {

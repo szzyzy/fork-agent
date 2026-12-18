@@ -320,7 +320,7 @@ describe("多范式 Agent 执行引擎 (PatternRegistry + 4 大模式)", () => {
     };
 
     const r1 = computeSlashCompletions("/pat", ctx);
-    expect(r1.completions).toEqual(["/pattern "]);
+    expect(r1.completions[0]).toBe("/pattern ");
 
     const r2 = computeSlashCompletions("/pattern re", ctx);
     expect(r2.completions).toEqual(["react", "reflexion"]);

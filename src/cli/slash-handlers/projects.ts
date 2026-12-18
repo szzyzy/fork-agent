@@ -1,9 +1,12 @@
 import {
+  cleanOrphanProjects,
   cleanProject,
   formatStorageBytes,
   getForkAgentHome,
+  inspectForkAgentDiskUsage,
   inspectProject,
   listProjects,
+  migrateLegacyProjectDir,
   type ProjectSummary,
 } from "../../paths.ts";
 import { ANSI } from "../turn-runner.ts";
@@ -24,7 +27,38 @@ function printProjectCandidates(candidates: ProjectSummary[]): void {
   }
 }
 
-function handleListProjects(ctx: SlashCommandContext): boolean {
+function handleDiskSummary(ctx: SlashCommandContext): boolean {
+  const disk = inspectForkAgentDiskUsage(ctx.getConfig().cwd);
+  console.log(
+    `\n${ANSI.bold}ForkAgent 全局磁盘占用${ANSI.reset} ${ANSI.dim}— ${disk.homeDir}${ANSI.reset}`,
+  );
+  const warnTag = disk.exceedsThreshold ? ` ${ANSI.yellow}[超过建议阈值 ${formatStorageBytes(disk.warnThresholdBytes)}]${ANSI.reset}` : "";
+  console.log(`  总占用空间 : ${ANSI.bold}${formatStorageBytes(disk.totalBytes)}${ANSI.reset}${warnTag}`);
+  console.log(
+    `  收纳项目   : ${disk.projectCount} 个${disk.orphanCount > 0 ? `（含 ${ANSI.yellow}${disk.orphanCount} 个僵尸项目 · ${formatStorageBytes(disk.orphanBytes)}${ANSI.reset}）` : ""}`,
+  );
+  if (disk.items.length > 0) {
+    console.log(`  ${ANSI.bold}一级目录占用明细:${ANSI.reset}`);
+    for (const item of disk.items) {
+      const label = item.kind === "dir" ? `${item.name}/` : item.name;
+      console.log(
+        `    - ${label.padEnd(24)} ${formatStorageBytes(item.bytes).padStart(10)}  ${ANSI.dim}(${item.fileCount} 文件)${ANSI.reset}`,
+      );
+    }
+  }
+  if (disk.orphanCount > 0) {
+    console.log(
+      `${ANSI.dim}\n提示: 可执行 /project-clean --orphans --dry-run 预览并清理僵尸项目释放空间${ANSI.reset}`,
+    );
+  }
+  console.log("");
+  return false;
+}
+
+function handleListProjects(arg: string, ctx: SlashCommandContext): boolean {
+  if (arg.split(/\s+/).includes("--disk")) {
+    return handleDiskSummary(ctx);
+  }
   const projects = listProjects(ctx.getConfig().cwd);
   const rootDir = `${getForkAgentHome()}/projects`;
   if (projects.length === 0) {
@@ -46,7 +80,7 @@ function handleListProjects(ctx: SlashCommandContext): boolean {
     console.log(`    ${cwdText}`);
   }
   console.log(
-    `${ANSI.dim}\n提示: /project-show <项目id> 查看占用明细 · /project-clean <项目id> 清理指定项目运行态数据${ANSI.reset}\n`,
+    `${ANSI.dim}\n提示: /projects --disk 查看全局占用 · /project-show <id> 看明细 · /project-clean <id|--orphans> 清理${ANSI.reset}\n`,
   );
   return false;
 }
@@ -89,6 +123,28 @@ function handleProjectShow(arg: string, ctx: SlashCommandContext): boolean {
 }
 
 function handleProjectClean(arg: string, ctx: SlashCommandContext): boolean {
+  const tokens = arg.trim() ? arg.trim().split(/\s+/) : [];
+  if (tokens.includes("--orphans")) {
+    const dryRun = tokens.includes("--dry-run");
+    const res = cleanOrphanProjects({ dryRun, currentCwd: ctx.getConfig().cwd });
+    if (res.removed.length === 0) {
+      console.log(`${ANSI.dim}未发现原目录已删除的僵尸项目，无需清理。${ANSI.reset}\n`);
+      return false;
+    }
+    const prefix = dryRun ? `${ANSI.yellow}[预演] 将清理` : `${ANSI.green}✓ 已清理`;
+    console.log(
+      `${prefix} ${res.removed.length} 个僵尸项目（${dryRun ? "预计释放" : "释放"} ${formatStorageBytes(res.freedBytes)}）${ANSI.reset}`,
+    );
+    for (const p of res.removed) {
+      console.log(`  - ${ANSI.cyan}${p.id}${ANSI.reset}  (${formatStorageBytes(p.totalBytes)}) ${ANSI.dim}${p.cwd ?? ""}${ANSI.reset}`);
+    }
+    if (dryRun) {
+      console.log(`${ANSI.dim}确认执行请去掉 --dry-run：/project-clean --orphans${ANSI.reset}`);
+    }
+    console.log("");
+    return false;
+  }
+
   const res = cleanProject(arg, ctx.getConfig().cwd);
   if (!res.ok) {
     console.log(`${ANSI.yellow}⚠ ${res.error}${ANSI.reset}`);
@@ -111,10 +167,39 @@ function handleProjectClean(arg: string, ctx: SlashCommandContext): boolean {
   return false;
 }
 
+function handleProjectMigrate(arg: string, ctx: SlashCommandContext): boolean {
+  const tokens = arg.trim() ? arg.trim().split(/\s+/) : [];
+  const dryRun = tokens.includes("--dry-run");
+  const removeLegacy = tokens.includes("--remove-old");
+  const res = migrateLegacyProjectDir(ctx.getConfig().cwd, { dryRun, removeLegacy });
+
+  if (res.migrated.length === 0 && res.skipped.length === 0) {
+    console.log(`${ANSI.dim}当前项目不存在旧版 ${res.legacyDir} 目录，无需迁移。${ANSI.reset}\n`);
+    return false;
+  }
+
+  const title = dryRun ? `${ANSI.yellow}[预演] 迁移计划` : `${ANSI.green}✓ 迁移完成`;
+  console.log(`${title}${ANSI.reset} ${ANSI.dim}(${res.legacyDir} → ${res.targetDir})${ANSI.reset}`);
+  console.log(`  运行态数据 (${res.migrated.length} 项): ${res.migrated.length > 0 ? res.migrated.join(", ") : "(无)"}`);
+  if (res.skipped.length > 0) {
+    console.log(`  保留仓库扩展 (${res.skipped.length} 项): ${res.skipped.join(", ")}`);
+  }
+  if (!dryRun && removeLegacy) {
+    console.log(
+      `${ANSI.dim}  旧数据清理: ${res.removedLegacyDir ? "已移除空的 .forkagent/ 目录" : "已移除已迁移运行态子项（保留仓库扩展目录）"}${ANSI.reset}`,
+    );
+  } else if (!dryRun && res.migrated.length > 0) {
+    console.log(`${ANSI.dim}  提示: 确认无误后可追加 --remove-old 清理旧目录：/project-migrate --remove-old${ANSI.reset}`);
+  }
+  console.log("");
+  return false;
+}
+
 const PROJECT_HANDLERS: Record<string, (arg: string, ctx: SlashCommandContext) => boolean> = {
-  "/projects": (_arg, ctx) => handleListProjects(ctx),
+  "/projects": (arg, ctx) => handleListProjects(arg, ctx),
   "/project-show": (arg, ctx) => handleProjectShow(arg, ctx),
   "/project-clean": (arg, ctx) => handleProjectClean(arg, ctx),
+  "/project-migrate": (arg, ctx) => handleProjectMigrate(arg, ctx),
 };
 
 export async function handleProjectsSlashCommand(

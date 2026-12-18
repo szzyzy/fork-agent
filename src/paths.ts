@@ -13,6 +13,7 @@
 
 import { createHash } from "node:crypto";
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -288,4 +289,182 @@ export function cleanProject(
   const freedBytes = resolved.project.totalBytes;
   rmSync(targetDir, { recursive: true, force: true });
   return { ok: true, project: resolved.project, freedBytes };
+}
+
+export interface OrphanCleanResult {
+  removed: ProjectSummary[];
+  freedBytes: number;
+  dryRun: boolean;
+}
+
+/**
+ * 一键清理所有原工作区目录已删除（cwdExists === false 且已记录 cwd）的僵尸项目运行态数据。
+ */
+export function cleanOrphanProjects(opts?: {
+  dryRun?: boolean;
+  currentCwd?: string;
+}): OrphanCleanResult {
+  const dryRun = Boolean(opts?.dryRun);
+  const projectsRoot = resolve(join(getForkAgentHome(), "projects"));
+  const orphans = listProjects(opts?.currentCwd).filter(
+    (p) => !p.isCurrent && p.cwd !== null && !p.cwdExists,
+  );
+  let freedBytes = 0;
+  const removed: ProjectSummary[] = [];
+
+  for (const p of orphans) {
+    const targetDir = resolve(p.dirPath);
+    if (dirname(targetDir) !== projectsRoot) continue;
+    if (!dryRun) {
+      rmSync(targetDir, { recursive: true, force: true });
+    }
+    freedBytes += p.totalBytes;
+    removed.push(p);
+  }
+  return { removed, freedBytes, dryRun };
+}
+
+/** 属于项目运行态的旧 .forkagent/ 子项（不含用户可提交到仓库的 workflows/specs/skills/plugins/hooks 等扩展目录） */
+const LEGACY_RUNTIME_ENTRIES = new Set([
+  "sessions",
+  "snapshots",
+  "memory.db",
+  "memory.db-shm",
+  "memory.db-wal",
+  "traces",
+  "goals",
+  "plans",
+  "graphs",
+  "runs",
+  "bg-jobs",
+  "tool-outputs",
+  "tool-results",
+  "attachments",
+  "cerebellum",
+  "eval-captured",
+  "eval-reports",
+  "exports",
+  "input-history.jsonl",
+  "adaptive-routing.json",
+  "subagents.yml",
+  "logs",
+]);
+
+export interface LegacyMigrateResult {
+  legacyDir: string;
+  targetDir: string;
+  migrated: string[];
+  skipped: string[];
+  removedLegacyDir: boolean;
+  dryRun: boolean;
+}
+
+/**
+ * 将当前工作区遗留的 `<cwd>/.forkagent/` 运行态数据无损合并迁移到 `~/.forkagent/projects/<id>/`；
+ * 保留仓库级只读扩展目录（workflows/specs/skills/plugins/hooks 等），绝不覆盖目标已存在的同名文件。
+ */
+export function migrateLegacyProjectDir(
+  cwd: string,
+  opts?: { removeLegacy?: boolean; dryRun?: boolean },
+): LegacyMigrateResult {
+  const dryRun = Boolean(opts?.dryRun);
+  const removeLegacy = Boolean(opts?.removeLegacy);
+  const legacyDir = join(resolve(cwd), ".forkagent");
+  const targetDir = getProjectDataDir(cwd);
+  const migrated: string[] = [];
+  const skipped: string[] = [];
+
+  if (!existsSync(legacyDir)) {
+    return { legacyDir, targetDir, migrated, skipped, removedLegacyDir: false, dryRun };
+  }
+
+  if (!dryRun) {
+    mkdirSync(targetDir, { recursive: true });
+    recordProjectMeta(cwd);
+  }
+
+  for (const entry of readdirSync(legacyDir, { withFileTypes: true })) {
+    if (!LEGACY_RUNTIME_ENTRIES.has(entry.name)) {
+      skipped.push(entry.name);
+      continue;
+    }
+    const src = join(legacyDir, entry.name);
+    const dst = join(targetDir, entry.name);
+    migrated.push(entry.name);
+    if (!dryRun) {
+      cpSync(src, dst, { recursive: true, force: false, errorOnExist: false });
+      if (removeLegacy) {
+        rmSync(src, { recursive: true, force: true });
+      }
+    }
+  }
+
+  let removedLegacyDir = false;
+  if (!dryRun && removeLegacy && existsSync(legacyDir)) {
+    const remaining = readdirSync(legacyDir);
+    if (remaining.length === 0) {
+      rmSync(legacyDir, { recursive: true, force: true });
+      removedLegacyDir = true;
+    }
+  }
+
+  return { legacyDir, targetDir, migrated, skipped, removedLegacyDir, dryRun };
+}
+
+export interface ForkAgentDiskSummary {
+  homeDir: string;
+  totalBytes: number;
+  items: ProjectBreakdownItem[];
+  projectCount: number;
+  orphanCount: number;
+  orphanBytes: number;
+  warnThresholdBytes: number;
+  exceedsThreshold: boolean;
+}
+
+export const DEFAULT_DISK_WARN_BYTES = 500 * 1024 * 1024; // 500 MB
+
+/**
+ * 汇总整棵 `~/.forkagent/` 目录树磁盘占用（projects/、logs/、runtime-assets/、memory.db 等）及僵尸项目统计。
+ */
+export function inspectForkAgentDiskUsage(
+  currentCwd?: string,
+  warnThresholdBytes: number = DEFAULT_DISK_WARN_BYTES,
+): ForkAgentDiskSummary {
+  const homeDir = getForkAgentHome();
+  const items: ProjectBreakdownItem[] = [];
+  let totalBytes = 0;
+
+  if (existsSync(homeDir)) {
+    try {
+      for (const entry of readdirSync(homeDir, { withFileTypes: true })) {
+        const stats = measurePathStats(join(homeDir, entry.name));
+        items.push({
+          name: entry.name,
+          kind: entry.isDirectory() ? "dir" : "file",
+          bytes: stats.bytes,
+          fileCount: stats.fileCount,
+        });
+        totalBytes += stats.bytes;
+      }
+    } catch {
+      // 忽略读取异常
+    }
+  }
+  items.sort((a, b) => b.bytes - a.bytes || a.name.localeCompare(b.name));
+
+  const projects = listProjects(currentCwd);
+  const orphans = projects.filter((p) => !p.isCurrent && p.cwd !== null && !p.cwdExists);
+  const orphanBytes = orphans.reduce((sum, p) => sum + p.totalBytes, 0);
+
+  return {
+    homeDir,
+    totalBytes,
+    items,
+    projectCount: projects.length,
+    orphanCount: orphans.length,
+    orphanBytes,
+    warnThresholdBytes,
+    exceedsThreshold: totalBytes >= warnThresholdBytes,
+  };
 }

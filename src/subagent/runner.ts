@@ -560,21 +560,10 @@ export class SubagentManager {
     let result: SubagentRunResult;
     try {
       if (profile.backend === "cli") {
-        const cliRes = await runCliSubagent({
-          profile,
-          prompt: fullPrompt,
-          cwd: effectiveCwd,
-          timeoutMs,
-          signal: req.signal,
-        });
-        result = {
-          agent: profile.name,
-          backend: "cli",
-          ok: cliRes.ok,
-          output: cliRes.output,
-          error: cliRes.error,
-          durationMs: Date.now() - start,
-        };
+        const cliScope = `subagent:${profile.name}:${record.runId}`;
+        const cliRes = await runCliSubagent({ profile, prompt: fullPrompt, cwd: effectiveCwd, timeoutMs, signal: req.signal, logScope: cliScope });
+        createLogger(cliScope)[cliRes.ok ? "info" : "warn"]("cli_subagent_output", { exitCode: cliRes.exitCode, ok: cliRes.ok, outputPreview: cliRes.output.slice(0, 600), ...(cliRes.error ? { error: cliRes.error } : {}) });
+        result = { agent: profile.name, backend: "cli", ok: cliRes.ok, output: cliRes.output, error: cliRes.error, durationMs: Date.now() - start };
       } else {
         result = await this.runNative(profile, fullPrompt, effectiveCwd, timeoutMs, start, req.signal, req.model, record.runId);
       }

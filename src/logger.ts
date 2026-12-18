@@ -153,6 +153,8 @@ interface InternalLoggerState {
   maxFileBytes: number;
   sink: LogSink | null;
   color: boolean | undefined;
+  projectId: string | null;
+  sessionId: string | null;
 }
 
 function resolveOptionalDir(raw: string | null | undefined): string | null {
@@ -199,7 +201,29 @@ const state: InternalLoggerState = {
   maxFileBytes: DEFAULT_MAX_FILE_BYTES,
   sink: null,
   color: undefined,
+  projectId: process.env.FORKAGENT_PROJECT_ID?.trim() || null,
+  sessionId: process.env.FORKAGENT_SESSION_ID?.trim() || null,
 };
+
+export function setLoggerContext(patch: {
+  projectId?: string | null;
+  sessionId?: string | null;
+}): void {
+  if (patch.projectId !== undefined) {
+    state.projectId = patch.projectId?.trim() || null;
+    if (state.projectId) process.env.FORKAGENT_PROJECT_ID = state.projectId;
+    else delete process.env.FORKAGENT_PROJECT_ID;
+  }
+  if (patch.sessionId !== undefined) {
+    state.sessionId = patch.sessionId?.trim() || null;
+    if (state.sessionId) process.env.FORKAGENT_SESSION_ID = state.sessionId;
+    else delete process.env.FORKAGENT_SESSION_ID;
+  }
+}
+
+export function getLoggerContext(): { projectId: string | null; sessionId: string | null } {
+  return { projectId: state.projectId, sessionId: state.sessionId };
+}
 
 function ensurePrunedForToday(dir: string, today: string): void {
   const key = `${dir}|${today}|${state.retentionDays}`;
@@ -265,6 +289,8 @@ export function resetLoggerConfig(): void {
   state.maxFileBytes = DEFAULT_MAX_FILE_BYTES;
   state.sink = null;
   state.color = undefined;
+  state.projectId = process.env.FORKAGENT_PROJECT_ID?.trim() || null;
+  state.sessionId = process.env.FORKAGENT_SESSION_ID?.trim() || null;
 }
 
 function appendJsonlFile(targetPath: string, line: string): void {
@@ -292,9 +318,14 @@ function writeToFileSink(record: LogRecord): void {
     const today = formatLocalDate();
     ensurePrunedForToday(state.logDir, today);
     const dayDir = join(state.logDir, today);
-    const channel = isSubagentScope(record.scope) ? "subagent.jsonl" : "agent.jsonl";
+    const inheritedSubScope = process.env.FORKAGENT_LOG_SCOPE?.trim();
+    const effectiveScope =
+      !isSubagentScope(record.scope) && inheritedSubScope && isSubagentScope(inheritedSubScope)
+        ? inheritedSubScope
+        : record.scope;
+    const channel = isSubagentScope(effectiveScope) ? "subagent.jsonl" : "agent.jsonl";
     appendJsonlFile(join(dayDir, channel), line);
-    const subSlug = extractSubagentLogSlug(record.scope);
+    const subSlug = extractSubagentLogSlug(effectiveScope);
     if (subSlug) {
       appendJsonlFile(join(dayDir, `sub_${subSlug}.jsonl`), line);
     }
@@ -343,12 +374,20 @@ export function createLogger(scope: string): Logger {
       LEVEL_RANK[level] >= LEVEL_RANK[effectiveFileLevel];
     if (!shouldWriteStderr && !shouldWriteFile) return;
 
+    const contextMeta: Record<string, unknown> = {};
+    if (state.projectId) contextMeta.projectId = state.projectId;
+    if (state.sessionId) contextMeta.sessionId = state.sessionId;
+    const mergedMeta =
+      meta || Object.keys(contextMeta).length > 0
+        ? { ...contextMeta, ...(meta ?? {}) }
+        : undefined;
+
     const record: LogRecord = {
       ts: new Date().toISOString(),
       level,
       scope: cleanScope,
       msg: redactLogText(msg),
-      ...(meta ? { meta: redactMeta(meta) } : {}),
+      ...(mergedMeta ? { meta: redactMeta(mergedMeta) } : {}),
     };
     if (shouldWriteFile) {
       writeToFileSink(record);

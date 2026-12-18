@@ -14,6 +14,7 @@ import { DEFAULT_PROMPT_CACHE_CONFIG } from "../llm/prompt-cache.ts";
 import { getForkAgentHome } from "../embedded-assets.ts";
 import type { FastModelHealthSnapshot } from "../llm/health.ts";
 import { LspManager, parseLspPluginConfigs } from "../lsp/registry.ts";
+import { formatStorageBytes, inspectForkAgentDiskUsage } from "../paths.ts";
 import { SnapshotManager } from "../snapshot/manager.ts";
 import { ANSI } from "./turn-runner.ts";
 import {
@@ -284,6 +285,24 @@ export function runDoctorChecks(
     }),
     () => checkSubagentClis(),
     () => checkLocalLspServers(config),
+    () => {
+      const disk = inspectForkAgentDiskUsage(config.cwd);
+      const warn = disk.exceedsThreshold || disk.orphanCount > 0;
+      return {
+        id: "storage",
+        label: "全局存储 (~/.forkagent)",
+        status: warn ? "warn" : "pass",
+        detail: `总占用 ${formatStorageBytes(disk.totalBytes)} · ${disk.projectCount} 项目${disk.orphanCount > 0 ? `（${disk.orphanCount} 个僵尸项目 · ${formatStorageBytes(disk.orphanBytes)}）` : ""}`,
+        ...(warn
+          ? {
+              hint:
+                disk.orphanCount > 0
+                  ? "可执行 /project-clean --orphans 清理僵尸项目，或 /projects --disk 查看占用明细"
+                  : "全局目录超过 500MB，可执行 /projects --disk 排查并清理旧项目",
+            }
+          : {}),
+      };
+    },
   ];
 
   const items = checks.map((fn) => fn());

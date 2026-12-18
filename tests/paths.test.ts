@@ -4,13 +4,16 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { computeSlashCompletions } from "../src/cli/commands.ts";
 import {
+  cleanOrphanProjects,
   cleanProject,
   getForkAgentHome,
   getGlobalDataPath,
   getProjectDataDir,
   getProjectKey,
+  inspectForkAgentDiskUsage,
   inspectProject,
   listProjects,
+  migrateLegacyProjectDir,
   recordProjectMeta,
 } from "../src/paths.ts";
 
@@ -102,5 +105,53 @@ describe("统一运行态路径解析内核 (src/paths.ts)", () => {
     expect(existsSync(getProjectDataDir(projB))).toBe(false);
     expect(existsSync(getProjectDataDir(projA))).toBe(true);
     expect(listProjects(projA).map((p) => p.id)).toEqual([metaA.id]);
+  });
+
+  test("僵尸项目清理 (cleanOrphanProjects)、旧目录迁移 (migrateLegacyProjectDir) 与全局磁盘统计", () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), "fa-home-ops-"));
+    const liveProj = mkdtempSync(join(tmpdir(), "fa-live-"));
+    const deadProj = mkdtempSync(join(tmpdir(), "fa-dead-"));
+    tempDirs.push(fakeHome, liveProj);
+    process.env.FORKAGENT_HOME = fakeHome;
+
+    const liveMeta = recordProjectMeta(liveProj);
+    const deadMeta = recordProjectMeta(deadProj);
+    writeFileSync(join(getProjectDataDir(deadProj), "blob.bin"), "x".repeat(2048), "utf-8");
+    // 删除 deadProj 原目录使其成为僵尸项目
+    rmSync(deadProj, { recursive: true, force: true });
+
+    // 1. 全局磁盘体检能识别僵尸项目与总占用
+    const disk = inspectForkAgentDiskUsage(liveProj, 1024);
+    expect(disk.projectCount).toBe(2);
+    expect(disk.orphanCount).toBe(1);
+    expect(disk.orphanBytes).toBeGreaterThanOrEqual(2048);
+    expect(disk.exceedsThreshold).toBe(true);
+
+    // 2. --dry-run 不删文件，正式执行仅删僵尸项目
+    const deadDataDir = join(fakeHome, "projects", deadMeta.id);
+    const dry = cleanOrphanProjects({ dryRun: true, currentCwd: liveProj });
+    expect(dry.removed.map((p) => p.id)).toEqual([deadMeta.id]);
+    expect(existsSync(deadDataDir)).toBe(true);
+
+    const real = cleanOrphanProjects({ dryRun: false, currentCwd: liveProj });
+    expect(real.removed.map((p) => p.id)).toEqual([deadMeta.id]);
+    expect(existsSync(deadDataDir)).toBe(false);
+    expect(existsSync(getProjectDataDir(liveProj))).toBe(true);
+
+    // 3. 旧版 <cwd>/.forkagent/ 迁移：搬走运行态数据，保留仓库级 workflows/
+    const legacyDir = join(liveProj, ".forkagent");
+    mkdirSync(join(legacyDir, "sessions"), { recursive: true });
+    mkdirSync(join(legacyDir, "workflows"), { recursive: true });
+    writeFileSync(join(legacyDir, "sessions", "old.jsonl"), '{"type":"meta"}\n', "utf-8");
+    writeFileSync(join(legacyDir, "workflows", "ci.yml"), "name: ci\n", "utf-8");
+
+    const mig = migrateLegacyProjectDir(liveProj, { removeLegacy: true });
+    expect(mig.migrated).toEqual(["sessions"]);
+    expect(mig.skipped).toEqual(["workflows"]);
+    expect(mig.removedLegacyDir).toBe(false);
+    expect(existsSync(join(getProjectDataDir(liveProj), "sessions", "old.jsonl"))).toBe(true);
+    expect(existsSync(join(legacyDir, "sessions"))).toBe(false);
+    expect(existsSync(join(legacyDir, "workflows", "ci.yml"))).toBe(true);
+    expect(liveMeta.id).toBe(getProjectKey(liveProj));
   });
 });

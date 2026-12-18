@@ -5,7 +5,8 @@
 ### 新增
 - **全量项目运行态 `.forkagent/` 统一收口至 `~/.forkagent/projects/<项目名-hash>/`**（`src/paths.ts` 及全仓 36 处运行态路径、`tests/paths.test.ts`）：
   - 新增零依赖根层模块 `src/paths.ts`（`getForkAgentHome` / `getProjectKey` / `getProjectDataDir` / `getGlobalDataPath` 及 `recordProjectMeta` / `listProjects` / `inspectProject` / `cleanProject`，支持 `FORKAGENT_HOME` 覆盖）；
-  - 新增斜杠命令 `/projects`（列出所有收纳项目、大小、会话数与工作区路径）、`/project-show <项目id>`（查看各子目录占用明细）与 `/project-clean <项目id>`（安全清理指定项目运行态数据并释放空间），支持项目 ID 前缀匹配与 Tab 动态补全；
+  - 新增斜杠命令 `/projects [--disk]`（列出所有收纳项目或全局 `~/.forkagent` 磁盘体检）、`/project-show <项目id>`（查看各子目录占用明细）、`/project-clean <项目id | --orphans [--dry-run]>`（安全清理指定项目或一键清理僵尸项目）、`/project-migrate [--dry-run] [--remove-old]`（旧 `<cwd>/.forkagent/` 运行态数据无损迁移，保留仓库扩展目录）及 `/logs [today|errors|agent|sub|list|<文件名>] [条数]`（终端直接查看与筛选今日结构化日志），均配套 Tab 动态补全并接入 `/doctor` 全局存储巡检；
+  - `src/logger.ts` 与 `src/subagent/{cli-backend,runner}.ts` 支持自动注入 `projectId`/`sessionId` 上下文标签，并为外部 CLI 子代理补齐 `cli_subagent_output` 落盘与 `FORKAGENT_LOG_SCOPE` 嵌套子进程透传至 `sub_<agent>-<runId>.jsonl`。
   - 将原散落在各用户项目目录下的 `sessions`、`snapshots`、`memory.db`、`traces`、`goals`、`plans`、`graphs`、`runs`、`bg-jobs`、`tool-outputs`、`tool-results`、`attachments`、`cerebellum`、`eval-captured`、`eval-reports`、`exports`、`worktrees`、`input-history.jsonl`、`adaptive-routing.json`、`subagents.yml` 全部迁移至 `~/.forkagent/projects/<项目名-8位sha256>/`，不再污染任何用户项目目录（项目内只读扩展发现如 `.forkagent/workflows` / `.forkagent/specs` 保持兼容）。
 - **CLI `--log=<dir>` 统一日志目录分流落盘（主 Agent + Subagent 全链路追踪）**（`src/logger.ts`、`src/cli/args.ts`、`src/index.ts`、`src/agent/loop.ts`、`src/subagent/runner.ts`、`tests/logger.test.ts`）：
   - `parseArgs` 通用支持 `--flag=value` 写法并新增 `--log=<dir>`（兼容 `--log <dir>` / `--log-dir`）与 `--log-level=<level>`；

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { resolve } from "node:path";
-import { getGlobalDataPath, recordProjectMeta } from "./paths.ts";
+import { getGlobalDataPath, getProjectKey, recordProjectMeta } from "./paths.ts";
 import {
   classifyErrorByRules,
   formatErrorDiagnosisLines,
@@ -10,7 +10,7 @@ import { bootstrapRuntime, dispatchRunMode } from "./cli/bootstrap.ts";
 import { dispatchEarlyCommand } from "./cli/entry-commands.ts";
 import { loadTheme, NO_THEME_NAME, setActiveTheme } from "./cli/theme.ts";
 import { loadConfig } from "./config.ts";
-import { configureLogger, createLogger, getDailyLogDir, getLoggerDir } from "./logger.ts";
+import { configureLogger, createLogger, getDailyLogDir, getLoggerDir, setLoggerContext } from "./logger.ts";
 
 const log = createLogger("cli");
 
@@ -40,6 +40,7 @@ async function main(): Promise<void> {
   if (!getLoggerDir()) {
     configureLogger({ logDir: getGlobalDataPath("logs") });
   }
+  setLoggerContext({ projectId: getProjectKey(config.cwd) });
   recordProjectMeta(config.cwd);
 
   if (getLoggerDir()) {

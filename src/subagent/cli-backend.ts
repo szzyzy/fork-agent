@@ -10,6 +10,8 @@ export interface CliSubagentOptions {
   cwd: string;
   timeoutMs: number;
   signal?: AbortSignal;
+  /** 可选：透传给嵌套子进程的日志作用域（如 subagent:claude:r1） */
+  logScope?: string;
 }
 
 export interface CliSubagentOutput {
@@ -121,6 +123,7 @@ export async function runCliSubagent(
 
   const env: Record<string, string | undefined> = {
     ...process.env,
+    ...(options.logScope ? { FORKAGENT_LOG_SCOPE: options.logScope } : {}),
     ...expandEnvMap(profile.env),
   };
 
