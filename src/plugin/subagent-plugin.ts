@@ -192,24 +192,23 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
               isError: true,
             };
           }
-          const requests = rawTasks.map((item) => {
-            const obj =
-              typeof item === "object" && item !== null
-                ? (item as Record<string, unknown>)
-                : {};
+          const liveStatus = new Map<string, string>();
+          const requests = rawTasks.map((item, idx) => {
+            const obj = typeof item === "object" && item !== null ? (item as Record<string, unknown>) : {};
+            const agent = typeof obj.agent === "string" ? obj.agent.trim() : "";
+            const slotKey = `${agent || "sub"}#${idx + 1}`;
             return {
-              agent: typeof obj.agent === "string" ? obj.agent.trim() : "",
+              agent,
               task: typeof obj.task === "string" ? obj.task.trim() : "",
-              model:
-                typeof obj.model === "string" && obj.model.trim()
-                  ? obj.model.trim()
-                  : undefined,
-              context:
-                typeof obj.context === "string" ? obj.context : undefined,
-              worktree:
-                typeof obj.worktree === "boolean" ? obj.worktree : undefined,
+              model: typeof obj.model === "string" && obj.model.trim() ? obj.model.trim() : undefined,
+              context: typeof obj.context === "string" ? obj.context : undefined,
+              worktree: typeof obj.worktree === "boolean" ? obj.worktree : undefined,
               cwd: toolCtx.cwd,
               signal: toolCtx.signal,
+              onProgress: (info: { step: number; maxSteps: number; tool?: string; elapsedMs: number }) => {
+                liveStatus.set(slotKey, `${slotKey} S${info.step}/${info.maxSteps}${info.tool ? `:${info.tool}` : ""}(${Math.max(1, Math.round(info.elapsedMs / 1000))}s)`);
+                toolCtx.onProgress?.({ type: "tool_progress", elapsedMs: info.elapsedMs, idleMs: 0, lastLine: [...liveStatus.values()].join(" | ") });
+              },
             };
           });
 

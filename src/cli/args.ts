@@ -1,5 +1,6 @@
 import type { PermissionMode } from "../agent/permission.ts";
 import { parseLogLevel, type LogLevel } from "../logger.ts";
+import type { ExecBackendName } from "../tools/exec-backend.ts";
 import {
   parseReasoningEffortSetting,
   type ReasoningEffortSetting,
@@ -25,6 +26,8 @@ export interface CliArgs {
   noTheme: boolean;
   pattern?: string;
   mode?: PermissionMode;
+  sandbox?: ExecBackendName;
+  sandboxNoNetwork: boolean;
   cwd?: string;
   configPath?: string;
   logDir?: string;
@@ -279,6 +282,22 @@ const FLAG_SPECS: FlagSpec[] = [
     },
   },
   { flags: ["-c", "--config"], apply: setString("configPath") },
+  {
+    flags: ["--sandbox"],
+    apply: (res, argv, i) => {
+      const val = argv[i + 1]?.trim().toLowerCase();
+      if (
+        val === "auto" ||
+        val === "local" ||
+        val === "bun-sandbox" ||
+        val === "docker"
+      ) {
+        res.sandbox = val;
+      }
+      return i + 1;
+    },
+  },
+  { flags: ["--no-network"], apply: setBool("sandboxNoNetwork") },
   { flags: ["-C", "--cwd"], apply: setString("cwd", (v) => v.trim()) },
   { flags: ["--log", "--log-dir"], apply: setString("logDir", (v) => v.trim()) },
   {
@@ -307,6 +326,7 @@ export function parseArgs(argv: string[]): CliArgs {
     verifyCmds: [],
     outputFormat: "text",
     vars: {},
+    sandboxNoNetwork: false,
     listModels: false,
     listPrompts: false,
     listSkills: false,
@@ -373,6 +393,7 @@ export function printUsage(): void {
   bun run src/index.ts --pattern <name>  指定 Agent 执行范式（react / plan-execute / reflexion / workflow，兼容 -p 无头运行）
   bun run src/index.ts --patterns        列出全部已注册执行范式与确定性 YAML 工作流
   bun run src/index.ts --mode <mode>     指定启动权限模式（auto / plan / ask）
+  bun run src/index.ts --sandbox <kind>  指定 Shell 执行隔离后端（auto / bun-sandbox / docker / local，可配 --no-network 断网）
   bun run src/index.ts --debug           启动单步上下文调试模式（简写 -d，每步按 Enter 继续）
   bun run src/index.ts --rpc             启动无头 stdio JSON-RPC 2.0 服务（供 IDE / 桌面端 / 脚本接入）
   bun run src/index.ts --serve [port]    启动 HTTP/SSE + JSON-RPC + 内嵌 Web UI（默认 127.0.0.1:4321，可选 --token）

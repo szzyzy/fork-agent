@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### 优化
+- **多代理并行、流式体感与沙箱入口最后一公里打磨**（`src/subagent/{worktree,types,runner}.ts`、`src/plugin/subagent-plugin.ts`、`src/agent/loop.ts`、`src/cli/{turn-runner,args,doctor}.ts`、`src/index.ts`、`tests/last-mile-polish.test.ts`）：
+  - **多代理 Worktree 与实时进度**：`createSubagentWorktree` 新增 `hasGitHead` 预检，空仓库（unborn HEAD）提前给出清晰指引；`parallel_subagents` 通过 `onProgress` 将各路子代理实时步数、当前工具与耗时透传至终端进度行，并在结果中直接给出 `git merge <branch>` 合并命令；
+  - **长思考 / 大工具流式体感**：`turn-runner` 在深度思考期间实时刷新耗时与已收字节数（KB），`runAgentLoop` 在流式生成 ≥1KB 工具参数（如 `batch_write`）时按 KB 节流抛出 `tool_progress` 进度提示；
+  - **沙箱 CLI 一键开关与体检可视化**：新增 `--sandbox <auto|bun-sandbox|docker|local>` 与 `--no-network` CLI 参数，并在 `/doctor` 中新增「执行沙箱 (Shell)」检查项展示实际后端与本机可用隔离能力。
+
 ### 修复
 - **防网关 499/半断流永久挂死与子代理误杀修复**（`src/llm/{sse,openai-client}.ts`、`src/llm/protocols/{anthropic,gemini}.ts`、`src/agent/error-analyzer.ts`、`src/subagent/runner.ts`、`tests/sse-and-subagent-timeout.test.ts`）：
   - 新增 `fetchWithTimeout`（90s 响应头建连超时，不影响长流式正文），并升级 `parseSSEStream` 为**有效 `data:` 负载级空闲超时**（防止网关持续发 `: keep-alive` 空注释心跳掩盖上游 499/卡死导致永久阻塞）；

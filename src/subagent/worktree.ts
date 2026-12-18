@@ -67,6 +67,14 @@ export async function findGitRoot(cwd: string): Promise<string | null> {
 }
 
 /**
+ * 检测仓库是否已有初始提交（非 unborn HEAD）
+ */
+export async function hasGitHead(cwd: string): Promise<boolean> {
+  const res = await runGit(cwd, ["rev-parse", "--verify", "HEAD"]);
+  return res.exitCode === 0 && res.stdout.length > 0;
+}
+
+/**
  * 为子代理创建一个基于当前 HEAD 的独立 git worktree 与专属分支
  */
 export async function createSubagentWorktree(
@@ -85,8 +93,13 @@ export async function createSubagentWorktree(
   mkdirSync(worktreesBase, { recursive: true });
   const worktreePath = join(worktreesBase, `${safeName}-${suffix}`);
 
-  const baseRes = await runGit(repoRoot, ["rev-parse", "HEAD"]);
+  const baseRes = await runGit(repoRoot, ["rev-parse", "--verify", "HEAD"]);
   const baseCommit = baseRes.exitCode === 0 ? baseRes.stdout : undefined;
+  if (!baseCommit) {
+    throw new Error(
+      "当前 Git 仓库尚无任何提交（unborn HEAD），无法创建 worktree 隔离分支；请先执行一次初始 commit，或改用 worktree: false",
+    );
+  }
 
   const res = await runGit(repoRoot, [
     "worktree",

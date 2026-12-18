@@ -410,11 +410,18 @@ export async function runAgentTurn(options: {
     }
   };
 
+  let reasoningChars = 0;
+  let lastStreamActivityMs = 0;
+  const formatStreamSize = (chars: number): string =>
+    chars >= 1024 ? `${(chars / 1024).toFixed(1)}KB` : `${chars}B`;
+
   const closeReasoningBlock = (extraNewline = false) => {
     if (!inReasoning) return;
     inReasoning = false;
     const elapsed = formatDurationHuman(Math.max(0, performance.now() - reasoningStartMs));
-    output.write(`${ANSI.reset}\n${ANSI.dim}┆ 思考完成 · ${elapsed}${ANSI.reset}${extraNewline ? "\n\n" : "\n"}`);
+    const sizeStr = reasoningChars > 0 ? ` · ${formatStreamSize(reasoningChars)}` : "";
+    reasoningChars = 0;
+    output.write(`${ANSI.reset}\n${ANSI.dim}┆ 思考完成 · ${elapsed}${sizeStr}${ANSI.reset}${extraNewline ? "\n\n" : "\n"}`);
   };
 
   try {
@@ -453,12 +460,18 @@ export async function runAgentTurn(options: {
 
         case "reasoning_delta":
           stopSpinner();
-          emitActivity("深度思考中");
           markFirstByte();
           if (!inReasoning) {
             inReasoning = true;
             reasoningStartMs = performance.now();
+            reasoningChars = 0;
             output.write(`${ANSI.dim}┆ 思考\n┆ `);
+          }
+          reasoningChars += event.text.length;
+          if (performance.now() - lastStreamActivityMs >= 250) {
+            lastStreamActivityMs = performance.now();
+            const rSec = Math.max(0, Math.floor((lastStreamActivityMs - reasoningStartMs) / 1000));
+            emitActivity(`深度思考中 ${rSec}s · ${formatStreamSize(reasoningChars)}`);
           }
           output.write(event.text.replace(/\n/g, `\n${ANSI.dim}┆ `));
           break;
@@ -507,10 +520,12 @@ export async function runAgentTurn(options: {
 
         case "tool_progress": {
           const entry = inFlightTools.get(event.callId);
-          if (entry && event.lastLine) {
-            entry.lastLine = event.lastLine;
+          if (entry) {
+            if (event.lastLine) entry.lastLine = event.lastLine;
+            refreshInFlightDisplay();
+          } else if (event.name && event.lastLine) {
+            emitActivity(`${event.name} ${event.lastLine}`);
           }
-          refreshInFlightDisplay();
           break;
         }
 

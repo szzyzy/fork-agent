@@ -51,6 +51,12 @@ async function main(): Promise<void> {
     theme: args.noTheme ? NO_THEME_NAME : args.theme,
     configPath: args.configPath,
   });
+  if (args.sandbox) {
+    config.shellSandbox.backend = args.sandbox;
+  }
+  if (args.sandboxNoNetwork) {
+    config.shellSandbox.network = false;
+  }
 
   // 默认按天落盘至 ~/.forkagent/logs/YYYY-MM-DD/ 并自动清理 7 天前过期日志
   if (!getLoggerDir()) {

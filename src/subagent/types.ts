@@ -77,6 +77,15 @@ export interface SubagentRunRequest {
   timeoutMs?: number;
   /** 外部中止信号 */
   signal?: AbortSignal;
+  /** 可选实时进度回调（供 parallel_subagents 终端进度条展示） */
+  onProgress?: (info: {
+    runId: string;
+    agent: string;
+    step: number;
+    maxSteps: number;
+    tool?: string;
+    elapsedMs: number;
+  }) => void;
 }
 
 export interface SubagentRunResult {

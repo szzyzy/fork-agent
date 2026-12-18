@@ -16,6 +16,12 @@ import type { FastModelHealthSnapshot } from "../llm/health.ts";
 import { LspManager, parseLspPluginConfigs } from "../lsp/registry.ts";
 import { formatStorageBytes, inspectForkAgentDiskUsage } from "../paths.ts";
 import { SnapshotManager } from "../snapshot/manager.ts";
+import {
+  BunSandboxExecBackend,
+  DEFAULT_SHELL_SANDBOX_CONFIG,
+  DockerExecBackend,
+  resolveExecBackend,
+} from "../tools/exec-backend.ts";
 import { ANSI } from "./turn-runner.ts";
 import {
   padEndDisplay,
@@ -285,6 +291,30 @@ export function runDoctorChecks(
     }),
     () => checkSubagentClis(),
     () => checkLocalLspServers(config),
+    () => {
+      const cfg = config.shellSandbox ?? DEFAULT_SHELL_SANDBOX_CONFIG;
+      const resolved = resolveExecBackend(cfg.backend, {
+        dockerImage: cfg.dockerImage,
+      });
+      const avail = [
+        new BunSandboxExecBackend().isAvailable() ? "bun-sandbox" : null,
+        new DockerExecBackend(cfg.dockerImage).isAvailable() ? "docker" : null,
+        "local",
+      ].filter(Boolean);
+      const netLabel = cfg.network ? "联网" : "断网隔离";
+      const isIsolated = resolved.name !== "local";
+      return {
+        id: "sandbox",
+        label: "执行沙箱 (Shell)",
+        status: "pass",
+        detail: `配置=${cfg.backend} · 实际=${resolved.name} (${netLabel}) · 本机可用=[${avail.join(", ")}]`,
+        ...(!isIsolated && avail.length > 1
+          ? {
+              hint: "跑陌生仓库或 /goal 无人值守时，可加 --sandbox auto --no-network 启用隔离执行",
+            }
+          : {}),
+      };
+    },
     () => {
       const disk = inspectForkAgentDiskUsage(config.cwd);
       const warn = disk.exceedsThreshold || disk.orphanCount > 0;

@@ -607,17 +607,16 @@ export async function* runAgentLoop(
 
         case "tool_call_delta": {
           let entry = pendingToolCalls.get(event.index);
-          if (!entry) {
-            entry = {
-              id: event.id ?? `call_${step}_${event.index}`,
-              name: "",
-              arguments: "",
-            };
-            pendingToolCalls.set(event.index, entry);
-          }
+          if (!entry) pendingToolCalls.set(event.index, (entry = { id: event.id ?? `call_${step}_${event.index}`, name: "", arguments: "" }));
           if (event.id) entry.id = event.id;
           if (event.name) entry.name += event.name;
-          if (event.argumentsDelta) entry.arguments += event.argumentsDelta;
+          if (event.argumentsDelta) {
+            const prevK = entry.arguments.length >> 10;
+            entry.arguments += event.argumentsDelta;
+            if (entry.name && (entry.arguments.length >> 10) > prevK) {
+              yield { type: "tool_progress", callId: entry.id, name: entry.name, elapsedMs: 0, idleMs: 0, lastLine: `生成参数 ${(entry.arguments.length / 1024).toFixed(1)}KB` };
+            }
+          }
           break;
         }
 

@@ -566,7 +566,7 @@ export class SubagentManager {
         createLogger(cliScope)[cliRes.ok ? "info" : "warn"]("cli_subagent_output", { exitCode: cliRes.exitCode, ok: cliRes.ok, outputPreview: cliRes.output.slice(0, 600), ...(cliRes.error ? { error: cliRes.error } : {}) });
         result = { agent: profile.name, backend: "cli", ok: cliRes.ok, output: cliRes.output, error: cliRes.error, durationMs: Date.now() - start };
       } else {
-        result = await this.runNative(profile, fullPrompt, effectiveCwd, timeoutMs, start, req.signal, req.model, record.runId);
+        result = await this.runNative(profile, fullPrompt, effectiveCwd, timeoutMs, start, req.signal, req.model, record.runId, req.onProgress);
       }
     } catch (err) {
       result = {
@@ -704,6 +704,7 @@ export class SubagentManager {
     outerSignal?: AbortSignal,
     modelOverride?: string,
     runId?: string,
+    onProgress?: SubagentRunRequest["onProgress"],
   ): Promise<SubagentRunResult> {
     const systemPrompt =
       profile.systemPrompt ||
@@ -811,6 +812,10 @@ export class SubagentManager {
           case "step_start":
             steps = event.step;
             currentStepText = "";
+            onProgress?.({ runId: runId ?? "", agent: profile.name, step: steps, maxSteps, elapsedMs: Date.now() - start });
+            break;
+          case "tool_call_start":
+            onProgress?.({ runId: runId ?? "", agent: profile.name, step: steps, maxSteps, tool: event.call.name, elapsedMs: Date.now() - start });
             break;
           case "text_delta":
             currentStepText += event.text;
@@ -945,7 +950,7 @@ export function formatSubagentResult(res: SubagentRunResult): string {
       "",
       `[Worktree 隔离保留] 分支: ${res.worktreeBranch} | 目录: ${res.worktreePath}`,
       res.gitDiffStat ? `变更摘要:\n${res.gitDiffStat}` : "",
-      `提示: 可用 git diff HEAD..${res.worktreeBranch} 审查，确认后合并或用 /subagent clean 清理。`,
+      `提示: 可用 git diff HEAD..${res.worktreeBranch} 审查，确认后执行 git merge ${res.worktreeBranch} 合并或用 /subagent clean 清理。`,
     );
   }
   return lines.filter((l) => l !== undefined).join("\n").trim();
