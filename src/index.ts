@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { resolve } from "node:path";
-import { getGlobalDataPath } from "./paths.ts";
+import { getGlobalDataPath, recordProjectMeta } from "./paths.ts";
 import {
   classifyErrorByRules,
   formatErrorDiagnosisLines,
@@ -40,6 +40,7 @@ async function main(): Promise<void> {
   if (!getLoggerDir()) {
     configureLogger({ logDir: getGlobalDataPath("logs") });
   }
+  recordProjectMeta(config.cwd);
 
   if (getLoggerDir()) {
     log.info("cli_start", {

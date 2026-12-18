@@ -1,4 +1,5 @@
 import type { CommandNode } from "../../command/tree.ts";
+import { formatStorageBytes, listProjects } from "../../paths.ts";
 import {
   getHostCtx,
   prioritizeCurrentCandidate,
@@ -272,6 +273,54 @@ export const GENERAL_COMMANDS_OPS: CommandNode[] = [
     takesArgs: true,
     subcommands: [
       { name: "open", desc: "使用系统默认看图程序弹窗打开最近图片" },
+    ],
+  },
+  {
+    name: "/projects",
+    usage: "/projects",
+    desc: "列出 ~/.forkagent/projects/ 下已收纳的全部项目、占用空间与工作区路径",
+    group: "general",
+  },
+  {
+    name: "/project-show",
+    usage: "/project-show <项目id>",
+    desc: "查看指定项目在 ~/.forkagent/projects/ 下的存储路径与各子目录占用明细",
+    group: "general",
+    takesArgs: true,
+    args: [
+      {
+        name: "项目id",
+        desc: "项目 ID 或前缀（先通过 /projects 查看）",
+        required: true,
+        complete: (ctx) =>
+          listProjects(getHostCtx(ctx).getCwd?.()).map((p) => ({
+            value: p.id,
+            label: p.isCurrent ? `${p.id} (当前)` : p.id,
+            desc: `${formatStorageBytes(p.totalBytes)} · ${p.sessionCount} 会话${p.cwd ? ` · ${p.cwd}` : ""}`,
+            submitOnEnter: true,
+          })),
+      },
+    ],
+  },
+  {
+    name: "/project-clean",
+    usage: "/project-clean <项目id>",
+    desc: "清理指定项目在 ~/.forkagent/projects/ 下的全部运行态数据（会话/快照/记忆/缓存）",
+    group: "general",
+    takesArgs: true,
+    args: [
+      {
+        name: "项目id",
+        desc: "待清理的项目 ID 或前缀",
+        required: true,
+        complete: (ctx) =>
+          listProjects(getHostCtx(ctx).getCwd?.()).map((p) => ({
+            value: p.id,
+            label: p.isCurrent ? `${p.id} (当前)` : p.id,
+            desc: `${formatStorageBytes(p.totalBytes)} · ${p.sessionCount} 会话${p.cwd ? ` · ${p.cwd}` : ""}`,
+            submitOnEnter: false,
+          })),
+      },
     ],
   },
   {

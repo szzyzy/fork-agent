@@ -4,7 +4,8 @@
 
 ### 新增
 - **全量项目运行态 `.forkagent/` 统一收口至 `~/.forkagent/projects/<项目名-hash>/`**（`src/paths.ts` 及全仓 36 处运行态路径、`tests/paths.test.ts`）：
-  - 新增零依赖根层模块 `src/paths.ts`（`getForkAgentHome` / `getProjectKey` / `getProjectDataDir` / `getGlobalDataPath`，支持 `FORKAGENT_HOME` 覆盖）；
+  - 新增零依赖根层模块 `src/paths.ts`（`getForkAgentHome` / `getProjectKey` / `getProjectDataDir` / `getGlobalDataPath` 及 `recordProjectMeta` / `listProjects` / `inspectProject` / `cleanProject`，支持 `FORKAGENT_HOME` 覆盖）；
+  - 新增斜杠命令 `/projects`（列出所有收纳项目、大小、会话数与工作区路径）、`/project-show <项目id>`（查看各子目录占用明细）与 `/project-clean <项目id>`（安全清理指定项目运行态数据并释放空间），支持项目 ID 前缀匹配与 Tab 动态补全；
   - 将原散落在各用户项目目录下的 `sessions`、`snapshots`、`memory.db`、`traces`、`goals`、`plans`、`graphs`、`runs`、`bg-jobs`、`tool-outputs`、`tool-results`、`attachments`、`cerebellum`、`eval-captured`、`eval-reports`、`exports`、`worktrees`、`input-history.jsonl`、`adaptive-routing.json`、`subagents.yml` 全部迁移至 `~/.forkagent/projects/<项目名-8位sha256>/`，不再污染任何用户项目目录（项目内只读扩展发现如 `.forkagent/workflows` / `.forkagent/specs` 保持兼容）。
 - **CLI `--log=<dir>` 统一日志目录分流落盘（主 Agent + Subagent 全链路追踪）**（`src/logger.ts`、`src/cli/args.ts`、`src/index.ts`、`src/agent/loop.ts`、`src/subagent/runner.ts`、`tests/logger.test.ts`）：
   - `parseArgs` 通用支持 `--flag=value` 写法并新增 `--log=<dir>`（兼容 `--log <dir>` / `--log-dir`）与 `--log-level=<level>`；
