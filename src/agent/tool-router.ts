@@ -11,6 +11,7 @@ export const CORE_TOOL_NAMES: readonly string[] = [
   "batch_write",
   "edit",
   "bash",
+  "update_tasks",
   SEARCH_TOOLS_NAME,
 ];
 

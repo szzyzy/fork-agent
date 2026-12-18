@@ -23,6 +23,12 @@ export interface InteractiveChoiceOptions {
   question: string;
   options: ChoiceOption[];
   allowCustom?: boolean;
+  /** 是否开启多选模式（Space 勾选/取消，Enter 提交） */
+  multiSelect?: boolean;
+  /** 可选进度徽章（如 "Q2/4"） */
+  stepBadge?: string;
+  /** 是否允许按 S 跳过后续提问直接生成 Plan */
+  allowSkipToPlan?: boolean;
   /** 初始高亮项下标（如当前已选模型/主题） */
   initialIndex?: number;
   /** 可视区最多展示条数（超出自动滚动，默认 12，防止长模型列表撑爆终端） */
@@ -35,7 +41,28 @@ export interface InteractiveChoiceResult {
   cancelled: boolean;
   isCustom: boolean;
   selectedIndex?: number;
+  selectedIndices?: number[];
+  skipToPlan?: boolean;
   answer: string;
+}
+
+/**
+ * 纯函数：生成选择完成后留在终端历史中的紧凑 1 行折叠留痕
+ */
+export function formatChoiceSummaryLine(
+  opts: Pick<InteractiveChoiceOptions, "question" | "stepBadge">,
+  result: InteractiveChoiceResult,
+): string {
+  const c = getActiveTheme().colors;
+  const badge = opts.stepBadge ? `${c.primary}[${opts.stepBadge}]${c.reset} ` : "";
+  const qShort = clipByTerminalWidth(opts.question.replace(/\s+/g, " ").trim(), 32);
+  if (result.skipToPlan) {
+    return `  ${c.warning}⚡ ${badge}${qShort} → [按当前共识直接生成 Plan]${c.reset}\n`;
+  }
+  if (result.cancelled) {
+    return `  ${c.muted}↳ ${badge}[已跳过快捷选择]${c.reset}\n`;
+  }
+  return `  ${c.success}✓ ${badge}${c.muted}${qShort} → ${c.reset}${c.success}${c.bold}${result.answer}${c.reset}\n`;
 }
 
 /**
@@ -79,6 +106,9 @@ export async function promptInteractiveChoice(
 
   const allowCustom = opts.allowCustom !== false;
   const searchable = Boolean(opts.searchable);
+  const multiSelect = Boolean(opts.multiSelect);
+  const allowSkipToPlan = Boolean(opts.allowSkipToPlan);
+  const checkedIndices = new Set<number>();
   const allItems: Array<ChoiceOption & { isCustom?: boolean; origIndex: number }> = [
     ...opts.options.map((o, idx) => ({ ...o, origIndex: idx })),
     ...(allowCustom
@@ -157,21 +187,28 @@ export async function promptInteractiveChoice(
           ? ` ${c.warning}[筛选: ${searchQuery}]${c.reset}`
           : ` ${c.muted}[可直接打字筛选]${c.reset}`
         : "";
+      const stepPart = opts.stepBadge ? `${c.warning}[${opts.stepBadge}]${c.reset} ` : "";
+      const multiTag = multiSelect ? ` ${c.primary}[多选 · 已选 ${checkedIndices.size}]${c.reset}` : "";
       lines.push(
-        `${c.primary}╭─ ❓ ${c.bold}${opts.question}${c.reset}${pageHint}${searchHint}`,
+        `${c.primary}╭─ ❓ ${stepPart}${c.bold}${opts.question}${c.reset}${multiTag}${pageHint}${searchHint}`,
       );
 
       for (let offset = 0; offset < visibleCount; offset++) {
         const i = windowStart + offset;
         const item = activeItems[i]!;
         const isSel = i === selected && !inCustomInput;
+        const checkBox =
+          multiSelect && !item.isCustom
+            ? checkedIndices.has(item.origIndex)
+              ? "☑ "
+              : "☐ "
+            : "";
         const prefixNum = item.isCustom
           ? ""
           : !searchable && activeItems.length <= 26
             ? `${String.fromCharCode(65 + i)}. `
             : `${i + 1}. `;
-        const descPart = item.description ? ` — ${item.description}` : "";
-        const rawText = `${prefixNum}${item.label}${descPart}`;
+        const rawText = `${checkBox}${prefixNum}${item.label}`;
         const clipped = clipByTerminalWidth(rawText, Math.max(20, maxCols - 8));
 
         if (isSel) {
@@ -185,6 +222,15 @@ export async function promptInteractiveChoice(
         }
       }
 
+      // 焦点说明区：只要任意选项带 description 就固定预留 1 行高度，彻底消除切换选项时的卡片跳动与鼠标行偏移
+      const hasAnyDesc = allItems.some((it) => Boolean(it.description));
+      const focusedItem = !inCustomInput ? activeItems[selected] : undefined;
+      if (hasAnyDesc && !inCustomInput) {
+        const descText = focusedItem?.description || "按 Enter 确认当前选项";
+        const descLine = clipByTerminalWidth(descText, Math.max(24, maxCols - 10));
+        lines.push(`${c.primary}│${c.reset}  ${c.muted}💡 ${descLine}${c.reset}`);
+      }
+
       if (inCustomInput) {
         const customStr = customChars.join("");
         lines.push(
@@ -194,9 +240,12 @@ export async function promptInteractiveChoice(
           `${c.primary}╰─${c.reset} ${c.muted}Enter 提交自定义内容 · Esc 返回选项列表${c.reset}`,
         );
       } else {
+        const skipPart = allowSkipToPlan ? " · S 直接出 Plan" : "";
         const navHint = searchable
-          ? "↑/↓ 或 滚轮/点击选择 · 直接打字筛选 · Enter 确认 · Esc 退出"
-          : "↑/↓ 或 鼠标左键点击选择 · Enter 确认 · A-Z/1-9 快选 · Esc 跳过";
+          ? `↑/↓ 或 滚轮/点击选择 · 直接打字筛选 · Enter 确认 · Esc 退出`
+          : multiSelect
+            ? `↑/↓ 移动 · Space/点击 勾选 · Enter 提交 · Esc 跳过${skipPart}`
+            : `↑/↓ 或 点击选择 · Enter 确认 · 1-9 快选 · Esc 跳过${skipPart}`;
         lines.push(`${c.primary}╰─${c.reset} ${c.muted}${navHint}${c.reset}`);
       }
 
@@ -229,12 +278,7 @@ export async function promptInteractiveChoice(
         buf += `\x1b[${renderedLines}A`;
       }
       buf += `\r${CLEAR_TO_END}`;
-      const c = getActiveTheme().colors;
-      if (result.cancelled) {
-        buf += `${c.muted}  ↳ [已跳过快捷选择]${c.reset}\n`;
-      } else {
-        buf += `${c.success}  ✓ 已选择: ${c.bold}${result.answer}${c.reset}\n`;
-      }
+      buf += formatChoiceSummaryLine(opts, result);
       buf += DISABLE_SGR_MOUSE;
       buf += getBottomDockRepaintSequence();
       output.write(buf);
@@ -247,6 +291,15 @@ export async function promptInteractiveChoice(
       resolve(result);
     };
 
+    const toggleCheckIndex = (idx: number) => {
+      const activeItems = getFilteredItems();
+      const item = activeItems[idx];
+      if (!item || item.isCustom || item.origIndex < 0) return;
+      if (checkedIndices.has(item.origIndex)) checkedIndices.delete(item.origIndex);
+      else checkedIndices.add(item.origIndex);
+      render(false);
+    };
+
     const confirmIndex = (idx: number) => {
       const activeItems = getFilteredItems();
       const item = activeItems[idx];
@@ -256,6 +309,27 @@ export async function promptInteractiveChoice(
         customChars = [];
         customCursor = 0;
         render(false);
+        return;
+      }
+      if (multiSelect) {
+        const chosen =
+          checkedIndices.size > 0
+            ? [...checkedIndices].sort((a, b) => a - b)
+            : [item.origIndex >= 0 ? item.origIndex : idx];
+        const answer = chosen
+          .map((origIdx) => {
+            const opt = opts.options[origIdx];
+            const prefix = opts.options.length <= 26 ? `${String.fromCharCode(65 + origIdx)}. ` : "";
+            return `${prefix}${opt?.label ?? ""}`;
+          })
+          .join("；");
+        cleanupAndResolve({
+          cancelled: false,
+          isCustom: false,
+          selectedIndex: chosen[0],
+          selectedIndices: chosen,
+          answer,
+        });
         return;
       }
       const origIdx = item.origIndex >= 0 ? item.origIndex : idx;
@@ -275,7 +349,8 @@ export async function promptInteractiveChoice(
       // 1. 接收 DSR 光标位置报告并剥离（避免与紧随按键粘包导致按键被吞）
       const posReport = parseCursorPositionReport(s);
       if (posReport) {
-        firstOptionRow = posReport.row - visibleCount;
+        const footerExtraRows = allItems.some((it) => Boolean(it.description)) ? 1 : 0;
+        firstOptionRow = posReport.row - visibleCount - footerExtraRows;
         s = s.replace(/\x1b\[\d+;\d+R/g, "");
         if (!s) return;
       }
@@ -306,7 +381,11 @@ export async function promptInteractiveChoice(
               const actualIdx = windowStart + hitOffset;
               if (actualIdx >= 0 && actualIdx < activeItems.length) {
                 selected = actualIdx;
-                confirmIndex(actualIdx);
+                if (multiSelect && !activeItems[actualIdx]?.isCustom) {
+                  toggleCheckIndex(actualIdx);
+                } else {
+                  confirmIndex(actualIdx);
+                }
               }
             }
           }
@@ -419,6 +498,12 @@ export async function promptInteractiveChoice(
         return;
       }
 
+      // Space 多选勾选
+      if (multiSelect && s === " ") {
+        toggleCheckIndex(selected);
+        return;
+      }
+
       // Enter 确认
       if (s === "\r" || s === "\n" || parsedKey?.codepoint === 13) {
         confirmIndex(selected);
@@ -444,21 +529,26 @@ export async function promptInteractiveChoice(
         return;
       }
 
-      // 非搜索模式快捷键：1-9 或 a-z 快速选择
-      if (s.length === 1) {
-        const lower = s.toLowerCase();
-        if (lower >= "1" && lower <= "9") {
-          const idx = Number(lower) - 1;
-          if (idx < activeItems.length) {
+      // 快捷跳过后续提问直接出 Plan
+      if (allowSkipToPlan && (s === "s" || s === "S")) {
+        cleanupAndResolve({
+          cancelled: false,
+          isCustom: false,
+          skipToPlan: true,
+          answer: "",
+        });
+        return;
+      }
+
+      // 非搜索模式快捷键：仅支持 1-9 数字快选（取消盲按字母防误触提交）
+      if (s.length === 1 && s >= "1" && s <= "9") {
+        const idx = Number(s) - 1;
+        if (idx < activeItems.length) {
+          if (multiSelect && !activeItems[idx]?.isCustom) {
+            selected = idx;
+            toggleCheckIndex(idx);
+          } else {
             confirmIndex(idx);
-            return;
-          }
-        }
-        if (lower >= "a" && lower <= "z" && opts.options.length <= 26) {
-          const idx = lower.charCodeAt(0) - 97;
-          if (idx < opts.options.length) {
-            confirmIndex(idx);
-            return;
           }
         }
       }

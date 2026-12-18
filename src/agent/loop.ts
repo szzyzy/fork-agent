@@ -249,6 +249,7 @@ export type AgentEvent =
       elapsedMs: number;
       idleMs: number;
       lastLine?: string;
+      lanes?: import("../tools/types.ts").ToolProgressLane[];
     }
   | { type: "bg_task_done"; item: AsyncTaskCompletion }
   | ToolRetryEvent
@@ -743,6 +744,7 @@ export async function* runAgentLoop(
                       elapsedMs: info.elapsedMs,
                       idleMs: info.idleMs,
                       lastLine: info.lastLine,
+                      ...(info.lanes ? { lanes: info.lanes } : {}),
                     }),
                 });
           return {

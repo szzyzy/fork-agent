@@ -23,6 +23,7 @@ import { createBashJobTool, startBackgroundJob } from "./bg-jobs.ts";
 import { createBatchReadTool } from "./batch-read.ts";
 import { createBatchWriteTool } from "./batch-write.ts";
 import { createDlpManageTool } from "./dlp-tool.ts";
+import { createUpdateTasksTool } from "./tasks.ts";
 import { createGitInfoTool } from "./git-info.ts";
 import { createWebFetchTool } from "./web-fetch.ts";
 import { createWebSearchTool } from "./web-search.ts";
@@ -718,5 +719,6 @@ export function createBuiltinRegistry(): ToolRegistry {
     .register(createFindReferencesTool())
     .register(createWebFetchTool())
     .register(createWebSearchTool())
-    .register(createDlpManageTool());
+    .register(createDlpManageTool())
+    .register(createUpdateTasksTool());
 }

@@ -60,6 +60,8 @@ export interface StatusBarInfo {
   reasoningEffort?: string;
   /** 当前激活的 Agent 执行范式（非 react 时高亮展示，如 "☑ Plan-Execute"） */
   patternBadge?: string;
+  /** 当前活跃的任务清单进度胶囊（如 "[3/5] ◐ 修复协议合并"） */
+  activeTaskBadge?: string;
   /** AI 正在执行时的实时过程状态（非空时以最高优先级融合在状态栏最左侧） */
   aiActivity?: AiActivityInfo | null;
   /** 小脑模型健康状态（仅在确认故障时于底栏醒目展示，健康态零噪声） */
@@ -226,6 +228,9 @@ export function renderStatusBar(info: StatusBarInfo, maxCols = 100): string {
   }
   if (info.patternBadge) {
     segments.push(`${bg}${c.primary}${info.patternBadge}${fg}`);
+  }
+  if (info.activeTaskBadge) {
+    segments.push(`${bg}${c.primary}${info.activeTaskBadge}${fg}`);
   }
   if (info.reasoningEffort && info.reasoningEffort !== "auto") {
     segments.push(`${bg}${c.primary}🧠 ${info.reasoningEffort}${fg}`);

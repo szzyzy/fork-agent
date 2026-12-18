@@ -12,6 +12,19 @@ export interface ToolRetryNotice {
   reason: string;
 }
 
+export interface ToolProgressLane {
+  id: string;
+  label: string;
+  status: "pending" | "running" | "done" | "failed";
+  step?: number;
+  maxSteps?: number;
+  tool?: string;
+  elapsedMs?: number;
+  costUsd?: number;
+  worktreeBranch?: string;
+  detail?: string;
+}
+
 export interface ToolProgressNotice {
   type: "tool_progress";
   callId?: string;
@@ -19,6 +32,8 @@ export interface ToolProgressNotice {
   elapsedMs: number;
   idleMs: number;
   lastLine?: string;
+  /** 可选：多路并行子代理结构化实时进度（用于树形看板渲染） */
+  lanes?: ToolProgressLane[];
 }
 
 export interface ToolContext {

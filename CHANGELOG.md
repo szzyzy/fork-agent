@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### 新增
+- **CLI 三大交互体验可视化升级（Subagent 多路树形看板 / Task List 进度卡 / Grill-Me 决策流）**（`src/cli/{live-widgets,choice-picker,turn-runner,status-bar,repl-state,repl-plan}.ts`、`src/tools/{tasks,ask-user,builtin,types}.ts`、`src/plugin/subagent-plugin.ts`、`src/rpc/web-ui/client-app.ts`、`tests/cli-interactive-widgets.test.ts`）：
+  - **Subagent 多路树形实时看板**：`ToolProgressNotice` 与 `AgentLoopEvent["tool_progress"]` 新增结构化 `lanes[]`，`delegate_subagent` / `parallel_subagents` 实时上报每路步数、工具、耗时、费用与 Worktree 分支；终端通过 `SubagentLiveBoard` 原地无闪烁刷新 N+1 行树形面板并在结束后就地固化为交付卡，Web UI 同步渲染多路列表。
+  - **`ask_user` / `choice-picker` 与 `/grill-me` 决策流升级**：支持 `multiSelect`（`Space`/点击多选、`Enter` 提交）、结构化 `{ label, description }` 选项与底部独立焦点说明区（防截断）、进度徽章 `Q1/4`、`S` 键一键按共识直接生成 Plan、取消盲按字母防误触，以及完成后带题干的紧凑 1 行折叠留痕。
+  - **内置 `update_tasks` 任务进度清单工具**：新增只读内置工具 `update_tasks`（接入 `CORE_TOOL_NAMES` 与只读白名单），变更时自动渲染 74 列细实线进度条任务卡，并与固定底栏 `BottomDock` 实时联动展示 `[done/total] ◐ 当前任务` 及后台任务 `⚡ N bg` 徽章。
+
 ### 修复
 - **全链路产品深度体检 25 项 P0–P2 缺陷收口**（`tests/product-audit-fixes.test.ts`）：
   - **Web UI 与本地服务安全**：修复 `src/rpc/web-ui/client-app.ts` 模板字符串换行未双转义导致的致命 JS `SyntaxError` 瘫痪，补齐 `escalation` 与流式参数期 `tool_progress` 渲染；`src/rpc/http-server.ts` 移除危险 `Access-Control-Allow-Origin: *` 改为本机同源校验防跨站本地 RCE，并补齐 `/api/chat` 的 `pattern`/`reasoningEffort` 透传；`RpcEngine.getInfo()` 补充 `llmConfigured`/`shellSandbox`/`dlpMode`。

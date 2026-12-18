@@ -377,6 +377,24 @@ async function sendMessage() {
                 const sec = ((payload.elapsedMs || 0) / 1000).toFixed(1);
                 const tail = payload.lastLine ? " · " + String(payload.lastLine).slice(0, 60) : "";
                 prog.textContent = " ⏳ " + sec + "s" + tail;
+                if (Array.isArray(payload.lanes) && payload.lanes.length > 0) {
+                  let laneBox = card.querySelector(".tool-lanes");
+                  if (!laneBox) {
+                    laneBox = document.createElement("div");
+                    laneBox.className = "tool-lanes";
+                    laneBox.style.cssText = "margin-top:4px;padding-left:10px;font-size:12px;opacity:0.9;white-space:pre-line;";
+                    card.appendChild(laneBox);
+                  }
+                  const icons = { pending: "○", running: "◐", done: "✓", failed: "✗" };
+                  laneBox.textContent = payload.lanes.map((l) => {
+                    const st = icons[l.status] || "·";
+                    const sp = l.step ? " S" + l.step + (l.maxSteps ? "/" + l.maxSteps : "") : "";
+                    const tl = l.tool ? " · " + l.tool : "";
+                    const wt = l.worktreeBranch ? " [wt:" + l.worktreeBranch + "]" : "";
+                    const dt = l.detail ? " — " + String(l.detail).slice(0, 56) : "";
+                    return st + " " + l.label + sp + tl + wt + dt;
+                  }).join("\\n");
+                }
               }
             } else if (payload.type === "escalation") {
               const card = document.createElement("div");

@@ -143,18 +143,21 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
           }
 
           const res = await manager.run({
-            agent,
-            task,
-            model,
+            agent, task, model,
             context: typeof args.context === "string" ? args.context : undefined,
             worktree: typeof args.worktree === "boolean" ? args.worktree : undefined,
-            cwd: toolCtx.cwd,
-            signal: toolCtx.signal,
+            cwd: toolCtx.cwd, signal: toolCtx.signal,
+            onProgress: (info) => toolCtx.onProgress?.({
+              type: "tool_progress", elapsedMs: info.elapsedMs, idleMs: 0,
+              lastLine: `${agent} S${info.step}/${info.maxSteps}${info.tool ? `:${info.tool}` : ""}`,
+              lanes: [{ id: agent, label: agent, status: "running", step: info.step, maxSteps: info.maxSteps, tool: info.tool, elapsedMs: info.elapsedMs }],
+            }),
           });
-          return {
-            output: formatSubagentResult(res),
-            isError: !res.ok,
-          };
+          toolCtx.onProgress?.({
+            type: "tool_progress", elapsedMs: res.durationMs, idleMs: 0,
+            lanes: [{ id: agent, label: agent, status: res.ok ? "done" : "failed", step: res.steps, elapsedMs: res.durationMs, costUsd: res.estimatedCostUsd, worktreeBranch: res.worktreeBranch, detail: res.ok ? res.output.split("\n")[0]?.slice(0, 60) : res.error?.slice(0, 60) }],
+          });
+          return { output: formatSubagentResult(res), isError: !res.ok };
         },
       });
 
@@ -192,27 +195,29 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
               isError: true,
             };
           }
-          const liveStatus = new Map<string, string>();
+          const lanes: import("../tools/types.ts").ToolProgressLane[] = rawTasks.map((item, idx) => {
+            const obj = typeof item === "object" && item !== null ? (item as Record<string, unknown>) : {};
+            const id = `${(typeof obj.agent === "string" ? obj.agent.trim() : "") || "sub"}#${idx + 1}`;
+            return { id, label: id, status: "pending" };
+          });
           const requests = rawTasks.map((item, idx) => {
             const obj = typeof item === "object" && item !== null ? (item as Record<string, unknown>) : {};
-            const agent = typeof obj.agent === "string" ? obj.agent.trim() : "";
-            const slotKey = `${agent || "sub"}#${idx + 1}`;
             return {
-              agent,
-              task: typeof obj.task === "string" ? obj.task.trim() : "",
+              agent: typeof obj.agent === "string" ? obj.agent.trim() : "", task: typeof obj.task === "string" ? obj.task.trim() : "",
               model: typeof obj.model === "string" && obj.model.trim() ? obj.model.trim() : undefined,
-              context: typeof obj.context === "string" ? obj.context : undefined,
-              worktree: typeof obj.worktree === "boolean" ? obj.worktree : undefined,
-              cwd: toolCtx.cwd,
-              signal: toolCtx.signal,
+              context: typeof obj.context === "string" ? obj.context : undefined, worktree: typeof obj.worktree === "boolean" ? obj.worktree : undefined,
+              cwd: toolCtx.cwd, signal: toolCtx.signal,
               onProgress: (info: { step: number; maxSteps: number; tool?: string; elapsedMs: number }) => {
-                liveStatus.set(slotKey, `${slotKey} S${info.step}/${info.maxSteps}${info.tool ? `:${info.tool}` : ""}(${Math.max(1, Math.round(info.elapsedMs / 1000))}s)`);
-                toolCtx.onProgress?.({ type: "tool_progress", elapsedMs: info.elapsedMs, idleMs: 0, lastLine: [...liveStatus.values()].join(" | ") });
+                lanes[idx] = { ...lanes[idx]!, status: "running", step: info.step, maxSteps: info.maxSteps, tool: info.tool, elapsedMs: info.elapsedMs };
+                toolCtx.onProgress?.({ type: "tool_progress", elapsedMs: info.elapsedMs, idleMs: 0, lastLine: lanes.filter((l) => l.status !== "pending").map((l) => `${l.label} S${l.step ?? 0}/${l.maxSteps ?? 0}`).join(" | "), lanes: lanes.map((l) => ({ ...l })) });
               },
             };
           });
-
           const results = await manager.runParallel(requests, { signal: toolCtx.signal });
+          toolCtx.onProgress?.({
+            type: "tool_progress", elapsedMs: Math.max(0, ...results.map((r) => r.durationMs)), idleMs: 0,
+            lanes: results.map((r, idx) => ({ id: lanes[idx]?.id ?? `${r.agent}#${idx + 1}`, label: lanes[idx]?.label ?? r.agent, status: r.ok ? "done" : "failed", step: r.steps, elapsedMs: r.durationMs, costUsd: r.estimatedCostUsd, worktreeBranch: r.worktreeBranch, detail: r.ok ? r.output.split("\n")[0]?.slice(0, 56) : r.error?.slice(0, 56) })),
+          });
           const okCount = results.filter((r) => r.ok).length;
           const header = `并行 Subagent 执行完成 (${okCount}/${results.length} 成功):\n`;
           const body = results.map(formatSubagentResult).join("\n\n---\n\n");

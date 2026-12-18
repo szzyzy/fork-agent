@@ -16,8 +16,11 @@ import type {
   TokenUsage,
 } from "../llm/types.ts";
 import { listBackgroundJobs } from "../tools/bg-jobs.ts";
+import { getActiveTasks } from "../tools/tasks.ts";
 import type { ToolRegistry } from "../tools/types.ts";
+import { refreshActiveBottomDock } from "./bottom-dock.ts";
 import { renderToolDiffPreview } from "./diff-render.ts";
+import { renderTaskListCard, SubagentLiveBoard } from "./live-widgets.ts";
 import {
   type CopyBuffer,
   renderMarkdownText,
@@ -295,6 +298,7 @@ export async function runAgentTurn(options: {
   let lastWindowTokens = 0;
   let steps = 0;
   const pendingToolDiffs = new Map<string, string>();
+  const activeSubagentBoards = new Map<string, SubagentLiveBoard>();
   let toolCalls = 0;
   let hadToolError = false;
   let assistantText = "";
@@ -380,7 +384,8 @@ export async function runAgentTurn(options: {
     const label = formatInFlightLabel();
     if (!label) return;
     emitActivity(label);
-    if (!useExternalActivity && output.isTTY) {
+    // 有活跃多行 Subagent 看板时跳过行内 spinner，避免破坏 \x1b[NA 游标定位导致叠影刷屏
+    if (!useExternalActivity && output.isTTY && activeSubagentBoards.size === 0) {
       const frame = SPINNER_FRAMES[spinnerFrame++ % SPINNER_FRAMES.length]!;
       const c = T().colors;
       spinnerActive = true;
@@ -502,9 +507,11 @@ export async function runAgentTurn(options: {
             flushMarkdownIfOpen();
             wroteTextInStep = false;
           }
-          output.write(
-            `${ANSI.magenta}${T().icons.tool} ${ANSI.bold}${event.call.name}${ANSI.reset} ${ANSI.dim}${formatToolArgsPreview(event.call.arguments, event.call.name)}${ANSI.reset}\n`,
-          );
+          if (event.call.name !== "update_tasks") {
+            output.write(
+              `${ANSI.magenta}${T().icons.tool} ${ANSI.bold}${event.call.name}${ANSI.reset} ${ANSI.dim}${formatToolArgsPreview(event.call.arguments, event.call.name)}${ANSI.reset}\n`,
+            );
+          }
           inFlightTools.set(event.call.id, {
             name: event.call.name,
             startedAt: performance.now(),
@@ -519,6 +526,15 @@ export async function runAgentTurn(options: {
           break;
 
         case "tool_progress": {
+          if (event.lanes && event.lanes.length > 0) {
+            stopSpinner();
+            let board = activeSubagentBoards.get(event.callId);
+            if (!board) {
+              board = new SubagentLiveBoard(output);
+              activeSubagentBoards.set(event.callId, board);
+            }
+            board.update(event.lanes);
+          }
           const entry = inFlightTools.get(event.callId);
           if (entry) {
             if (event.lastLine) entry.lastLine = event.lastLine;
@@ -531,6 +547,11 @@ export async function runAgentTurn(options: {
 
         case "tool_call_end": {
           stopSpinner();
+          const board = activeSubagentBoards.get(event.call.id);
+          if (board) {
+            board.finalize();
+            activeSubagentBoards.delete(event.call.id);
+          }
           inFlightTools.delete(event.call.id);
           toolCalls++;
           if (inFlightTools.size === 0) {
@@ -546,6 +567,14 @@ export async function runAgentTurn(options: {
             /^\[(?:权限规则拒绝|Plan 只读模式|用户已拒绝|用户选择跳过|用户已结束|Ask 审批模式|安全护栏|高危命令拦截)\]/.test(
               event.result.output.trim(),
             );
+          if (event.call.name === "update_tasks" && !event.result.isError) {
+            const card = renderTaskListCard(getActiveTasks(), {
+              maxCols: Math.min(74, (output.columns || 80) - 2),
+            });
+            if (card) output.write(`${card}\n`);
+            refreshActiveBottomDock();
+            break;
+          }
           if (isRejected) {
             output.write(
               `  ${ANSI.red}╰ ⛔ 拦截${ANSI.reset} ${ANSI.dim}${durStr}${ANSI.reset} ${ANSI.red}${event.result.output.trim()}${ANSI.reset}\n`,

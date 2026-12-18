@@ -12,7 +12,7 @@ export function buildGrillMePrompt(rawTopic: string): string {
     `[Grill-Me 逐题交互式设计拷问指令] 当前处于只读 Plan 模式，严禁修改任何文件或执行写命令。\n` +
     `严格遵守「一次只问一题（One Question at a Time）」访谈纪律：\n` +
     `1. 如需了解代码现状，最多用 1~3 步并行只读工具（glob / grep / read / batch_read / git_info）快速摸底，不要过度调研；\n` +
-    `2. **每次提问请优先直接调用 ask_user 工具**（终端会自动弹出支持鼠标点击、↑/↓ 方向键和自定义填写的交互卡片！），每次只抛 1 个最核心的问题（2~4 个简洁选项，推荐项排第 1 并标「(推荐)」），严禁一次塞多道题；\n` +
+    `2. **每次提问请优先直接调用 ask_user 工具**（终端会自动弹出支持单选/多选、焦点说明区、鼠标点击与自定义填写的交互卡片！），每次只抛 1 个最核心的问题（2~4 个简洁选项，每项建议传 \`{ label, description }\` 说明利弊，推荐项排第 1 并标「(推荐)」，同时传 \`step\` 与 \`totalSteps\` 展示进度；若需用户多选请设 \`multiSelect: true\`），严禁一次塞多道题；\n` +
     `3. 拿到 ask_user 返回的用户决定后，根据该决定**动态调整下一个 ask_user 问题和选项**（剪掉无关分支，深入已选方向的关键取舍）；\n` +
     `4. 通常 2~4 轮把核心决策对齐后，停止调用 ask_user，输出完整、可直接 /proceed 执行的结构化最终 Plan。\n\n` +
     `待拷问主题：${topicText}`
@@ -135,7 +135,7 @@ export function resolvePlanSlashDirective(params: {
       executingPlanFile,
       userInputForTurn:
         `[执行批准指令] 用户已批准本会话的 Plan 方案，已自动解除只读限制（当前模式: ${nextMode}）。` +
-        `请严格按照已批准的实施计划逐步动手修改代码，每完成一个阶段务必运行测试确保全部通过，完成后简要汇报改动与验证结果。${scopeClause}${planContext}`,
+        `请先调用 update_tasks 建立 3~8 项核心步骤清单，随后严格按计划逐步实现并在每完成一步时更新 update_tasks 状态，每阶段务必运行测试确保通过。${scopeClause}${planContext}`,
     };
   }
 

@@ -70,6 +70,9 @@ import type { SessionTree } from "../session/tree.ts";
 import { SnapshotManager } from "../snapshot/manager.ts";
 import type { SubagentManager } from "../subagent/runner.ts";
 import { createAskUserTool } from "../tools/ask-user.ts";
+import { listBackgroundJobs } from "../tools/bg-jobs.ts";
+import { clearActiveTasks, getActiveTasks, subscribeActiveTasks } from "../tools/tasks.ts";
+import { formatTaskDockBadge } from "./live-widgets.ts";
 import type { ToolRegistry } from "../tools/types.ts";
 import { BottomDock } from "./bottom-dock.ts";
 import { promptInteractiveChoice } from "./choice-picker.ts";
@@ -184,6 +187,7 @@ export class ReplSessionState {
 
   private readonly unsubFastHealth: () => void;
   private readonly unsubProfileChange?: () => void;
+  private readonly unsubTasks?: () => void;
 
   constructor(public readonly opts: StartReplOptions) {
     this.config = opts.config;
@@ -265,13 +269,21 @@ export class ReplSessionState {
     });
     this.hookManager.use(this.permissionHook);
 
+    let autoAskSeq = 0;
     opts.tools.register(
       createAskUserTool(
         input.isTTY && output.isTTY
-          ? (req) => promptInteractiveChoice(req)
+          ? (req) => {
+              autoAskSeq += 1;
+              return promptInteractiveChoice({
+                ...req,
+                stepBadge: req.stepBadge ?? `Q${autoAskSeq}`,
+              });
+            }
           : undefined,
       ),
     );
+    this.unsubTasks = subscribeActiveTasks(() => this.bottomDock.refresh());
 
     this.configFingerprint = getConfigFingerprint(
       this.config.cwd,
@@ -591,6 +603,7 @@ export class ReplSessionState {
   }
 
   switchSession(next: SessionTree): void {
+    clearActiveTasks();
     this.session = next;
     this.currentModel = next.modelOverride || this.config.model;
     this.currentFastModel = next.fastModelOverride || this.config.fastModel;
@@ -775,7 +788,10 @@ export class ReplSessionState {
         promptName: this.config.promptName,
         themeName: this.config.themeName,
         activeSkillCount: this.activeSkills.length,
-        runningSubagents: this.cachedRunningSubagents,
+        runningSubagents:
+          this.cachedRunningSubagents +
+          listBackgroundJobs().filter((j) => j.status === "running").length,
+        activeTaskBadge: formatTaskDockBadge(getActiveTasks()),
         debugMode: this.debugMode,
         permissionMode: this.permissionMode,
         reasoningEffort: this.getCurrentReasoningEffort(),
@@ -891,6 +907,7 @@ export class ReplSessionState {
   dispose(): void {
     this.unsubFastHealth();
     this.unsubProfileChange?.();
+    this.unsubTasks?.();
     this.bottomDock.detach();
     this.opts.plugins
       ?.getService<{ flush?: () => void }>("cerebellum")

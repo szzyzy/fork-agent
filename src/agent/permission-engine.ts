@@ -150,7 +150,7 @@ function buildRuleIndex(rules: string[]): CompiledRuleIndex {
 const EXTRA_READONLY_TOOLS = new Set([
   "read", "ask_user", "git_info", "web_fetch", "web_search", "search_tools", "inspect_ref",
   "load_skill", "read_skill", "list_skills", "memory_search", "memory_recall", "memory_stats",
-  "delegate_subagent", "parallel_subagents", "run_workflow",
+  "delegate_subagent", "parallel_subagents", "run_workflow", "update_tasks",
 ]);
 const DLP_RO_ACTIONS = new Set(["status", "test", "rules", "audit", "vault_list"]);
 const JOB_RO_ACTIONS = new Set(["status", "list", "wait"]);
