@@ -48,7 +48,7 @@ function handleDiskSummary(ctx: SlashCommandContext): boolean {
   }
   if (disk.orphanCount > 0) {
     console.log(
-      `${ANSI.dim}\n提示: 可执行 /project-clean --orphans --dry-run 预览并清理僵尸项目释放空间${ANSI.reset}`,
+      `${ANSI.dim}\n提示: 可执行 /project clean --orphans --dry-run 预览并清理僵尸项目释放空间${ANSI.reset}`,
     );
   }
   console.log("");
@@ -80,7 +80,7 @@ function handleListProjects(arg: string, ctx: SlashCommandContext): boolean {
     console.log(`    ${cwdText}`);
   }
   console.log(
-    `${ANSI.dim}\n提示: /projects --disk 查看全局占用 · /project-show <id> 看明细 · /project-clean <id|--orphans> 清理${ANSI.reset}\n`,
+    `${ANSI.dim}\n提示: /project disk 查看全局占用 · /project show <id> 看明细 · /project clean <id|--orphans> 清理${ANSI.reset}\n`,
   );
   return false;
 }
@@ -118,7 +118,7 @@ function handleProjectShow(arg: string, ctx: SlashCommandContext): boolean {
       );
     }
   }
-  console.log(`${ANSI.dim}\n如需清理该项目数据，可执行: /project-clean ${p.id}${ANSI.reset}\n`);
+  console.log(`${ANSI.dim}\n如需清理该项目数据，可执行: /project clean ${p.id}${ANSI.reset}\n`);
   return false;
 }
 
@@ -139,7 +139,7 @@ function handleProjectClean(arg: string, ctx: SlashCommandContext): boolean {
       console.log(`  - ${ANSI.cyan}${p.id}${ANSI.reset}  (${formatStorageBytes(p.totalBytes)}) ${ANSI.dim}${p.cwd ?? ""}${ANSI.reset}`);
     }
     if (dryRun) {
-      console.log(`${ANSI.dim}确认执行请去掉 --dry-run：/project-clean --orphans${ANSI.reset}`);
+      console.log(`${ANSI.dim}确认执行请去掉 --dry-run：/project clean --orphans${ANSI.reset}`);
     }
     console.log("");
     return false;
@@ -189,13 +189,38 @@ function handleProjectMigrate(arg: string, ctx: SlashCommandContext): boolean {
       `${ANSI.dim}  旧数据清理: ${res.removedLegacyDir ? "已移除空的 .forkagent/ 目录" : "已移除已迁移运行态子项（保留仓库扩展目录）"}${ANSI.reset}`,
     );
   } else if (!dryRun && res.migrated.length > 0) {
-    console.log(`${ANSI.dim}  提示: 确认无误后可追加 --remove-old 清理旧目录：/project-migrate --remove-old${ANSI.reset}`);
+    console.log(`${ANSI.dim}  提示: 确认无误后可追加 --remove-old 清理旧目录：/project migrate --remove-old${ANSI.reset}`);
   }
   console.log("");
   return false;
 }
 
+const PROJECT_SUBCOMMANDS: Record<string, (subArg: string, ctx: SlashCommandContext) => boolean> = {
+  "": (_a, ctx) => handleListProjects("", ctx),
+  list: (subArg, ctx) => handleListProjects(subArg, ctx),
+  disk: (_a, ctx) => handleDiskSummary(ctx),
+  show: (subArg, ctx) => handleProjectShow(subArg, ctx),
+  clean: (subArg, ctx) => handleProjectClean(subArg, ctx),
+  migrate: (subArg, ctx) => handleProjectMigrate(subArg, ctx),
+};
+
+function handleProjectNamespace(arg: string, ctx: SlashCommandContext): boolean {
+  const trimmed = arg.trim();
+  if (!trimmed || trimmed.startsWith("--")) {
+    return handleListProjects(trimmed, ctx);
+  }
+  const spaceIdx = trimmed.indexOf(" ");
+  const sub = (spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)).toLowerCase();
+  const subArg = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
+  const fn = PROJECT_SUBCOMMANDS[sub];
+  if (fn) return fn(subArg, ctx);
+  // 容错：直接传项目 ID 时视为 /project show <id>
+  return handleProjectShow(trimmed, ctx);
+}
+
 const PROJECT_HANDLERS: Record<string, (arg: string, ctx: SlashCommandContext) => boolean> = {
+  "/project": (arg, ctx) => handleProjectNamespace(arg, ctx),
+  // 向后兼容隐藏别名
   "/projects": (arg, ctx) => handleListProjects(arg, ctx),
   "/project-show": (arg, ctx) => handleProjectShow(arg, ctx),
   "/project-clean": (arg, ctx) => handleProjectClean(arg, ctx),

@@ -276,70 +276,69 @@ export const GENERAL_COMMANDS_OPS: CommandNode[] = [
     ],
   },
   {
-    name: "/projects",
-    usage: "/projects [--disk]",
-    desc: "列出 ~/.forkagent/projects/ 下已收纳的全部项目，或加 --disk 查看全局磁盘占用",
+    name: "/project",
+    usage: "/project [list|disk|show <id>|clean <id|--orphans>|migrate]",
+    desc: "管理 ~/.forkagent/projects/ 收纳项目、全局磁盘占用、僵尸清理与旧目录迁移",
     group: "general",
     takesArgs: true,
-    options: [
-      { flag: "--disk", desc: "汇总 ~/.forkagent/ 整棵目录树占用（projects/logs/runtime-assets 等）与僵尸项目统计" },
-    ],
-  },
-  {
-    name: "/project-show",
-    usage: "/project-show <项目id>",
-    desc: "查看指定项目在 ~/.forkagent/projects/ 下的存储路径与各子目录占用明细",
-    group: "general",
-    takesArgs: true,
-    args: [
+    aliases: ["/projects"],
+    subcommands: [
+      { name: "list", desc: "列出所有已收纳项目、占用空间与工作区路径（默认动作）" },
+      { name: "disk", desc: "汇总 ~/.forkagent/ 全局磁盘占用（projects/logs/runtime-assets 等）与僵尸项目" },
       {
-        name: "项目id",
-        desc: "项目 ID 或前缀（先通过 /projects 查看）",
-        required: true,
-        complete: (ctx) =>
-          listProjects(getHostCtx(ctx).getCwd?.()).map((p) => ({
-            value: p.id,
-            label: p.isCurrent ? `${p.id} (当前)` : p.id,
-            desc: `${formatStorageBytes(p.totalBytes)} · ${p.sessionCount} 会话${p.cwd ? ` · ${p.cwd}` : ""}`,
-            submitOnEnter: true,
-          })),
+        name: "show",
+        usage: "show <项目id>",
+        desc: "查看指定项目的存储路径与各子目录占用明细",
+        takesArgs: true,
+        args: [
+          {
+            name: "项目id",
+            desc: "项目 ID 或前缀（先执行 /project 查看）",
+            required: true,
+            complete: (ctx) =>
+              listProjects(getHostCtx(ctx).getCwd?.()).map((p) => ({
+                value: p.id,
+                label: p.isCurrent ? `${p.id} (当前)` : p.id,
+                desc: `${formatStorageBytes(p.totalBytes)} · ${p.sessionCount} 会话${p.cwd ? ` · ${p.cwd}` : ""}`,
+                submitOnEnter: true,
+              })),
+          },
+        ],
       },
-    ],
-  },
-  {
-    name: "/project-clean",
-    usage: "/project-clean <项目id | --orphans [--dry-run]>",
-    desc: "清理指定项目运行态数据，或加 --orphans 一键清理所有原目录已删的僵尸项目",
-    group: "general",
-    takesArgs: true,
-    options: [
-      { flag: "--orphans", desc: "一键清理所有原工作区目录已不存在的僵尸项目", suggestWithoutDash: true },
-      { flag: "--dry-run", desc: "仅预演展示将释放的空间，不实际删除" },
-    ],
-    args: [
       {
-        name: "项目id",
-        desc: "待清理的项目 ID 或前缀",
-        required: true,
-        complete: (ctx) =>
-          listProjects(getHostCtx(ctx).getCwd?.()).map((p) => ({
-            value: p.id,
-            label: p.isCurrent ? `${p.id} (当前)` : p.id,
-            desc: `${formatStorageBytes(p.totalBytes)} · ${p.sessionCount} 会话${p.cwd ? ` · ${p.cwd}` : ""}`,
-            submitOnEnter: false,
-          })),
+        name: "clean",
+        usage: "clean <项目id | --orphans [--dry-run]>",
+        desc: "清理指定项目运行态数据，或加 --orphans 一键清理僵尸项目",
+        takesArgs: true,
+        options: [
+          { flag: "--orphans", desc: "一键清理所有原工作区目录已不存在的僵尸项目", suggestWithoutDash: true },
+          { flag: "--dry-run", desc: "仅预演展示将释放的空间，不实际删除" },
+        ],
+        args: [
+          {
+            name: "项目id",
+            desc: "待清理的项目 ID 或前缀",
+            required: true,
+            complete: (ctx) =>
+              listProjects(getHostCtx(ctx).getCwd?.()).map((p) => ({
+                value: p.id,
+                label: p.isCurrent ? `${p.id} (当前)` : p.id,
+                desc: `${formatStorageBytes(p.totalBytes)} · ${p.sessionCount} 会话${p.cwd ? ` · ${p.cwd}` : ""}`,
+                submitOnEnter: false,
+              })),
+          },
+        ],
       },
-    ],
-  },
-  {
-    name: "/project-migrate",
-    usage: "/project-migrate [--dry-run] [--remove-old]",
-    desc: "将当前项目遗留的 .forkagent/ 运行态数据无损迁入 ~/.forkagent/projects/<id>/",
-    group: "general",
-    takesArgs: true,
-    options: [
-      { flag: "--dry-run", desc: "仅预览将迁移与保留的目录，不写入磁盘", suggestWithoutDash: true },
-      { flag: "--remove-old", desc: "迁移完成后同步清理旧 .forkagent/ 运行态子项（保留仓库扩展目录）" },
+      {
+        name: "migrate",
+        usage: "migrate [--dry-run] [--remove-old]",
+        desc: "将当前项目遗留的 .forkagent/ 运行态数据无损迁入 ~/.forkagent/projects/<id>/",
+        takesArgs: true,
+        options: [
+          { flag: "--dry-run", desc: "仅预览将迁移与保留的目录，不写入磁盘", suggestWithoutDash: true },
+          { flag: "--remove-old", desc: "迁移完成后清理旧 .forkagent/ 运行态子项（保留仓库扩展目录）" },
+        ],
+      },
     ],
   },
   {

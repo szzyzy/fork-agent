@@ -297,8 +297,8 @@ export function runDoctorChecks(
           ? {
               hint:
                 disk.orphanCount > 0
-                  ? "可执行 /project-clean --orphans 清理僵尸项目，或 /projects --disk 查看占用明细"
-                  : "全局目录超过 500MB，可执行 /projects --disk 排查并清理旧项目",
+                  ? "可执行 /project clean --orphans 清理僵尸项目，或 /project disk 查看占用明细"
+                  : "全局目录超过 500MB，可执行 /project disk 排查并清理旧项目",
             }
           : {}),
       };

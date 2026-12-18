@@ -88,14 +88,14 @@ describe("统一运行态路径解析内核 (src/paths.ts)", () => {
       expect(shown.breakdown.map((b) => b.name)).toContain("traces");
     }
 
-    // Tab 补全支持 /projects、/project-show <id>、/project-clean <id>
+    // Tab 补全支持 /project show <id> 与 /project clean <id>
     const compCtx = {
       getPromptProfiles: () => [],
       getSkills: () => [],
       getCachedModels: () => [],
       getCwd: () => projA,
     };
-    const showComp = computeSlashCompletions("/project-show ", compCtx);
+    const showComp = computeSlashCompletions("/project show ", compCtx);
     expect(showComp.candidates.map((c) => c.value)).toContain(metaA.id);
     expect(showComp.candidates.map((c) => c.value)).toContain(metaB.id);
 
