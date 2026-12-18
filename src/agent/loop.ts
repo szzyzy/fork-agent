@@ -1,3 +1,4 @@
+import { createLogger } from "../logger.ts";
 import { getPromptCacheManager } from "../llm/prompt-cache.ts";
 import { repairDanglingToolCalls } from "../llm/protocol-repair.ts";
 import type {
@@ -308,7 +309,16 @@ export interface AgentLoopOptions {
 export async function* runAgentLoop(
   options: AgentLoopOptions,
 ): AsyncGenerator<AgentEvent> {
+  const loopLog = createLogger(
+    options.purpose === "subagent" ? "subagent:loop" : "agent:loop",
+  );
   const maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
+  loopLog.info("turn_start", {
+    model: options.model,
+    maxSteps,
+    toolCount: options.tools.definitions().length,
+    purpose: options.purpose ?? "main",
+  });
   const maxParallelTools = Math.max(
     1,
     options.maxParallelTools ?? DEFAULT_MAX_PARALLEL_TOOLS,
@@ -638,9 +648,21 @@ export async function* runAgentLoop(
 
     // 2. 没有工具调用 -> 模型已完成本轮任务，退出循环
     if (toolCalls.length === 0) {
+      loopLog.info("turn_done", {
+        steps: step,
+        finishReason: lastFinishReason,
+        stopReason: "completed",
+        totalTokens: turnTotalTokens,
+      });
       yield { type: "done", steps: step, finishReason: lastFinishReason, hitMaxSteps: false, stopReason: "completed" };
       return;
     }
+
+    loopLog.info("step_tools", {
+      step,
+      count: toolCalls.length,
+      tools: toolCalls.map((c) => c.name),
+    });
 
     // 3. 波次屏障工具执行：连续只读波次有界并发提速，写操作独占屏障严格保序
     const waves = partitionToolCallWaves(toolCalls, options.tools);
@@ -853,6 +875,12 @@ export async function* runAgentLoop(
     }
   }
 
+  loopLog.warn("turn_stopped", {
+    steps: finalStop.steps,
+    stopReason: finalStop.reason,
+    detail: finalStop.detail,
+    totalTokens: turnTotalTokens,
+  });
   yield {
     type: "done",
     steps: finalStop.steps,

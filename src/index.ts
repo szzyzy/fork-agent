@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { resolve } from "node:path";
 import {
   classifyErrorByRules,
   formatErrorDiagnosisLines,
@@ -8,12 +9,18 @@ import { bootstrapRuntime, dispatchRunMode } from "./cli/bootstrap.ts";
 import { dispatchEarlyCommand } from "./cli/entry-commands.ts";
 import { loadTheme, NO_THEME_NAME, setActiveTheme } from "./cli/theme.ts";
 import { loadConfig } from "./config.ts";
-import { createLogger } from "./logger.ts";
+import { configureLogger, createLogger, getLoggerDir } from "./logger.ts";
 
 const log = createLogger("cli");
 
 async function main(): Promise<void> {
   const args = parseArgs(Bun.argv.slice(2));
+  if (args.logDir || args.logLevel) {
+    configureLogger({
+      ...(args.logDir ? { logDir: resolve(args.logDir) } : {}),
+      ...(args.logLevel ? { level: args.logLevel, fileLevel: args.logLevel } : {}),
+    });
+  }
   if (args.help) {
     printUsage();
     return;
@@ -27,6 +34,16 @@ async function main(): Promise<void> {
     theme: args.noTheme ? NO_THEME_NAME : args.theme,
     configPath: args.configPath,
   });
+
+  if (getLoggerDir()) {
+    log.info("cli_start", {
+      pid: process.pid,
+      cwd: config.cwd,
+      model: config.model,
+      logDir: getLoggerDir(),
+      mode: args.rpcMode ? "rpc" : args.serveMode ? "serve" : args.printPrompt !== null ? "print" : args.goalPrompt !== null ? "goal" : "repl",
+    });
+  }
 
   // 应用终端主题（支持内置 / ~/.forkagent/themes/ / 项目 themes/）
   try {

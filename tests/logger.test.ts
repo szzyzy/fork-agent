@@ -2,9 +2,11 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseArgs } from "../src/cli/args.ts";
 import {
   configureLogger,
   createLogger,
+  getLoggerDir,
   getLoggerLevel,
   parseLogLevel,
   redactLogText,
@@ -15,6 +17,7 @@ import {
 const tempDirs: string[] = [];
 
 afterEach(() => {
+  delete process.env.FORKAGENT_LOG_DIR;
   resetLoggerConfig();
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true });
@@ -104,5 +107,58 @@ describe("统一零依赖日志内核 (src/logger.ts)", () => {
     const parsed = JSON.parse(lastLines[lastLines.length - 1]!) as LogRecord;
     expect(parsed.scope).toBe("rotate");
     expect(parsed.level).toBe("info");
+  });
+
+  test("CLI --log=<dir> / --log <dir> 解析与 logDir 自动分流 agent.jsonl / subagent.jsonl / forkagent.jsonl", () => {
+    // 1. CLI 参数解析兼容 --flag=value 与空格分隔形式
+    const a1 = parseArgs(["--log=./tmp-logs", "--log-level=debug", "--model=auto/glm-5.4"]);
+    expect(a1.logDir).toBe("./tmp-logs");
+    expect(a1.logLevel).toBe("debug");
+    expect(a1.model).toBe("auto/glm-5.4");
+
+    const a2 = parseArgs(["--log", "/var/tmp/fa-logs", "--log-level", "info"]);
+    expect(a2.logDir).toBe("/var/tmp/fa-logs");
+    expect(a2.logLevel).toBe("info");
+
+    // 2. 配置 logDir：默认 stderr 保持 warn 不刷屏，但文件默认落盘 info 且自动分流
+    const dir = mkdtempSync(join(tmpdir(), "forkagent-logdir-"));
+    tempDirs.push(dir);
+    const targetDir = join(dir, "run-logs");
+    const stderrRecords: LogRecord[] = [];
+    configureLogger({
+      level: "warn",
+      logDir: targetDir,
+      sink: (rec) => stderrRecords.push(rec),
+    });
+
+    expect(getLoggerDir()).toBe(targetDir);
+    expect(process.env.FORKAGENT_LOG_DIR).toBe(targetDir);
+    expect(existsSync(targetDir)).toBe(true);
+
+    const agentLog = createLogger("agent:loop");
+    const subLog = createLogger("subagent:runner");
+    agentLog.info("turn_start", { model: "auto/glm-5.4", maxSteps: 50 });
+    subLog.info("subagent_start", { runId: "sub_1", agent: "coder" });
+    subLog.warn("subagent_done", { runId: "sub_1", ok: false });
+
+    // stderr 仅收到 warn，未刷出 info
+    expect(stderrRecords.map((r) => r.msg)).toEqual(["subagent_done"]);
+
+    const agentLines = readFileSync(join(targetDir, "agent.jsonl"), "utf-8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as LogRecord);
+    const subLines = readFileSync(join(targetDir, "subagent.jsonl"), "utf-8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as LogRecord);
+    const allLines = readFileSync(join(targetDir, "forkagent.jsonl"), "utf-8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as LogRecord);
+
+    expect(agentLines.map((r) => r.msg)).toEqual(["turn_start"]);
+    expect(subLines.map((r) => r.msg)).toEqual(["subagent_start", "subagent_done"]);
+    expect(allLines.map((r) => r.msg)).toEqual(["turn_start", "subagent_start", "subagent_done"]);
   });
 });

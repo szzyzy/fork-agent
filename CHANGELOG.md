@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### 新增
+- **CLI `--log=<dir>` 统一日志目录分流落盘（主 Agent + Subagent 全链路追踪）**（`src/logger.ts`、`src/cli/args.ts`、`src/index.ts`、`src/agent/loop.ts`、`src/subagent/runner.ts`、`tests/logger.test.ts`）：
+  - `parseArgs` 通用支持 `--flag=value` 写法并新增 `--log=<dir>`（兼容 `--log <dir>` / `--log-dir`）与 `--log-level=<level>`；
+  - `src/logger.ts` 新增 `logDir` 与 `fileLevel`：启用后自动建目录并透传 `FORKAGENT_LOG_DIR` 给子进程，将 `agent` / `subagent` 作用域自动分流写入 `<dir>/agent.jsonl`、`<dir>/subagent.jsonl` 与全量时间线 `<dir>/forkagent.jsonl`（默认保持终端 `stderr` 为 `warn` 干净不刷屏，同时文件自动记录 `info` 及以上生命周期轨迹）；
+  - `runAgentLoop` 与 `SubagentManager` 接入结构化 `turn_start`/`step_tools`/`turn_done`/`turn_stopped` 与 `subagent_start`/`subagent_done` 埋点。
 - **Agent 五层工程化架构补齐（T1–T8 全量落地）**：
   - **T1 Graph 写操作幂等键**（`src/agent/graph/{idempotency,types,engine,executors,yaml-compiler,index}.ts`、`src/agent/patterns/workflow.ts`、`tests/graph-engine.test.ts`）：在 `GraphCheckpointRecord` 持久化已成功节点的 `idempotencyLog`（支持默认键 `runId:nodeId:w<wave>` 与 YAML 显式 `idempotency_key: "${state.order_id}"` / `{{...}}` 插值）；引擎 `resume`/`fork` 与 `executors.ts` 副作用工具执行前命中已完成键自动跳过重执行并复用上次结果（`[skipped: idempotent replay]`）；
   - **T2 Tool RAG / 工具域路由**（`src/agent/{tool-router,loop-waves,loop}.ts`、`src/config/{types,yaml-loader}.ts`、`src/config.ts`、`src/cli/slash-handlers/session.ts`、`tests/tool-router.test.ts`）：新增零依赖域路由打分器 `selectTools` 与会话级 `SessionToolRouter`（核心工具 + `pinnedTools` + `@tool` 恒入，默认 `llm.tool_budget: 12`，严格字典序稳定排序保护 Prompt Cache 前缀，并提供 `search_tools` 元工具按需解锁）；`/context detail` 实时显示「注入 N / 总 M 个工具」；

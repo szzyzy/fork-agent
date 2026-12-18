@@ -10,7 +10,7 @@
  */
 
 import { appendFileSync, existsSync, mkdirSync, renameSync, statSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { redactText, redactValueRecursive } from "./security/redactor.ts";
 
 export type LogLevel = "debug" | "info" | "warn" | "error" | "silent";
@@ -29,6 +29,10 @@ export interface LoggerConfig {
   level?: LogLevel;
   /** 可选 JSONL 文件落盘路径（也支持环境变量 FORKAGENT_LOG_FILE） */
   filePath?: string | null;
+  /** 可选日志目录（CLI --log=<dir> 或 FORKAGENT_LOG_DIR）：自动分流写入 agent.jsonl / subagent.jsonl 与统一时间线 forkagent.jsonl */
+  logDir?: string | null;
+  /** 可选文件落盘最低级别（启用 logDir 且未显式指定时默认 info，避免污染 stderr 的同时完整记录运行轨迹） */
+  fileLevel?: LogLevel | null;
   /** 单日志文件最大字节数，超过后自动轮转为 .1（默认 5MB） */
   maxFileBytes?: number;
   /** 可选自定义输出槽（单测或自定义 UI/RPC 转发使用；null 恢复默认 stderr） */
@@ -90,14 +94,27 @@ function redactMeta(
 interface InternalLoggerState {
   level: LogLevel;
   filePath: string | null;
+  logDir: string | null;
+  fileLevel: LogLevel | null;
   maxFileBytes: number;
   sink: LogSink | null;
   color: boolean | undefined;
 }
 
+function resolveOptionalDir(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim();
+  return trimmed ? resolve(trimmed) : null;
+}
+
+function isSubagentScope(scope: string): boolean {
+  return scope === "subagent" || scope.startsWith("subagent:");
+}
+
 const state: InternalLoggerState = {
   level: parseLogLevel(process.env.FORKAGENT_LOG_LEVEL, "warn"),
   filePath: process.env.FORKAGENT_LOG_FILE?.trim() || null,
+  logDir: resolveOptionalDir(process.env.FORKAGENT_LOG_DIR),
+  fileLevel: null,
   maxFileBytes: DEFAULT_MAX_FILE_BYTES,
   sink: null,
   color: undefined,
@@ -106,6 +123,20 @@ const state: InternalLoggerState = {
 export function configureLogger(cfg: LoggerConfig): void {
   if (cfg.level !== undefined) state.level = cfg.level;
   if (cfg.filePath !== undefined) state.filePath = cfg.filePath?.trim() || null;
+  if (cfg.logDir !== undefined) {
+    state.logDir = resolveOptionalDir(cfg.logDir);
+    if (state.logDir) {
+      try {
+        mkdirSync(state.logDir, { recursive: true });
+      } catch {
+        // 忽略目录预创建失败，后续落盘时仍会安全兜底
+      }
+      process.env.FORKAGENT_LOG_DIR = state.logDir;
+    } else {
+      delete process.env.FORKAGENT_LOG_DIR;
+    }
+  }
+  if (cfg.fileLevel !== undefined) state.fileLevel = cfg.fileLevel;
   if (cfg.maxFileBytes !== undefined && cfg.maxFileBytes >= 1024) {
     state.maxFileBytes = cfg.maxFileBytes;
   }
@@ -117,27 +148,49 @@ export function getLoggerLevel(): LogLevel {
   return state.level;
 }
 
+export function getLoggerDir(): string | null {
+  return state.logDir;
+}
+
+export function getLoggerFilePath(): string | null {
+  return state.filePath;
+}
+
 export function resetLoggerConfig(): void {
   state.level = parseLogLevel(process.env.FORKAGENT_LOG_LEVEL, "warn");
   state.filePath = process.env.FORKAGENT_LOG_FILE?.trim() || null;
+  state.logDir = resolveOptionalDir(process.env.FORKAGENT_LOG_DIR);
+  state.fileLevel = null;
   state.maxFileBytes = DEFAULT_MAX_FILE_BYTES;
   state.sink = null;
   state.color = undefined;
 }
 
-function writeToFileSink(record: LogRecord): void {
-  if (!state.filePath) return;
+function appendJsonlFile(targetPath: string, line: string): void {
   try {
-    mkdirSync(dirname(state.filePath), { recursive: true });
-    if (existsSync(state.filePath)) {
-      const st = statSync(state.filePath);
+    mkdirSync(dirname(targetPath), { recursive: true });
+    if (existsSync(targetPath)) {
+      const st = statSync(targetPath);
       if (st.size >= state.maxFileBytes) {
-        renameSync(state.filePath, `${state.filePath}.1`);
+        renameSync(targetPath, `${targetPath}.1`);
       }
     }
-    appendFileSync(state.filePath, `${JSON.stringify(record)}\n`, "utf-8");
+    appendFileSync(targetPath, line, "utf-8");
   } catch {
     // 日志文件落盘异常绝不反向影响主业务流程
+  }
+}
+
+function writeToFileSink(record: LogRecord): void {
+  if (!state.filePath && !state.logDir) return;
+  const line = `${JSON.stringify(record)}\n`;
+  if (state.filePath) {
+    appendJsonlFile(state.filePath, line);
+  }
+  if (state.logDir) {
+    const channel = isSubagentScope(record.scope) ? "subagent.jsonl" : "agent.jsonl";
+    appendJsonlFile(join(state.logDir, channel), line);
+    appendJsonlFile(join(state.logDir, "forkagent.jsonl"), line);
   }
 }
 
@@ -169,7 +222,19 @@ export function createLogger(scope: string): Logger {
     msg: string,
     meta?: Record<string, unknown>,
   ): void => {
-    if (LEVEL_RANK[level] < LEVEL_RANK[state.level]) return;
+    const shouldWriteStderr = LEVEL_RANK[level] >= LEVEL_RANK[state.level];
+    const effectiveFileLevel: LogLevel =
+      state.fileLevel ??
+      (state.logDir
+        ? LEVEL_RANK[state.level] < LEVEL_RANK.info
+          ? state.level
+          : "info"
+        : state.level);
+    const shouldWriteFile =
+      Boolean(state.filePath || state.logDir) &&
+      LEVEL_RANK[level] >= LEVEL_RANK[effectiveFileLevel];
+    if (!shouldWriteStderr && !shouldWriteFile) return;
+
     const record: LogRecord = {
       ts: new Date().toISOString(),
       level,
@@ -177,9 +242,12 @@ export function createLogger(scope: string): Logger {
       msg: redactLogText(msg),
       ...(meta ? { meta: redactMeta(meta) } : {}),
     };
-    const formatted = formatStderrLine(record);
-    writeToFileSink(record);
+    if (shouldWriteFile) {
+      writeToFileSink(record);
+    }
+    if (!shouldWriteStderr) return;
 
+    const formatted = formatStderrLine(record);
     if (state.sink) {
       try {
         state.sink(record, formatted);

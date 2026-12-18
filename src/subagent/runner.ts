@@ -1,3 +1,4 @@
+import { createLogger } from "../logger.ts";
 import { runAgentLoop } from "../agent/loop.ts";
 import { isReadOnlyBashCommand } from "../agent/permission.ts";
 import { resolveHealthyFastModel } from "../llm/health.ts";
@@ -156,6 +157,8 @@ export const BUILTIN_SUBAGENT_PROFILES: SubagentProfile[] = [
     timeoutMs: 180_000,
   },
 ];
+
+const subLog = createLogger("subagent:runner");
 
 export interface SubagentManagerOptions {
   cwd: string;
@@ -551,6 +554,7 @@ export class SubagentManager {
 
     const effectiveCwd = worktreeHandle?.path ?? baseCwd;
     const timeoutMs = req.timeoutMs ?? profile.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    subLog.info("subagent_start", { runId: record.runId, agent: profile.name, backend: profile.backend, cwd: effectiveCwd, worktree: useWorktree, task: req.task.slice(0, 120) });
     const fullPrompt = req.context?.trim()
       ? `## 补充上下文\n${req.context.trim()}\n\n## 任务指令\n${req.task.trim()}`
       : req.task.trim();
@@ -622,15 +626,11 @@ export class SubagentManager {
     return result;
   }
 
-  private finalizeJob(
-    record: SubagentJobRecord,
-    result: SubagentRunResult,
-  ): void {
+  private finalizeJob(record: SubagentJobRecord, result: SubagentRunResult): void {
     record.endedAt = Date.now();
     record.result = result;
-    if (record.status !== "aborted") {
-      record.status = result.ok ? "done" : "failed";
-    }
+    if (record.status !== "aborted") record.status = result.ok ? "done" : "failed";
+    subLog[result.ok ? "info" : "warn"]("subagent_done", { runId: record.runId, agent: result.agent, backend: result.backend, ok: result.ok, durationMs: result.durationMs, steps: result.steps, error: result.error });
   }
 
   /**

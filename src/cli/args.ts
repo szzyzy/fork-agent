@@ -1,4 +1,5 @@
 import type { PermissionMode } from "../agent/permission.ts";
+import { parseLogLevel, type LogLevel } from "../logger.ts";
 import {
   parseReasoningEffortSetting,
   type ReasoningEffortSetting,
@@ -25,6 +26,8 @@ export interface CliArgs {
   pattern?: string;
   mode?: PermissionMode;
   configPath?: string;
+  logDir?: string;
+  logLevel?: LogLevel;
   listModels: boolean;
   listPrompts: boolean;
   listSkills: boolean;
@@ -275,6 +278,17 @@ const FLAG_SPECS: FlagSpec[] = [
     },
   },
   { flags: ["-c", "--config"], apply: setString("configPath") },
+  { flags: ["--log", "--log-dir"], apply: setString("logDir", (v) => v.trim()) },
+  {
+    flags: ["--log-level"],
+    apply: (res, argv, i) => {
+      const raw = argv[i + 1];
+      if (raw !== undefined) {
+        res.logLevel = parseLogLevel(raw, "info");
+      }
+      return i + 1;
+    },
+  },
 ];
 
 const FLAG_MAP = new Map<string, FlagAction>();
@@ -311,10 +325,23 @@ export function parseArgs(argv: string[]): CliArgs {
     help: false,
   };
 
-  for (let i = 0; i < argv.length; i++) {
-    const handler = FLAG_MAP.get(argv[i]!);
+  // 兼容 --flag=value 写法（如 --log=./logs、--log-level=debug、--model=auto/glm-5.4）
+  const normalized: string[] = [];
+  for (const token of argv) {
+    if (token.startsWith("--")) {
+      const eq = token.indexOf("=");
+      if (eq > 2 && FLAG_MAP.has(token.slice(0, eq))) {
+        normalized.push(token.slice(0, eq), token.slice(eq + 1));
+        continue;
+      }
+    }
+    normalized.push(token);
+  }
+
+  for (let i = 0; i < normalized.length; i++) {
+    const handler = FLAG_MAP.get(normalized[i]!);
     if (handler) {
-      i = handler(result, argv, i);
+      i = handler(result, normalized, i);
     }
   }
 
@@ -353,6 +380,8 @@ export function printUsage(): void {
   bun run src/index.ts --upgrade [cmd]   检查或升级 ForkAgent（check / apply / rollback，脏工作区可加 --stash）
   bun run src/index.ts -v / --version    查看当前版本号、Git 提交与 Bun 运行时信息
   bun run src/index.ts -c <path>         指定自定义 YAML 配置文件路径
+  bun run src/index.ts --log=<dir>       将 CLI（主 Agent + Subagent）全部结构化 JSONL 日志写入指定目录（兼容 --log <dir>）
+  bun run src/index.ts --log-level <lv>  指定日志级别（debug / info / warn / error / silent，兼容 --log-level=<lv>）
   bun run src/index.ts -m <model>        临时覆盖大脑模型（如 auto/glm-5.4）
   bun run src/index.ts --fast-model <m>  临时覆盖小脑模型（如 auto/deepseek-v4.1-flash）
   bun run src/index.ts --think <level>   指定模型思考级别（auto / none / low / medium / high，别名 --reasoning）
