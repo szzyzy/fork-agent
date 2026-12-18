@@ -49,7 +49,14 @@ import { SessionTree } from "../session/tree.ts";
 import { SnapshotManager } from "../snapshot/manager.ts";
 import type { SubagentManager } from "../subagent/runner.ts";
 import { getDlpService } from "../security/service.ts";
+import { createAskUserTool } from "../tools/ask-user.ts";
+import { listBackgroundJobs } from "../tools/bg-jobs.ts";
+import { getActiveTasks, subscribeActiveTasks } from "../tools/tasks.ts";
 import type { ToolRegistry } from "../tools/types.ts";
+import {
+  RpcInteractionBroker,
+  type RpcNotificationEvent,
+} from "./interaction-broker.ts";
 import {
   createRpcAuditMiddleware,
   createRpcMethodHandlers,
@@ -154,6 +161,8 @@ export class RpcEngine {
   private readonly patterns: PatternRegistry;
   private readonly snapshots: SnapshotManager;
   private readonly registry = new RpcMethodRegistry();
+  private readonly interactions = new RpcInteractionBroker();
+  private readonly unsubTasks?: () => void;
 
   constructor(private readonly opts: RpcEngineOptions) {
     this.session =
@@ -170,6 +179,30 @@ export class RpcEngine {
       cwd: opts.config.cwd,
       getMode: () => this.currentPermissionMode,
       getRules: () => this.opts.config.permissions,
+      askApproval: async (call, context) => {
+        if (!this.interactions.isInteractive()) return "deny";
+        return this.interactions.requestApproval(call, context, this.activeAbort?.signal);
+      },
+      onDenied: async (call, context) => {
+        if (!this.interactions.isInteractive()) return "skip";
+        return this.interactions.requestDeniedOverride(call, context, this.activeAbort?.signal);
+      },
+    });
+    if (!opts.tools.get("ask_user")) {
+      opts.tools.register(
+        createAskUserTool(async (req) => {
+          if (!this.interactions.isInteractive()) {
+            return { cancelled: true, answer: "" };
+          }
+          return this.interactions.requestAskUser(req, this.activeAbort?.signal);
+        }),
+      );
+    }
+    this.unsubTasks = subscribeActiveTasks((tasks) => {
+      this.interactions.emit({
+        method: "tasks.updated",
+        params: { sessionId: this.session.sessionId, tasks },
+      });
     });
     const rpcHooks = opts.hooks.forkWith([this.permissionHook]);
     this.patterns = opts.patterns ?? createDefaultPatternRegistry();
@@ -422,6 +455,15 @@ export class RpcEngine {
       llmMissingReason: this.opts.config.llmMissingReason,
       shellSandbox: this.opts.config.shellSandbox,
       dlpMode: getDlpService().getConfig().mode,
+      interactiveControl: this.interactions.isInteractive(),
+      pendingInteractionsCount: this.interactions.getPendingCount(),
+      activeTasks: getActiveTasks(),
+      runningSubagents:
+        this.opts.plugins
+          .getService<SubagentManager>("subagent")
+          ?.listJobs?.()
+          .filter((j) => j.status === "running").length ?? 0,
+      runningBgJobs: listBackgroundJobs().filter((j) => j.status === "running").length,
       model: this.currentModel,
       fastModel: this.currentFastModel,
       fastModelHealth: getFastModelHealthTracker(this.opts.client)?.getSnapshot() ?? {
@@ -546,9 +588,35 @@ export class RpcEngine {
   }
 
   /**
+   * 订阅引擎主动推送的控制面通知（interaction.requested / interaction.resolved / tasks.updated）
+   */
+  onNotification(listener: (ev: RpcNotificationEvent) => void): () => void {
+    return this.interactions.subscribe(listener);
+  }
+
+  /** 开启/关闭外部控制面双向 HITL 托管 */
+  setInteractiveControl(enabled: boolean): void {
+    this.interactions.setInteractive(enabled);
+  }
+
+  /** 获取当前挂起的 HITL 交互请求列表 */
+  listPendingInteractions() {
+    return this.interactions.listPending();
+  }
+
+  /** 回复指定的挂起 HITL 交互请求 */
+  respondInteraction(
+    id: string,
+    payload: import("./interaction-broker.ts").RpcInteractionResponsePayload,
+  ) {
+    return this.interactions.respond(id, payload);
+  }
+
+  /**
    * 中止当前正在运行的对话轮次
    */
   abort(): { aborted: boolean; requestId: string | number | null } {
+    this.interactions.cancelAll("aborted");
     if (!this.activeAbort) {
       return { aborted: false, requestId: null };
     }
@@ -563,6 +631,7 @@ export class RpcEngine {
   private buildMethodHandlers(): Record<string, RpcMethodHandler> {
     return createRpcMethodHandlers({
       opts: this.opts,
+      interactions: this.interactions,
       runtime: this.runtime,
       patterns: this.patterns,
       snapshots: this.snapshots,

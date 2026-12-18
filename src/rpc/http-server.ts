@@ -96,6 +96,14 @@ export function startHttpRpcServer(
   const port = options.port ?? 4321;
   const requiredToken = options.token?.trim() || undefined;
   const expectedBearer = requiredToken ? `Bearer ${requiredToken}` : undefined;
+  const envOrigins = (process.env.FORKAGENT_ALLOWED_ORIGINS ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const allowedOrigins = [
+    ...(options.allowedOrigins ?? []),
+    ...envOrigins,
+  ];
 
   const checkAuth = (req: Request): Response | null => {
     if (!expectedBearer) return null;
@@ -114,8 +122,8 @@ export function startHttpRpcServer(
       const url = new URL(req.url);
       const origin = req.headers.get("origin");
       const actualPort = server.port ?? port;
-      const corsHeaders = buildCorsHeaders(origin, actualPort, options.allowedOrigins);
-      const originAllowed = isAllowedOrigin(origin, actualPort, options.allowedOrigins);
+      const corsHeaders = buildCorsHeaders(origin, actualPort, allowedOrigins);
+      const originAllowed = isAllowedOrigin(origin, actualPort, allowedOrigins);
 
       if (req.method === "OPTIONS") {
         if (!originAllowed) {
@@ -197,7 +205,70 @@ export function startHttpRpcServer(
       }
 
       if (req.method === "POST" && url.pathname === "/api/abort") {
-        return jsonResponse(options.engine.abort());
+        return jsonResponse(options.engine.abort(), 200, corsHeaders);
+      }
+
+      if (req.method === "GET" && url.pathname === "/api/interactions") {
+        return jsonResponse(
+          { pending: options.engine.listPendingInteractions() },
+          200,
+          corsHeaders,
+        );
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/interactions/respond") {
+        let body: Record<string, unknown>;
+        try {
+          body = (await req.json()) as Record<string, unknown>;
+        } catch {
+          return jsonResponse({ error: "Invalid JSON body" }, 400, corsHeaders);
+        }
+        const id = typeof body.id === "string" ? body.id.trim() : "";
+        if (!id) return jsonResponse({ error: "Missing id" }, 400, corsHeaders);
+        const res = options.engine.respondInteraction(id, body);
+        return jsonResponse(res, res.ok ? 200 : 404, corsHeaders);
+      }
+
+      // 控制面事件订阅 SSE（实时推送 interaction.requested / interaction.resolved / tasks.updated）
+      if (req.method === "GET" && url.pathname === "/api/events") {
+        const encoder = new TextEncoder();
+        let unsub: (() => void) | null = null;
+        let pingTimer: ReturnType<typeof setInterval> | null = null;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const push = (eventName: string, data: unknown) => {
+              try {
+                controller.enqueue(
+                  encoder.encode(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`),
+                );
+              } catch {
+                // 连接已关闭
+              }
+            };
+            push("ready", options.engine.getInfo());
+            unsub = options.engine.onNotification((ev) => push(ev.method, ev.params));
+            pingTimer = setInterval(() => {
+              try {
+                controller.enqueue(encoder.encode(": ping\n\n"));
+              } catch {
+                // 忽略
+              }
+            }, 30_000);
+            pingTimer.unref?.();
+          },
+          cancel() {
+            if (pingTimer) clearInterval(pingTimer);
+            unsub?.();
+          },
+        });
+        return new Response(stream, {
+          headers: {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache",
+            Connection: "keep-alive",
+            ...corsHeaders,
+          },
+        });
       }
 
       // 标准 JSON-RPC 2.0 HTTP 端点

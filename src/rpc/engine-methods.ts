@@ -36,11 +36,18 @@ import { getDlpService } from "../security/service.ts";
 import type { DlpMode } from "../security/types.ts";
 import { SessionTree } from "../session/tree.ts";
 import type { SnapshotManager } from "../snapshot/manager.ts";
+import type { SubagentManager } from "../subagent/runner.ts";
+import { listBackgroundJobs, stopBackgroundJob } from "../tools/bg-jobs.ts";
+import { getActiveTasks } from "../tools/tasks.ts";
 import type {
   RpcEngineOptions,
   RpcPromptParams,
   RpcPromptResult,
 } from "./engine.ts";
+import type {
+  RpcInteractionBroker,
+  RpcInteractionResponsePayload,
+} from "./interaction-broker.ts";
 
 export type RpcMethodHandler = (
   params: Record<string, unknown>,
@@ -193,6 +200,7 @@ export class RpcMethodRegistry {
 
 export interface RpcMethodHost {
   readonly opts: RpcEngineOptions;
+  readonly interactions: RpcInteractionBroker;
   readonly runtime: AgentRuntime;
   readonly patterns: PatternRegistry;
   readonly snapshots: SnapshotManager;
@@ -735,6 +743,49 @@ export function createRpcMethodHandlers(
         }
       }
       return host.snapshots.diff(fromId, toId);
+    },
+
+    "interaction.setInteractive": (params) => {
+      const enabled = params.enabled === true;
+      host.interactions.setInteractive(enabled);
+      return { interactive: host.interactions.isInteractive() };
+    },
+
+    "interaction.list": () => ({
+      interactive: host.interactions.isInteractive(),
+      pending: host.interactions.listPending(),
+    }),
+
+    "interaction.respond": (params) => {
+      const id = typeof params.id === "string" ? params.id.trim() : "";
+      if (!id) throw new Error("interaction.respond 必须提供 id 参数");
+      const res = host.interactions.respond(id, params as unknown as RpcInteractionResponsePayload);
+      if (!res.ok) throw new Error(res.error ?? "交互回复失败");
+      return { ok: true, id };
+    },
+
+    "tasks.list": () => ({
+      sessionId: host.getSession().sessionId,
+      tasks: getActiveTasks(),
+    }),
+
+    "subagent.list": async () => {
+      const mgr = host.opts.plugins.getService<SubagentManager>("subagent");
+      return {
+        profiles: mgr?.listStatuses?.() ?? [],
+        jobs: mgr?.listJobs?.() ?? [],
+        worktrees: mgr?.listWorktrees ? await mgr.listWorktrees() : [],
+      };
+    },
+
+    "bg.list": () => ({
+      jobs: listBackgroundJobs(),
+    }),
+
+    "bg.stop": (params) => {
+      const id = typeof params.jobId === "string" ? params.jobId.trim() : typeof params.id === "string" ? params.id.trim() : "";
+      if (!id) throw new Error("bg.stop 必须提供 jobId 参数");
+      return stopBackgroundJob(id);
     },
   };
 }

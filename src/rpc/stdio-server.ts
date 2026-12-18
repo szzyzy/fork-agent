@@ -25,6 +25,15 @@ export async function startStdioRpcServer(
     writeLine(JSON.stringify(payload));
   };
 
+  // 订阅控制面主动推送事件（interaction.requested / interaction.resolved / tasks.updated）
+  const unsubNotifications = options.engine.onNotification((ev) => {
+    sendJson({
+      jsonrpc: "2.0",
+      method: ev.method,
+      params: ev.params,
+    });
+  });
+
   // 就绪握手通知：让外部父进程知道 ForkAgent RPC 内核已启动完毕
   sendJson({
     jsonrpc: "2.0",
@@ -104,6 +113,7 @@ export async function startStdioRpcServer(
     }
     await Promise.allSettled([...inFlight]);
   } finally {
+    unsubNotifications();
     reader.releaseLock();
   }
 }

@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### 新增
+- **Lead 外部控制面托管协议（双向 HITL 审批/提问 + 任务/子代理实时推送 + HTTP/stdio 双通道）**（`src/rpc/{interaction-broker,engine,engine-methods,stdio-server,http-server}.ts`、`tests/rpc-lead-control-plane.test.ts`）：
+  - 新增零依赖 `RpcInteractionBroker`，供 `fork-agent-lead` / IDE / PWA 承接 `ask` 模式写审批、`deny` 规则覆盖确认与 `ask_user`/`/grill-me` 选择卡片（默认向后兼容关闭，经 `interaction.setInteractive({ enabled: true })` 显式激活）；
+  - 新增 JSON-RPC 2.0 方法 `interaction.setInteractive`、`interaction.list`、`interaction.respond`、`tasks.list`、`subagent.list`（含 `worktrees`）、`bg.list`、`bg.stop`，并在 `agent.getInfo()` 补充 `interactiveControl`/`pendingInteractionsCount`/`activeTasks`/`runningSubagents`/`runningBgJobs` 机群快照字段；
+  - `stdio-server` 自动推送 `interaction.requested` / `interaction.resolved` / `tasks.updated` 标准 JSON-RPC 通知；`http-server` 新增 `GET /api/events` 控制面 SSE 订阅、`GET /api/interactions`、`POST /api/interactions/respond` 及 `FORKAGENT_ALLOWED_ORIGINS` 环境变量跨域白名单支持。
 - **CLI 三大交互体验可视化升级（Subagent 多路树形看板 / Task List 进度卡 / Grill-Me 决策流）**（`src/cli/{live-widgets,choice-picker,turn-runner,status-bar,repl-state,repl-plan}.ts`、`src/tools/{tasks,ask-user,builtin,types}.ts`、`src/plugin/subagent-plugin.ts`、`src/rpc/web-ui/client-app.ts`、`tests/cli-interactive-widgets.test.ts`）：
   - **Subagent 多路树形实时看板**：`ToolProgressNotice` 与 `AgentLoopEvent["tool_progress"]` 新增结构化 `lanes[]`，`delegate_subagent` / `parallel_subagents` 实时上报每路步数、工具、耗时、费用与 Worktree 分支；终端通过 `SubagentLiveBoard` 原地无闪烁刷新 N+1 行树形面板并在结束后就地固化为交付卡，Web UI 同步渲染多路列表。
   - **`ask_user` / `choice-picker` 与 `/grill-me` 决策流升级**：支持 `multiSelect`（`Space`/点击多选、`Enter` 提交）、结构化 `{ label, description }` 选项与底部独立焦点说明区（防截断）、进度徽章 `Q1/4`、`S` 键一键按共识直接生成 Plan、取消盲按字母防误触，以及完成后带题干的紧凑 1 行折叠留痕。
