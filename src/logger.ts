@@ -114,7 +114,7 @@ const GENERIC_SUBAGENT_SUFFIXES = new Set(["loop", "runner", "plugin"]);
 
 /**
  * 从 subagent 作用域提取独立日志文件名标识（如 "subagent:coder:sub_1:loop" -> "coder-sub_1"），
- * 仅对携带具体子代理名/运行 ID 的作用域生成独立文件 <logDir>/subagents/<slug>.jsonl。
+ * 仅对携带具体子代理名/运行 ID 的作用域生成独立文件 <logDir>/sub_<slug>.jsonl。
  */
 export function extractSubagentLogSlug(scope: string): string | null {
   if (!scope.startsWith("subagent:")) return null;
@@ -217,7 +217,7 @@ function writeToFileSink(record: LogRecord): void {
     appendJsonlFile(join(state.logDir, channel), line);
     const subSlug = extractSubagentLogSlug(record.scope);
     if (subSlug) {
-      appendJsonlFile(join(state.logDir, "subagents", `${subSlug}.jsonl`), line);
+      appendJsonlFile(join(state.logDir, `sub_${subSlug}.jsonl`), line);
     }
     appendJsonlFile(join(state.logDir, "forkagent.jsonl"), line);
   }

@@ -155,11 +155,11 @@ describe("统一零依赖日志内核 (src/logger.ts)", () => {
       .trim()
       .split("\n")
       .map((l) => JSON.parse(l) as LogRecord);
-    const coderLines = readFileSync(join(targetDir, "subagents", "coder-run_1.jsonl"), "utf-8")
+    const coderLines = readFileSync(join(targetDir, "sub_coder-run_1.jsonl"), "utf-8")
       .trim()
       .split("\n")
       .map((l) => JSON.parse(l) as LogRecord);
-    const reviewerLines = readFileSync(join(targetDir, "subagents", "reviewer-run_2.jsonl"), "utf-8")
+    const reviewerLines = readFileSync(join(targetDir, "sub_reviewer-run_2.jsonl"), "utf-8")
       .trim()
       .split("\n")
       .map((l) => JSON.parse(l) as LogRecord);
