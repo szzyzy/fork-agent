@@ -337,6 +337,7 @@ const executeLoopNode: NodeKindHandler = async (node, state, wave, attempt, deps
     let roundText = "";
     for await (const ev of runAgentLoop({
       ...ctx,
+      purpose: "subagent",
       signal: effectiveSignal,
       cwd: lease.workingCwd,
       model: targetModel,
@@ -402,7 +403,9 @@ const executeLoopNode: NodeKindHandler = async (node, state, wave, attempt, deps
       if (checked.valid || repairIdx >= maxRepairs || effectiveSignal?.aborted) {
         break;
       }
-      messages.push({ role: "assistant", content: textOut });
+      if (messages[messages.length - 1]?.role !== "assistant") {
+        messages.push({ role: "assistant", content: textOut });
+      }
       messages.push({
         role: "user",
         content: `你的上一次输出未通过 JSON Schema 校验，请仅输出修正后的合法 JSON：\n${checked.errors.map((e) => `- ${e}`).join("\n")}`,
@@ -530,14 +533,18 @@ const executeFanoutNode: NodeKindHandler = async (node, state, wave, attempt, de
           ? resolveHealthyFastModel(ctx.client, ctx.fastModel, ctx.model)
           : ctx.model;
 
+      const taskLease = !readOnly
+        ? await acquireWorkspaceIsolation({ ...node, id: `${node.id}_${brief.taskId}`, mutates: true }, state.cwd, wave)
+        : null;
       let outText = "";
       let steps = 0;
       let usd = 0;
       try {
         for await (const ev of runAgentLoop({
           ...ctx,
+          purpose: "subagent",
           signal: taskSignal,
-          cwd: state.cwd,
+          cwd: taskLease?.workingCwd ?? state.cwd,
           model: targetModel,
           tools: scopedTools,
           messages: [
@@ -569,6 +576,8 @@ const executeFanoutNode: NodeKindHandler = async (node, state, wave, attempt, de
           steps: Math.max(1, steps),
           usd,
         };
+      } finally {
+        if (taskLease) await taskLease.finalize();
       }
     },
   });

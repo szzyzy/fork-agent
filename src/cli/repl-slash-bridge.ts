@@ -298,15 +298,19 @@ export async function dispatchReplSlashCommand(
     };
   }
 
-  // 2. `/grill-me` / `/plan <任务>` / `/proceed`
-  const planDirective = resolvePlanSlashDirective({
-    trimmed,
-    firstTok: firstTok!,
-    restToks,
-    cwd: state.config.cwd,
-    currentPlanFile: state.currentPlanFile,
-    planRetentionDays: state.config.planRetentionDays,
-  });
+  const wantsSubHelp = restToks.some((t) => t === "--help" || t === "-h");
+
+  // 2. `/grill-me` / `/plan <任务>` / `/proceed`（带 --help/-h 时交由统一命令帮助拦截）
+  const planDirective = wantsSubHelp
+    ? null
+    : resolvePlanSlashDirective({
+        trimmed,
+        firstTok: firstTok!,
+        restToks,
+        cwd: state.config.cwd,
+        currentPlanFile: state.currentPlanFile,
+        planRetentionDays: state.config.planRetentionDays,
+      });
   if (planDirective) {
     state.permissionMode = planDirective.nextPermissionMode;
     state.permissionHook.resetSessionApprovals();
@@ -320,7 +324,7 @@ export async function dispatchReplSlashCommand(
   }
 
   // 3. `/goal` / `/task`
-  if (cmd === "/goal" || cmd === "/task") {
+  if (!wantsSubHelp && (cmd === "/goal" || cmd === "/task")) {
     await handleReplGoalCommand(trimmed.slice(firstTok!.length).trim(), {
       config: state.config,
       client: state.client,
@@ -362,7 +366,7 @@ export async function dispatchReplSlashCommand(
   }
 
   // 4. `/pattern` / `/arch`
-  if (cmd === "/pattern" || cmd === "/arch") {
+  if (!wantsSubHelp && (cmd === "/pattern" || cmd === "/arch")) {
     const patRes = handleReplPatternCommand({
       rawPatArg: trimmed.slice(firstTok!.length).trim(),
       activePatternName: state.activePatternName,

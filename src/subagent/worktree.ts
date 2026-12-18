@@ -199,7 +199,14 @@ export async function listSubagentWorktrees(
         branch = line.slice(7).trim().replace(/^refs\/heads\//, "");
       }
     }
-    if (path && (branch?.startsWith("subagent/") || path.includes(".forkagent/worktrees/"))) {
+    const projectWtDir = getProjectDataDir(repoRoot, "worktrees").replace(/\\/g, "/");
+    const normPath = path.replace(/\\/g, "/");
+    if (
+      path &&
+      (branch?.startsWith("subagent/") ||
+        normPath.startsWith(`${projectWtDir}/`) ||
+        normPath.includes(".forkagent/worktrees/"))
+    ) {
       items.push({ path, head, branch });
     }
   }

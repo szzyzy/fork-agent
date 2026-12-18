@@ -336,14 +336,16 @@ export class FsSnapshotStore implements SnapshotStore {
     return { restored, deleted, paths };
   }
 
-  dispose(entry: { dirPath?: string }): void {
+  dispose(entry: { dirPath?: string }, opts?: { skipGc?: boolean }): void {
     if (!entry.dirPath) return;
     try {
       rmSync(resolveDir(this.root, entry.dirPath), { recursive: true, force: true });
     } catch {
       // 忽略
     }
-    this.gcUnreferencedObjects();
+    if (!opts?.skipGc) {
+      this.gcUnreferencedObjects();
+    }
   }
 
   /**

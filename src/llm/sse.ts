@@ -75,8 +75,11 @@ function readChunkWithGuard(
   });
 }
 
+const RETRYABLE_HTTP_STATUS = new Set([408, 429, 499, 500, 502, 503, 504, 529]);
+
 /**
- * 带响应头超时保护的 fetch（仅限制建连与首包响应头等待，不影响后续长流式正文读取）
+ * 带响应头超时保护的 fetch：
+ * - 响应头返回后清理超时定时器，但保留 outerSignal 联动中止能力（流式正文期间仍可切断底层连接）
  */
 export async function fetchWithTimeout(
   url: string,
@@ -90,27 +93,115 @@ export async function fetchWithTimeout(
   if (outerSignal?.aborted) {
     throw outerSignal.reason ?? new Error("请求已被中止");
   }
-  const controller = new AbortController();
+  const timeoutController = new AbortController();
   let timedOut = false;
-  const onOuterAbort = () =>
-    controller.abort(outerSignal?.reason ?? new Error("请求已被中止"));
-  outerSignal?.addEventListener("abort", onOuterAbort, { once: true });
   const timer = setTimeout(() => {
     timedOut = true;
-    controller.abort(new Error(`LLM 网关响应头超时 (${timeoutMs}ms)`));
+    timeoutController.abort(new Error(`LLM 网关响应头超时 (${timeoutMs}ms)`));
   }, timeoutMs);
 
+  const combinedSignal =
+    outerSignal && typeof AbortSignal.any === "function"
+      ? AbortSignal.any([outerSignal, timeoutController.signal])
+      : timeoutController.signal;
+  const onOuterAbort =
+    outerSignal && typeof AbortSignal.any !== "function"
+      ? () => timeoutController.abort(outerSignal.reason ?? new Error("请求已被中止"))
+      : undefined;
+  if (onOuterAbort) {
+    outerSignal?.addEventListener("abort", onOuterAbort, { once: true });
+  }
+
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    return await fetch(url, { ...init, signal: combinedSignal });
   } catch (err) {
+    if (onOuterAbort) outerSignal?.removeEventListener("abort", onOuterAbort);
     if (timedOut) {
       throw new Error(`LLM 网关响应头超时 (${timeoutMs}ms)`);
     }
     throw err;
   } finally {
     clearTimeout(timer);
-    outerSignal?.removeEventListener("abort", onOuterAbort);
   }
+}
+
+/**
+ * 带超时与 AbortSignal 保护的响应文本读取（防止非 2xx 错误响应体挂起导致永久阻塞）
+ */
+export async function readResponseTextSafe(
+  res: Response,
+  signal?: AbortSignal,
+  timeoutMs = 15_000,
+): Promise<string> {
+  if (signal?.aborted) return "";
+  return new Promise<string>((resolve) => {
+    let settled = false;
+    const finish = (val: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(val);
+    };
+    const onAbort = () => finish("");
+    const timer = setTimeout(() => finish(""), timeoutMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    res.text().then(finish, () => finish(""));
+  });
+}
+
+/**
+ * 带瞬态错误指数退避重试的 fetch（供 Anthropic / Gemini 原生客户端复用）
+ */
+export async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  options?: { timeoutMs?: number; maxRetries?: number; baseDelayMs?: number },
+): Promise<Response> {
+  const timeoutMs = options?.timeoutMs ?? 90_000;
+  const maxRetries = options?.maxRetries ?? 2;
+  const baseDelayMs = options?.baseDelayMs ?? 600;
+  let lastErr: unknown;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (init.signal?.aborted) {
+      throw init.signal.reason ?? new Error("请求已被中止");
+    }
+    try {
+      const res = await fetchWithTimeout(url, init, timeoutMs);
+      if (res.ok || !RETRYABLE_HTTP_STATUS.has(res.status) || attempt >= maxRetries) {
+        return res;
+      }
+      const retryAfterSec = Number(res.headers.get("retry-after"));
+      const delayMs =
+        Number.isFinite(retryAfterSec) && retryAfterSec > 0
+          ? Math.min(15_000, retryAfterSec * 1000)
+          : Math.min(10_000, baseDelayMs * 2 ** attempt);
+      void res.body?.cancel().catch(() => {});
+      await sleepWithSignal(delayMs, init.signal);
+    } catch (err) {
+      lastErr = err;
+      if (init.signal?.aborted || attempt >= maxRetries) throw err;
+      const delayMs = Math.min(10_000, baseDelayMs * 2 ** attempt);
+      await sleepWithSignal(delayMs, init.signal);
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal | null): Promise<void> {
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new Error("请求已被中止"));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error("请求已被中止"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export async function* parseSSEStream(

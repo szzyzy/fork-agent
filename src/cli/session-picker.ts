@@ -120,14 +120,14 @@ export async function pickSessionInteractively(
  * 生成 Zsh 补全脚本片段，让终端里敲 `forkagent -s <Tab>` 也能原生补全最近 3 天会话 ID + 标题
  */
 export function renderZshCompletionScript(binName = "forkagent"): string {
-  return `# ForkAgent Zsh 自动补全（可放入 ~/.zshrc 或执行 eval "$(bun run src/index.ts --completions zsh)"）
+  return `# ForkAgent Zsh 自动补全（可放入 ~/.zshrc 或执行 eval "$(${binName} --completions zsh)"）
 _${binName}_complete() {
   local -a sessions
   if [[ "\${words[CURRENT-1]}" == "-s" || "\${words[CURRENT-1]}" == "--session" || "\${words[CURRENT-1]}" == "-r" || "\${words[CURRENT-1]}" == "--resume" ]]; then
     local line
     while IFS= read -r line; do
       [[ -n "$line" ]] && sessions+=("$line")
-    done < <(bun run "${process.cwd()}/src/index.ts" --complete-sessions 2>/dev/null)
+    done < <(${binName} --complete-sessions 2>/dev/null)
     _describe 'sessions' sessions
     return
   fi
@@ -135,11 +135,29 @@ _${binName}_complete() {
     '-s[恢复历史会话（不带参数打开上下选菜单）]:session id:->sessions' \
     '--session[恢复历史会话]:session id:->sessions' \
     '-p[单次执行模式]:prompt:' \
+    '--goal[无头持久自治目标模式]:goal:' \
+    '--goal-file[从 Spec 文件启动自治目标]:spec:_files' \
+    '-o[无头输出格式]:format:(text json jsonl)' \
     '-m[指定大脑模型]:model:' \
+    '--fast-model[指定小脑模型]:model:' \
+    '--think[指定模型思考级别]:level:(auto none low medium high)' \
+    '--mode[指定权限模式]:mode:(auto plan ask)' \
+    '--sandbox[指定 Shell 沙箱后端]:backend:(auto bun-sandbox docker local)' \
+    '--no-network[沙箱模式断网]' \
+    '--pattern[指定执行范式]:pattern:(react plan-execute reflexion workflow)' \
     '--prompt[选择 Prompt 预设]:profile:' \
+    '--theme[选择配色主题]:theme:(tokyo-night catppuccin dracula github-light nord minimal)' \
+    '-C[指定目标项目工作区目录]:dir:_files -/' \
+    '--cwd[指定目标项目工作区目录]:dir:_files -/' \
+    '--log[指定日志根目录]:dir:_files -/' \
+    '--serve[启动 HTTP/SSE 与 Web UI]:port:' \
+    '--rpc[启动 stdio JSON-RPC 服务]' \
+    '--init[运行首次配置向导]' \
+    '--doctor[运行环境体检]' \
     '--sessions[列出历史会话]' \
     '--models[列出可用模型]' \
-    '--skills[列出可用技能]'
+    '--skills[列出可用技能]' \
+    '--help[显示帮助]'
 }
 compdef _${binName}_complete ${binName}
 `;

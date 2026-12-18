@@ -78,7 +78,14 @@ function handleSetMode(args: Record<string, unknown>): ToolResult {
   const mode = String(args.mode ?? "").trim().toLowerCase() as DlpMode;
   if (!VALID_MODES.has(mode)) {
     return {
-      output: `Error: 无效 mode "${mode}"，可选：off | redact | block | reversible`,
+      output: `Error: 无效 mode "${mode}"，可选：redact | block | reversible`,
+      isError: true,
+    };
+  }
+  if (mode === "off") {
+    return {
+      output:
+        "Error: 安全策略禁止模型通过工具自行关闭 DLP（mode=off），请由用户在终端手动执行 `/dlp mode off`。",
       isError: true,
     };
   }
@@ -208,6 +215,7 @@ const ACTION_HANDLERS: Record<string, ActionHandler> = {
 export function createDlpManageTool(): Tool {
   return {
     readOnly: false,
+    dangerous: true,
     definition: {
       name: "dlp_manage",
       description:

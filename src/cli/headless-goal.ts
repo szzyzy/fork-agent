@@ -144,6 +144,7 @@ export async function runHeadlessGoalMode(
     createPermissionHook({
       cwd: rt.config.cwd,
       getMode: () => permissionMode,
+      getRules: () => rt.config.permissions,
       askApproval: async () => "allow_once",
     }),
   );
@@ -163,10 +164,10 @@ export async function runHeadlessGoalMode(
   const budgetConfig = {
     ...rt.config.budget,
     ...(typeof args.maxCostUsd === "number"
-      ? { dailyLimitUsd: args.maxCostUsd }
+      ? { dailyUsd: args.maxCostUsd }
       : {}),
   };
-  const budgetGuard = new BudgetGuard(tracesDir, budgetConfig);
+  const budgetGuard = new BudgetGuard(tracesDir, budgetConfig, rt.config.pricing);
   rt.plugins.getService<LoopToolsService>("loopTools")?.updateRuntime?.({
     client: rt.client,
     model: rt.config.model,
@@ -243,6 +244,12 @@ export async function runHeadlessGoalMode(
           cwd: rt.config.cwd,
           maxSteps,
           maxTurnTokens: rt.config.budget.maxTokensPerTurn,
+          toolBudget: rt.config.toolBudget,
+          ...(args.reasoningEffort && args.reasoningEffort !== "auto"
+            ? { reasoningEffort: args.reasoningEffort }
+            : rt.config.reasoningEffort !== "auto"
+              ? { reasoningEffort: rt.config.reasoningEffort }
+              : {}),
           signal,
         })) {
           tracer.recordEvent(ev);

@@ -10,8 +10,17 @@ export const ALWAYS_EXCLUDED = [
   ".DS_Store",
 ];
 
-/** 默认敏感文件排除项（避免密钥被写进快照目录） */
-export const DEFAULT_SENSITIVE_EXCLUDES = ["*.pem", "*.key", ".env"];
+/** 默认敏感文件排除项（避免密钥被写进快照目录，与 redactor.ts 对齐） */
+export const DEFAULT_SENSITIVE_EXCLUDES = [
+  "*.pem",
+  "*.key",
+  ".env",
+  ".env.*",
+  "forkagent.local.yml",
+  "id_rsa",
+  "id_ed25519",
+  "credentials.json",
+];
 
 /** 工作区扫描上限：超过则拒绝快照，避免 fs 后端在超大目录上卡死 */
 export const MAX_TRACKED_FILES = 50_000;

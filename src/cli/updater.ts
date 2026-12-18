@@ -477,6 +477,16 @@ export async function applyBinaryUpgrade(params: {
   const timeoutMs = Math.max(1_000, params.downloadTimeoutMs ?? 120_000);
 
   try {
+    const parsedUrl = new URL(params.assetUrl);
+    const isLocalMock =
+      parsedUrl.protocol === "http:" &&
+      (parsedUrl.hostname === "127.0.0.1" || parsedUrl.hostname === "localhost");
+    if (parsedUrl.protocol !== "https:" && !isLocalMock) {
+      return {
+        ok: false,
+        message: `拒绝从非 HTTPS 地址下载升级产物: ${params.assetUrl}`,
+      };
+    }
     const res = await fetch(params.assetUrl, {
       headers: { "User-Agent": "ForkAgent-Updater" },
       signal: AbortSignal.timeout(timeoutMs),
@@ -721,10 +731,12 @@ export async function rollbackUpgrade(options?: {
       return { ok: false, message: `找不到备份文件 ${state.backupPath}，无法回退。` };
     }
     try {
-      copyFileSync(state.backupPath, state.binaryPath);
+      const rollbackTmp = `${state.binaryPath}.${process.pid}.rollback`;
+      copyFileSync(state.backupPath, rollbackTmp);
       if (process.platform !== "win32") {
-        chmodSync(state.binaryPath, 0o755);
+        chmodSync(rollbackTmp, 0o755);
       }
+      renameSync(rollbackTmp, state.binaryPath);
       return {
         ok: true,
         message: `已安全回退二进制到上一版本 v${state.prevVersion ?? "previous"}（原升级时间: ${state.upgradedAt}）`,

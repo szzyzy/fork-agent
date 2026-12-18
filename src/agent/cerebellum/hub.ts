@@ -640,18 +640,19 @@ export class CerebellumHub {
     let succeeded = 0;
 
     try {
-      this.pendingJobs = this.pruneExpiredJobs(this.pendingJobs);
+      const batch = this.pruneExpiredJobs(this.pendingJobs);
+      this.pendingJobs = [];
       const nextQueue: CerebellumPendingJob[] = [];
 
-      for (const job of this.pendingJobs) {
+      for (const job of batch) {
         if (processed >= maxCount || this.isBackpressureActive() || !this.tasks.has(job.taskId)) {
           nextQueue.push(job);
           continue;
         }
         processed += 1;
-        job.attempts += 1;
         const res = await this.run(job.taskId, job.payload, { bypassCache: true });
-        if (res.ok && res.source !== "queued") {
+        if (res.source === "queued") continue;
+        if (res.ok) {
           succeeded += 1;
           this.store.appendEvent?.({
             ts: this.nowFn(),
@@ -661,6 +662,7 @@ export class CerebellumHub {
           });
           continue;
         }
+        job.attempts += 1;
         job.lastError = res.error ?? res.source;
         if (job.attempts < job.maxAttempts) {
           nextQueue.push(job);
@@ -674,7 +676,7 @@ export class CerebellumHub {
         }
       }
 
-      this.pendingJobs = nextQueue;
+      this.pendingJobs = [...nextQueue, ...this.pendingJobs];
       this.store.savePendingJobs(this.pendingJobs);
       return { processed, succeeded, remaining: this.pendingJobs.length };
     } finally {

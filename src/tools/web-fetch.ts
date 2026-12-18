@@ -28,8 +28,7 @@ export function isBlockedSsrfHost(hostname: string): boolean {
     raw === "::" ||
     /^0{1,4}(?::0{1,4}){6}:0{0,3}[01]$/.test(raw) ||
     /^fe[89ab][0-9a-f]:/.test(raw) ||
-    raw.startsWith("fc") ||
-    raw.startsWith("fd") ||
+    /^f[cd][0-9a-f]{2}:/.test(raw) ||
     raw.startsWith("::ffff:") ||
     /^::\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(raw)
   ) {

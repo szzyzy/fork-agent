@@ -349,13 +349,23 @@ async function sendMessage() {
               ui.rawMd += payload.text;
               ui.body.innerHTML = renderMarkdown(ui.rawMd);
             } else if (payload.type === "tool_call_start") {
-              const card = document.createElement("div");
-              card.className = "tool-card";
-              card.dataset.id = payload.call.id;
+              let card = ui.tools.querySelector('[data-id="' + payload.call.id + '"]');
+              if (!card) {
+                card = document.createElement("div");
+                card.className = "tool-card";
+                card.dataset.id = payload.call.id;
+                ui.tools.appendChild(card);
+              }
               card.textContent = "⚙ [" + payload.call.name + "] " + (payload.call.arguments || "").slice(0, 140);
-              ui.tools.appendChild(card);
             } else if (payload.type === "tool_progress") {
-              const card = ui.tools.querySelector('[data-id="' + payload.callId + '"]');
+              let card = payload.callId ? ui.tools.querySelector('[data-id="' + payload.callId + '"]') : null;
+              if (!card && payload.callId) {
+                card = document.createElement("div");
+                card.className = "tool-card";
+                card.dataset.id = payload.callId;
+                card.textContent = "⚙ [" + (payload.toolName || "tool") + "] 生成参数中…";
+                ui.tools.appendChild(card);
+              }
               if (card) {
                 let prog = card.querySelector(".tool-prog");
                 if (!prog) {
@@ -368,6 +378,11 @@ async function sendMessage() {
                 const tail = payload.lastLine ? " · " + String(payload.lastLine).slice(0, 60) : "";
                 prog.textContent = " ⏳ " + sec + "s" + tail;
               }
+            } else if (payload.type === "escalation") {
+              const card = document.createElement("div");
+              card.className = "tool-card";
+              card.textContent = "⚠ [策略升级] " + (payload.message || payload.toolName || "").slice(0, 140);
+              ui.tools.appendChild(card);
             } else if (payload.type === "tool_retry") {
               const card = document.createElement("div");
               card.className = "tool-card";
@@ -608,7 +623,7 @@ btnUsage.onclick = async () => {
       "",
       "今日累计 (" + (d.date || "-") + "): " + (d.turns || 0) + " 轮 | $" + Number(d.estimatedCostUsd || 0).toFixed(4) + (b.dailyLimitUsd > 0 ? " / 限额 $" + Number(b.dailyLimitUsd).toFixed(2) + " (" + b.status + ")" : ""),
     ];
-    usagePre.textContent = lines.join("\n");
+    usagePre.textContent = lines.join("\\n");
   } catch (err) {
     usagePre.textContent = "加载失败: " + err.message;
   }

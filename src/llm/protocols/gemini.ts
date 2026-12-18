@@ -1,4 +1,4 @@
-import { fetchWithTimeout, parseSSEStream } from "../sse.ts";
+import { fetchWithRetry, parseSSEStream, readResponseTextSafe } from "../sse.ts";
 import type {
   ChatRequest,
   LLMClient,
@@ -17,6 +17,19 @@ const GEMINI_THINKING_BUDGETS: Record<string, number> = {
   xhigh: 24576,
   max: 32768,
 };
+
+function appendGeminiUserParts(
+  contents: Array<{ role: "user" | "model"; parts: unknown[] }>,
+  parts: unknown[],
+): void {
+  const safeParts = parts.length > 0 ? parts : [{ text: "" }];
+  const prev = contents[contents.length - 1];
+  if (prev && prev.role === "user") {
+    prev.parts.push(...safeParts);
+    return;
+  }
+  contents.push({ role: "user", parts: [...safeParts] });
+}
 
 export function toGeminiPayload(req: ChatRequest) {
   const systemTexts: string[] = [];
@@ -42,7 +55,7 @@ export function toGeminiPayload(req: ChatRequest) {
         }
       }
       if (m.content) parts.push({ text: m.content });
-      contents.push({ role: "user", parts });
+      appendGeminiUserParts(contents, parts);
       continue;
     }
     if (m.role === "assistant") {
@@ -59,7 +72,7 @@ export function toGeminiPayload(req: ChatRequest) {
           parts.push({ functionCall: { name: tc.name, args: argsObj } });
         }
       }
-      contents.push({ role: "model", parts });
+      contents.push({ role: "model", parts: parts.length > 0 ? parts : [{ text: "" }] });
       continue;
     }
     if (m.role === "tool") {
@@ -69,23 +82,8 @@ export function toGeminiPayload(req: ChatRequest) {
           response: { output: m.content },
         },
       };
-      // Gemini 要求并发工具调用的多个 functionResponse 合并在同一条 user 消息的 parts 数组中
-      const prev = contents[contents.length - 1];
-      if (
-        prev &&
-        prev.role === "user" &&
-        prev.parts.length > 0 &&
-        typeof prev.parts[0] === "object" &&
-        prev.parts[0] !== null &&
-        "functionResponse" in (prev.parts[0] as Record<string, unknown>)
-      ) {
-        prev.parts.push(fnRespPart);
-      } else {
-        contents.push({
-          role: "user",
-          parts: [fnRespPart],
-        });
-      }
+      // Gemini 要求连续 user / functionResponse 合并在同一条 user 消息的 parts 数组中
+      appendGeminiUserParts(contents, [fnRespPart]);
     }
   }
 
@@ -160,7 +158,7 @@ class GeminiNativeClient implements LLMClient {
     const modelName = request.model.replace(/^models\//, "");
     const url = `${base}/models/${encodeURIComponent(modelName)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(this.provider.apiKey)}`;
 
-    const res = await fetchWithTimeout(
+    const res = await fetchWithRetry(
       url,
       {
         method: "POST",
@@ -171,11 +169,11 @@ class GeminiNativeClient implements LLMClient {
         body: JSON.stringify(toGeminiPayload(request)),
         signal: request.signal,
       },
-      90_000,
+      { timeoutMs: 90_000, maxRetries: 2 },
     );
 
     if (!res.ok || !res.body) {
-      const errText = await res.text().catch(() => "");
+      const errText = await readResponseTextSafe(res, request.signal);
       throw new Error(
         `Gemini API 请求失败 (HTTP ${res.status}): ${errText.slice(0, 300)}`,
       );
@@ -197,6 +195,14 @@ class GeminiNativeClient implements LLMClient {
         chunk = JSON.parse(rawData) as Record<string, unknown>;
       } catch {
         continue;
+      }
+
+      if (chunk.error) {
+        const errObj = chunk.error as { status?: string; code?: number; message?: string };
+        const msg = errObj.message || JSON.stringify(chunk.error);
+        throw new Error(
+          `Gemini API 流式响应错误${errObj.status || errObj.code ? ` (${errObj.status ?? errObj.code})` : ""}: ${String(msg).slice(0, 300)}`,
+        );
       }
 
       const candidates = Array.isArray(chunk.candidates)
@@ -236,6 +242,7 @@ class GeminiNativeClient implements LLMClient {
         | {
             promptTokenCount?: number;
             candidatesTokenCount?: number;
+            thoughtsTokenCount?: number;
             cachedContentTokenCount?: number;
           }
         | undefined;
@@ -243,8 +250,10 @@ class GeminiNativeClient implements LLMClient {
         if (typeof usage.promptTokenCount === "number") {
           promptTokens = usage.promptTokenCount;
         }
-        if (typeof usage.candidatesTokenCount === "number") {
-          completionTokens = usage.candidatesTokenCount;
+        const candOut = typeof usage.candidatesTokenCount === "number" ? usage.candidatesTokenCount : 0;
+        const thoughtOut = typeof usage.thoughtsTokenCount === "number" ? usage.thoughtsTokenCount : 0;
+        if (candOut > 0 || thoughtOut > 0) {
+          completionTokens = candOut + thoughtOut;
         }
         if (typeof usage.cachedContentTokenCount === "number") {
           cachedInputTokens = usage.cachedContentTokenCount;

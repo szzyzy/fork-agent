@@ -1,4 +1,4 @@
-import { fetchWithTimeout, parseSSEStream } from "../sse.ts";
+import { fetchWithRetry, parseSSEStream, readResponseTextSafe } from "../sse.ts";
 import type {
   ChatRequest,
   LLMClient,
@@ -24,6 +24,28 @@ function buildCacheControl(
 ): { type: "ephemeral"; ttl?: "1h" } | undefined {
   if (ttl === "off") return undefined;
   return ttl === "1h" ? { type: "ephemeral", ttl: "1h" } : { type: "ephemeral" };
+}
+
+function appendAnthropicUserContent(
+  messages: Array<{ role: "user" | "assistant"; content: unknown }>,
+  content: string | unknown[],
+): void {
+  const prev = messages[messages.length - 1];
+  if (!prev || prev.role !== "user") {
+    messages.push({ role: "user", content });
+    return;
+  }
+  const prevBlocks: unknown[] = Array.isArray(prev.content)
+    ? (prev.content as unknown[])
+    : typeof prev.content === "string" && prev.content.length > 0
+      ? [{ type: "text", text: prev.content }]
+      : [];
+  const nextBlocks: unknown[] = Array.isArray(content)
+    ? content
+    : content.length > 0
+      ? [{ type: "text", text: content }]
+      : [];
+  prev.content = [...prevBlocks, ...nextBlocks];
 }
 
 export function toAnthropicPayload(req: ChatRequest) {
@@ -52,9 +74,9 @@ export function toAnthropicPayload(req: ChatRequest) {
           }
         }
         if (m.content) blocks.push({ type: "text", text: m.content });
-        messages.push({ role: "user", content: blocks });
+        appendAnthropicUserContent(messages, blocks);
       } else {
-        messages.push({ role: "user", content: m.content });
+        appendAnthropicUserContent(messages, m.content);
       }
       continue;
     }
@@ -91,13 +113,8 @@ export function toAnthropicPayload(req: ChatRequest) {
         tool_use_id: m.toolCallId,
         content: m.content,
       };
-      // Anthropic 要求连续 tool_result 合并在同一个 user 消息中
-      const prev = messages[messages.length - 1];
-      if (prev && prev.role === "user" && Array.isArray(prev.content)) {
-        (prev.content as unknown[]).push(toolResultBlock);
-      } else {
-        messages.push({ role: "user", content: [toolResultBlock] });
-      }
+      // Anthropic 要求连续 user / tool_result 合并在同一个 user 消息中
+      appendAnthropicUserContent(messages, [toolResultBlock]);
     }
   }
 
@@ -226,7 +243,7 @@ class AnthropicNativeClient implements LLMClient {
     };
 
     const sendReq = (ttl: ChatRequest["cacheTtl"]) =>
-      fetchWithTimeout(
+      fetchWithRetry(
         url,
         {
           method: "POST",
@@ -234,13 +251,13 @@ class AnthropicNativeClient implements LLMClient {
           body: JSON.stringify(toAnthropicPayload({ ...request, cacheTtl: ttl })),
           signal: request.signal,
         },
-        90_000,
+        { timeoutMs: 90_000, maxRetries: 2 },
       );
 
     let res = await sendReq(effectiveCacheTtl);
 
     if (!res.ok || !res.body) {
-      let errText = await res.text().catch(() => "");
+      let errText = await readResponseTextSafe(res, request.signal);
       // 1. 第三方 Anthropic 代理/旧版网关明确拒绝 ttl: "1h" 时，自动降级 5m 重试
       if (
         effectiveCacheTtl === "1h" &&
@@ -252,7 +269,7 @@ class AnthropicNativeClient implements LLMClient {
         effectiveCacheTtl = "5m";
         res = await sendReq("5m");
         if (!res.ok || !res.body) {
-          errText = await res.text().catch(() => "");
+          errText = await readResponseTextSafe(res, request.signal);
         }
       }
       // 2. 若代理连 5m cache_control 块都不支持（如极简转换网关），自动剥离 cache_control 重试并记忆
@@ -267,7 +284,7 @@ class AnthropicNativeClient implements LLMClient {
         effectiveCacheTtl = "off";
         res = await sendReq("off");
         if (!res.ok || !res.body) {
-          errText = await res.text().catch(() => "");
+          errText = await readResponseTextSafe(res, request.signal);
         }
       }
       if (!res.ok || !res.body) {

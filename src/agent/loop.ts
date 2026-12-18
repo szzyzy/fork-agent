@@ -809,10 +809,10 @@ export async function* runAgentLoop(
     }
 
     if (maxTurnTokens > 0 && turnTotalTokens >= maxTurnTokens) {
+      const detail = `本轮累计消耗 ${turnTotalTokens.toLocaleString()} tokens，已达单轮预算上限 (${maxTurnTokens.toLocaleString()})`;
       earlyStop = {
-        reason: "budget_exceeded",
-        detail: `本轮累计消耗 ${turnTotalTokens.toLocaleString()} tokens，已达单轮预算上限 (${maxTurnTokens.toLocaleString()})`,
-        steps: step,
+        reason: "budget_exceeded", detail, steps: step, skipWrapUp: true,
+        degradeMessage: `[预算熔断] ${detail}，已立即停止后续模型调用以防超支。如需继续请发送“继续”或调整预算上限。`,
       };
       break;
     }

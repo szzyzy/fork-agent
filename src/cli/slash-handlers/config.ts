@@ -42,6 +42,7 @@ import {
   type ModelSaveScope,
 } from "../init-wizard.ts";
 import { runCommandSelector } from "../selector-engine.ts";
+import { getDlpService } from "../../security/service.ts";
 import { listThemes } from "../theme.ts";
 import { ANSI } from "../turn-runner.ts";
 import {
@@ -553,6 +554,10 @@ function createDefaultConfigSlashRegistry(): SlashHandlerRegistry {
             {
               label: "权限与护栏",
               value: `权限 ${ctx.getPermissionMode()} · 写护栏 ${cfg.writeGuardMode} · 意图门禁 ${cfg.intentGateMode}${session.gateOverride ? ` ${ANSI.dim}(会话覆盖)${ANSI.reset}` : ""}`,
+            },
+            {
+              label: "沙箱与脱敏",
+              value: `沙箱 ${cfg.shellSandbox.backend} (${cfg.shellSandbox.network ? "联网" : "断网"}) · DLP ${getDlpService().getConfig().mode}`,
             },
             {
               label: "执行与调试",

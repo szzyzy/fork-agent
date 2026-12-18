@@ -157,12 +157,14 @@ export function searchSessionsInDir(
   const files = readdirSync(sessionsDir).filter((f) => f.endsWith(".jsonl"));
   const hits: SessionSearchHit[] = [];
 
+  const MAX_SEARCH_FILE_BYTES = 16 * 1024 * 1024;
   for (const file of files) {
     const filePath = join(sessionsDir, file);
     let st: ReturnType<typeof statSync>;
     let raw: string;
     try {
       st = statSync(filePath);
+      if (st.size > MAX_SEARCH_FILE_BYTES) continue;
       raw = readFileSync(filePath, "utf-8");
     } catch {
       continue;

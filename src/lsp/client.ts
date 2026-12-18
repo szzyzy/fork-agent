@@ -475,12 +475,21 @@ export class StdioLspClient {
       } catch {
         // 忽略
       }
+      const procRef = this.proc;
+      this.proc = null;
       try {
-        this.proc.kill();
+        procRef.kill("SIGTERM");
       } catch {
         // 忽略
       }
-      this.proc = null;
+      const killTimer = setTimeout(() => {
+        try {
+          if (procRef.exitCode === null) procRef.kill("SIGKILL");
+        } catch {
+          // 已退出
+        }
+      }, 1_500);
+      killTimer.unref?.();
     }
   }
 

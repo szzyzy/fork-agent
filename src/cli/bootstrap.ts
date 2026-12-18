@@ -438,6 +438,9 @@ async function runReplMode(
         theme: args.noTheme ? NO_THEME_NAME : args.theme,
         model: args.model,
         fastModel: args.fastModel,
+        reasoningEffort: args.reasoningEffort,
+        sandbox: args.sandbox,
+        sandboxNoNetwork: args.sandboxNoNetwork,
       },
     });
   } finally {

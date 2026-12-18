@@ -10,28 +10,14 @@ import type { LLMClient, Message } from "../llm/types.ts";
 import { ToolRegistry, type Tool } from "../tools/types.ts";
 import { runWithConcurrency } from "../agent/graph/concurrency.ts";
 import { isCliCommandAvailable, runCliSubagent } from "./cli-backend.ts";
-import {
-  getSubagentStorePath,
-  loadSubagentStore,
-  saveSubagentStore,
-  type SubagentStoreScope,
-} from "./store.ts";
+import { getSubagentStorePath, loadSubagentStore, saveSubagentStore, type SubagentStoreScope } from "./store.ts";
 import type {
-  SubagentConfigEntry,
-  SubagentJobRecord,
-  SubagentProfile,
-  SubagentRunRequest,
-  SubagentRunResult,
-  SubagentSource,
-  SubagentStatus,
+  SubagentConfigEntry, SubagentJobRecord, SubagentProfile,
+  SubagentRunRequest, SubagentRunResult, SubagentSource, SubagentStatus,
 } from "./types.ts";
 import {
-  cleanSubagentWorktrees,
-  createSubagentWorktree,
-  inspectWorktreeChanges,
-  listSubagentWorktrees,
-  removeSubagentWorktree,
-  type WorktreeHandle,
+  cleanSubagentWorktrees, createSubagentWorktree, inspectWorktreeChanges,
+  listSubagentWorktrees, removeSubagentWorktree, type WorktreeHandle,
 } from "./worktree.ts";
 
 /** 禁止注入到子代理内部的工具，天然防止子代理无限递归套娃 */
@@ -525,6 +511,15 @@ export class SubagentManager {
         output: "",
         error: `子代理 "${profile.name}" 当前已禁用（请先 /subagent enable ${profile.name}）`,
         durationMs: Date.now() - start,
+      };
+      this.finalizeJob(record, res);
+      return res;
+    }
+
+    if (req.signal?.aborted) {
+      const res: SubagentRunResult = {
+        agent: profile.name, backend: profile.backend, ok: false, output: "",
+        error: `子代理 "${profile.name}" 启动前已被用户中止`, durationMs: Date.now() - start,
       };
       this.finalizeJob(record, res);
       return res;

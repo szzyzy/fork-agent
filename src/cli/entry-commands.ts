@@ -106,8 +106,8 @@ const EARLY_COMMANDS: EarlyCommandEntry[] = [
   },
   {
     match: (a) => a.initMode,
-    run: async () => {
-      await runInitWizard({ cwd: process.cwd() });
+    run: async (_args, config) => {
+      await runInitWizard({ cwd: config.cwd });
     },
   },
   {
@@ -126,9 +126,9 @@ const EARLY_COMMANDS: EarlyCommandEntry[] = [
   },
   {
     match: (a) => a.docMode,
-    run: async (args) => {
+    run: async (args, config) => {
       const handle = startDocsServer({
-        cwd: process.cwd(),
+        cwd: config.cwd,
         port: args.docPort ?? args.servePort ?? 4322,
         autoOpen: !args.noOpen,
       });

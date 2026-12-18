@@ -212,7 +212,7 @@ export function createSubagentPlugin(options: SubagentPluginOptions): ForkPlugin
             };
           });
 
-          const results = await manager.runParallel(requests);
+          const results = await manager.runParallel(requests, { signal: toolCtx.signal });
           const okCount = results.filter((r) => r.ok).length;
           const header = `并行 Subagent 执行完成 (${okCount}/${results.length} 成功):\n`;
           const body = results.map(formatSubagentResult).join("\n\n---\n\n");

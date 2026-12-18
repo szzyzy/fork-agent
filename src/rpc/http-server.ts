@@ -13,6 +13,8 @@ export interface HttpRpcServerOptions {
   port?: number;
   /** 可选 Bearer 鉴权密钥（配置后 /rpc 与 /api/* 必须携带 Authorization: Bearer <token>） */
   token?: string;
+  /** 可选允许跨域访问的 Origin 白名单（默认仅放行本机同源，禁止 * 防跨站本地 RCE） */
+  allowedOrigins?: string[];
 }
 
 export interface HttpRpcServerHandle {
@@ -21,18 +23,58 @@ export interface HttpRpcServerHandle {
   stop: () => void;
 }
 
-const CORS_HEADERS: Record<string, string> = {
-  "Access-Control-Allow-Origin": "*",
+const BASE_CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
+  Vary: "Origin",
 };
 
-function jsonResponse(data: unknown, status = 200): Response {
+function isAllowedOrigin(
+  origin: string | null,
+  serverPort: number,
+  extraAllowed?: string[],
+): boolean {
+  if (!origin) return true;
+  if (extraAllowed?.includes(origin)) return true;
+  try {
+    const parsed = new URL(origin);
+    const isLocalHost =
+      parsed.hostname === "127.0.0.1" ||
+      parsed.hostname === "localhost" ||
+      parsed.hostname === "::1" ||
+      parsed.hostname === "[::1]";
+    if (!isLocalHost) return false;
+    const effectivePort = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+    return effectivePort === serverPort;
+  } catch {
+    return false;
+  }
+}
+
+function buildCorsHeaders(
+  origin: string | null,
+  serverPort: number,
+  extraAllowed?: string[],
+): Record<string, string> {
+  if (origin && isAllowedOrigin(origin, serverPort, extraAllowed)) {
+    return {
+      ...BASE_CORS_HEADERS,
+      "Access-Control-Allow-Origin": origin,
+    };
+  }
+  return { ...BASE_CORS_HEADERS };
+}
+
+function jsonResponse(
+  data: unknown,
+  status = 200,
+  corsHeaders: Record<string, string> = BASE_CORS_HEADERS,
+): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
-      ...CORS_HEADERS,
+      ...corsHeaders,
     },
   });
 }
@@ -70,13 +112,24 @@ export function startHttpRpcServer(
     idleTimeout: 255,
     async fetch(req) {
       const url = new URL(req.url);
+      const origin = req.headers.get("origin");
+      const actualPort = server.port ?? port;
+      const corsHeaders = buildCorsHeaders(origin, actualPort, options.allowedOrigins);
+      const originAllowed = isAllowedOrigin(origin, actualPort, options.allowedOrigins);
 
       if (req.method === "OPTIONS") {
-        return new Response(null, { status: 204, headers: CORS_HEADERS });
+        if (!originAllowed) {
+          return new Response(null, { status: 403, headers: BASE_CORS_HEADERS });
+        }
+        return new Response(null, { status: 204, headers: corsHeaders });
+      }
+
+      if (origin && !originAllowed && (url.pathname === "/rpc" || url.pathname.startsWith("/api/"))) {
+        return jsonResponse({ error: "Forbidden: cross-origin request rejected" }, 403, BASE_CORS_HEADERS);
       }
 
       if (req.method === "GET" && url.pathname === "/health") {
-        return jsonResponse({ ok: true, name: "ForkAgent", ts: Date.now() });
+        return jsonResponse({ ok: true, name: "ForkAgent", ts: Date.now() }, 200, corsHeaders);
       }
 
       if (req.method === "GET" && url.pathname === "/") {
@@ -119,7 +172,7 @@ export function startHttpRpcServer(
         }
         return new Response(Bun.file(filePath), {
           headers: {
-            ...CORS_HEADERS,
+            ...corsHeaders,
             "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "sandbox",
           },
@@ -174,11 +227,13 @@ export function startHttpRpcServer(
           sessionId?: string;
           model?: string;
           maxSteps?: number;
+          pattern?: string;
+          reasoningEffort?: "auto" | "none" | "low" | "medium" | "high";
         };
         try {
           body = (await req.json()) as typeof body;
         } catch {
-          return jsonResponse({ error: "Invalid JSON body" }, 400);
+          return jsonResponse({ error: "Invalid JSON body" }, 400, corsHeaders);
         }
 
         const encoder = new TextEncoder();
@@ -202,6 +257,8 @@ export function startHttpRpcServer(
                   sessionId: body.sessionId,
                   model: body.model,
                   maxSteps: body.maxSteps,
+                  pattern: body.pattern,
+                  reasoningEffort: body.reasoningEffort,
                 },
                 (ev: PatternEvent) => sendEvent("agent_event", ev),
               );
@@ -234,7 +291,7 @@ export function startHttpRpcServer(
             "Content-Type": "text/event-stream; charset=utf-8",
             "Cache-Control": "no-cache",
             Connection: "keep-alive",
-            ...CORS_HEADERS,
+            ...corsHeaders,
           },
         });
       }

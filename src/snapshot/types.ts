@@ -102,8 +102,10 @@ export interface SnapshotStore {
   diff(from: SnapshotRef | null, to: SnapshotRef | null): Promise<DiffResult>;
   /** 把工作区还原为指定快照点 */
   restore(target: SnapshotRef): Promise<RestoreResult>;
-  /** 删除一个快照点对应的物理存储（ref / 副本目录） */
-  dispose(entry: SnapshotEntry): void;
+  /** 删除一个快照点对应的物理存储（ref / 副本目录），批量清理可传 skipGc: true 后统一调用 gcUnreferencedObjects */
+  dispose(entry: SnapshotEntry, opts?: { skipGc?: boolean }): void;
+  /** 可选：回收不再被任何现存快照引用的 CAS 孤立对象 */
+  gcUnreferencedObjects?(): number;
 }
 
 /** git 空树常量（无父快照时的比对基准） */

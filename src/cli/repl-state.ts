@@ -46,7 +46,8 @@ import {
 } from "../config/preferences.ts";
 import { SystemPromptFreezeTracker } from "../agent/system-delta.ts";
 import { getModelProfile } from "../config/model-profiles.ts";
-import { getPromptCacheManager } from "../llm/prompt-cache.ts";
+import { getPromptCacheManager, PromptCacheObservingLLMClient } from "../llm/prompt-cache.ts";
+import { configureDlpService } from "../security/service.ts";
 import {
   mergeCapabilityWithProfile,
   resolveModelTuning,
@@ -108,6 +109,9 @@ export interface StartReplOptions {
     theme?: string;
     model?: string;
     fastModel?: string;
+    reasoningEffort?: ReasoningEffortSetting;
+    sandbox?: AppConfig["shellSandbox"]["backend"];
+    sandboxNoNetwork?: boolean;
   };
 }
 
@@ -301,7 +305,11 @@ export class ReplSessionState {
       raw instanceof HealthObservingLLMClient
         ? (raw as unknown as { inner: LLMClient }).inner
         : raw;
-    return new HealthObservingLLMClient(inner, this.fastModelHealth);
+    const healthWrapped = new HealthObservingLLMClient(inner, this.fastModelHealth);
+    const cacheMgr = this.client ? getPromptCacheManager(this.client) : undefined;
+    return cacheMgr
+      ? new PromptCacheObservingLLMClient(healthWrapped, cacheMgr)
+      : healthWrapped;
   }
 
   getEffectiveModelReasoning(): Record<string, ReasoningEffortSetting> {
@@ -602,40 +610,44 @@ export class ReplSessionState {
     this.bottomDock.refresh();
   }
 
-  applyFreshConfig(): void {
+  private applyReloadedConfig(): AppConfig {
+    const ov = this.opts.reloadOverrides;
     const next = loadConfig({
       cwd: this.config.cwd,
-      configPath: this.opts.reloadOverrides?.configPath,
-      prompt: this.session.promptOverride || this.opts.reloadOverrides?.prompt,
-      theme: this.opts.reloadOverrides?.theme,
+      configPath: ov?.configPath,
+      prompt: this.session.promptOverride || ov?.prompt,
+      theme: ov?.theme,
+      model: ov?.model,
+      fastModel: ov?.fastModel,
+      reasoningEffort: ov?.reasoningEffort,
     });
-    this.basePromptName = this.session.promptOverride
-      ? this.basePromptName
-      : next.promptName;
+    if (ov?.sandbox) next.shellSandbox = { ...next.shellSandbox, backend: ov.sandbox };
+    if (ov?.sandboxNoNetwork) next.shellSandbox = { ...next.shellSandbox, network: false };
+    this.basePromptName = this.session.promptOverride ? this.basePromptName : next.promptName;
     this.baseIntentGateMode = next.intentGateMode;
     this.config = this.session.gateOverride
       ? { ...next, intentGateMode: this.session.gateOverride }
       : next;
-    this.currentModel =
-      this.session.modelOverride ||
-      this.opts.reloadOverrides?.model ||
-      next.model;
-    this.currentFastModel =
-      this.session.fastModelOverride ||
-      this.opts.reloadOverrides?.fastModel ||
-      next.fastModel;
+    this.currentModel = this.session.modelOverride || ov?.model || next.model;
+    this.currentFastModel = this.session.fastModelOverride || ov?.fastModel || next.fastModel;
     this.modelReasoning = { ...next.modelReasoning };
     this.budgetGuard.updateConfig(next.budget);
+    configureDlpService(next.dlp, next.cwd);
     this.fastModelHealth.reset();
     this.client = this.wrapObservedClient(createLLMClientFromConfig(next));
     this.syncSubagentRuntime();
     this.configFingerprint = getConfigFingerprint(
       next.cwd,
-      this.opts.reloadOverrides?.configPath,
+      ov?.configPath,
       next.promptTemplateFile,
       next.themeFile,
     );
     this.cachedModels = [];
+    return next;
+  }
+
+  applyFreshConfig(): void {
+    this.applyReloadedConfig();
     this.prefetchGatewayModels();
   }
 
@@ -658,49 +670,12 @@ export class ReplSessionState {
     };
 
     try {
-      const next = loadConfig({
-        cwd: this.config.cwd,
-        configPath: this.opts.reloadOverrides?.configPath,
-        prompt: this.session.promptOverride || this.opts.reloadOverrides?.prompt,
-        theme: this.opts.reloadOverrides?.theme,
-      });
-      this.basePromptName = this.session.promptOverride
-        ? this.basePromptName
-        : next.promptName;
-      this.baseIntentGateMode = next.intentGateMode;
-      this.configFingerprint = getConfigFingerprint(
-        next.cwd,
-        this.opts.reloadOverrides?.configPath,
-        next.promptTemplateFile,
-        next.themeFile,
-      );
-      this.config = this.session.gateOverride
-        ? { ...next, intentGateMode: this.session.gateOverride }
-        : next;
-      this.currentModel =
-        this.session.modelOverride ||
-        this.opts.reloadOverrides?.model ||
-        next.model;
-      this.currentFastModel =
-        this.session.fastModelOverride ||
-        this.opts.reloadOverrides?.fastModel ||
-        next.fastModel;
-      this.modelReasoning = { ...next.modelReasoning };
-      this.budgetGuard.updateConfig(next.budget);
-      this.fastModelHealth.reset();
-      this.client = this.wrapObservedClient(createLLMClientFromConfig(next));
-      this.syncSubagentRuntime();
-      const disabledHookSet = new Set(
-        next.disabledHooks.map((n) => n.toLowerCase()),
-      );
+      const next = this.applyReloadedConfig();
+      const disabledHookSet = new Set(next.disabledHooks.map((n) => n.toLowerCase()));
       for (const h of this.hookManager.list()) {
-        this.hookManager.setEnabled(
-          h.name,
-          !disabledHookSet.has(h.name.toLowerCase()),
-        );
+        this.hookManager.setEnabled(h.name, !disabledHookSet.has(h.name.toLowerCase()));
       }
       this.opts.plugins.updatePluginConfigs(next.pluginConfigs);
-      this.cachedModels = [];
       try {
         setActiveTheme(loadTheme(next.cwd, next.themeName));
       } catch {

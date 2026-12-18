@@ -7,6 +7,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { getDlpService } from "../security/service.ts";
 
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 const SIGNAL_LINE_RE =
@@ -134,7 +135,16 @@ export function spillLargeToolOutput(
       options.spillDir,
       `${stamp}-${process.pid.toString(36)}-${seq}-${safeTool}.log`,
     );
-    writeFileSync(spilledPath, text, "utf-8");
+    const dlp = getDlpService();
+    const contentToPersist = dlp.isActive()
+      ? dlp.redact(text, {
+          stage: "tool_output",
+          target: options.toolName,
+          useVault: false,
+          recordAudit: false,
+        }).text
+      : text;
+    writeFileSync(spilledPath, contentToPersist, "utf-8");
   } catch {
     spilledPath = undefined;
   }

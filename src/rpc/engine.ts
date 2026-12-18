@@ -48,6 +48,7 @@ import type { MemoryService } from "../plugin/memory-plugin.ts";
 import { SessionTree } from "../session/tree.ts";
 import { SnapshotManager } from "../snapshot/manager.ts";
 import type { SubagentManager } from "../subagent/runner.ts";
+import { getDlpService } from "../security/service.ts";
 import type { ToolRegistry } from "../tools/types.ts";
 import {
   createRpcAuditMiddleware,
@@ -417,6 +418,10 @@ export class RpcEngine {
       name: "ForkAgent",
       version: EMBEDDED_VERSION,
       cwd: this.opts.config.cwd,
+      llmConfigured: this.opts.config.llmConfigured,
+      llmMissingReason: this.opts.config.llmMissingReason,
+      shellSandbox: this.opts.config.shellSandbox,
+      dlpMode: getDlpService().getConfig().mode,
       model: this.currentModel,
       fastModel: this.currentFastModel,
       fastModelHealth: getFastModelHealthTracker(this.opts.client)?.getSnapshot() ?? {

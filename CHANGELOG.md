@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### 修复
+- **全链路产品深度体检 25 项 P0–P2 缺陷收口**（`tests/product-audit-fixes.test.ts`）：
+  - **Web UI 与本地服务安全**：修复 `src/rpc/web-ui/client-app.ts` 模板字符串换行未双转义导致的致命 JS `SyntaxError` 瘫痪，补齐 `escalation` 与流式参数期 `tool_progress` 渲染；`src/rpc/http-server.ts` 移除危险 `Access-Control-Allow-Origin: *` 改为本机同源校验防跨站本地 RCE，并补齐 `/api/chat` 的 `pattern`/`reasoningEffort` 透传；`RpcEngine.getInfo()` 补充 `llmConfigured`/`shellSandbox`/`dlpMode`。
+  - **沙箱、权限与 DLP 安全闭环**：`startBackgroundJob` 接入 OS 沙箱包装并在 Docker 模式下拒绝宿主机裸跑；`PermissionEngine` 补齐 `realpath` 祖先链解析防符号链接越界、沙箱激活时拦截项目外写与敏感读、基于只读白名单管控 `dlp_manage`/写类 MCP 工具，并修复 `user_override` 绕过 `plan` 与 `batch_write` 夹带越权；`dlp_manage` 禁止模型自行关闭 DLP；`spillLargeToolOutput` 落盘前执行 DLP 脱敏；快照 `DEFAULT_SENSITIVE_EXCLUDES` 补全 `.env.*`/`forkagent.local.yml`/`id_rsa`/`id_ed25519`/`credentials.json`；Linux `bwrap` 补齐敏感凭据目录遮罩与 `extraWritePaths`。
+  - **LLM 协议、核心循环、Graph 与小脑队列**：Anthropic & Gemini 原生协议自动合并连续 `user` 与 `tool+user` 消息防 HTTP 400 并接入 `fetchWithRetry` 指数退避重试；Gemini SSE 拦截流内 `chunk.error` 并将 `thoughtsTokenCount` 计入输出 Token；`fetchWithTimeout` 保留流式期中止能力并新增 `readResponseTextSafe` 错误体超时保护；Graph `executeLoopNode` 修复 Schema 重试重复 `push` `assistant`，`loop`/`fanout` 补传 `purpose: "subagent"` 并为可写 `fanout` 补齐 worktree 隔离；`loop.ts` 预算熔断直接降级不再追加全上下文 `wrapUp`；修复 `CerebellumHub.drainPendingJobs` 并发覆盖丢单与背压误消耗重试次数。
+  - **多端入口、工具健壮性与性能**：修复无头 `--goal` 的 `--max-cost` 字段名（`dailyUsd`）、`pricing` 与 `permissions` 规则漏透传并补齐 `--think`/`toolBudget`；REPL 热重载保留 `PromptCacheObservingLLMClient`、CLI 覆盖项并刷新 DLP；`-C/--cwd` 贯通 `--init`/`--doc`；`-p` 与 RPC 接入 `model-profiles`；修复 `web_fetch` 误杀 `fc*`/`fd*` 公网域名、`batch_write` 目录预检/原子回滚/代码索引失效与超限报错、Worktree 新路径匹配、`parallel_subagents` 中止透传、MCP/LSP `SIGKILL` 兜底、自更新 HTTPS 校验与原子回滚；修复 `/plan --help` 等 5 命令子帮助、CLI 缺值吞参、Zsh 补全、`/config` 展示、`bg-jobs` 尾部定长读、`code-index` 64MB 缓存上限、快照多进程原子持久化与批量清理单次 GC 及大历史会话搜索上限。
+
 ## [0.4.0] - 2026-12-18
 
 ### 优化

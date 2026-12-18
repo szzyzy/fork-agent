@@ -267,12 +267,16 @@ export class SnapshotManager {
   private persist(): void {
     try {
       mkdirSync(this.dir, { recursive: true });
+      const suffix = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
       const indexPath = join(this.dir, INDEX_FILE);
-      const tmpPath = `${indexPath}.tmp`;
+      const tmpIndex = `${indexPath}.${suffix}`;
       const body = this.entries.map((e) => JSON.stringify(e)).join("\n");
-      writeFileSync(tmpPath, body ? `${body}\n` : "", "utf-8");
-      renameSync(tmpPath, indexPath);
-      writeFileSync(join(this.dir, HEAD_FILE), `${this.headId ?? ""}\n`, "utf-8");
+      writeFileSync(tmpIndex, body ? `${body}\n` : "", "utf-8");
+      renameSync(tmpIndex, indexPath);
+      const headPath = join(this.dir, HEAD_FILE);
+      const tmpHead = `${headPath}.${suffix}`;
+      writeFileSync(tmpHead, `${this.headId ?? ""}\n`, "utf-8");
+      renameSync(tmpHead, headPath);
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);
     }
@@ -416,11 +420,12 @@ export class SnapshotManager {
     const removeSet = new Set(removed.map((e) => e.id));
     for (const entry of removed) {
       try {
-        this.store.dispose(entry);
+        this.store.dispose(entry, { skipGc: true });
       } catch {
         // 物理清理失败不影响索引
       }
     }
+    this.store.gcUnreferencedObjects?.();
     const removedMap = new Map(removed.map((e) => [e.id, e]));
     this.entries = this.entries.filter((e) => !removeSet.has(e.id));
     for (const entry of this.entries) {
@@ -449,11 +454,12 @@ export class SnapshotManager {
     const removeSet = new Set(expired.map((e) => e.id));
     for (const entry of expired) {
       try {
-        this.store.dispose(entry);
+        this.store.dispose(entry, { skipGc: true });
       } catch {
         // 忽略
       }
     }
+    this.store.gcUnreferencedObjects?.();
     const expiredMap = new Map(expired.map((e) => [e.id, e]));
     this.entries = this.entries.filter((e) => !removeSet.has(e.id));
     // 修复被清理节点的子节点 parentId（沿链上溯至首个存活祖先或 null，避免连续多节点过期后指向已删除节点）
@@ -474,11 +480,12 @@ export class SnapshotManager {
     const count = this.entries.length;
     for (const entry of this.entries) {
       try {
-        this.store.dispose(entry);
+        this.store.dispose(entry, { skipGc: true });
       } catch {
         // 忽略
       }
     }
+    this.store.gcUnreferencedObjects?.();
     this.entries = [];
     this.headId = null;
     try {

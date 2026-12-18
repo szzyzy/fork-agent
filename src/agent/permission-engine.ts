@@ -1,6 +1,8 @@
-import { readdirSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { existsSync, readdirSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { ToolCall } from "../llm/types.ts";
+import { getActiveExecBackend } from "../tools/exec-backend.ts";
+import { resolveEnvOsSandboxMode } from "../tools/os-sandbox.ts";
 import {
   parseResilientToolArguments,
   tryParseToolArgsObject,
@@ -86,54 +88,14 @@ interface CompiledRuleIndex {
   wildcard: CompiledRule[];
 }
 
-const WRITE_TOOL_NAMES = new Set(["write", "batch_write", "edit", "bash"]);
-const PATH_TOOL_NAMES = new Set([
-  "write",
-  "batch_write",
-  "edit",
-  "read",
-  "batch_read",
-  "glob",
-  "grep",
-  "code_outline",
-  "find_symbol",
-  "find_references",
-  "lsp_definition",
-  "lsp_references",
-  "lsp_hover",
-  "lsp_symbols",
-  "lsp_call_hierarchy",
-  "lsp_diagnostics",
-]);
-
-/**
- * 具备读文件/读源码语义的派生只读工具集：
- * 用户配置 `deny: ["read(.env*)", "read(secrets/*)"]`（或人工 override `read(...)`）时，
- * 自动等效覆盖 `batch_read`、`code_outline`、`grep(path=...)`、`lsp_*` 等路径工具，彻底封堵换工具绕过。
- */
 const READ_EQUIVALENT_TOOLS = new Set([
-  "batch_read",
-  "glob",
-  "grep",
-  "code_outline",
-  "find_symbol",
-  "find_references",
-  "lsp_definition",
-  "lsp_references",
-  "lsp_hover",
-  "lsp_symbols",
-  "lsp_call_hierarchy",
-  "lsp_diagnostics",
+  "batch_read", "glob", "grep", "code_outline", "find_symbol", "find_references",
+  "lsp_definition", "lsp_references", "lsp_hover", "lsp_symbols",
+  "lsp_call_hierarchy", "lsp_diagnostics",
 ]);
+const PATH_TOOL_NAMES = new Set(["write", "batch_write", "edit", "read", ...READ_EQUIVALENT_TOOLS]);
 const IGNORED_SCAN_DIRS = new Set([
-  "node_modules",
-  ".git",
-  ".forkagent",
-  "dist",
-  "build",
-  "coverage",
-  ".next",
-  ".turbo",
+  "node_modules", ".git", ".forkagent", "dist", "build", "coverage", ".next", ".turbo",
 ]);
 const SENSITIVE_PATH_REGEX =
   /(?:^|\/)(?:\.env(?:\..+)?|id_rsa|id_ed25519|.*\.pem|.*\.key|credentials\.json|secrets?\.(?:ya?ml|json))$/i;
@@ -185,18 +147,48 @@ function buildRuleIndex(rules: string[]): CompiledRuleIndex {
   return { byTool, wildcard };
 }
 
-/**
- * 分析目标路径与当前项目根目录的关系：
- * - 项目内：统一归一化为 POSIX 相对路径（如 `src/index.ts`），防止绝对路径或 `./` 绕过规则
- * - 项目外：标记 `outside_project` 并保留规范化绝对路径
- */
+const EXTRA_READONLY_TOOLS = new Set([
+  "read", "ask_user", "git_info", "web_fetch", "web_search", "search_tools", "inspect_ref",
+  "load_skill", "read_skill", "list_skills", "memory_search", "memory_recall", "memory_stats",
+  "delegate_subagent", "parallel_subagents", "run_workflow",
+]);
+const DLP_RO_ACTIONS = new Set(["status", "test", "rules", "audit", "vault_list"]);
+const JOB_RO_ACTIONS = new Set(["status", "list", "wait"]);
+
+function isReadOnlyToolCall(call: ToolCall): boolean {
+  if (READ_EQUIVALENT_TOOLS.has(call.name) || EXTRA_READONLY_TOOLS.has(call.name)) return true;
+  if (call.name !== "dlp_manage" && call.name !== "bash_job") return false;
+  const parsed = tryParseToolArgsObject(call.arguments);
+  const action = typeof parsed?.action === "string" ? parsed.action.trim().toLowerCase() : "";
+  return call.name === "dlp_manage" ? DLP_RO_ACTIONS.has(action) : JOB_RO_ACTIONS.has(action);
+}
+
+function resolveRealpathNearest(absPath: string): string {
+  const tail: string[] = [];
+  let cur = absPath;
+  while (true) {
+    try {
+      if (existsSync(cur)) {
+        const real = realpathSync(cur);
+        return tail.length > 0 ? join(real, ...tail.reverse()) : real;
+      }
+    } catch {
+      return absPath;
+    }
+    const parent = dirname(cur);
+    if (parent === cur) return absPath;
+    tail.push(basename(cur));
+    cur = parent;
+  }
+}
+
 export function analyzeProjectPath(rawPath: string, cwd: string): PathAnalysis {
   const trimmed = rawPath.trim();
   if (!trimmed) {
     return { relation: "non_path", normalized: "", isSensitive: false };
   }
-  const root = resolve(cwd);
-  const abs = isAbsolute(trimmed) ? resolve(trimmed) : resolve(root, trimmed);
+  const root = resolveRealpathNearest(resolve(cwd));
+  const abs = resolveRealpathNearest(isAbsolute(trimmed) ? resolve(trimmed) : resolve(root, trimmed));
   const rel = toPosix(relative(root, abs));
   const isOutside = rel === ".." || rel.startsWith("../") || isAbsolute(rel);
   const normalized = isOutside ? toPosix(abs) : rel || ".";
@@ -584,9 +576,9 @@ export class PermissionEngine {
       };
     };
 
-    // 逐项目标检查：任一未获人工 override 覆盖的目标命中 deny 规则即硬拦截（精确指向违规目标）
     let rescuedOverrideRule: string | null = null;
     let rescuedOverrideTarget: (typeof evaluatedTargets)[number] | null = null;
+    let allTargetsOverridden = evaluatedTargets.length > 0;
     for (const item of evaluatedTargets) {
       const ov = findMatchedRule(overrideIndex, call.name, item.matchTargets);
       if (ov) {
@@ -596,6 +588,7 @@ export class PermissionEngine {
         }
         continue;
       }
+      allTargetsOverridden = false;
       const matchedDeny = findMatchedRule(denyIndex, call.name, item.matchTargets);
       if (matchedDeny) {
         activeTarget = item;
@@ -608,7 +601,43 @@ export class PermissionEngine {
       }
     }
 
-    if (rescuedOverrideRule && rescuedOverrideTarget) {
+    const outsideTarget = evaluatedTargets.find(
+      (t) => t.pathInfo.relation === "outside_project",
+    );
+    if (outsideTarget) {
+      activeTarget = outsideTarget;
+    }
+
+    const { extracted, pathInfo } = activeTarget;
+    const readOnlyCall =
+      isReadOnlyToolCall(call) ||
+      (call.name === "bash" && isReadOnlyBashCommand(extracted.raw));
+
+    // 沙箱激活时强制工作区文件边界（防写/敏感读绕过宿主机文件工具）
+    const sandboxActive =
+      getActiveExecBackend().name !== "local" || resolveEnvOsSandboxMode() !== "off";
+    if (
+      sandboxActive &&
+      outsideTarget &&
+      (!readOnlyCall || outsideTarget.pathInfo.isSensitive)
+    ) {
+      return finalize(
+        "deny",
+        "deny_rule",
+        `[沙箱边界拒绝] 已启用执行沙箱，禁止工具 "${call.name}" 访问项目外目标 "${outsideTarget.pathInfo.normalized}"。`,
+        "sandbox_boundary",
+      );
+    }
+
+    const baseMode = this.getModeFn();
+    const isTurnGuarded = opts?.modeOverride === undefined && this.turnModeOverride !== null;
+    const mode = opts?.modeOverride ?? this.turnModeOverride ?? baseMode;
+
+    if (
+      rescuedOverrideRule &&
+      rescuedOverrideTarget &&
+      (mode === "auto" || readOnlyCall || (mode === "ask" && allTargetsOverridden))
+    ) {
       activeTarget = rescuedOverrideTarget;
       return finalize(
         "allow",
@@ -618,18 +647,6 @@ export class PermissionEngine {
       );
     }
 
-    const outsideTarget = evaluatedTargets.find(
-      (t) => t.pathInfo.relation === "outside_project",
-    );
-    if (outsideTarget) {
-      activeTarget = outsideTarget;
-    }
-
-    const { extracted, pathInfo } = activeTarget;
-
-    const baseMode = this.getModeFn();
-    const isTurnGuarded = opts?.modeOverride === undefined && this.turnModeOverride !== null;
-    const mode = opts?.modeOverride ?? this.turnModeOverride ?? baseMode;
     if (mode === "auto") {
       const scopeHint =
         pathInfo.relation === "outside_project" ? "（注意：目标位于项目目录之外）" : "";
@@ -640,19 +657,13 @@ export class PermissionEngine {
       );
     }
 
-    if (!WRITE_TOOL_NAMES.has(call.name)) {
+    if (readOnlyCall) {
       return finalize(
         "allow",
-        "readonly_tool",
-        `工具 "${call.name}" 为只读/非写工具，直接放行。`,
-      );
-    }
-
-    if (call.name === "bash" && isReadOnlyBashCommand(extracted.raw)) {
-      return finalize(
-        "allow",
-        "readonly_bash",
-        `只读 bash 命令，在 ${mode} 模式下直接放行。`,
+        call.name === "bash" ? "readonly_bash" : "readonly_tool",
+        call.name === "bash"
+          ? `只读 bash 命令，在 ${mode} 模式下直接放行。`
+          : `工具 "${call.name}" 为只读/非写工具，直接放行。`,
       );
     }
 

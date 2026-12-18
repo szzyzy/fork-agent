@@ -1,5 +1,7 @@
 import { getProjectDataDir } from "../paths.ts";
 import type { CerebellumHub } from "./cerebellum/index.ts";
+import { getModelProfile } from "../config/model-profiles.ts";
+import { mergeCapabilityWithProfile } from "./model-adapter.ts";
 import {
   loadModelCapabilitiesCache,
   loadModelContextCache,
@@ -258,6 +260,11 @@ export class AgentRuntime {
           ...(m.pricing ? { pricing: m.pricing } : {}),
         };
       }
+    }
+    const activeProfile = getModelProfile(this.model);
+    if (activeProfile) {
+      const cap = mergeCapabilityWithProfile(merged[this.model], activeProfile);
+      if (cap) merged[this.model] = { ...(merged[this.model] ?? {}), ...cap };
     }
     return merged;
   }

@@ -3,13 +3,23 @@ import { randomBytes } from "node:crypto";
 import {
   closeSync,
   existsSync,
+  fstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
+  readSync,
 } from "node:fs";
 import { join } from "node:path";
 import { getProjectDataDir } from "../paths.ts";
 import { pushAsyncCompletion } from "./async-inbox.ts";
+import {
+  getActiveExecBackend,
+  getActiveShellSandboxConfig,
+} from "./exec-backend.ts";
+import {
+  resolveEnvOsSandboxMode,
+  wrapCommandWithOsSandbox,
+  type OsSandboxMode,
+} from "./os-sandbox.ts";
 import type { Tool } from "./types.ts";
 
 export type BackgroundJobStatus = "running" | "done" | "failed" | "stopped";
@@ -46,16 +56,33 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+const MAX_LOG_TAIL_BYTES = 64 * 1024;
+
 function readLogTail(logFile: string, tailLines = 40): string {
   if (!existsSync(logFile)) return "(尚无日志输出)";
+  let fd: number | null = null;
   try {
-    const raw = readFileSync(logFile, "utf-8");
+    fd = openSync(logFile, "r");
+    const size = fstatSync(fd).size;
+    if (size === 0) return "(尚无日志输出)";
+    const readLen = Math.min(size, MAX_LOG_TAIL_BYTES);
+    const buf = Buffer.allocUnsafe(readLen);
+    readSync(fd, buf, 0, readLen, size - readLen);
+    const raw = buf.toString("utf-8");
     const lines = raw.split(/\r?\n/);
     const sliced = lines.slice(-Math.max(1, Math.min(200, tailLines)));
     const text = sliced.join("\n").trim();
     return text || "(尚无日志输出)";
   } catch (err) {
     return `(读取日志失败: ${err instanceof Error ? err.message : String(err)})`;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // 忽略关闭异常
+      }
+    }
   }
 }
 
@@ -77,7 +104,25 @@ export function startBackgroundJob(options: {
   const logFile = join(jobsDir, `${id}.log`);
   const outFd = openSync(logFile, "a");
 
-  const child = spawn("bash", ["-lc", options.command], {
+  const activeBackend = getActiveExecBackend();
+  const sandboxCfg = getActiveShellSandboxConfig();
+  if (activeBackend.name === "docker") {
+    throw new Error(
+      "Docker 沙箱模式下禁止启动宿主机后台任务（background: true），请改用前台 bash 执行。",
+    );
+  }
+  const osSandboxMode: OsSandboxMode =
+    activeBackend.name === "bun-sandbox"
+      ? sandboxCfg.network
+        ? "workspace"
+        : "strict"
+      : resolveEnvOsSandboxMode(options.env ?? process.env);
+  const wrapped = wrapCommandWithOsSandbox("bash", ["-lc", options.command], {
+    mode: osSandboxMode,
+    cwd: options.cwd,
+  });
+
+  const child = spawn(wrapped.command, wrapped.args, {
     cwd: options.cwd,
     env: options.env ?? process.env,
     detached: process.platform !== "win32",

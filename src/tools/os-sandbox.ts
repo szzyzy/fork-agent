@@ -169,6 +169,7 @@ export function wrapCommandWithOsSandbox(
   if (process.platform === "linux") {
     const bwrap = detectBwrapPath();
     if (bwrap) {
+      const home = homedir();
       const cwdReal = safeRealpath(policy.cwd);
       const bwrapArgs = [
         "--ro-bind",
@@ -184,6 +185,24 @@ export function wrapCommandWithOsSandbox(
         cwdReal,
         cwdReal,
       ];
+      for (const extra of policy.extraWritePaths ?? []) {
+        if (!extra.trim()) continue;
+        const p = safeRealpath(extra);
+        if (existsSync(p)) bwrapArgs.push("--bind", p, p);
+      }
+      const denyRead = new Set<string>();
+      for (const sub of DEFAULT_SENSITIVE_HOME_SUBDIRS) {
+        const p = join(home, sub);
+        if (existsSync(p)) denyRead.add(safeRealpath(p));
+      }
+      for (const extra of policy.extraDenyReadPaths ?? []) {
+        if (!extra.trim()) continue;
+        const p = safeRealpath(extra);
+        if (existsSync(p)) denyRead.add(p);
+      }
+      for (const secretPath of denyRead) {
+        bwrapArgs.push("--tmpfs", secretPath);
+      }
       if (policy.mode === "strict") {
         bwrapArgs.push("--unshare-net");
       }

@@ -1,6 +1,7 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
+import { invalidateCodeIndexFile } from "./code-index.ts";
 import { runQuickSyntaxCheck } from "./diagnostics.ts";
 import { resolveToolPath, type Tool } from "./types.ts";
 
@@ -49,8 +50,15 @@ export function createBatchWriteTool(): Tool {
         };
       }
 
+      if (rawFiles.length > MAX_BATCH_WRITE_FILES) {
+        return {
+          output: `Error: 单次最多写入 ${MAX_BATCH_WRITE_FILES} 个文件（当前传入 ${rawFiles.length} 项），请拆分为多批调用以免静默遗漏。`,
+          isError: true,
+        };
+      }
+
       const items: BatchWriteItem[] = [];
-      for (let i = 0; i < Math.min(rawFiles.length, MAX_BATCH_WRITE_FILES); i++) {
+      for (let i = 0; i < rawFiles.length; i++) {
         const entry = rawFiles[i];
         if (!entry || typeof entry !== "object") {
           return { output: `Error: 第 ${i + 1} 项不是合法对象。`, isError: true };
@@ -67,15 +75,18 @@ export function createBatchWriteTool(): Tool {
         items.push({ path, content });
       }
 
-      // 预校验全部路径（防止前几个写入后第 N 个越权报错导致半写入）
+      // 预校验全部路径（防止目录冲突或路径异常导致半写入）
       const resolvedItems: Array<{ rawPath: string; absPath: string; content: string }> = [];
       for (const item of items) {
         try {
-          resolvedItems.push({
-            rawPath: item.path,
-            absPath: resolveToolPath(ctx.cwd, item.path),
-            content: item.content,
-          });
+          const absPath = resolveToolPath(ctx.cwd, item.path);
+          if (existsSync(absPath) && statSync(absPath).isDirectory()) {
+            return {
+              output: `Error: 路径 "${item.path}" 是已存在的目录，无法作为文件写入。`,
+              isError: true,
+            };
+          }
+          resolvedItems.push({ rawPath: item.path, absPath, content: item.content });
         } catch (err) {
           return {
             output: `Error: 路径 "${item.path}" 校验失败: ${err instanceof Error ? err.message : String(err)}`,
@@ -84,24 +95,40 @@ export function createBatchWriteTool(): Tool {
         }
       }
 
+      const backups: Array<{ absPath: string; existed: boolean; prev?: Buffer }> = [];
       const lines: string[] = [];
-      for (const item of resolvedItems) {
-        const existed = existsSync(item.absPath);
-        await mkdir(dirname(item.absPath), { recursive: true });
-        await Bun.write(item.absPath, item.content);
-        const lineCount = item.content.split("\n").length;
-        const diag = runQuickSyntaxCheck(item.absPath, item.content);
-        const action = existed ? "更新" : "新建";
-        lines.push(`- [${action}] ${item.rawPath}（${lineCount} 行）${diag ? `\n  ${diag}` : ""}`);
+      try {
+        for (const item of resolvedItems) {
+          const existed = existsSync(item.absPath);
+          const prev = existed ? readFileSync(item.absPath) : undefined;
+          await mkdir(dirname(item.absPath), { recursive: true });
+          await Bun.write(item.absPath, item.content);
+          backups.push({ absPath: item.absPath, existed, prev });
+          invalidateCodeIndexFile(item.absPath);
+          const lineCount = item.content.split("\n").length;
+          const diag = runQuickSyntaxCheck(item.absPath, item.content);
+          const action = existed ? "更新" : "新建";
+          lines.push(`- [${action}] ${item.rawPath}（${lineCount} 行）${diag ? `\n  ${diag}` : ""}`);
+        }
+      } catch (err) {
+        for (let i = backups.length - 1; i >= 0; i--) {
+          const b = backups[i]!;
+          try {
+            if (b.existed && b.prev !== undefined) writeFileSync(b.absPath, b.prev);
+            else rmSync(b.absPath, { force: true });
+            invalidateCodeIndexFile(b.absPath);
+          } catch {
+            // 尽力回滚
+          }
+        }
+        return {
+          output: `Error: 批量写入中途失败并已回滚已写文件: ${err instanceof Error ? err.message : String(err)}`,
+          isError: true,
+        };
       }
 
-      const truncatedNote =
-        rawFiles.length > MAX_BATCH_WRITE_FILES
-          ? `\n[提示] 单次最多写入 ${MAX_BATCH_WRITE_FILES} 个文件，已忽略超出部分（剩余 ${rawFiles.length - MAX_BATCH_WRITE_FILES} 项请分批写入）。`
-          : "";
-
       return {
-        output: `已批量写入 ${resolvedItems.length} 个文件:\n${lines.join("\n")}${truncatedNote}`,
+        output: `已批量写入 ${resolvedItems.length} 个文件:\n${lines.join("\n")}`,
       };
     },
   };

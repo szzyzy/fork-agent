@@ -35,43 +35,25 @@ export interface FileIndexEntry {
 }
 
 const SUPPORTED_EXTS = new Set([
-  ".ts",
-  ".tsx",
-  ".js",
-  ".jsx",
-  ".mjs",
-  ".cjs",
-  ".vue",
-  ".svelte",
-  ".py",
-  ".go",
-  ".rs",
-  ".java",
+  ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".py", ".go", ".rs", ".java",
 ]);
-
 const SKIP_DIRS = new Set([
-  ".git",
-  "node_modules",
-  "dist",
-  "build",
-  ".next",
-  ".nuxt",
-  ".forkagent",
-  "target",
-  "__pycache__",
-  ".venv",
+  ".git", "node_modules", "dist", "build", ".next", ".nuxt", ".forkagent", "target", "__pycache__", ".venv",
 ]);
 
 const MAX_INDEX_CACHE_ENTRIES = 2000;
+const MAX_INDEX_CACHE_BYTES = 64 * 1024 * 1024;
 const fileIndexCache = new Map<string, FileIndexEntry>();
+let cachedIndexBytes = 0;
 
-/**
- * 在 write / edit 工具落盘后主动失效对应文件的 AST-lite 符号缓存，
- * 避免同毫秒同字节长度改写命中陈旧符号定义或行号。
- */
+/** 在 write/edit/batch_write 落盘后主动失效对应文件的符号缓存 */
 export function invalidateCodeIndexFile(absOrRelPath: string, cwd?: string): void {
   const key = cwd ? resolveToolPath(cwd, absOrRelPath) : resolve(absOrRelPath);
-  fileIndexCache.delete(key);
+  const prev = fileIndexCache.get(key);
+  if (prev) {
+    cachedIndexBytes = Math.max(0, cachedIndexBytes - prev.size * 2);
+    fileIndexCache.delete(key);
+  }
 }
 
 /**
@@ -605,11 +587,21 @@ function getOrIndexFile(absPath: string, rootCwd: string): FileIndexEntry | null
     }
     const content = readFileSync(normalizedAbs, "utf-8");
     const entry = indexFileContent(relPath, content, st.mtimeMs, st.size);
-    if (fileIndexCache.size >= MAX_INDEX_CACHE_ENTRIES) {
+    const prevEntry = fileIndexCache.get(normalizedAbs);
+    if (prevEntry) {
+      cachedIndexBytes = Math.max(0, cachedIndexBytes - prevEntry.size * 2);
+      fileIndexCache.delete(normalizedAbs);
+    }
+    const entryBytes = entry.size * 2;
+    while (fileIndexCache.size >= MAX_INDEX_CACHE_ENTRIES || (fileIndexCache.size > 0 && cachedIndexBytes + entryBytes > MAX_INDEX_CACHE_BYTES)) {
       const oldestKey = fileIndexCache.keys().next().value;
-      if (oldestKey !== undefined) fileIndexCache.delete(oldestKey);
+      if (oldestKey === undefined) break;
+      const oldest = fileIndexCache.get(oldestKey);
+      if (oldest) cachedIndexBytes = Math.max(0, cachedIndexBytes - oldest.size * 2);
+      fileIndexCache.delete(oldestKey);
     }
     fileIndexCache.set(normalizedAbs, entry);
+    cachedIndexBytes += entryBytes;
     return entry;
   } catch {
     return null;

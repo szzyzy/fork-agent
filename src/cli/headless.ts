@@ -28,6 +28,8 @@ import {
   shouldUseSkillRouter,
 } from "../agent/skill-router.ts";
 import { TraceRecorder, type RouteLane } from "../agent/trace.ts";
+import { getModelProfile } from "../config/model-profiles.ts";
+import { mergeCapabilityWithProfile } from "../agent/model-adapter.ts";
 import { loadModelCapabilitiesCache } from "../config/preferences.ts";
 import { getFastModelHealthTracker } from "../llm/health.ts";
 import { estimateCacheSavingsUsd, estimateTokenCostUsd } from "../llm/pricing.ts";
@@ -382,6 +384,16 @@ export async function runHeadlessPrintMode(
       rt.config.pricing,
     );
     const modelCapabilities = loadModelCapabilitiesCache();
+    const activeProfile = getModelProfile(effectiveMainModel);
+    if (activeProfile) {
+      const cap = mergeCapabilityWithProfile(modelCapabilities[effectiveMainModel], activeProfile);
+      if (cap) {
+        modelCapabilities[effectiveMainModel] = {
+          ...(modelCapabilities[effectiveMainModel] ?? {}),
+          ...cap,
+        };
+      }
+    }
     const preparedRoute = await prepareRoutedTurn({
       userQuery: effectivePrompt,
       client: rt.client,

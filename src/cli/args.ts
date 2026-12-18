@@ -274,7 +274,9 @@ const FLAG_SPECS: FlagSpec[] = [
   {
     flags: ["--mode"],
     apply: (res, argv, i) => {
-      const m = argv[i + 1]?.trim().toLowerCase();
+      const next = argv[i + 1];
+      if (!next || next.startsWith("-")) return i;
+      const m = next.trim().toLowerCase();
       if (m === "auto" || m === "plan" || m === "ask") {
         res.mode = m;
       }
@@ -285,7 +287,9 @@ const FLAG_SPECS: FlagSpec[] = [
   {
     flags: ["--sandbox"],
     apply: (res, argv, i) => {
-      const val = argv[i + 1]?.trim().toLowerCase();
+      const next = argv[i + 1];
+      if (!next || next.startsWith("-")) return i;
+      const val = next.trim().toLowerCase();
       if (
         val === "auto" ||
         val === "local" ||
@@ -304,9 +308,8 @@ const FLAG_SPECS: FlagSpec[] = [
     flags: ["--log-level"],
     apply: (res, argv, i) => {
       const raw = argv[i + 1];
-      if (raw !== undefined) {
-        res.logLevel = parseLogLevel(raw, "info");
-      }
+      if (!raw || raw.startsWith("-")) return i;
+      res.logLevel = parseLogLevel(raw, "info");
       return i + 1;
     },
   },
@@ -387,7 +390,7 @@ export function printUsage(): void {
   bun run src/index.ts --prompt <name>   选择 Prompt 预设（如 coding / research / review 或 .md 路径）
   bun run src/index.ts --prompts         列出 prompts/*.md 全部可用角色预设
   bun run src/index.ts --skills          列出已自动发现的 Skills（渐进式披露索引）
-  bun run src/index.ts --theme <name>    选择配色主题（如 tokyo-night / catppuccin / dracula / minimal）
+  bun run src/index.ts --theme <name>    选择配色主题（如 tokyo-night / catppuccin / dracula / github-light / nord / minimal）
   bun run src/index.ts --notheme         无皮肤纯文本安全模式启动（主题显示异常时用于应急进入并重选 /theme）
   bun run src/index.ts --themes          列出 themes/*.yml 全部可用配色主题（带色板预览）
   bun run src/index.ts --pattern <name>  指定 Agent 执行范式（react / plan-execute / reflexion / workflow，兼容 -p 无头运行）
@@ -397,7 +400,7 @@ export function printUsage(): void {
   bun run src/index.ts --debug           启动单步上下文调试模式（简写 -d，每步按 Enter 继续）
   bun run src/index.ts --rpc             启动无头 stdio JSON-RPC 2.0 服务（供 IDE / 桌面端 / 脚本接入）
   bun run src/index.ts --serve [port]    启动 HTTP/SSE + JSON-RPC + 内嵌 Web UI（默认 127.0.0.1:4321，可选 --token）
-  bun run src/index.ts --init            运行交互式首次配置向导（选择服务商并生成 ~/.forkagent/config.yml）
+  bun run src/index.ts --init            运行交互式首次配置向导（选择服务商并生成 ~/.forkagent/provider.yml）
   bun run src/index.ts --doctor          运行环境与配置体检（Bun/模型/Provider/Git/快照/MCP/子代理）
   bun run src/index.ts --doc [port]      在浏览器打开本地文档中心（默认 127.0.0.1:4322，别名 --docs，可加 --no-open）
   bun run src/index.ts --upgrade [cmd]   检查或升级 ForkAgent（check / apply / rollback，脏工作区可加 --stash）
@@ -409,10 +412,10 @@ export function printUsage(): void {
   bun run src/index.ts -m <model>        临时覆盖大脑模型（如 auto/glm-5.4）
   bun run src/index.ts --fast-model <m>  临时覆盖小脑模型（如 auto/deepseek-v4.1-flash）
   bun run src/index.ts --think <level>   指定模型思考级别（auto / none / low / medium / high，别名 --reasoning）
-  bun run src/index.ts --models          列出 Magpie / 网关当前可用模型
+  bun run src/index.ts --models          列出当前网关 / 提供商可用模型
   bun run src/index.ts --help            显示帮助
 
-配置文件（零依赖手写 YAML 解析器，优先级：CLI > 环境变量 > forkagent.local.yml > forkagent.yml）:
+配置文件（零依赖手写 YAML 解析器，优先级：CLI > 环境变量 > forkagent.local.yml > forkagent.yml > ~/.forkagent/config.yml > ~/.forkagent/provider.yml）:
   forkagent.yml                          项目主配置（修改保存后自动热更新；默认会话保留 3 天）
   prompts/*.md                           多套 Markdown System Prompt 预设（新建即自动发现）`);
 }
