@@ -1,4 +1,4 @@
-import { parseSSEStream } from "../sse.ts";
+import { fetchWithTimeout, parseSSEStream } from "../sse.ts";
 import type {
   ChatRequest,
   LLMClient,
@@ -226,12 +226,16 @@ class AnthropicNativeClient implements LLMClient {
     };
 
     const sendReq = (ttl: ChatRequest["cacheTtl"]) =>
-      fetch(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(toAnthropicPayload({ ...request, cacheTtl: ttl })),
-        signal: request.signal,
-      });
+      fetchWithTimeout(
+        url,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify(toAnthropicPayload({ ...request, cacheTtl: ttl })),
+          signal: request.signal,
+        },
+        90_000,
+      );
 
     let res = await sendReq(effectiveCacheTtl);
 

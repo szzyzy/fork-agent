@@ -71,7 +71,7 @@ export const BUILTIN_SUBAGENT_PROFILES: SubagentProfile[] = [
     readOnly: true,
     maxSteps: 10,
     worktree: false,
-    timeoutMs: DEFAULT_TIMEOUT_MS,
+    timeoutMs: 240_000,
   },
   {
     name: "coder",
@@ -84,6 +84,7 @@ export const BUILTIN_SUBAGENT_PROFILES: SubagentProfile[] = [
       "read",
       "batch_read",
       "write",
+      "batch_write",
       "edit",
       "grep",
       "glob",
@@ -95,7 +96,7 @@ export const BUILTIN_SUBAGENT_PROFILES: SubagentProfile[] = [
     ],
     maxSteps: 30,
     worktree: false,
-    timeoutMs: DEFAULT_TIMEOUT_MS,
+    timeoutMs: 600_000,
   },
   {
     name: "reviewer",
@@ -118,7 +119,7 @@ export const BUILTIN_SUBAGENT_PROFILES: SubagentProfile[] = [
     readOnly: true,
     maxSteps: 8,
     worktree: false,
-    timeoutMs: DEFAULT_TIMEOUT_MS,
+    timeoutMs: 240_000,
   },
   {
     name: "claude",
@@ -735,8 +736,21 @@ export class SubagentManager {
       };
     }
     let timedOut = false;
+    let timeoutReason = `执行超时 (${timeoutMs}ms)`;
+    const idleTimeoutMs = Math.min(timeoutMs, DEFAULT_TIMEOUT_MS);
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        timedOut = true;
+        timeoutReason = `空闲无进展超时 (${idleTimeoutMs}ms)`;
+        controller.abort();
+      }, idleTimeoutMs);
+    };
+    resetIdleTimer();
     const timer = setTimeout(() => {
       timedOut = true;
+      timeoutReason = `执行超时 (${timeoutMs}ms)`;
       controller.abort();
     }, timeoutMs);
 
@@ -791,6 +805,7 @@ export class SubagentManager {
         promptCacheKey: subCacheKey,
         signal: controller.signal,
       })) {
+        resetIdleTimer();
         tracer?.recordEvent(event);
         switch (event.type) {
           case "step_start":
@@ -837,7 +852,7 @@ export class SubagentManager {
           model,
           ok: false,
           output: lastNonEmptyText,
-          error: `内置子代理 "${profile.name}" 执行超时 (${timeoutMs}ms)`,
+          error: `内置子代理 "${profile.name}" ${timeoutReason}`,
           durationMs: Date.now() - start,
           steps,
           ...buildUsagePatch(),
@@ -876,7 +891,7 @@ export class SubagentManager {
         ok: false,
         output: lastNonEmptyText,
         error: timedOut
-          ? `内置子代理 "${profile.name}" 执行超时 (${timeoutMs}ms)`
+          ? `内置子代理 "${profile.name}" ${timeoutReason}`
           : err instanceof Error
             ? err.message
             : String(err),
@@ -894,6 +909,7 @@ export class SubagentManager {
           stopReason: "aborted",
         });
       }
+      if (idleTimer) clearTimeout(idleTimer);
       clearTimeout(timer);
       outerSignal?.removeEventListener("abort", onOuterAbort);
     }

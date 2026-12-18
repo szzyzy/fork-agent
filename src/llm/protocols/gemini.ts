@@ -1,4 +1,4 @@
-import { parseSSEStream } from "../sse.ts";
+import { fetchWithTimeout, parseSSEStream } from "../sse.ts";
 import type {
   ChatRequest,
   LLMClient,
@@ -160,15 +160,19 @@ class GeminiNativeClient implements LLMClient {
     const modelName = request.model.replace(/^models\//, "");
     const url = `${base}/models/${encodeURIComponent(modelName)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(this.provider.apiKey)}`;
 
-    const res = await fetch(url, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        ...(this.provider.headers ?? {}),
+    const res = await fetchWithTimeout(
+      url,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(this.provider.headers ?? {}),
+        },
+        body: JSON.stringify(toGeminiPayload(request)),
+        signal: request.signal,
       },
-      body: JSON.stringify(toGeminiPayload(request)),
-      signal: request.signal,
-    });
+      90_000,
+    );
 
     if (!res.ok || !res.body) {
       const errText = await res.text().catch(() => "");

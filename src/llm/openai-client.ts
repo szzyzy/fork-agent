@@ -1,5 +1,5 @@
 import { isClaudeModelId } from "./prompt-cache.ts";
-import { parseSSEStream } from "./sse.ts";
+import { fetchWithTimeout, parseSSEStream } from "./sse.ts";
 import type {
   LLMClient,
   Message,
@@ -82,7 +82,7 @@ export interface OpenAIClientConfig {
   streamIdleTimeoutMs?: number;
 }
 
-const RETRYABLE_HTTP_STATUS = new Set([408, 429, 500, 502, 503, 504]);
+const RETRYABLE_HTTP_STATUS = new Set([408, 429, 499, 500, 502, 503, 504]);
 
 function parseRetryAfterMs(headerVal: string | null): number | null {
   if (!headerVal) return null;
@@ -393,17 +393,21 @@ export class OpenAICompatClient implements LLMClient {
 
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
       try {
-        const res = await fetch(url, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${this.apiKey}`,
-            "User-Agent": this.userAgent,
-            "X-Title": this.clientName,
+        const res = await fetchWithTimeout(
+          url,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${this.apiKey}`,
+              "User-Agent": this.userAgent,
+              "X-Title": this.clientName,
+            },
+            body: requestBody,
+            signal: options.signal,
           },
-          body: requestBody,
-          signal: options.signal,
-        });
+          this.streamIdleTimeoutMs,
+        );
 
         if (res.ok) {
           response = res;

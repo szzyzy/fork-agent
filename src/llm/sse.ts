@@ -75,6 +75,44 @@ function readChunkWithGuard(
   });
 }
 
+/**
+ * 带响应头超时保护的 fetch（仅限制建连与首包响应头等待，不影响后续长流式正文读取）
+ */
+export async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 90_000,
+): Promise<Response> {
+  if (!timeoutMs || timeoutMs <= 0) {
+    return fetch(url, init);
+  }
+  const outerSignal = init.signal;
+  if (outerSignal?.aborted) {
+    throw outerSignal.reason ?? new Error("请求已被中止");
+  }
+  const controller = new AbortController();
+  let timedOut = false;
+  const onOuterAbort = () =>
+    controller.abort(outerSignal?.reason ?? new Error("请求已被中止"));
+  outerSignal?.addEventListener("abort", onOuterAbort, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error(`LLM 网关响应头超时 (${timeoutMs}ms)`));
+  }, timeoutMs);
+
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (timedOut) {
+      throw new Error(`LLM 网关响应头超时 (${timeoutMs}ms)`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    outerSignal?.removeEventListener("abort", onOuterAbort);
+  }
+}
+
 export async function* parseSSEStream(
   stream: ReadableStream<Uint8Array>,
   options?: ParseSSEOptions,
@@ -82,10 +120,17 @@ export async function* parseSSEStream(
   const reader = stream.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
+  const idleMs = options?.idleTimeoutMs ?? 0;
+  let lastDataAt = Date.now();
 
   try {
     while (true) {
-      const { value, done } = await readChunkWithGuard(reader, options);
+      const remainingIdleMs =
+        idleMs > 0 ? Math.max(1, idleMs - (Date.now() - lastDataAt)) : 0;
+      const { value, done } = await readChunkWithGuard(reader, {
+        signal: options?.signal,
+        idleTimeoutMs: remainingIdleMs,
+      });
       if (done) break;
 
       // stream: true 告诉解码器：末尾如果出现不完整的多字节 UTF-8，暂存等下一个 chunk 拼齐
@@ -96,11 +141,22 @@ export async function* parseSSEStream(
       // 最后一段可能是不完整的行，留到下一轮拼接
       buffer = lines.pop() ?? "";
 
+      let yieldedInChunk = false;
       for (const line of lines) {
         const payload = extractSSEData(line);
         if (payload === null) continue;
         if (payload === "[DONE]") return;
+        lastDataAt = Date.now();
+        yieldedInChunk = true;
         yield payload;
+      }
+
+      // 防网关持续发 `: keep-alive` 空注释心跳掩盖上游卡死：仅收到有效 data 负载才刷新空闲时钟
+      if (!yieldedInChunk && idleMs > 0 && Date.now() - lastDataAt >= idleMs) {
+        void reader.cancel().catch(() => {});
+        throw new Error(
+          `LLM 流式响应空闲超时 (${idleMs}ms 仅收到心跳/空行，未收到有效数据)`,
+        );
       }
     }
 

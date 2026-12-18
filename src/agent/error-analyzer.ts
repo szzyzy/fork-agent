@@ -74,7 +74,7 @@ const RULE_DIAGNOSIS_TABLE: RuleDiagnosisSpec[] = [
   {
     category: "network",
     pattern:
-      /ECONNREFUSED|ENOTFOUND|ETIMEDOUT|ECONNRESET|fetch failed|Unable to connect|socket hang up|network|超时|timed out/i,
+      /\b(408|499)\b|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|ECONNRESET|fetch failed|Unable to connect|socket hang up|network|超时|timed out/i,
     skipFastModel: true,
     rootCause: "无法连接到模型网关或请求网络超时。",
     suggestions: [

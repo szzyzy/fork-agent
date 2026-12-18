@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### 修复
+- **防网关 499/半断流永久挂死与子代理误杀修复**（`src/llm/{sse,openai-client}.ts`、`src/llm/protocols/{anthropic,gemini}.ts`、`src/agent/error-analyzer.ts`、`src/subagent/runner.ts`、`tests/sse-and-subagent-timeout.test.ts`）：
+  - 新增 `fetchWithTimeout`（90s 响应头建连超时，不影响长流式正文），并升级 `parseSSEStream` 为**有效 `data:` 负载级空闲超时**（防止网关持续发 `: keep-alive` 空注释心跳掩盖上游 499/卡死导致永久阻塞）；
+  - 将 HTTP `499` 纳入 `RETRYABLE_HTTP_STATUS` 与 `error-analyzer` 的瞬态网络超时分类，自动触发退避重试与模型容灾；
+  - `SubagentManager.runNative` 升级为「活跃度重置空闲超时（120s 无事件熔断）+ 更高总硬顶（`coder` 600s / `researcher` & `reviewer` 240s）」，并为 `coder` 子代理默认开放 `batch_write` 批量写工具。
+
 ### 优化
 - **5 处核心模块架构设计模式升级（可扩展、可控、100% 向后兼容）**（`tests/design-patterns.test.ts`）：
   - **RPC 可插拔 Registry + 洋葱 Middleware 管道**（`src/rpc/{engine,engine-methods}.ts`）：新增 `RpcMethodRegistry`、`createRpcAuditMiddleware` 与 `RpcEngine.registerMethod()`/`use()`/`listMethods()`，支持插件动态扩展方法及统一鉴权/校验/审计埋点；
