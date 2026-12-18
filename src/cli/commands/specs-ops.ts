@@ -5,6 +5,10 @@ import {
   prioritizeCurrentCandidate,
 } from "./candidates.ts";
 
+/**
+ * 运维/扩展类斜杠命令规格表（命名空间约定：同一业务域只建 1 个顶层主命令 + 子命令，
+ * 如 /project [list|disk|show|clean|migrate]，禁止平铺 /foo-show /foo-clean 等顶层命令；旧别名仅在 aliases/handler 中隐藏兼容）。
+ */
 export const GENERAL_COMMANDS_OPS: CommandNode[] = [
   {
     name: "/plan",
