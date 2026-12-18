@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { parseArgs } from "../src/cli/args.ts";
 import { computeSlashCompletions } from "../src/cli/commands.ts";
 import {
   cleanOrphanProjects,
@@ -153,5 +154,9 @@ describe("统一运行态路径解析内核 (src/paths.ts)", () => {
     expect(existsSync(join(legacyDir, "sessions"))).toBe(false);
     expect(existsSync(join(legacyDir, "workflows", "ci.yml"))).toBe(true);
     expect(liveMeta.id).toBe(getProjectKey(liveProj));
+
+    // 4. CLI --cwd / -C 参数解析
+    expect(parseArgs(["--cwd=/tmp/app"]).cwd).toBe("/tmp/app");
+    expect(parseArgs(["-C", "/tmp/app2"]).cwd).toBe("/tmp/app2");
   });
 });

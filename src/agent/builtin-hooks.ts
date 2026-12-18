@@ -225,7 +225,7 @@ export const toolOutputSpillerHook: ContextHook = defineHook({
   },
 });
 
-const SNAPSHOT_TRIGGER_TOOLS = new Set(["write", "edit", "bash"]);
+const SNAPSHOT_TRIGGER_TOOLS = new Set(["write", "batch_write", "edit", "bash"]);
 
 function extractSnapshotLabel(toolName: string, rawArgs: string): string | undefined {
   const parsed = tryParseToolArgsObject(rawArgs);

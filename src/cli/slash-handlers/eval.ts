@@ -93,7 +93,7 @@ export async function handleEvalSlashCommand(
     const cases = loadGoldenRoutingCases(config.cwd);
     if (cases.length === 0) {
       console.log(
-        `${ANSI.yellow}⚠ 未找到黄金路由样本（eval/routing-cases.json 或 .forkagent/eval-captured/routing-captured.json）。${ANSI.reset}\n`,
+        `${ANSI.yellow}⚠ 未找到黄金路由样本（eval/routing-cases.json 或 ~/.forkagent/projects/<id>/eval-captured/routing-captured.json）。${ANSI.reset}\n`,
       );
       return false;
     }

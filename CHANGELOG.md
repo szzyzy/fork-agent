@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### 新增
+- **CLI `--cwd <dir>` / `-C <dir>` 工作区隔离与内置 `batch_write` 批量写工具**（`src/cli/args.ts`、`src/index.ts`、`src/tools/batch-write.ts`、`src/tools/builtin.ts`、`src/agent/{tool-router,turn-posture,permission-engine,builtin-hooks,loop,routed-turn}.ts`、`tests/{tools,paths}.test.ts`、`docs/USER_GUIDE.md`）：
+  - 新增 `-C <dir>` / `--cwd=<dir>` 启动参数，启动时校验目标目录存在性并彻底隔离目标工作区的 `AGENTS.md`、配置、会话、记忆与 `projectId`；
+  - 新增内置 `batch_write` 工具（单次原子创建/更新最多 10 个独立文件，全路径预校验防半写入 + 轻量语法预检），完整接入 `CORE_TOOL_NAMES`、`DIRECT_WRITE_TOOL_NAMES`、`PermissionEngine`（Plan 只读拦截与多文件规则校验）、`SnapshotManager`、`doom_loop` 写入重置与多阶段交付引导；
+  - 统一清理 CLI 帮助文本与 `docs/USER_GUIDE.md` 中残留的旧 `.forkagent/` 运行态路径说明。
 - **全量项目运行态 `.forkagent/` 统一收口至 `~/.forkagent/projects/<项目名-hash>/`**（`src/paths.ts` 及全仓 36 处运行态路径、`tests/paths.test.ts`）：
   - 新增零依赖根层模块 `src/paths.ts`（`getForkAgentHome` / `getProjectKey` / `getProjectDataDir` / `getGlobalDataPath` 及 `recordProjectMeta` / `listProjects` / `inspectProject` / `cleanProject`，支持 `FORKAGENT_HOME` 覆盖）；
   - 新增命名空间斜杠命令 `/project [list|disk|show <id>|clean <id|--orphans [--dry-run]>|migrate [--dry-run] [--remove-old]]`（保留 `/projects`、`/project-show`、`/project-clean`、`/project-migrate` 为向后兼容隐藏别名，保持顶层 `/` 菜单清爽）及 `/logs [today|errors|agent|sub|list|<文件名>] [条数]`（终端直接查看与筛选今日结构化日志），均配套 Tab 动态补全并接入 `/doctor` 全局存储巡检；

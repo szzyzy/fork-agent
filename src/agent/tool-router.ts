@@ -8,6 +8,7 @@ export const SEARCH_TOOLS_NAME = "search_tools";
 export const CORE_TOOL_NAMES: readonly string[] = [
   "read",
   "write",
+  "batch_write",
   "edit",
   "bash",
   SEARCH_TOOLS_NAME,

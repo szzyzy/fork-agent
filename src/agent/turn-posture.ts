@@ -46,7 +46,7 @@ export interface ResolveWriteGuardOptions {
 export const DEFAULT_WRITE_GUARD_MODE: WriteGuardMode = "auto";
 
 /** 防越权护栏硬裁剪时移除的直接文件写工具（保留 bash 交由 PermissionEngine 只读白名单兜底） */
-export const DIRECT_WRITE_TOOL_NAMES = new Set(["write", "edit"]);
+export const DIRECT_WRITE_TOOL_NAMES = new Set(["write", "batch_write", "edit"]);
 
 export function parseWriteGuardMode(raw: unknown): WriteGuardMode | undefined {
   if (raw === "auto" || raw === "ask" || raw === "off") return raw;

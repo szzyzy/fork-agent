@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import { getGlobalDataPath, getProjectKey, recordProjectMeta } from "./paths.ts";
 import {
@@ -27,7 +28,22 @@ async function main(): Promise<void> {
     return;
   }
 
+  let resolvedCwd: string | undefined;
+  if (args.cwd) {
+    resolvedCwd = resolve(args.cwd);
+    let isDir = false;
+    try {
+      isDir = statSync(resolvedCwd).isDirectory();
+    } catch {
+      isDir = false;
+    }
+    if (!isDir) {
+      throw new Error(`指定的工作区目录不存在或不是目录: ${resolvedCwd}`);
+    }
+  }
+
   const config = loadConfig({
+    cwd: resolvedCwd,
     model: args.model,
     fastModel: args.fastModel,
     reasoningEffort: args.reasoningEffort,

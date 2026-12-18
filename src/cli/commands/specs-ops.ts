@@ -105,7 +105,7 @@ export const GENERAL_COMMANDS_OPS: CommandNode[] = [
           { flag: "--tier", valueHint: "<simple|complex>", desc: "路由样本预期难度级别（仅 routing 生效）" },
           { flag: "--readonly", desc: "标记路由样本为只读查询（仅 routing 生效）" },
           { flag: "--verify", valueHint: '"<命令>"', desc: "为 task 回归用例指定硬验收命令（默认 bun test）" },
-          { flag: "--save-repo", desc: "直接写入仓库 eval/ 目录（默认落盘 .forkagent/eval-captured/）" },
+          { flag: "--save-repo", desc: "直接写入仓库 eval/ 目录（默认落盘 ~/.forkagent/projects/<id>/eval-captured/）" },
         ],
       },
     ],

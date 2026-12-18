@@ -21,6 +21,7 @@ import {
 } from "./code-index.ts";
 import { createBashJobTool, startBackgroundJob } from "./bg-jobs.ts";
 import { createBatchReadTool } from "./batch-read.ts";
+import { createBatchWriteTool } from "./batch-write.ts";
 import { createDlpManageTool } from "./dlp-tool.ts";
 import { createGitInfoTool } from "./git-info.ts";
 import { createWebFetchTool } from "./web-fetch.ts";
@@ -705,6 +706,7 @@ export function createBuiltinRegistry(): ToolRegistry {
     .register(readTool)
     .register(createBatchReadTool())
     .register(writeTool)
+    .register(createBatchWriteTool())
     .register(editTool)
     .register(bashTool)
     .register(createBashJobTool())

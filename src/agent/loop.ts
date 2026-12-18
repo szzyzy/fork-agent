@@ -445,10 +445,12 @@ export async function* runAgentLoop(
     // 1. 重复调用检测（doom_loop）：规范化后的 tool + args 在近窗内出现 >= 阈值（覆盖 A-A-A、A-B-A-B 与 JSON 键乱序变体）
     // 注意：当发生成功的 write/edit 文件修改后，清理旧的校验/只读签名（如反复 edit → 重跑 vue-tsc/bun test 属正常开发迭代，绝不误杀）
     if (doomLoopThreshold > 0) {
+      const fileWrites = new Set(["write", "batch_write", "edit"]);
       for (const { call, result } of stepOutcomes) {
-        if ((call.name === "write" || call.name === "edit") && !result.isError) {
+        if (fileWrites.has(call.name) && !result.isError) {
           for (let k = recentCallSigs.length - 1; k >= 0; k--) {
-            if (!recentCallSigs[k]!.startsWith("write::") && !recentCallSigs[k]!.startsWith("edit::")) {
+            const sig = recentCallSigs[k]!;
+            if (!sig.startsWith("write::") && !sig.startsWith("batch_write::") && !sig.startsWith("edit::")) {
               recentCallSigs.splice(k, 1);
             }
           }
@@ -497,6 +499,7 @@ export async function* runAgentLoop(
       const tool = options.tools.get(call.name);
       const isMutating =
         call.name === "write" ||
+        call.name === "batch_write" ||
         call.name === "edit" ||
         Boolean(tool && !tool.readOnly && call.name !== "bash");
       if (isMutating) {

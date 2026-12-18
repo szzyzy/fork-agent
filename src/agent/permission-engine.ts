@@ -86,9 +86,10 @@ interface CompiledRuleIndex {
   wildcard: CompiledRule[];
 }
 
-const WRITE_TOOL_NAMES = new Set(["write", "edit", "bash"]);
+const WRITE_TOOL_NAMES = new Set(["write", "batch_write", "edit", "bash"]);
 const PATH_TOOL_NAMES = new Set([
   "write",
+  "batch_write",
   "edit",
   "read",
   "batch_read",
@@ -236,7 +237,7 @@ function extractRawTargets(call: ToolCall): ExtractedTargetItem[] {
       },
     ];
   }
-  if (call.name === "batch_read") {
+  if (call.name === "batch_read" || call.name === "batch_write") {
     const parsed = tryParseToolArgsObject(argsText);
     if (!parsed) return [{ raw: argsText.trim(), isPathTool: true }];
     const items: ExtractedTargetItem[] = [];

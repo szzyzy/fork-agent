@@ -402,7 +402,7 @@ function buildFinalWorkflowOutput(
 function formatRunsList(store: GraphCheckpointStore): string {
   const runs = store.listRuns(20);
   if (runs.length === 0) {
-    return "暂无 Graph/Workflow 检查点记录（运行任意工作流后将自动落盘至 `.forkagent/graphs/`）。";
+    return "暂无 Graph/Workflow 检查点记录（运行任意工作流后将自动落盘至 `~/.forkagent/projects/<id>/graphs/`）。";
   }
   const lines = [
     `最近 Graph/Workflow 运行记录 (${runs.length}):`,

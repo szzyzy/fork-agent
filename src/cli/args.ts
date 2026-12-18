@@ -25,6 +25,7 @@ export interface CliArgs {
   noTheme: boolean;
   pattern?: string;
   mode?: PermissionMode;
+  cwd?: string;
   configPath?: string;
   logDir?: string;
   logLevel?: LogLevel;
@@ -278,6 +279,7 @@ const FLAG_SPECS: FlagSpec[] = [
     },
   },
   { flags: ["-c", "--config"], apply: setString("configPath") },
+  { flags: ["-C", "--cwd"], apply: setString("cwd", (v) => v.trim()) },
   { flags: ["--log", "--log-dir"], apply: setString("logDir", (v) => v.trim()) },
   {
     flags: ["--log-level"],
@@ -355,7 +357,7 @@ export function printUsage(): void {
   bun run src/index.ts                   启动交互式 Agent REPL（自动创建树形 JSONL 会话）
   bun run src/index.ts -s                弹出交互式列表（↑/↓ + Enter）选择最近 3 天会话恢复
   bun run src/index.ts -s <id前缀>       直接恢复指定 ID 的历史会话（兼容 --session / --resume / -r，支持配合 -p 续聊）
-  bun run src/index.ts --sessions        列出 .forkagent/sessions/ 下所有未过期历史会话
+  bun run src/index.ts --sessions        列出当前项目在 ~/.forkagent/projects/ 下所有未过期历史会话
   bun run src/index.ts --completions zsh 输出 Zsh 补全脚本（支持 forkagent -s <Tab> 补全会话）
   bun run src/index.ts -p "你的任务"      单次执行模式（支持 stdin 管道输入，如 git diff | forkagent -p "审查"）
   bun run src/index.ts --goal "你的目标"  无头持久自治目标模式（支持多 --verify "<cmd>"、--max-rounds N、-o text|json|jsonl）
@@ -379,6 +381,7 @@ export function printUsage(): void {
   bun run src/index.ts --doc [port]      在浏览器打开本地文档中心（默认 127.0.0.1:4322，别名 --docs，可加 --no-open）
   bun run src/index.ts --upgrade [cmd]   检查或升级 ForkAgent（check / apply / rollback，脏工作区可加 --stash）
   bun run src/index.ts -v / --version    查看当前版本号、Git 提交与 Bun 运行时信息
+  bun run src/index.ts -C <dir>          指定目标项目工作区目录（别名 --cwd=<dir>，彻底隔离 AGENTS.md、配置与会话）
   bun run src/index.ts -c <path>         指定自定义 YAML 配置文件路径
   bun run src/index.ts --log=<dir>       指定按天日志根目录（默认 ~/.forkagent/logs，保留 7 天自动清理，兼容 --log <dir>）
   bun run src/index.ts --log-level <lv>  指定日志级别（debug / info / warn / error / silent，兼容 --log-level=<lv>）

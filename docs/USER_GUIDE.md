@@ -37,7 +37,7 @@
 
 ## 1. 终端交互与快捷键
 
-- **多行输入**：`Shift+Enter` / `Alt+Enter` / `Ctrl+J` 换行，`Enter` 发送；支持跨行 `↑/↓` 移动光标与按项目目录持久化的整条历史回溯（`.forkagent/input-history.jsonl`）。
+- **多行输入**：`Shift+Enter` / `Alt+Enter` / `Ctrl+J` 换行，`Enter` 发送；支持跨行 `↑/↓` 移动光标与按项目目录持久化的整条历史回溯（`~/.forkagent/projects/<id>/input-history.jsonl`）。
 - **智能补全**：
   - 行首输入 `/` 按 `Tab`：补全全部内置/插件命令与 `/技能名`，支持 `↑/↓ + Enter` 选中并展示中文说明。
   - 句子任意位置输入 `$`：补全 Skills；输入 `@`：点名 Subagent；输入 `./` 或 `src/`：补全本地路径。
@@ -73,7 +73,7 @@ ForkAgent 将**思考与执行拓扑**抽象为可插拔的 `AgentPattern`，与
    - **8 类一等节点**：`tool` / `shell` / `gate` / `fn`（纯代码归并去重）/ `llm`（单次调用）/ `loop`（节点内运行局部 `runAgentLoop` 或内置 `researcher`/`coder`/`reviewer` 角色）/ `verify`（复用 `goal-verifier` 测试与防作弊扫描）/ `human`（跨 CLI/RPC/Headless 人工介入）；
    - **真依赖并发与写能力隔离**：按 `edges` / `depends_on` 自动分波次（Wave）并发派发；并行波次中的写节点自动启用 `git worktree` 隔离防脏读与竞态，`Reducer` 自动 `git apply --3way` 合并回主工作区并回收临时分支（冲突时写入 `state.errors` 交由 Router 路由），只读节点共享零开销基准视图；
    - **预算感知路由与受控环回**：`edges` 支持条件求值（`&&`/`||`/比较运算符）、`else: true` 兜底边与 `kind: feedback` 失败环回边（自动受 `max_visits`、步数与真实 USD 费用门控，环回时 BFS 精确复位下游状态）；
-   - **Checkpoint 持久化、时间旅行与跨状态自动触发**：每波次自动追加落盘至 `.forkagent/graphs/<runId>.jsonl`（写节点同步绑定 `SnapshotManager` 磁盘快照），REPL 中 `human` 节点当场弹窗决策、Headless 自动暂停落盘；工作流 YAML 支持声明式 `triggers`（命中或存在 `paused_for_human` 挂起检查点时，`routed-turn` 自动防快车道误杀，`beforeModel` 挂尾 `<pending_workflow_checkpoint>` 唤醒 AI 自动续跑）；内置 `loop-tools` 注册 `run_workflow` 工具并通过单一事实源决策矩阵让 AI 在 REPL / `-p` / RPC / `/goal`（分级放行只读工作流）按需自主调用。
+   - **Checkpoint 持久化、时间旅行与跨状态自动触发**：每波次自动追加落盘至 `~/.forkagent/projects/<id>/graphs/<runId>.jsonl`（写节点同步绑定 `SnapshotManager` 磁盘快照），REPL 中 `human` 节点当场弹窗决策、Headless 自动暂停落盘；工作流 YAML 支持声明式 `triggers`（命中或存在 `paused_for_human` 挂起检查点时，`routed-turn` 自动防快车道误杀，`beforeModel` 挂尾 `<pending_workflow_checkpoint>` 唤醒 AI 自动续跑）；内置 `loop-tools` 注册 `run_workflow` 工具并通过单一事实源决策矩阵让 AI 在 REPL / `-p` / RPC / `/goal`（分级放行只读工作流）按需自主调用。
 
 ### 编写自定义工作流（线性 `steps[]` 或 Graph `nodes/edges`）
 在项目 `.forkagent/workflows/<名称>.yml` 新建文件即自动发现（线性示例见 `workflows/repo-check.yml`，完整生产 Graph 拓扑见 `workflows/graph-delivery.yml`）：
@@ -190,7 +190,7 @@ permissions:
 ### 3.4 Plan → Proceed、意图清晰度门禁与防越权写护栏（`/plan` · `/grill-me` · `/proceed` · `/gate` · `/guard`）
 
 - **Plan → Proceed 闭环**：
-  - `/plan <任务>`：进入只读调研并输出方案，自动按「会话 ID + 节点 ID」隔离落盘至 `.forkagent/plans/`（同时物理裁剪 `write`/`edit` 工具，避免规划期越权落盘）；
+  - `/plan <任务>`：进入只读调研并输出方案，自动按「会话 ID + 节点 ID」隔离落盘至 `~/.forkagent/projects/<id>/plans/`（同时物理裁剪 `write`/`batch_write`/`edit` 工具，避免规划期越权落盘）；
   - `/grill-me <需求>` 或 `/plan /grill-me <需求>`：一次只问一个关键设计问题，弹出支持**鼠标点击 + `↑/↓` + 自定义输入**的选择题卡片，逐步收敛后再出最终方案；
   - `/proceed [--ask] [文件名] [补充范围]`（别名 `/plando` / `/go`）：批准方案、解除只读并立即按计划执行（支持 Plan 文件名 Tab 补全）；执行完毕标记 `done` 并保留 12 小时供复盘，未理睬/已拒绝方案默认 3 天后自动清理。
   - `/plan list` / `/plan reject` / `/plan clean`：查看、拒绝或清空方案。
@@ -285,7 +285,7 @@ non_goals:
    - Goal 启动前与每次硬验收通过后，自动联动 `SnapshotManager` 打下干净检查点；
    - 若连续 2 轮命中同类硬验收失败（按去噪后的错误指纹判定），系统会**先备份当前失败尝试**（随时可 `/restore` 救回），再自动把工作区还原回干净检查点，并在下一轮提示大脑彻底换思路，打断“脏补丁死循环”。
 4. **决策级交付卡（Delivery Brief）**：
-   - 无论成功、达到轮次上限还是 `Ctrl+C` 刹车，结束时都会输出一份紧凑交付卡并自动落盘到 `.forkagent/goals/goal-*.md`（随时用 `/goal show` 回看）：
+   - 无论成功、达到轮次上限还是 `Ctrl+C` 刹车，结束时都会输出一份紧凑交付卡并自动落盘到 `~/.forkagent/projects/<id>/goals/goal-*.md`（随时用 `/goal show` 回看）：
      - 最终状态、轮次/步数/耗时/估算费用；
      - 每条硬验收命令的通过状态与耗时；
      - 变更文件按 `code / test / doc / config` 分类统计；
@@ -327,7 +327,7 @@ ForkAgent 内置只读并发语义工具（支持 TS/JS/Vue/Svelte/Python/Go/Rus
 
 ## 7. 树形会话、上下文管理与无损压缩
 
-所有会话以树形 JSONL 保存在 `.forkagent/sessions/`（默认保留 3 天）。每个消息节点都是只追加不覆写的，像 Git 提交一样支持分叉、回退与压缩。
+所有会话以树形 JSONL 保存在 `~/.forkagent/projects/<id>/sessions/`（默认保留 3 天，可通过 `/project` 管理与清理）。每个消息节点都是只追加不覆写的，像 Git 提交一样支持分叉、回退与压缩。
 
 ### 7.1 命令速查
 
@@ -439,7 +439,7 @@ $ bun start -- -s        # 下次启动上下键选择历史会话恢复，直�
 ### 8.3 可持久化、防一根筋、可复制的自学习引擎（`AdaptiveLearner`）
 
 - **双层作用域 + CLI 环境感知**：
-  - 项目层 `<cwd>/.forkagent/adaptive-routing.json`（**2x 权重**）与全局层 `~/.forkagent/adaptive-routing.json`（**1x 权重**）隔离存储，切换 Go / Rust / Python / Bun 仓库互不串台；
+  - 项目层 `~/.forkagent/projects/<id>/adaptive-routing.json`（**2x 权重**）与全局层 `~/.forkagent/adaptive-routing.json`（**1x 权重**）隔离存储，切换 Go / Rust / Python / Bun 仓库互不串台；
   - 0ms 探测当前目录技术栈特征（`bun`/`node`/`typescript`/`go`/`rust`/`python`/`git`），冷启动时自动给匹配当前技术栈的技能加权。
 - **防一根筋机制（可随时纠偏、不永久锁死）**：
   - **14 天半衰期自然衰减**：历史热度随时间平滑衰减，新任务快速上位；
@@ -484,7 +484,7 @@ $ bun start -- -s        # 下次启动上下键选择历史会话恢复，直�
   - **内核自动调优**：依据实测档案自动关闭无工具模型 `tools` 下发、屏蔽不支持的 `reasoning_effort`、小脑 JSON 不稳时切 0ms 规则快路径、拦截无视觉模型贴图、小窗口（≤32k）提前至 65% 压缩；
   - **子命令**：`/model-detection [模型ID] [--deep] [--force]` | `show [模型ID]` | `list` | `reset [模型ID]`（切到未探测模型时自动提示；重复探测先展示旧档案并确认，已有 L1 执行 `--deep` 可仅补跑 L2）。
 - **小脑统一协作中枢（CerebellumHub）与多维运行面板**：
-  - **四级优先级舱壁与持久化续跑**：所有小脑任务（`P0` 压缩/报错诊断、`P1` 联合前哨/高危风险摘要、`P2` 大日志感官提纯/异常监工/DoD 验收、`P3` 画像学习/技能提炼/会话命名/记忆整理）统一由 `CerebellumHub` 治理，支持 Singleflight 并发防惊群、429 自动冻结 `P3` 并落盘 `.forkagent/cerebellum/pending-jobs.jsonl` 重启自动续跑，以及 `AdaptiveLearner` 0ms 自我消解闭环；
+  - **四级优先级舱壁与持久化续跑**：所有小脑任务（`P0` 压缩/报错诊断、`P1` 联合前哨/高危风险摘要、`P2` 大日志感官提纯/异常监工/DoD 验收、`P3` 画像学习/技能提炼/会话命名/记忆整理）统一由 `CerebellumHub` 治理，支持 Singleflight 并发防惊群、429 自动冻结 `P3` 并落盘 `~/.forkagent/projects/<id>/cerebellum/pending-jobs.jsonl` 重启自动续跑，以及 `AdaptiveLearner` 0ms 自我消解闭环；
   - **多维 A+ 极简面板**：输入 `/fast-model detail [session | recent [N] | 24h | 7d | all]` 查看本会话调用、免模型率、P95 延迟、省 Token 与最近执行流水；`/cerebellum [status | tasks | drain | flush]` 管理任务与待办队列；`/memory consolidate` 可手动触发小脑去重整理长期记忆；
   - **项目级调优**：可在 `forkagent.yml` 的 `plugins.cerebellum` 中按需配置 `distill_min_chars`（默认 4500）、`watchdog_error_threshold`（默认 2）与 `backpressure_window_ms`（默认 300000）。
 - `/model` / `/fast-model [detail]` / `/cerebellum` / `/prompt` / `/plugin` / `/hooks` / `/tools`：运行时查看与热切换。

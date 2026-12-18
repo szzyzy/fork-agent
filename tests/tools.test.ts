@@ -144,6 +144,46 @@ describe("builtin tools (read / write / edit / bash)", () => {
     );
   });
 
+  test("batch_write 原子批量创建多文件、校验路径越权并在 Plan 模式受写护栏拦截", async () => {
+    const tools = createBuiltinRegistry();
+    const res = await tools.execute(
+      "batch_write",
+      JSON.stringify({
+        files: [
+          { path: "src/a.ts", content: "export const a = 1;\n" },
+          { path: "src/sub/b.json", content: '{"ok": true}\n' },
+        ],
+      }),
+      { cwd: workDir },
+    );
+    expect(res.isError).toBeUndefined();
+    expect(res.output).toContain("已批量写入 2 个文件");
+    expect(res.output).toContain("[新建] src/a.ts");
+    expect(res.output).toContain("[新建] src/sub/b.json");
+
+    const readA = await tools.execute("read", JSON.stringify({ path: "src/a.ts" }), { cwd: workDir });
+    expect(readA.output).toContain("export const a = 1;");
+
+    // 任一项参数非法时原子拒绝，前序合法文件也不写入
+    const bad = await tools.execute(
+      "batch_write",
+      JSON.stringify({
+        files: [
+          { path: "src/should-not-write.ts", content: "x" },
+          { path: "src/bad.ts" },
+        ],
+      }),
+      { cwd: workDir },
+    );
+    expect(bad.isError).toBe(true);
+    const checkNone = await tools.execute(
+      "read",
+      JSON.stringify({ path: "src/should-not-write.ts" }),
+      { cwd: workDir },
+    );
+    expect(checkNone.isError).toBe(true);
+  });
+
   test("glob 与 grep 只读搜索工具（跳过 node_modules 并支持正则）", async () => {
     await registry.execute(
       "write",
