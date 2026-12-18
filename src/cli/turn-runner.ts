@@ -15,6 +15,7 @@ import type {
   ReasoningEffort,
   TokenUsage,
 } from "../llm/types.ts";
+import { listBackgroundJobs } from "../tools/bg-jobs.ts";
 import type { ToolRegistry } from "../tools/types.ts";
 import { renderToolDiffPreview } from "./diff-render.ts";
 import {
@@ -617,7 +618,15 @@ export async function runAgentTurn(options: {
               error_streak: `检测到连续工具报错（${event.stopDetail ?? "连续报错达到阈值"}），本轮提前收尾。`,
               no_progress: `检测到连续无进展空转（${event.stopDetail ?? "未产生新信息或写入"}），本轮提前收尾。`,
               budget_exceeded: `${event.stopDetail ?? "已达单轮 Token 预算上限"}，已输出阶段性结果并收尾。`,
-              max_steps: `已达到单轮最大步数硬顶 (${options.maxSteps})，本轮提前结束。`,
+              max_steps: (() => {
+                const base = `${event.stopDetail ?? `已达到单轮最大步数硬顶 (${options.maxSteps})`}，本轮提前结束；可直接回复「继续」续跑收尾，或用 /goal 开启多轮自动验收。`;
+                const runningJobs = listBackgroundJobs()
+                  .filter((j) => j.status === "running")
+                  .map((j) => j.id);
+                return runningJobs.length > 0
+                  ? `${base}（后台任务仍在运行: ${runningJobs.join(", ")}，下轮将自动汇总）`
+                  : base;
+              })(),
             };
             const stopKey =
               event.stopReason && event.stopReason in stopHintTable

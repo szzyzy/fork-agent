@@ -41,7 +41,7 @@
   - **Graph Saga 逆序补偿**：节点支持声明 `compensate: <nodeId>`（静态校验存在性且自动排除出入口节点），多步写失败/中止时严格按 LIFO 逆序执行补偿节点并结合幂等键防重放；
   - **Web UI 实时渲染**：`client-app.ts` 同步消费并渲染 `tool_progress` 实时计时、`tool_retry` 重试徽章与 `bg_task_done` 后台完成通知；
   - **`editTool` 占位符冲突提示**：`oldText === newText` 时提示可能是代理网关/DLP 自动还原，避免模型反复重试；
-  - **超大一条龙任务自动分阶段引导与步数弹性扩容**：`routed-turn.ts` 新增 `shouldUseStagedDeliveryHint` 与 `resolveEffectiveMaxSteps`，命中多阶段复合交付时以 Append-Only 尾注引导 4 步里程碑推进（0 破坏 Prompt Cache），并在慢车道将默认 50 步硬顶自动放宽至 80 步（不放宽快车道或显式低上限），避免 5 倍体量全栈项目在 95% 收尾前被截断。
+  - **超大一条龙任务自动分阶段引导与步数弹性扩容**：`routed-turn.ts` 新增 `shouldUseStagedDeliveryHint` 与 `resolveEffectiveMaxSteps`，命中多阶段复合交付时以 Append-Only 尾注引导 4 步里程碑推进（明确要求同批并发 `write` 4~8 个无依赖文件及契约后用 `parallel_subagents` 并行分工，0 破坏 Prompt Cache），并在慢车道将默认 50 步硬顶自动放宽至 80 步；`turn-runner.ts` 在触达步数上限时精准展示实际步数上限、活跃后台任务 ID 与一键续跑提示。
 - **大文件模块化拆分与全仓文件体量棘轮门禁**（`src/cli/commands/{types,candidates,specs-core,specs-general,specs-ops,path-completion}.ts`、`src/cli/prompt-input/{tokens,keys,render,non-tty}.ts`、`src/config/{types,yaml-loader}.ts`、`src/rpc/web-ui/{styles,template,client-core,client-app}.ts`、`tests/code-quality.test.ts`）：
   - 将 4 个超千行核心文件按职责拆分为高内聚子模块并保留 100% 向后兼容导出：`src/cli/commands.ts`（2246→409 行）、`src/cli/prompt-input.ts`（1506→818 行）、`src/config.ts`（1418→591 行）、`src/rpc/web-ui.ts`（1377→26 行）；
   - 在 `tests/code-quality.test.ts` 新增「文件体量棘轮门禁」，强制新增源码文件 `≤850` 行、存量大文件只减不增。
