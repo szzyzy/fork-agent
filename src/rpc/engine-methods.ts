@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { getProjectDataDir } from "../paths.ts";
 import { BudgetGuard } from "../agent/budget-guard.ts";
 import type { CerebellumHub } from "../agent/cerebellum/index.ts";
+import type { GraphRunSnapshot } from "../agent/graph/types.ts";
 import type { PatternRegistry } from "../agent/patterns/registry.ts";
 import type { PatternEvent } from "../agent/patterns/types.ts";
 import type {
@@ -48,6 +49,7 @@ import type {
   RpcInteractionBroker,
   RpcInteractionResponsePayload,
 } from "./interaction-broker.ts";
+import { createGraphRpcHandlers } from "./graph-methods.ts";
 
 export type RpcMethodHandler = (
   params: Record<string, unknown>,
@@ -223,6 +225,7 @@ export interface RpcMethodHost {
   getCurrentUserName(): string;
   setCurrentUserName(name: string): void;
   getInfo(): Record<string, unknown>;
+  getActiveGraphSnapshot(): GraphRunSnapshot | null;
   syncPluginRuntimes(): void;
   syncSessionToRuntime(): void;
   runPrompt(
@@ -787,5 +790,7 @@ export function createRpcMethodHandlers(
       if (!id) throw new Error("bg.stop 必须提供 jobId 参数");
       return stopBackgroundJob(id);
     },
+
+    ...createGraphRpcHandlers(host),
   };
 }

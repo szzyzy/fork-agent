@@ -1,11 +1,12 @@
 import type { SnapshotManager } from "../../snapshot/manager.ts";
+import type { GraphRunSnapshot } from "../graph/types.ts";
 import type { InteractionPort } from "../interaction.ts";
 import type { AgentEvent, AgentLoopOptions } from "../loop.ts";
 
 /**
  * 执行范式对外发射的统一事件流：
- * 完全兼容底层 ReAct AgentEvent，并扩展 `pattern_phase` 阶段通知事件，
- * 使终端 REPL、RPC、Web UI 都能以同一套消费逻辑渲染任意工作模式。
+ * 完全兼容底层 ReAct AgentEvent，并扩展 `pattern_phase` 与 `graph_snapshot` 结构化事件，
+ * 使终端 REPL、RPC、Web UI、Lead 控制面都能以同一套消费逻辑渲染任意工作模式与实时编排图。
  */
 export type PatternEvent =
   | AgentEvent
@@ -14,6 +15,10 @@ export type PatternEvent =
       pattern: string;
       phase: string;
       detail?: string;
+    }
+  | {
+      type: "graph_snapshot";
+      snapshot: GraphRunSnapshot;
     };
 
 export interface PatternRunContext extends AgentLoopOptions {

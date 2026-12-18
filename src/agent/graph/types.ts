@@ -349,6 +349,66 @@ export type GraphTerminationReason =
   | "budget_exceeded"
   | "global_timeout";
 
+export type GraphNodeRuntimeStatus =
+  | "pending"
+  | "running"
+  | "done"
+  | "failed"
+  | "skipped"
+  | "waiting_human";
+
+export interface GraphNodeSnapshot {
+  id: string;
+  kind: GraphNodeKind;
+  status: GraphNodeRuntimeStatus;
+  waveIndex?: number;
+  model?: string;
+  isolation?: WorkspaceIsolationMode;
+  mutates?: boolean;
+  startedAt?: number;
+  finishedAt?: number;
+  durationMs?: number;
+  outputPreview?: string;
+  error?: string;
+  attempts?: number;
+  compensated?: boolean;
+}
+
+export interface GraphEdgeSnapshot {
+  from: string;
+  to: string;
+  kind: "data" | "feedback";
+  when?: string;
+  else?: boolean;
+  active?: boolean;
+}
+
+export interface GraphRunSnapshot {
+  runId: string;
+  graphName: string;
+  description?: string;
+  format: "graph" | "linear";
+  status: "running" | GraphRunStatus;
+  terminationReason?: GraphTerminationReason;
+  waveIndex: number;
+  executedNodes: number;
+  entryNodes: string[];
+  nodes: GraphNodeSnapshot[];
+  edges: GraphEdgeSnapshot[];
+  lastCheckpointId?: string;
+  budget: {
+    usedSteps: number;
+    maxSteps: number;
+    usedUsd: number;
+    usdLimit?: number;
+  };
+  human?: GraphHumanState;
+  evidenceCount: number;
+  artifactsCount: number;
+  errorsCount: number;
+  updatedAt: number;
+}
+
 export interface GraphRunSummary {
   runId: string;
   graphName: string;

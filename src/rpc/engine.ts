@@ -8,6 +8,7 @@ import {
   type ErrorDiagnosis,
   type ErrorStage,
 } from "../agent/error-analyzer.ts";
+import type { GraphRunSnapshot } from "../agent/graph/types.ts";
 import type { HookManager } from "../agent/hooks.ts";
 import {
   createDefaultPatternRegistry,
@@ -163,6 +164,7 @@ export class RpcEngine {
   private readonly registry = new RpcMethodRegistry();
   private readonly interactions = new RpcInteractionBroker();
   private readonly unsubTasks?: () => void;
+  private activeGraphSnapshot: GraphRunSnapshot | null = null;
 
   constructor(private readonly opts: RpcEngineOptions) {
     this.session =
@@ -512,6 +514,9 @@ export class RpcEngine {
         enabled: p.enabled,
         description: p.description,
       })),
+      ...(this.activeGraphSnapshot
+        ? { activeGraph: this.activeGraphSnapshot }
+        : {}),
     };
   }
 
@@ -552,6 +557,19 @@ export class RpcEngine {
 
     try {
       const persistedImages = this.persistImageAttachments(params.images);
+      const handleTurnEvent = (event: PatternEvent) => {
+        if (event.type === "graph_snapshot") {
+          this.activeGraphSnapshot = event.snapshot;
+          this.interactions.emit({
+            method: "graph.updated",
+            params: {
+              sessionId: this.session.sessionId,
+              graph: event.snapshot,
+            },
+          });
+        }
+        onEvent?.(event);
+      };
       const turnRes = await this.runtime.runTurn(
         {
           prompt,
@@ -569,7 +587,7 @@ export class RpcEngine {
           maxSteps: params.maxSteps,
           signal: controller.signal,
         },
-        onEvent,
+        handleTurnEvent,
       );
 
       return {
@@ -670,6 +688,7 @@ export class RpcEngine {
         this.currentUserName = n;
       },
       getInfo: () => this.getInfo(),
+      getActiveGraphSnapshot: () => this.activeGraphSnapshot,
       syncPluginRuntimes: () => this.syncPluginRuntimes(),
       syncSessionToRuntime: () => this.syncSessionToRuntime(),
       runPrompt: (p, onEvent, reqId) => this.runPrompt(p, onEvent, reqId),

@@ -13,4 +13,5 @@ export * from "./router.ts";
 export * from "./isolation.ts";
 export * from "./executors.ts";
 export * from "./checkpoint.ts";
+export * from "./snapshot.ts";
 export * from "./engine.ts";

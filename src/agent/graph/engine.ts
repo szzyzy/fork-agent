@@ -22,6 +22,7 @@ import {
   type GraphRouteIndex,
 } from "./router.ts";
 import { pushSagaEntry, runSagaCompensations } from "./saga.ts";
+import { GraphSnapshotTracker } from "./snapshot.ts";
 import type {
   GraphCheckpointRecord,
   GraphDef,
@@ -288,6 +289,23 @@ export async function* runGraphEngine(
   let terminationReason: GraphTerminationReason = "completed";
   let lastTextOutput = "";
 
+  const snapshotTracker = new GraphSnapshotTracker(runId, graph, completedNodes);
+  const makeSnapshotEvent = (
+    status: "running" | GraphRunStatus,
+    reason?: GraphTerminationReason,
+  ): PatternEvent => ({
+    type: "graph_snapshot",
+    snapshot: snapshotTracker.build({
+      status,
+      terminationReason: reason,
+      waveIndex,
+      executedNodes,
+      lastCheckpointId,
+      state: initialState,
+    }),
+  });
+  yield makeSnapshotEvent("running");
+
   const persistCheckpoint = async (
     status: "running" | GraphRunStatus,
     nextReady: string[],
@@ -393,6 +411,7 @@ export async function* runGraphEngine(
 
     for (const node of waveNodes) {
       if (node.when && !evaluateGraphCondition(node.when, initialState)) {
+        snapshotTracker.markSkipped(node.id, waveIndex, `条件未满足: ${node.when}`);
         yield {
           type: "pattern_phase",
           pattern: "workflow",
@@ -413,6 +432,7 @@ export async function* runGraphEngine(
       const cachedReplay = findIdempotentReplay(idempotencyLog, idempKey);
       if (cachedReplay) {
         const replayOutput = formatIdempotentReplayOutput(cachedReplay);
+        snapshotTracker.markSkipped(node.id, waveIndex, `幂等命中: ${idempKey}`);
         yield {
           type: "pattern_phase",
           pattern: "workflow",
@@ -440,6 +460,11 @@ export async function* runGraphEngine(
       initialState.budget.nodeVisits[node.id] =
         (initialState.budget.nodeVisits[node.id] ?? 0) + 1;
       executedNodes++;
+      snapshotTracker.markRunning(
+        node.id,
+        waveIndex,
+        initialState.budget.nodeVisits[node.id],
+      );
       yield {
         type: "pattern_phase",
         pattern: "workflow",
@@ -447,6 +472,8 @@ export async function* runGraphEngine(
       };
       runnableNodes.push(node);
     }
+
+    yield makeSnapshotEvent("running");
 
     // 2. 有界并发执行本波次所有就绪节点（多节点并发波次使用只读快照隔离；单节点波次免多余深拷贝）
     if (runnableNodes.length > 0) {
@@ -474,6 +501,20 @@ export async function* runGraphEngine(
       if (outcome.update.stepResult.output) {
         lastTextOutput = outcome.update.stepResult.output;
       }
+      const nodeStatus = outcome.update.pauseForHuman
+        ? "waiting_human"
+        : outcome.update.stepResult.skipped
+          ? "skipped"
+          : outcome.update.stepResult.ok
+            ? "done"
+            : "failed";
+      const errMsg = outcome.update.errors?.[0]?.message;
+      snapshotTracker.markFinished(
+        outcome.nodeId,
+        nodeStatus,
+        outcome.update.stepResult.output,
+        errMsg ?? (!outcome.update.stepResult.ok ? outcome.update.stepResult.output : undefined),
+      );
       const executedKey = runnableIdempotencyKeys.get(outcome.nodeId);
       if (
         executedKey &&
@@ -576,6 +617,7 @@ export async function* runGraphEngine(
       }
 
       for (const targetId of route.activatedTargets) {
+        snapshotTracker.markEdgeActive(node.id, targetId);
         const isFeedbackEdge = routeIndex.feedbackEdgeKeys.has(
           `${node.id}->${targetId}`,
         );
@@ -585,6 +627,7 @@ export async function* runGraphEngine(
           for (const resetId of toReset) {
             completedNodes.delete(resetId);
             activatedUpstream.delete(resetId);
+            snapshotTracker.resetNode(resetId);
           }
           nextWaveCandidates.push(targetId);
           continue;
@@ -628,6 +671,7 @@ export async function* runGraphEngine(
         ? `graph:${graph.name}:wave-${waveIndex}`
         : undefined,
     );
+    yield makeSnapshotEvent(pendingQueue.length > 0 ? "running" : "completed");
   }
   } finally {
     linkedAbort.dispose();
@@ -653,7 +697,10 @@ export async function* runGraphEngine(
     while (true) {
       const next = await sagaGen.next();
       if (next.done) {
-        if (next.value.length > 0) sagaCompensatedNodes = next.value;
+        if (next.value.length > 0) {
+          sagaCompensatedNodes = next.value;
+          snapshotTracker.markCompensated(next.value);
+        }
         break;
       }
       yield next.value;
@@ -665,6 +712,8 @@ export async function* runGraphEngine(
   if (finalStatus !== "paused_for_human") {
     await cleanupGraphWorktrees(initialState.artifacts);
   }
+
+  yield makeSnapshotEvent(finalStatus, terminationReason);
 
   return {
     runId,

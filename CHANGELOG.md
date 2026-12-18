@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### 新增
+- **实时编排图（Orchestration Graph）结构化快照与 RPC 推送/控制协议**（`src/agent/graph/{types,snapshot,engine,index}.ts`、`src/agent/patterns/types.ts`、`src/rpc/{interaction-broker,engine,engine-methods,graph-methods}.ts`、`tests/graph-orchestration-rpc.test.ts`）：
+  - `GraphEngine` 新增 `GraphSnapshotTracker` 与 `PatternEvent["graph_snapshot"]` 结构化事件，按波次实时上报 DAG 节点状态、耗时、激活边、环回复位、Saga 补偿、Checkpoint ID 与预算账本；
+  - `RpcEngine` 捕获并缓存最新 `GraphRunSnapshot`，通过 `graph.updated` 主动推送至 stdio / HTTP SSE 外部控制面（`fork-agent-lead`），并在 `agent.info` 透出 `activeGraph`；
+  - 新增 `graph.list`（工作流 DAG 拓扑预览）、`graph.status`、`graph.runs`（Checkpoint 历史）、`graph.resume`（断点续跑 / 分叉 / HITL 审批透传）四项 RPC 方法。
 - **Lead 外部控制面托管协议（双向 HITL 审批/提问 + 任务/子代理实时推送 + HTTP/stdio 双通道）**（`src/rpc/{interaction-broker,engine,engine-methods,stdio-server,http-server}.ts`、`tests/rpc-lead-control-plane.test.ts`）：
   - 新增零依赖 `RpcInteractionBroker`，供 `fork-agent-lead` / IDE / PWA 承接 `ask` 模式写审批、`deny` 规则覆盖确认与 `ask_user`/`/grill-me` 选择卡片（默认向后兼容关闭，经 `interaction.setInteractive({ enabled: true })` 显式激活）；
   - 新增 JSON-RPC 2.0 方法 `interaction.setInteractive`、`interaction.list`、`interaction.respond`、`tasks.list`、`subagent.list`（含 `worktrees`）、`bg.list`、`bg.stop`，并在 `agent.getInfo()` 补充 `interactiveControl`/`pendingInteractionsCount`/`activeTasks`/`runningSubagents`/`runningBgJobs` 机群快照字段；

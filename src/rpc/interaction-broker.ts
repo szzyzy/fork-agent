@@ -30,7 +30,11 @@ export interface RpcInteractionResponsePayload {
 }
 
 export interface RpcNotificationEvent {
-  method: "interaction.requested" | "interaction.resolved" | "tasks.updated";
+  method:
+    | "interaction.requested"
+    | "interaction.resolved"
+    | "tasks.updated"
+    | "graph.updated";
   params: Record<string, unknown>;
 }
 
