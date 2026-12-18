@@ -1,7 +1,6 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { getProjectDataDir } from "../paths.ts";
-import { BudgetGuard } from "../agent/budget-guard.ts";
 import type { CerebellumHub } from "../agent/cerebellum/index.ts";
 import {
   analyzeErrorWithFastModel,
@@ -22,20 +21,13 @@ import {
 } from "../agent/permission.ts";
 import {
   buildSystemPrompt,
-  listPromptProfiles,
   resolvePromptTemplatePath,
 } from "../agent/prompt.ts";
-import {
-  formatTraceBottleneckReport,
-  summarizeDailyTraces,
-  summarizeTrace,
-} from "../agent/trace.ts";
 import type { AppConfig } from "../config.ts";
 import {
   DEFAULT_USER_NAME,
   loadModelContextCache,
   saveModelContextCache,
-  saveUserPreferences,
 } from "../config/preferences.ts";
 import { EMBEDDED_VERSION } from "../embedded-assets.ts";
 import { getFastModelHealthTracker } from "../llm/health.ts";
@@ -44,7 +36,6 @@ import {
   getPromptCacheManager,
 } from "../llm/prompt-cache.ts";
 import {
-  parseReasoningEffortSetting,
   type ImageAttachment,
   type LLMClient,
   type Message,
@@ -54,12 +45,14 @@ import {
 import type { PluginKernel } from "../plugin/kernel.ts";
 import type { LoopToolsService } from "../plugin/loop-tools-plugin.ts";
 import type { MemoryService } from "../plugin/memory-plugin.ts";
-import { getDlpService } from "../security/service.ts";
-import type { DlpMode } from "../security/types.ts";
 import { SessionTree } from "../session/tree.ts";
 import { SnapshotManager } from "../snapshot/manager.ts";
 import type { SubagentManager } from "../subagent/runner.ts";
 import type { ToolRegistry } from "../tools/types.ts";
+import {
+  createRpcMethodHandlers,
+  type RpcMethodHandler,
+} from "./engine-methods.ts";
 
 export interface JsonRpcRequest {
   jsonrpc?: string;
@@ -123,14 +116,6 @@ export interface RpcPromptResult {
     totalTokens: number;
   };
 }
-
-type RpcMethodHandler = (
-  params: Record<string, unknown>,
-  ctx: {
-    id: string | number | null;
-    onEvent?: (event: PatternEvent) => void;
-  },
-) => Promise<unknown> | unknown;
 
 /**
  * 协议无关的无头 Agent 引擎（同时驱动 stdio JSON-RPC 2.0 与 HTTP/SSE + Web UI）
@@ -531,495 +516,51 @@ export class RpcEngine {
    * 表驱动 JSON-RPC 2.0 方法注册表（替代 25 分支 switch，统一供 stdio 与 HTTP POST /rpc 共用）
    */
   private buildMethodHandlers(): Record<string, RpcMethodHandler> {
-    return {
-      ping: () => ({ ok: true, ts: Date.now() }),
-
-      "agent.info": () => this.getInfo(),
-
-      "cerebellum.report": (params) => {
-        const hub = this.opts.plugins.getService<CerebellumHub>("cerebellum");
-        if (!hub) return { available: false };
-        const scopeRaw = typeof params.scope === "string" ? params.scope : "session";
-        const allowed = new Set(["session", "recent", "24h", "7d", "all"]);
-        const scope = (allowed.has(scopeRaw) ? scopeRaw : "session") as
-          | "session"
-          | "recent"
-          | "24h"
-          | "7d"
-          | "all";
-        const limit =
-          typeof params.limit === "number" && params.limit > 0
-            ? Math.floor(params.limit)
-            : undefined;
-        return {
-          available: true,
-          report: hub.queryReport({
-            scope,
-            sessionId: this.session.sessionId,
-            limit,
-          }),
-        };
+    return createRpcMethodHandlers({
+      opts: this.opts,
+      runtime: this.runtime,
+      patterns: this.patterns,
+      snapshots: this.snapshots,
+      permissionHook: this.permissionHook,
+      getSession: () => this.session,
+      setSession: (s) => {
+        this.session = s;
       },
-
-      "dlp.status": () => {
-        const dlp = getDlpService();
-        return {
-          active: dlp.isActive(),
-          config: dlp.getConfig(),
-          stats: dlp.getStats(),
-          vault: dlp.listVault(),
-        };
+      getCurrentModel: () => this.currentModel,
+      setCurrentModel: (m) => {
+        this.currentModel = m;
       },
-
-      "dlp.audit": (params) => {
-        const limit =
-          typeof params.limit === "number" && params.limit > 0
-            ? Math.floor(params.limit)
-            : 20;
-        const dlp = getDlpService();
-        return {
-          entries: dlp.getAuditLog(limit),
-          stats: dlp.getStats(),
-        };
+      getCurrentFastModel: () => this.currentFastModel,
+      setCurrentFastModel: (m) => {
+        this.currentFastModel = m;
       },
-
-      "dlp.setMode": (params) => {
-        const mode = String(params.mode ?? "").trim().toLowerCase() as DlpMode;
-        const valid = new Set<DlpMode>(["off", "redact", "block", "reversible"]);
-        if (!valid.has(mode)) {
-          throw new Error(`Invalid DLP mode: ${mode}`);
-        }
-        const dlp = getDlpService();
-        dlp.setMode(mode);
-        this.opts.config.dlp = dlp.getConfig();
-        return { mode, active: dlp.isActive() };
+      getCurrentPromptName: () => this.currentPromptName,
+      setCurrentPromptName: (n) => {
+        this.currentPromptName = n;
       },
-
-      "agent.models": async () => {
-        if (this.opts.client.listModels) {
-          try {
-            const list = await this.opts.client.listModels();
-            if (list.length > 0) {
-              this.runtime.updateCachedModels(list);
-            }
-          } catch {
-            // 网关暂不可用时返回已有缓存
-          }
-        }
-        return {
-          currentModel: this.currentModel,
-          models: this.runtime.getCachedModels(),
-        };
+      getCurrentSystemPrompt: () => this.currentSystemPrompt,
+      setCurrentSystemPrompt: (p) => {
+        this.currentSystemPrompt = p;
       },
-
-      "agent.setModel": (params) => {
-        const model =
-          typeof params.model === "string" ? params.model.trim() : "";
-        if (!model) throw new Error("agent.setModel 必须提供 model 参数");
-        this.currentModel = model;
-        this.runtime.model = model;
-        this.session.setModelOverrides({ model });
-        this.syncPluginRuntimes();
-        return this.getInfo();
+      getCurrentUserProfileBlock: () => this.currentUserProfileBlock,
+      getCurrentPermissionMode: () => this.currentPermissionMode,
+      setCurrentPermissionMode: (m) => {
+        this.currentPermissionMode = m;
       },
-
-      "agent.setFastModel": (params) => {
-        const fastModel =
-          typeof params.fastModel === "string"
-            ? params.fastModel.trim()
-            : typeof params.model === "string"
-              ? params.model.trim()
-              : "";
-        if (!fastModel) {
-          throw new Error("agent.setFastModel 必须提供 fastModel 参数");
-        }
-        this.currentFastModel = fastModel;
-        this.runtime.fastModel = fastModel;
-        this.session.setModelOverrides({ fastModel });
-        getFastModelHealthTracker(this.opts.client)?.reset();
-        this.syncPluginRuntimes();
-        return this.getInfo();
+      getCurrentPatternName: () => this.currentPatternName,
+      setCurrentPatternName: (n) => {
+        this.currentPatternName = n;
       },
-
-      "agent.setReasoning": (params) => {
-        const targetModel =
-          typeof params.model === "string" && params.model.trim()
-            ? params.model.trim()
-            : this.currentModel;
-        const raw =
-          typeof params.level === "string"
-            ? params.level
-            : typeof params.reasoningEffort === "string"
-              ? params.reasoningEffort
-              : "";
-        const parsed = parseReasoningEffortSetting(raw);
-        const supported = this.runtime.getModelReasoningLevels(targetModel);
-        const allowed = ["auto", ...supported];
-        if (!parsed || !allowed.includes(parsed)) {
-          throw new Error(
-            `模型 ${targetModel} 仅支持以下思考级别: ${allowed.join(" | ")}`,
-          );
-        }
-        if (params.scope === "session") {
-          this.session.setReasoningOverride(targetModel, parsed);
-        } else {
-          this.runtime.modelReasoning[targetModel] = parsed;
-          this.session.setReasoningOverride(targetModel, null);
-        }
-        return this.getInfo();
+      getCurrentUserName: () => this.currentUserName,
+      setCurrentUserName: (n) => {
+        this.currentUserName = n;
       },
-
-      "agent.prompts": () => ({
-        currentPrompt: this.currentPromptName,
-        prompts: listPromptProfiles(this.opts.config.cwd),
-      }),
-
-      "agent.setPrompt": (params) => {
-        const promptName =
-          typeof params.prompt === "string" ? params.prompt.trim() : "";
-        if (!promptName) {
-          throw new Error("agent.setPrompt 必须提供 prompt 参数");
-        }
-        const resolved = resolvePromptTemplatePath(
-          this.opts.config.cwd,
-          promptName,
-        );
-        this.currentPromptName = resolved.name;
-        this.currentSystemPrompt = buildSystemPrompt({
-          cwd: this.opts.config.cwd,
-          prompt: promptName,
-          agentsMd: this.opts.config.agentsMdContent,
-          skillsIndex: this.opts.config.skillsIndex,
-          extraInstructions: this.opts.config.extraInstructions,
-          userProfile: this.currentUserProfileBlock,
-        });
-        this.runtime.systemPrompt = this.currentSystemPrompt;
-        this.runtime.resetSystemPromptFreeze(this.currentSystemPrompt);
-        getPromptCacheManager(this.opts.client)?.invalidate("prompt_change");
-        this.session.setPromptOverride(resolved.name);
-        return this.getInfo();
-      },
-
-      "agent.setPermissionMode": (params) => {
-        const raw =
-          typeof params.mode === "string" ? params.mode.trim().toLowerCase() : "";
-        if (raw !== "auto" && raw !== "plan" && raw !== "ask") {
-          throw new Error(
-            `无效权限模式 "${raw}"，仅支持: auto | plan | ask`,
-          );
-        }
-        this.currentPermissionMode = raw;
-        this.runtime.permissionMode = raw;
-        this.permissionHook.resetSessionApprovals();
-        return this.getInfo();
-      },
-
-      "agent.patterns": () => ({
-        currentPattern: this.currentPatternName,
-        patterns: this.patterns.list().map((p) => ({
-          name: p.name,
-          label: p.label,
-          icon: p.icon,
-          description: p.description,
-          source: p.source ?? "builtin",
-        })),
-      }),
-
-      "agent.setPattern": (params) => {
-        const patName =
-          typeof params.pattern === "string"
-            ? params.pattern.trim().toLowerCase()
-            : "";
-        if (!patName || !this.patterns.has(patName)) {
-          throw new Error(
-            `未知执行范式 "${patName}"，可用: ${this.patterns
-              .list()
-              .map((p) => p.name)
-              .join(", ")}`,
-          );
-        }
-        this.currentPatternName = patName;
-        this.runtime.patternName = patName;
-        return this.getInfo();
-      },
-
-      "agent.setUserName": (params) => {
-        const raw =
-          typeof params.userName === "string" ? params.userName.trim() : "";
-        const nextName =
-          raw.toLowerCase() === "reset" || raw.toLowerCase() === "default"
-            ? DEFAULT_USER_NAME
-            : raw.slice(0, 24) || DEFAULT_USER_NAME;
-        this.currentUserName = nextName;
-        saveUserPreferences({ userName: nextName });
-        this.syncPluginRuntimes();
-        return this.getInfo();
-      },
-
-      "agent.prompt": (params, { id, onEvent }) =>
-        this.runPrompt(
-          {
-            prompt: typeof params.prompt === "string" ? params.prompt : "",
-            images: Array.isArray(params.images)
-              ? (params.images as ImageAttachment[])
-              : undefined,
-            sessionId:
-              typeof params.sessionId === "string"
-                ? params.sessionId
-                : undefined,
-            model: typeof params.model === "string" ? params.model : undefined,
-            pattern:
-              typeof params.pattern === "string" ? params.pattern : undefined,
-            reasoningEffort:
-              typeof params.reasoningEffort === "string"
-                ? parseReasoningEffortSetting(params.reasoningEffort)
-                : undefined,
-            maxSteps:
-              typeof params.maxSteps === "number" ? params.maxSteps : undefined,
-          },
-          onEvent,
-          id,
-        ),
-
-      "agent.abort": () => this.abort(),
-
-      "usage.summary": () => {
-        const tracesDir = getProjectDataDir(this.opts.config.cwd, "traces");
-        const session = summarizeTrace(
-          join(tracesDir, `${this.session.sessionId}.jsonl`),
-          this.opts.config.pricing,
-        );
-        const daily = summarizeDailyTraces(
-          tracesDir,
-          undefined,
-          this.opts.config.pricing,
-        );
-        const budget = new BudgetGuard(
-          tracesDir,
-          this.opts.config.budget,
-          this.opts.config.pricing,
-        ).evaluate();
-        const cacheMgr = getPromptCacheManager(this.opts.client);
-        return {
-          sessionId: this.session.sessionId,
-          model: this.currentModel,
-          fastModel: this.currentFastModel,
-          routingMode: this.opts.config.routing.mode,
-          session,
-          daily,
-          budget,
-          promptCache: cacheMgr?.getSnapshot() ?? null,
-          bottleneckReport: formatTraceBottleneckReport(session),
-        };
-      },
-
-      "cache.status": () => {
-        const cacheMgr = getPromptCacheManager(this.opts.client);
-        if (!cacheMgr) return { enabled: false, snapshot: null, profiles: [] };
-        const snapshot = cacheMgr.getSnapshot();
-        return {
-          enabled: true,
-          config: cacheMgr.getConfig(),
-          snapshot,
-          summary: formatPromptCacheStatusLine(snapshot),
-          profiles: cacheMgr.listRouteProfiles(),
-        };
-      },
-
-      "cache.reset": (params) => {
-        const cacheMgr = getPromptCacheManager(this.opts.client);
-        const filter =
-          typeof params.route === "string" ? params.route.trim() || undefined : undefined;
-        const removed = cacheMgr ? cacheMgr.resetProfiles(filter) : 0;
-        return { removed };
-      },
-
-      "session.list": () => ({
-        currentSessionId: this.session.sessionId,
-        sessions: SessionTree.listSessions(this.opts.sessionsDir),
-      }),
-
-      "session.search": (params) => {
-        const query =
-          typeof params.query === "string" ? params.query.trim() : "";
-        if (!query) {
-          throw new Error("session.search 必须提供 query 参数");
-        }
-        const limit =
-          typeof params.limit === "number" && params.limit > 0
-            ? Math.min(50, Math.floor(params.limit))
-            : 15;
-        return {
-          query,
-          hits: SessionTree.searchSessions(this.opts.sessionsDir, query, limit),
-        };
-      },
-
-      "session.create": () => {
-        this.session = SessionTree.create(
-          this.opts.sessionsDir,
-          this.opts.config.cwd,
-        );
-        this.syncSessionToRuntime();
-        return {
-          sessionId: this.session.sessionId,
-          headId: this.session.headId,
-        };
-      },
-
-      "session.switch": (params) => {
-        const sid =
-          typeof params.sessionId === "string" ? params.sessionId.trim() : "";
-        if (!sid) throw new Error("session.switch 必须提供 sessionId 参数");
-        const found = SessionTree.findSession(this.opts.sessionsDir, sid);
-        if (!found) {
-          throw new Error(`未找到会话: ${sid}`);
-        }
-        this.session = SessionTree.load(found.filePath);
-        this.syncSessionToRuntime();
-        return {
-          sessionId: this.session.sessionId,
-          title: this.session.title,
-          headId: this.session.headId,
-          nodeCount: this.session.getNodeCount(),
-          messages: this.session
-            .getActiveMessages(this.currentSystemPrompt)
-            .filter((m) => m.role !== "system"),
-        };
-      },
-
-      "session.tree": () => ({
-        sessionId: this.session.sessionId,
-        headId: this.session.headId,
-        ascii: this.session.renderTree(),
-      }),
-
-      "session.fork": (params) => {
-        const target =
-          typeof params.target === "string" ? params.target.trim() : undefined;
-        const label =
-          typeof params.label === "string" ? params.label.trim() : undefined;
-        const forked = this.session.fork(target, label);
-        this.runtime.syncWindowTokensFromSession();
-        if (target) {
-          getPromptCacheManager(this.opts.client)?.invalidate("session_fork");
-        }
-        return {
-          sessionId: this.session.sessionId,
-          headId: this.session.headId,
-          nodeId: forked.node?.id ?? null,
-          label: forked.label ?? null,
-          messages: this.session
-            .getActiveMessages(this.currentSystemPrompt)
-            .filter((m) => m.role !== "system"),
-        };
-      },
-
-      "session.get": (params) => {
-        let target = this.session;
-        if (
-          typeof params.sessionId === "string" &&
-          params.sessionId !== this.session.sessionId
-        ) {
-          const found = SessionTree.findSession(
-            this.opts.sessionsDir,
-            params.sessionId,
-          );
-          if (!found) {
-            throw new Error(`未找到会话: ${params.sessionId}`);
-          }
-          target = SessionTree.load(found.filePath);
-        }
-        return {
-          sessionId: target.sessionId,
-          headId: target.headId,
-          nodeCount: target.getNodeCount(),
-          messages: target
-            .getActiveMessages(this.opts.config.systemPrompt)
-            .filter((m) => m.role !== "system"),
-        };
-      },
-
-      "session.checkout": (params) => {
-        const target =
-          typeof params.target === "string" ? params.target.trim() : "";
-        if (!target) throw new Error("session.checkout 必须提供 target 参数");
-        this.session.checkout(target);
-        this.runtime.syncWindowTokensFromSession();
-        getPromptCacheManager(this.opts.client)?.invalidate("session_checkout");
-        return {
-          sessionId: this.session.sessionId,
-          headId: this.session.headId,
-        };
-      },
-
-      "session.label": (params) => {
-        const label =
-          typeof params.label === "string" ? params.label.trim() : "";
-        if (!label) throw new Error("session.label 必须提供 label 参数");
-        if (!this.session.headId) {
-          throw new Error("当前会话尚无节点可贴标签");
-        }
-        this.session.addLabel(this.session.headId, label);
-        return {
-          sessionId: this.session.sessionId,
-          headId: this.session.headId,
-          label,
-        };
-      },
-
-      "session.export": () => ({
-        sessionId: this.session.sessionId,
-        fileName: `forkagent-${this.session.sessionId}.md`,
-        markdown: this.session.exportBranchMarkdown(this.currentUserName),
-      }),
-
-      "tools.list": () => ({ tools: this.opts.tools.definitions() }),
-
-      "plugins.list": () => ({ plugins: this.opts.plugins.list() }),
-
-      "snapshot.list": () => ({
-        backend: this.snapshots.backend,
-        headId: this.snapshots.head()?.id ?? null,
-        snapshots: this.snapshots.list(),
-      }),
-
-      "snapshot.undo": (params) => {
-        const steps =
-          typeof params.steps === "number" && params.steps >= 1
-            ? Math.floor(params.steps)
-            : 1;
-        return this.snapshots.undo(steps);
-      },
-
-      "snapshot.diff": async (params) => {
-        let fromId =
-          typeof params.fromId === "string" && params.fromId.trim()
-            ? params.fromId.trim()
-            : null;
-        let toId =
-          typeof params.toId === "string" && params.toId.trim()
-            ? params.toId.trim()
-            : null;
-        if (!fromId) {
-          const head = this.snapshots.head();
-          if (!head) {
-            return { files: [], patch: "", totalFiles: 0, truncated: false };
-          }
-          const live = await this.snapshots.diff(head.id, null);
-          if (live.totalFiles > 0) {
-            fromId = head.id;
-            toId = null;
-          } else if (head.parentId) {
-            fromId = head.parentId;
-            toId = head.id;
-          } else {
-            return { files: [], patch: "", totalFiles: 0, truncated: false };
-          }
-        }
-        return this.snapshots.diff(fromId, toId);
-      },
-    };
+      getInfo: () => this.getInfo(),
+      syncPluginRuntimes: () => this.syncPluginRuntimes(),
+      syncSessionToRuntime: () => this.syncSessionToRuntime(),
+      runPrompt: (p, onEvent, reqId) => this.runPrompt(p, onEvent, reqId),
+      abort: () => this.abort(),
+    });
   }
 
   /**

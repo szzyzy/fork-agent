@@ -15,11 +15,36 @@
  * 4. 有界低成本定时保活（每轮最多 3 次、仅对活跃路由生效、5/6 TTL 触发、maxTokens=1、连续 2 次未命中自动熔断、timer.unref()）。
  */
 
-import { createHash } from "node:crypto";
 import { createLogger } from "../logger.ts";
+import {
+  computeKeepaliveDelayMs,
+  computeToolSetSignature,
+  DEFAULT_PROMPT_CACHE_CONFIG,
+  defaultResolveRoute,
+  formatPromptCacheStatusLine,
+  isClaudeModelId,
+  isLocalBaseUrl,
+  isOneShotRequest,
+  parsePromptCacheTtlSetting,
+  PROMPT_CACHE_POLICIES,
+  resolveCachePolicy,
+  resolveInitialAutoPrefixTtlMs,
+  TTL_MS,
+  type PromptCacheConfig,
+  type PromptCacheManagerOptions,
+  type PromptCachePolicy,
+  type PromptCachePolicyKind,
+  type PromptCacheProfileStore,
+  type PromptCacheRouteDescriptor,
+  type PromptCacheRouteProfile,
+  type PromptCacheSnapshot,
+  type PromptCacheState,
+  type PromptCacheTtlSetting,
+  type PromptCacheWireTier,
+  type RouteCacheState,
+} from "./prompt-cache-policy.ts";
 import type {
   LLMClient,
-  Message,
   ModelInfo,
   PromptCacheRejectedFeature,
   StreamChatOptions,
@@ -27,134 +52,33 @@ import type {
   ToolDefinition,
 } from "./types.ts";
 
+export {
+  computeKeepaliveDelayMs,
+  computeToolSetSignature,
+  DEFAULT_PROMPT_CACHE_CONFIG,
+  formatPromptCacheStatusLine,
+  isClaudeModelId,
+  isLocalBaseUrl,
+  isOneShotRequest,
+  parsePromptCacheTtlSetting,
+  PROMPT_CACHE_POLICIES,
+  resolveCachePolicy,
+  resolveInitialAutoPrefixTtlMs,
+  TTL_MS,
+  type PromptCacheConfig,
+  type PromptCacheManagerOptions,
+  type PromptCachePolicy,
+  type PromptCachePolicyKind,
+  type PromptCacheProfileStore,
+  type PromptCacheRouteDescriptor,
+  type PromptCacheRouteProfile,
+  type PromptCacheSnapshot,
+  type PromptCacheState,
+  type PromptCacheTtlSetting,
+  type PromptCacheWireTier,
+};
+
 const log = createLogger("prompt-cache");
-
-export type PromptCacheTtlSetting = "auto" | "5m" | "1h" | "off";
-export type PromptCacheWireTier = "5m" | "10m" | "15m" | "30m" | "1h";
-export type PromptCachePolicyKind = "anthropic_explicit" | "auto_prefix" | "local_vram";
-export type PromptCacheState = "warm" | "cold" | "local" | "unknown";
-
-/** 跨会话持久化的单路由 Prompt Cache 实测画像（按 provider|api|baseUrl|model 隔离） */
-export interface PromptCacheRouteProfile {
-  routeKey: string;
-  provider: string;
-  api: string;
-  model: string;
-  /** 被动实测收敛出的有效 TTL（毫秒），覆盖协议默认估算值 */
-  observedTtlMs?: number;
-  /** 是否经过真实命中/过期样本校准 */
-  calibrated?: boolean;
-  /** 网关是否支持显式 ttl: "1h"（遇 400/422 自动置 false 并记忆） */
-  supportsExplicit1h?: boolean;
-  /** 原生 Anthropic 网关/代理是否支持 cache_control（遇 400/422 自动置 false 并记忆） */
-  supportsAnthropicCacheControl?: boolean;
-  /** OpenAI 协议下是否支持向 Claude 注入 cache_control（遇 400/422 自动置 false 并记忆） */
-  supportsOpenAICacheControl?: boolean;
-  /** OpenAI 协议下是否支持 prompt_cache_key 粘性路由（遇 400/422 自动置 false 并记忆） */
-  supportsPromptCacheKey?: boolean;
-  hitCount: number;
-  missCount: number;
-  updatedAt: number;
-}
-
-/** 可注入的路由画像持久化接口（保持 llm/ 无环分层，具体文件存储由 config/ 注入） */
-export interface PromptCacheProfileStore {
-  loadAll(): Record<string, PromptCacheRouteProfile>;
-  save(profile: PromptCacheRouteProfile): void;
-  remove?(routeKey?: string): number;
-}
-
-export interface PromptCacheRouteDescriptor {
-  /** 归一化路由键，如 "anthropic|https://api.anthropic.com|claude-sonnet-4" */
-  routeKey: string;
-  provider: string;
-  api: string;
-  baseUrl?: string;
-  model: string;
-}
-
-export interface PromptCachePolicy {
-  readonly kind: PromptCachePolicyKind;
-  readonly supportsExplicitTtl: boolean;
-  readonly defaultTier: PromptCacheWireTier | null;
-  readonly allowKeepalive: boolean;
-  /** 读取命中时如何推进截止时间：restart = at + ttl；extend = max(prev, at + floor) */
-  readonly refreshDeadline: (prevDeadline: number | null, tierMs: number, at: number) => number;
-}
-
-export const TTL_MS: Record<PromptCacheWireTier, number> = {
-  "5m": 5 * 60 * 1000,
-  "10m": 10 * 60 * 1000,
-  "15m": 15 * 60 * 1000,
-  "30m": 30 * 60 * 1000,
-  "1h": 60 * 60 * 1000,
-};
-
-/** 隐式自动前缀缓存的初始默认窗口表（运行期会随真实 hit/miss 自动校准覆盖） */
-const AUTO_PREFIX_INITIAL_TTL_RULES: ReadonlyArray<{
-  match: RegExp;
-  ttlMs: number;
-}> = [
-  { match: /gemini/i, ttlMs: TTL_MS["5m"] },
-  { match: /\b(gpt-|o[134]-|o[134]\b|chatgpt)/i, ttlMs: TTL_MS["10m"] },
-  { match: /(deepseek|qwen|kimi|moonshot|glm|minimax|doubao)/i, ttlMs: TTL_MS["15m"] },
-];
-
-export function isClaudeModelId(model: string): boolean {
-  return /(^|\/)claude[-_a-z0-9.]*/i.test(model.trim());
-}
-
-export function resolveInitialAutoPrefixTtlMs(route: PromptCacheRouteDescriptor): number {
-  const hint = `${route.provider}/${route.model}`;
-  for (const rule of AUTO_PREFIX_INITIAL_TTL_RULES) {
-    if (rule.match.test(hint)) return rule.ttlMs;
-  }
-  return TTL_MS["15m"];
-}
-
-/** 表驱动协议缓存策略注册表（新增协议/模型族只需声明一条策略，无分散 if/else） */
-export const PROMPT_CACHE_POLICIES: Record<PromptCachePolicyKind, PromptCachePolicy> = {
-  anthropic_explicit: {
-    kind: "anthropic_explicit",
-    supportsExplicitTtl: true,
-    defaultTier: "5m",
-    allowKeepalive: true,
-    refreshDeadline: (_prev, tierMs, at) => at + tierMs,
-  },
-  auto_prefix: {
-    kind: "auto_prefix",
-    supportsExplicitTtl: false,
-    defaultTier: "30m",
-    allowKeepalive: true,
-    refreshDeadline: (prev, tierMs, at) =>
-      prev !== null ? Math.max(prev, at + tierMs) : at + tierMs,
-  },
-  local_vram: {
-    kind: "local_vram",
-    supportsExplicitTtl: false,
-    defaultTier: null,
-    allowKeepalive: false,
-    refreshDeadline: () => 0,
-  },
-};
-
-export interface PromptCacheConfig {
-  /** auto（默认：人机交互 5m 起步、首次停顿 >5m 升 1h；机器节奏固定 5m）| 5m | 1h | off */
-  ttl: PromptCacheTtlSetting;
-  /** 是否在空闲/长工具等待期启用 5/6 TTL 轻量保活（默认 true，无头/子代理自动禁用） */
-  keepalive: boolean;
-  /** 每轮用户消息最多触发空闲保活次数（默认 3，新用户消息重置） */
-  maxIdleWarms: number;
-  /** 仅当缓存前缀达到该 Token 阈值才值得保活（默认 4096） */
-  minWarmTokens: number;
-}
-
-export const DEFAULT_PROMPT_CACHE_CONFIG: PromptCacheConfig = {
-  ttl: "auto",
-  keepalive: true,
-  maxIdleWarms: 3,
-  minWarmTokens: 4096,
-};
 
 const MAX_TRACKED_ROUTES = 16;
 const ADAPTIVE_UPGRADE_GAP_MS = 5 * 60 * 1000;
@@ -166,213 +90,6 @@ const MAX_CALIBRATION_GAP_MS = 2 * 60 * 60 * 1000;
 const MIN_OBSERVED_TTL_MS = 2 * 60 * 1000;
 const MAX_OBSERVED_TTL_MS = 60 * 60 * 1000;
 const DEFAULT_SHORT_MISS_CONFIRM_THRESHOLD = 2;
-
-export function parsePromptCacheTtlSetting(
-  raw: unknown,
-  fallback: PromptCacheTtlSetting = "auto",
-): PromptCacheTtlSetting {
-  if (typeof raw !== "string") return fallback;
-  const v = raw.trim().toLowerCase();
-  if (v === "auto" || v === "5m" || v === "1h") return v;
-  if (v === "off" || v === "none" || v === "false") return "off";
-  return fallback;
-}
-
-/**
- * 判定是否为一次性单轮辅助请求（无工具、无历史 assistant/tool 轮次、至多 1 条 user 消息）：
- * 这类请求永远不会被后续对话命中，写 cache_control 只会白付 1.25x/2x 缓存写费。
- */
-export function isOneShotRequest(
-  messages: Message[] | undefined,
-  tools: ToolDefinition[] | undefined,
-): boolean {
-  if (tools && tools.length > 0) return false;
-  if (!messages || messages.length === 0) return true;
-  let userCount = 0;
-  for (const m of messages) {
-    if (m.role === "assistant" || m.role === "tool") return false;
-    if (m.role === "user") userCount++;
-  }
-  return userCount <= 1;
-}
-
-/**
- * 判定端点是否为本地或内网推理服务（Ollama / vLLM / llama.cpp 等按显存压力而非 TTL 时钟淘汰）
- */
-export function isLocalBaseUrl(baseUrl: string | undefined): boolean {
-  if (!baseUrl) return false;
-  try {
-    const host = new URL(baseUrl).hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
-    if (
-      host === "localhost" ||
-      host === "::1" ||
-      host.endsWith(".local") ||
-      host.endsWith(".localhost")
-    ) {
-      return true;
-    }
-    const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-    if (ipv4) {
-      const a = Number(ipv4[1]);
-      const b = Number(ipv4[2]);
-      if (a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31)) {
-        return true;
-      }
-    }
-  } catch {
-    // 非法 URL 忽略
-  }
-  return false;
-}
-
-/**
- * 根据路由描述符解析缓存策略（支持多厂商、多协议、OpenAI 网关透传 Claude 与本地推理节点自动识别）
- */
-export function resolveCachePolicy(
-  route: PromptCacheRouteDescriptor,
-  profile?: PromptCacheRouteProfile,
-): PromptCachePolicy {
-  if (isLocalBaseUrl(route.baseUrl)) {
-    return PROMPT_CACHE_POLICIES.local_vram;
-  }
-  const api = route.api.trim().toLowerCase();
-  if (api === "anthropic") {
-    return profile?.supportsAnthropicCacheControl === false
-      ? PROMPT_CACHE_POLICIES.auto_prefix
-      : PROMPT_CACHE_POLICIES.anthropic_explicit;
-  }
-  // OpenRouter 等 OpenAI 兼容网关调用 Claude 时，若未被 400 降级则走显式 cache_control 策略
-  if (
-    isClaudeModelId(route.model) &&
-    profile?.supportsOpenAICacheControl !== false
-  ) {
-    return PROMPT_CACHE_POLICIES.anthropic_explicit;
-  }
-  return PROMPT_CACHE_POLICIES.auto_prefix;
-}
-
-function canonicalizeJsonValue(val: unknown): unknown {
-  if (Array.isArray(val)) return val.map(canonicalizeJsonValue);
-  if (val && typeof val === "object") {
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(val as Record<string, unknown>).sort()) {
-      out[key] = canonicalizeJsonValue((val as Record<string, unknown>)[key]);
-    }
-    return out;
-  }
-  return val;
-}
-
-/**
- * 计算工具集规范化内容哈希（覆盖 name + description + parameters）：
- * 相比仅拼接工具名，能精准感知 MCP / 插件参数 Schema 微调导致的前缀缓存失效。
- */
-export function computeToolSetSignature(tools: ToolDefinition[] | undefined): string {
-  if (!tools || tools.length === 0) return "";
-  const normalized = tools.map((t) => ({
-    name: t.name,
-    description: t.description,
-    parameters: canonicalizeJsonValue(t.parameters ?? {}),
-  }));
-  return createHash("sha1").update(JSON.stringify(normalized)).digest("hex");
-}
-
-/**
- * 计算定时保活延迟：在 5/6 TTL 处触发（5m->250s、30m->25m、1h->50m），至少预留 10s 安全余量
- */
-export function computeKeepaliveDelayMs(ttlMs: number): number | null {
-  if (!Number.isFinite(ttlMs) || ttlMs <= 10_000) return null;
-  return Math.max(1_000, Math.min(Math.floor((ttlMs * 5) / 6), ttlMs - 10_000));
-}
-
-interface RouteCacheState {
-  route: PromptCacheRouteDescriptor;
-  policy: PromptCachePolicy;
-  tier: PromptCacheWireTier | null;
-  effectiveTtlMs: number | null;
-  observedTtlMs: number | null;
-  calibrated: boolean;
-  supportsExplicit1h: boolean;
-  supportsAnthropicCacheControl: boolean;
-  supportsOpenAICacheControl: boolean;
-  supportsPromptCacheKey: boolean;
-  hadCacheActivity: boolean;
-  lastToolSignature: string | null;
-  hitCount: number;
-  missCount: number;
-  /** 抗噪确认计数：连续提前未命中达到阈值才下调 observedTtlMs，防单次路由抖动污染画像 */
-  pendingShortMissCount: number;
-  pendingShortMissMinGapMs: number | null;
-  guaranteedUntil: number | null;
-  lastTouchedAt: number | null;
-  lastCachedTokens: number;
-  lastCacheWriteTokens: number;
-  lastPromptTokens: number;
-  adaptiveUpgraded: boolean;
-  keepaliveUsed: number;
-  consecutiveMisses: number;
-  mainConsecutiveMisses: number;
-  anomalyWarning: string | null;
-  disabledReason: string | null;
-  lastReplayClient: LLMClient | null;
-  lastReplayOptions: StreamChatOptions | null;
-}
-
-export interface PromptCacheSnapshot {
-  state: PromptCacheState;
-  routeKey: string;
-  provider: string;
-  model: string;
-  policyKind: PromptCachePolicyKind | null;
-  tier: PromptCacheWireTier | null;
-  effectiveTtlMs: number | null;
-  calibrated: boolean;
-  supportsExplicit1h: boolean;
-  supportsOpenAICacheControl: boolean;
-  supportsPromptCacheKey: boolean;
-  ttlSetting: PromptCacheTtlSetting;
-  adaptiveUpgraded: boolean;
-  guaranteedUntil: number | null;
-  remainingMs: number;
-  lastTouchedAt: number | null;
-  lastCachedTokens: number;
-  lastCacheWriteTokens: number;
-  lastPromptTokens: number;
-  keepaliveEnabled: boolean;
-  keepaliveScheduledAt: number | null;
-  keepaliveUsed: number;
-  keepaliveBudget: number;
-  keepaliveDisabledReason: string | null;
-  anomalyWarning: string | null;
-  trackedRoutes: number;
-}
-
-export interface PromptCacheManagerOptions {
-  config?: Partial<PromptCacheConfig>;
-  /** 是否为人机交互节奏（REPL/Web UI 为 true；无头 -p/--goal/subagent 为 false） */
-  humanPaced?: boolean;
-  /** 多模型路由解析器：将 model 字符串映射为 (provider, api, baseUrl, model) */
-  resolveRoute?: (model: string) => PromptCacheRouteDescriptor;
-  /** 可选跨会话持久化存储（记录每路由实测 TTL 与 400 能力降级结果） */
-  profileStore?: PromptCacheProfileStore;
-  /** 可选自定义时钟（便于单测确定性推进时间） */
-  nowFn?: () => number;
-  /** 提前未命中连续确认次数阈值（默认 2，防上游单次偶发抖动污染 TTL 画像） */
-  missConfirmThreshold?: number;
-}
-
-function defaultResolveRoute(model: string): PromptCacheRouteDescriptor {
-  const clean = model.trim();
-  const low = clean.toLowerCase();
-  const isAnthropic = low.includes("claude") || low.startsWith("anthropic/");
-  const api = isAnthropic ? "anthropic" : "openai";
-  return {
-    routeKey: `default|${api}|${clean}`,
-    provider: "default",
-    api,
-    model: clean,
-  };
-}
 
 /**
  * 多模型会话级 Prompt Cache 生命周期管理器（按路由隔离时钟 + 自适应升档 + 有界单活跃定时保活）
@@ -1228,144 +945,7 @@ export class PromptCacheManager {
   }
 }
 
-/**
- * 格式化 Prompt Cache 状态摘要（供 /context 展示）
- */
-export function formatPromptCacheStatusLine(snap: PromptCacheSnapshot): string {
-  const fmtDur = (ms: number): string => {
-    const sec = Math.max(0, Math.round(ms / 1000));
-    const m = Math.floor(sec / 60);
-    const s = sec % 60;
-    return m > 0 ? `${m}m${String(s).padStart(2, "0")}s` : `${s}s`;
-  };
-  const fmtTok = (n: number): string =>
-    n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
-
-  if (snap.ttlSetting === "off") {
-    return "Prompt Cache: OFF（已在配置中关闭）";
-  }
-  if (snap.state === "local") {
-    return "Prompt Cache: LOCAL（本地推理节点按显存淘汰，无需时钟保活）";
-  }
-  if (snap.state === "unknown") {
-    return `Prompt Cache: 待激活（策略=${snap.ttlSetting}${snap.keepaliveEnabled ? ` · 保活上限 ${snap.keepaliveBudget}次/轮` : ""}）`;
-  }
-
-  const stateLabel =
-    snap.state === "warm"
-      ? `WARM（剩余 ${fmtDur(snap.remainingMs)}）`
-      : "COLD（已过期，下轮将重建前缀）";
-  const tierHint =
-    snap.policyKind === "anthropic_explicit" && !snap.supportsExplicit1h
-      ? "(网关仅支持5m)"
-      : snap.policyKind === "anthropic_explicit" && snap.ttlSetting === "auto"
-        ? snap.adaptiveUpgraded
-          ? "(auto→1h)"
-          : "(auto:5m起步)"
-        : snap.calibrated
-          ? `(实测校准 ${fmtDur(snap.effectiveTtlMs ?? 0)})`
-          : "";
-  const parts = [
-    `Prompt Cache: ${stateLabel}`,
-    `档位=${snap.tier ?? "?"}${tierHint}`,
-  ];
-  if (snap.lastCachedTokens > 0) {
-    parts.push(`上步命中=${fmtTok(snap.lastCachedTokens)}`);
-  } else if (snap.lastCacheWriteTokens > 0) {
-    parts.push(`上步写入=${fmtTok(snap.lastCacheWriteTokens)}`);
-  }
-  if (snap.keepaliveDisabledReason) {
-    parts.push(`保活=已停用(${snap.keepaliveDisabledReason})`);
-  } else if (snap.keepaliveEnabled) {
-    parts.push(`保活=${snap.keepaliveUsed}/${snap.keepaliveBudget}`);
-  }
-  if (snap.anomalyWarning) {
-    parts.push(`⚠ ${snap.anomalyWarning}`);
-  }
-  return parts.join(" · ");
-}
-
-/**
- * 零侵入 Prompt Cache 生命周期装饰器（与 HealthObservingLLMClient / FallbackLLMClient 同构）
- */
-export class PromptCacheObservingLLMClient implements LLMClient {
-  constructor(
-    public readonly inner: LLMClient,
-    public readonly cacheManager: PromptCacheManager,
-  ) {}
-
-  listModels(): Promise<ModelInfo[]> {
-    return this.inner.listModels ? this.inner.listModels() : Promise.resolve([]);
-  }
-
-  async *streamChat(options: StreamChatOptions): AsyncGenerator<StreamEvent> {
-    const isKeepalive = Boolean(options.isKeepalive);
-    const isIsolated =
-      options.purpose === "subagent" ||
-      options.purpose === "fast" ||
-      options.purpose === "wrapup";
-    const isMain =
-      !isIsolated && !isOneShotRequest(options.messages, options.tools);
-    const resolvedTtl = this.cacheManager.resolveRequestCacheTtl(options);
-    const resolvedPromptCacheKey = this.cacheManager.resolveRequestPromptCacheKey(options);
-
-    if (isMain && !isKeepalive) {
-      this.cacheManager.onMainRequestStart(options.model, false, options.tools);
-    }
-
-    let promptTokens = 0;
-    let cachedInputTokens = 0;
-    let cacheCreationInputTokens = 0;
-    let sawUsage = false;
-
-    const forwardedOptions: StreamChatOptions = {
-      ...options,
-      cacheTtl: resolvedTtl,
-      ...(resolvedPromptCacheKey ? { promptCacheKey: resolvedPromptCacheKey } : {}),
-    };
-
-    for await (const ev of this.inner.streamChat({
-      ...forwardedOptions,
-      onCacheFeatureRejected: (feat) => {
-        this.cacheManager.recordFeatureRejected(options.model, feat);
-        options.onCacheFeatureRejected?.(feat);
-      },
-    })) {
-      if (ev.type === "usage") {
-        sawUsage = true;
-        promptTokens = ev.usage.promptTokens;
-        cachedInputTokens = ev.usage.cachedInputTokens ?? 0;
-        cacheCreationInputTokens = ev.usage.cacheCreationInputTokens ?? 0;
-      }
-      yield ev;
-    }
-
-    if (isMain && !isKeepalive && sawUsage && !options.signal?.aborted) {
-      this.cacheManager.recordResponseUsage({
-        client: this.inner,
-        options: forwardedOptions,
-        resolvedTtl,
-        promptTokens,
-        cachedInputTokens,
-        cacheCreationInputTokens,
-        isKeepalive: false,
-      });
-    }
-  }
-}
-
-/** 沿装饰器链递归提取 PromptCacheManager */
-export function getPromptCacheManager(
-  client: LLMClient | undefined,
-): PromptCacheManager | undefined {
-  let cursor: unknown = client;
-  const seen = new Set<unknown>();
-  while (cursor && typeof cursor === "object" && !seen.has(cursor)) {
-    seen.add(cursor);
-    if (cursor instanceof PromptCacheObservingLLMClient) {
-      return cursor.cacheManager;
-    }
-    cursor = "inner" in cursor ? (cursor as { inner?: unknown }).inner : undefined;
-  }
-  return undefined;
-}
+export {
+  getPromptCacheManager,
+  PromptCacheObservingLLMClient,
+} from "./prompt-cache-client.ts";

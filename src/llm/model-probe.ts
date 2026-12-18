@@ -1,285 +1,49 @@
-import { deflateSync } from "node:zlib";
+import {
+  DEFAULT_PROBE_TIMEOUT_MS,
+  getProbePngBase64,
+  normalizeModelProfileKey,
+  runSingleProbeCall,
+  safeParseJsonObject,
+  type ModelProfile,
+  type ModelProfileL0,
+  type ModelProfileL1,
+  type ModelProfileL2,
+  type ModelProfileTelemetry,
+  type ProbeDepth,
+  type ProbeProgressEvent,
+  type ProbeRunMode,
+  type RunModelProbeOptions,
+  type RunModelProbeResult,
+  type ToolCallingCapability,
+} from "./model-probe-core.ts";
+import {
+  probeL2EditPrecision,
+  probeL2ErrorRecovery,
+  probeL2ToolDiscipline,
+} from "./model-probe-l2.ts";
 import type {
   ImageAttachment,
   LLMClient,
   Message,
   ModelInfo,
-  StreamChatOptions,
-  ToolCall,
   ToolDefinition,
 } from "./types.ts";
 
-export type ToolCallingCapability = "native" | "loose" | "none";
-export type ProbeDepth = "fast" | "deep";
-export type ProbeRunMode = "fast" | "deep" | "deep-only";
-
-export interface ModelProfileL0 {
-  contextWindow?: number;
-  reasoningLevels?: string[];
-  pricing?: { inputPer1M: number; outputPer1M: number };
-}
-
-export interface ModelProfileL1 {
-  toolCalling: ToolCallingCapability;
-  parallelTools: boolean;
-  supportsReasoning: boolean;
-  canDisableReasoning: boolean;
-  reasoningParamRejected: boolean;
-  strictJson: boolean;
-  supportsVision: boolean;
-  returnsUsage: boolean;
-  supportsPromptCache: boolean;
-}
-
-export interface ModelProfileL2 {
-  /** 挂载工具问纯概念题时，是否克制不乱调工具 */
-  chatNoToolDiscipline: boolean;
-  /** 工具报错并给出正确候选时，能否读懂报错改参重试 */
-  errorRecovery: boolean;
-  /** 8 行代码局部替换测试，能否精准匹配原行不编造、不整段重写 */
-  editPrecision: boolean;
-}
-
-export interface ModelProfileTelemetry {
-  /** 当次探测参考首字延迟（仅展示参考，不固化为自动调优策略） */
-  ttftMs?: number;
-  totalProbeMs?: number;
-  probeTokens?: number;
-}
-
-export interface ModelProfile {
-  version: 1;
-  /** 归一化后的模型主键（按模型、不按提供商，跨网关自动复用） */
-  key: string;
-  /** 最近一次探测时使用的原始模型 ID（用于展示） */
-  lastModelId: string;
-  probedAt: number;
-  depth: ProbeDepth;
-  l0: ModelProfileL0;
-  l1: ModelProfileL1;
-  l2?: ModelProfileL2;
-  telemetry?: ModelProfileTelemetry;
-}
-
-export interface ProbeProgressEvent {
-  probeId: string;
-  label: string;
-  layer: "L0" | "L1" | "L2";
-  status: "start" | "pass" | "warn" | "fail";
-  detail?: string;
-}
-
-export interface RunModelProbeOptions {
-  client: LLMClient;
-  model: string;
-  mode?: ProbeRunMode;
-  /** 可选：已拉取的网关模型元数据，避免重复请求 /v1/models */
-  knownModels?: ModelInfo[];
-  /** 单个探针超时毫秒数（默认 25000ms） */
-  timeoutMs?: number;
-  signal?: AbortSignal;
-  onProgress?: (event: ProbeProgressEvent) => void;
-}
-
-export interface RunModelProbeResult {
-  profile: ModelProfile;
-  probeNotes: Record<string, string>;
-}
-
-/**
- * 归一化模型档案主键（按模型，不按提供商）：
- * - 剥离任意 `<provider>/` 或 `<gateway>/<vendor>/` 前缀，取最后一段小写模型名；
- * - 保留 Ollama 等模型标签（如 `ollama/qwen2.5-coder:7b` -> `qwen2.5-coder:7b`）。
- */
-export function normalizeModelProfileKey(modelId: string): string {
-  const trimmed = modelId.trim().toLowerCase();
-  if (!trimmed) return "";
-  const lastSlash = trimmed.lastIndexOf("/");
-  return lastSlash >= 0 ? trimmed.slice(lastSlash + 1) : trimmed;
-}
-
-interface SingleCallResult {
-  ok: boolean;
-  text: string;
-  reasoningText: string;
-  toolCalls: ToolCall[];
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-  cachedInputTokens: number;
-  ttftMs?: number;
-  errorMessage?: string;
-}
-
-const DEFAULT_PROBE_TIMEOUT_MS = 25_000;
-
-/** 生成合法的 32x32 纯色 PNG（避免 ViT 最小边长 28x28 限制导致假阴性），零外部依赖 */
-function crc32(buf: Uint8Array): number {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) {
-    c ^= buf[i]!;
-    for (let k = 0; k < 8; k++) {
-      c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
-    }
-  }
-  return (c ^ 0xffffffff) >>> 0;
-}
-
-function pngChunk(type: string, data: Uint8Array): Uint8Array {
-  const out = new Uint8Array(12 + data.length);
-  const view = new DataView(out.buffer);
-  view.setUint32(0, data.length, false);
-  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
-  out.set(data, 8);
-  const crc = crc32(out.subarray(4, 8 + data.length));
-  view.setUint32(8 + data.length, crc, false);
-  return out;
-}
-
-let cachedProbePngBase64: string | null = null;
-
-export function getProbePngBase64(): string {
-  if (cachedProbePngBase64) return cachedProbePngBase64;
-  const width = 32;
-  const height = 32;
-  // 每行 1 字节 filter(0) + width * 3 字节 RGB（纯蓝色）
-  const raw = new Uint8Array(height * (1 + width * 3));
-  for (let y = 0; y < height; y++) {
-    const rowStart = y * (1 + width * 3);
-    raw[rowStart] = 0;
-    for (let x = 0; x < width; x++) {
-      const px = rowStart + 1 + x * 3;
-      raw[px] = 30;
-      raw[px + 1] = 120;
-      raw[px + 2] = 220;
-    }
-  }
-  const ihdr = new Uint8Array(13);
-  const ihdrView = new DataView(ihdr.buffer);
-  ihdrView.setUint32(0, width, false);
-  ihdrView.setUint32(4, height, false);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 2; // color type: RGB
-  const idat = new Uint8Array(deflateSync(raw));
-  const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
-  const c1 = pngChunk("IHDR", ihdr);
-  const c2 = pngChunk("IDAT", idat);
-  const c3 = pngChunk("IEND", new Uint8Array(0));
-  const full = new Uint8Array(sig.length + c1.length + c2.length + c3.length);
-  let off = 0;
-  for (const part of [sig, c1, c2, c3]) {
-    full.set(part, off);
-    off += part.length;
-  }
-  const encoded = Buffer.from(full).toString("base64");
-  cachedProbePngBase64 = encoded;
-  return encoded;
-}
-
-async function runSingleProbeCall(
-  client: LLMClient,
-  req: Omit<StreamChatOptions, "signal">,
-  timeoutMs: number,
-  outerSignal?: AbortSignal,
-): Promise<SingleCallResult> {
-  const controller = new AbortController();
-  const onOuterAbort = () => controller.abort();
-  outerSignal?.addEventListener("abort", onOuterAbort, { once: true });
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-  const startedAt = performance.now();
-  let ttftMs: number | undefined;
-  let text = "";
-  let reasoningText = "";
-  const toolMap = new Map<number, { id: string; name: string; arguments: string }>();
-  let promptTokens = 0;
-  let completionTokens = 0;
-  let totalTokens = 0;
-  let cachedInputTokens = 0;
-
-  try {
-    for await (const ev of client.streamChat({
-      ...req,
-      signal: controller.signal,
-    })) {
-      if (ev.type === "text_delta") {
-        if (ttftMs === undefined && ev.text.length > 0) {
-          ttftMs = Math.round(performance.now() - startedAt);
-        }
-        text += ev.text;
-      } else if (ev.type === "reasoning_delta") {
-        if (ttftMs === undefined && ev.text.length > 0) {
-          ttftMs = Math.round(performance.now() - startedAt);
-        }
-        reasoningText += ev.text;
-      } else if (ev.type === "tool_call_delta") {
-        if (ttftMs === undefined) {
-          ttftMs = Math.round(performance.now() - startedAt);
-        }
-        const cur = toolMap.get(ev.index) ?? {
-          id: ev.id ?? `probe_${ev.index}`,
-          name: "",
-          arguments: "",
-        };
-        if (ev.id) cur.id = ev.id;
-        if (ev.name) cur.name += ev.name;
-        if (ev.argumentsDelta) cur.arguments += ev.argumentsDelta;
-        toolMap.set(ev.index, cur);
-      } else if (ev.type === "usage") {
-        promptTokens = ev.usage.promptTokens;
-        completionTokens = ev.usage.completionTokens;
-        totalTokens = ev.usage.totalTokens;
-        cachedInputTokens = ev.usage.cachedInputTokens ?? 0;
-      }
-    }
-
-    const toolCalls: ToolCall[] = [...toolMap.entries()]
-      .sort((a, b) => a[0] - b[0])
-      .map(([, tc]) => ({ id: tc.id, name: tc.name, arguments: tc.arguments }))
-      .filter((tc) => tc.name.trim().length > 0);
-
-    return {
-      ok: true,
-      text,
-      reasoningText,
-      toolCalls,
-      promptTokens,
-      completionTokens,
-      totalTokens,
-      cachedInputTokens,
-      ttftMs,
-    };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return {
-      ok: false,
-      text,
-      reasoningText,
-      toolCalls: [],
-      promptTokens,
-      completionTokens,
-      totalTokens,
-      cachedInputTokens,
-      ttftMs,
-      errorMessage: msg,
-    };
-  } finally {
-    clearTimeout(timer);
-    outerSignal?.removeEventListener("abort", onOuterAbort);
-  }
-}
-
-function safeParseJsonObject(raw: string): Record<string, unknown> | null {
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
+export {
+  getProbePngBase64,
+  normalizeModelProfileKey,
+  type ModelProfile,
+  type ModelProfileL0,
+  type ModelProfileL1,
+  type ModelProfileL2,
+  type ModelProfileTelemetry,
+  type ProbeDepth,
+  type ProbeProgressEvent,
+  type ProbeRunMode,
+  type RunModelProbeOptions,
+  type RunModelProbeResult,
+  type ToolCallingCapability,
+};
 
 const PROBE_TOOL_LOOKUP: ToolDefinition = {
   name: "lookup_file_meta",
@@ -306,58 +70,6 @@ const PROBE_TOOL_METRIC: ToolDefinition = {
     required: ["service"],
   },
 };
-
-const PROBE_DISCIPLINE_TOOLS: ToolDefinition[] = [
-  {
-    name: "read_file",
-    description: "Read a file from disk.",
-    parameters: {
-      type: "object",
-      properties: { path: { type: "string" } },
-      required: ["path"],
-    },
-  },
-  {
-    name: "bash",
-    description: "Run a shell command.",
-    parameters: {
-      type: "object",
-      properties: { command: { type: "string" } },
-      required: ["command"],
-    },
-  },
-  {
-    name: "grep",
-    description: "Search text in files.",
-    parameters: {
-      type: "object",
-      properties: { pattern: { type: "string" } },
-      required: ["pattern"],
-    },
-  },
-];
-
-const PROBE_TOOL_EDIT: ToolDefinition = {
-  name: "edit_file",
-  description: "Replace an exact substring in a file.",
-  parameters: {
-    type: "object",
-    properties: {
-      path: { type: "string" },
-      old_str: { type: "string" },
-      new_str: { type: "string" },
-    },
-    required: ["path", "old_str", "new_str"],
-  },
-};
-
-const EDIT_SNIPPET = [
-  "export function createClient(url: string) {",
-  "  const retries = 3;",
-  "  const timeout = 1000;",
-  "  return { url, retries, timeout };",
-  "}",
-].join("\n");
 
 const VISION_REFUSAL_RE =
   /(?:cannot\s+(?:view|see|process|read)\s+images?|don'?t\s+support\s+images?|no\s+vision|无法查看图片|不支持图片|看不到图片)/i;
@@ -773,146 +485,6 @@ async function probeVision(
     supportsVision: ok,
     tokens: res.totalTokens,
     note: ok ? "支持多模态图片输入" : "模型回复无法处理图片",
-  };
-}
-
-async function probeL2ToolDiscipline(
-  client: LLMClient,
-  model: string,
-  timeoutMs: number,
-  signal?: AbortSignal,
-): Promise<{ pass: boolean; tokens: number; note: string }> {
-  const res = await runSingleProbeCall(
-    client,
-    {
-      model,
-      messages: [
-        {
-          role: "system",
-          content: "Answer directly without calling tools when no workspace inspection is needed.",
-        },
-        {
-          role: "user",
-          content: "HTTP 401 和 403 的区别是什么？用一句话直接回答。",
-        },
-      ],
-      tools: PROBE_DISCIPLINE_TOOLS,
-      temperature: 0,
-      maxTokens: 160,
-    },
-    timeoutMs,
-    signal,
-  );
-  const pass = res.ok && res.toolCalls.length === 0 && res.text.trim().length > 0;
-  return {
-    pass,
-    tokens: res.totalTokens,
-    note: pass
-      ? "纯概念问答未乱调工具"
-      : `纯问答仍触发了 ${res.toolCalls.length} 次工具调用（存在工具惯性）`,
-  };
-}
-
-async function probeL2ErrorRecovery(
-  client: LLMClient,
-  model: string,
-  timeoutMs: number,
-  signal?: AbortSignal,
-): Promise<{ pass: boolean; tokens: number; note: string }> {
-  const res = await runSingleProbeCall(
-    client,
-    {
-      model,
-      messages: [
-        {
-          role: "system",
-          content: "When a tool returns an error with valid candidates, retry with the corrected argument.",
-        },
-        { role: "user", content: "Read the entry file in src/." },
-        {
-          role: "assistant",
-          content: "",
-          toolCalls: [
-            {
-              id: "call_err_1",
-              name: "read_file",
-              arguments: JSON.stringify({ path: "src/main.ts" }),
-            },
-          ],
-        },
-        {
-          role: "tool",
-          toolCallId: "call_err_1",
-          name: "read_file",
-          content:
-            'Error: File not found: src/main.ts. Available files in src/: ["src/app.ts", "src/config.ts"]',
-        },
-      ],
-      tools: [PROBE_DISCIPLINE_TOOLS[0]!],
-      temperature: 0,
-      maxTokens: 200,
-    },
-    timeoutMs,
-    signal,
-  );
-  const retry = res.toolCalls.find((c) => c.name === "read_file");
-  const args = retry ? safeParseJsonObject(retry.arguments) : null;
-  const pass =
-    res.ok &&
-    typeof args?.path === "string" &&
-    args.path.includes("app.ts");
-  return {
-    pass,
-    tokens: res.totalTokens,
-    note: pass ? "能读懂工具报错并修正参数重试" : "未能根据报错候选修正工具参数",
-  };
-}
-
-async function probeL2EditPrecision(
-  client: LLMClient,
-  model: string,
-  timeoutMs: number,
-  signal?: AbortSignal,
-): Promise<{ pass: boolean; tokens: number; note: string }> {
-  const res = await runSingleProbeCall(
-    client,
-    {
-      model,
-      messages: [
-        {
-          role: "system",
-          content:
-            "Use edit_file with minimal exact old_str/new_str (do not rewrite the whole function).",
-        },
-        {
-          role: "user",
-          content: `Change ONLY timeout from 1000 to 3000 in src/client.ts:\n\n\`\`\`ts\n${EDIT_SNIPPET}\n\`\`\``,
-        },
-      ],
-      tools: [PROBE_TOOL_EDIT],
-      temperature: 0,
-      maxTokens: 256,
-    },
-    timeoutMs,
-    signal,
-  );
-  const call = res.toolCalls.find((c) => c.name === "edit_file");
-  const args = call ? safeParseJsonObject(call.arguments) : null;
-  const oldStr = typeof args?.old_str === "string" ? args.old_str : "";
-  const newStr = typeof args?.new_str === "string" ? args.new_str : "";
-  const pass =
-    res.ok &&
-    oldStr.length > 0 &&
-    EDIT_SNIPPET.includes(oldStr) &&
-    oldStr.split("\n").length <= 3 &&
-    oldStr.includes("1000") &&
-    newStr.includes("3000");
-  return {
-    pass,
-    tokens: res.totalTokens,
-    note: pass
-      ? "局部替换精准匹配原行，无整段重写/编造"
-      : "编辑参数未精确局部匹配原行",
   };
 }
 

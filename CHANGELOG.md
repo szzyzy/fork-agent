@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### 优化
+- **拆分 6 个超千行遗留核心文件并收紧文件体量棘轮门禁**（`tests/code-quality.test.ts`）：
+  - `src/llm/prompt-cache.ts`（1371 → 951 行）：拆出 `src/llm/prompt-cache-policy.ts`（策略/协议/路径解析）与 `src/llm/prompt-cache-client.ts`（客户端包装器），棘轮上限由 1375 降至 960；
+  - `src/llm/model-probe.ts`（1056 → 628 行）：拆出 `src/llm/model-probe-core.ts` 与 `src/llm/model-probe-l2.ts`；
+  - `src/session/tree.ts`（1104 → 842 行）：拆出 `src/session/tree-types.ts`（类型、摘要、树渲染与 Markdown 导出）；
+  - `src/plugin/lsp-plugin.ts`（1049 → 801 行）：拆出 `src/plugin/lsp-plugin-helpers.ts`（位置解析、符号格式化与 `/lsp` 命令注册）；
+  - `src/cli/slash-handlers/config.ts`（1325 → 813 行）：拆出 `src/cli/slash-handlers/config-security.ts`（`/dlp`、`/guard`、`/permissions` 安全治理命令）；
+  - `src/rpc/engine.ts`（1062 → 603 行）：拆出 `src/rpc/engine-methods.ts`（JSON-RPC 2.0 表驱动方法注册表）；后 5 个文件全部降至 `≤850` 行标准线以下并移出 `LEGACY_LINE_RATCHET`，对外导出与测试 100% 向后兼容。
+
 ### 新增
 - **CLI `--cwd <dir>` / `-C <dir>` 工作区隔离与内置 `batch_write` 批量写工具**（`src/cli/args.ts`、`src/index.ts`、`src/tools/batch-write.ts`、`src/tools/builtin.ts`、`src/agent/{tool-router,turn-posture,permission-engine,builtin-hooks,loop,routed-turn}.ts`、`tests/{tools,paths}.test.ts`、`docs/USER_GUIDE.md`）：
   - 新增 `-C <dir>` / `--cwd=<dir>` 启动参数，启动时校验目标目录存在性并彻底隔离目标工作区的 `AGENTS.md`、配置、会话、记忆与 `projectId`；

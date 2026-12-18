@@ -147,16 +147,11 @@ describe("架构与代码质量自动门禁（AGENTS.md 强制落地）", () => 
   test("文件体量棘轮门禁：新增源码文件 ≤ 850 行，存量大文件只减不增", () => {
     const DEFAULT_MAX_LINES = 850;
     const LEGACY_LINE_RATCHET: Record<string, number> = {
-      "src/llm/prompt-cache.ts": 1375,
-      "src/cli/slash-handlers/config.ts": 1330,
-      "src/session/tree.ts": 1105,
-      "src/rpc/engine.ts": 1065,
-      "src/llm/model-probe.ts": 1060,
-      "src/plugin/lsp-plugin.ts": 1055,
       "src/plugin/subagent-plugin.ts": 1005,
       "src/subagent/runner.ts": 1005,
       "src/agent/goal-engine.ts": 990,
       "src/agent/cerebellum/hub.ts": 970,
+      "src/llm/prompt-cache.ts": 960,
       "src/cli/repl-turn-pipeline.ts": 955,
       "src/cli/repl-state.ts": 925,
       "src/tools/code-index.ts": 920,

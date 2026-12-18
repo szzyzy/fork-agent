@@ -7,210 +7,40 @@ import {
   statSync,
   unlinkSync,
 } from "node:fs";
-import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { formatCompactionBoundaryMessage } from "./compaction-format.ts";
+import {
+  formatBranchMarkdown,
+  getOrLoadSessionSummary,
+  makeSessionId,
+  renderSessionTreeAscii,
+  shortId,
+  summarizeSessionNode as summarizeNode,
+  type SessionBranchLabelRecord,
+  type SessionCompactionNode,
+  type SessionHeadUpdateRecord,
+  type SessionMessageNode,
+  type SessionMetaRecord,
+  type SessionRecord,
+  type SessionSearchHit,
+  type SessionSummary,
+  type SessionTreeNode,
+} from "./tree-types.ts";
 import { repairDanglingToolCalls } from "../llm/protocol-repair.ts";
 import type { Message } from "../llm/types.ts";
 import { getDlpService } from "../security/service.ts";
 
-/**
- * 树形 JSONL 会话存储（借鉴 Pi 的 append-only 对话树设计，真正实现 ForkAgent 的分叉与回滚）
- *
- * 每行是一条独立 JSON 记录（只追加不覆写，崩溃安全）：
- *   1. session_meta  — 会话元信息（创建时写入，也用于更新标题）
- *   2. message       — 对话树节点（id + parentId + Message）
- *   3. branch_label  — 给任意节点贴分支/分叉标签
- *
- * 当前活跃上下文 = 从 headId 沿 parentId 一路回溯到根节点，再反序得到的线性 Message[]。
- */
-
-export interface SessionMetaRecord {
-  type: "session_meta";
-  sessionId: string;
-  createdAt: string;
-  cwd: string;
-  title?: string;
-  /** 可选：该会话专属的大脑模型覆盖（`/model -s` 写入；null 表示清除回退默认配置） */
-  model?: string | null;
-  /** 可选：该会话专属的小脑模型覆盖（`/fast-model -s` 写入；null 表示清除回退默认配置） */
-  fastModel?: string | null;
-  /** 可选：该会话专属的 Prompt 预设覆盖（`/prompt` 写入；null 表示清除回退默认配置） */
-  prompt?: string | null;
-  /** 可选：该会话专属的意图门禁覆盖（`/gate` 写入；null 表示清除回退默认配置） */
-  gate?: "auto" | "off" | "strict" | null;
-  /** 可选：该会话专属的思考级别覆盖（`/think -s` 写入，按模型 ID 映射；null 表示清除该模型覆盖） */
-  reasoning?: Record<string, string | null>;
-}
-
-export interface SessionMessageNode {
-  type: "message";
-  id: string;
-  parentId: string | null;
-  createdAt: string;
-  message: Message;
-  /** 可选：该节点落盘时最近一步 API 真实回传的窗口占用 Token（prompt+completion），供 /resume /checkout 精准还原 */
-  windowTokens?: number;
-}
-
-export interface SessionBranchLabelRecord {
-  type: "branch_label";
-  nodeId: string;
-  label: string;
-  createdAt: string;
-}
-
-/**
- * 无损压缩边界节点（append-only）：
- * 挂在当前 HEAD 下并推进 HEAD，不删除任何更早历史节点。
- * 回溯活跃分支时遇到该节点即停止向上遍历，改用 summary + keptMessages 组装轻量上下文。
- */
-export interface SessionCompactionNode {
-  type: "compaction";
-  id: string;
-  parentId: string | null;
-  createdAt: string;
-  summary: string;
-  compactedCount: number;
-  keptMessages: Message[];
-}
-
-export interface SessionHeadUpdateRecord {
-  type: "head_update";
-  headId: string | null;
-  createdAt: string;
-}
-
-export type SessionTreeNode = SessionMessageNode | SessionCompactionNode;
-
-export type SessionRecord =
-  | SessionMetaRecord
-  | SessionMessageNode
-  | SessionCompactionNode
-  | SessionBranchLabelRecord
-  | SessionHeadUpdateRecord;
-
-export interface SessionSummary {
-  sessionId: string;
-  filePath: string;
-  createdAt: string;
-  /** 文件最后活跃时间（ms），用于排序与 3 天过期清理 */
-  updatedAt: number;
-  title: string;
-  nodeCount: number;
-  branchCount: number;
-}
-
-function shortId(): string {
-  return randomBytes(4).toString("hex");
-}
-
-function makeSessionId(): string {
-  const now = new Date();
-  const pad = (n: number) => String(n).padStart(2, "0");
-  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-  return `${stamp}-${randomBytes(2).toString("hex")}`;
-}
-
-export interface SessionSearchHit {
-  summary: SessionSummary;
-  matchCount: number;
-  snippet: string;
-}
-
-interface CachedSessionSummaryEntry {
-  mtimeMs: number;
-  size: number;
-  summary: SessionSummary | null;
-}
-
-const MAX_SESSION_SUMMARY_CACHE = 512;
-const sessionSummaryCache = new Map<string, CachedSessionSummaryEntry>();
-
-function parseSessionSummaryFromLines(
-  filePath: string,
-  mtimeMs: number,
-  lines: string[],
-): SessionSummary | null {
-  let sessionId = "";
-  let createdAt = "";
-  let title = "";
-  const nodeIds = new Set<string>();
-  const parentIds = new Set<string>();
-
-  for (const line of lines) {
-    if (!line.trim()) continue;
-    let rec: Record<string, unknown>;
-    try {
-      rec = JSON.parse(line) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-    if (!rec || typeof rec !== "object") continue;
-    const type = rec.type;
-    if (type === "session_meta") {
-      if (!sessionId && typeof rec.sessionId === "string") {
-        sessionId = rec.sessionId;
-        createdAt = typeof rec.createdAt === "string" ? rec.createdAt : "";
-      }
-      if (typeof rec.title === "string" && rec.title.trim()) {
-        title = rec.title.trim();
-      }
-      continue;
-    }
-    if ((type === "message" || type === "compaction") && typeof rec.id === "string") {
-      nodeIds.add(rec.id);
-      if (typeof rec.parentId === "string" && rec.parentId) {
-        parentIds.add(rec.parentId);
-      }
-    }
-  }
-
-  if (!sessionId || nodeIds.size === 0) return null;
-  let leafCount = 0;
-  for (const id of nodeIds) {
-    if (!parentIds.has(id)) leafCount++;
-  }
-
-  return {
-    sessionId,
-    filePath,
-    createdAt,
-    updatedAt: mtimeMs,
-    title: title || "(未命名会话)",
-    nodeCount: nodeIds.size,
-    branchCount: leafCount,
-  };
-}
-
-function getOrLoadSessionSummary(
-  filePath: string,
-  st: ReturnType<typeof statSync>,
-): SessionSummary | null {
-  const cached = sessionSummaryCache.get(filePath);
-  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-    sessionSummaryCache.delete(filePath);
-    sessionSummaryCache.set(filePath, cached);
-    return cached.summary;
-  }
-
-  const raw = readFileSync(filePath, "utf-8");
-  const summary = parseSessionSummaryFromLines(
-    filePath,
-    st.mtimeMs,
-    raw.split(/\r?\n/),
-  );
-  if (sessionSummaryCache.size >= MAX_SESSION_SUMMARY_CACHE) {
-    const oldestKey = sessionSummaryCache.keys().next().value;
-    if (oldestKey !== undefined) sessionSummaryCache.delete(oldestKey);
-  }
-  sessionSummaryCache.set(filePath, {
-    mtimeMs: st.mtimeMs,
-    size: st.size,
-    summary,
-  });
-  return summary;
-}
+export type {
+  SessionBranchLabelRecord,
+  SessionCompactionNode,
+  SessionHeadUpdateRecord,
+  SessionMessageNode,
+  SessionMetaRecord,
+  SessionRecord,
+  SessionSearchHit,
+  SessionSummary,
+  SessionTreeNode,
+};
 
 export class SessionTree {
   public readonly sessionId: string;
@@ -972,57 +802,15 @@ export class SessionTree {
     return out;
   }
 
-  /**
-   * 将当前活跃分支导出为可读 Markdown 文档（跳过 system prompt，保留完整问答与工具摘要）
-   */
   exportBranchMarkdown(userName = "you"): string {
-    const displayUser = userName.trim() || "you";
-    const active = this.getActiveMessages("");
-    const header = [
-      `# ${this.title || `ForkAgent 会话 ${this.sessionId}`}`,
-      "",
-      `- **Session ID**: \`${this.sessionId}\``,
-      `- **HEAD**: \`${this.headId ?? "root"}\``,
-      `- **工作目录**: \`${this.cwd}\``,
-      `- **导出时间**: ${new Date().toISOString()}`,
-      "",
-      "---",
-      "",
-    ];
-
-    const body: string[] = [];
-    for (const m of active) {
-      if (m.role === "system") continue;
-      if (m.role === "user") {
-        body.push(`## 👤 ${displayUser}`, "", m.content.trim(), "");
-      } else if (m.role === "assistant") {
-        body.push("## ✦ ForkAgent", "");
-        if (m.content.trim()) {
-          body.push(m.content.trim(), "");
-        }
-        if (m.toolCalls && m.toolCalls.length > 0) {
-          const calls = m.toolCalls.map((c) => `\`${c.name}\``).join(", ");
-          body.push(`> ⚙ 调用工具: ${calls}`, "");
-        }
-      } else if (m.role === "tool") {
-        const preview = m.content.trim().slice(0, 600);
-        body.push(
-          `<details><summary>工具结果: ${m.name}</summary>`,
-          "",
-          "```text",
-          preview + (m.content.trim().length > 600 ? "\n...(已截断)" : ""),
-          "```",
-          "",
-          "</details>",
-          "",
-        );
-      }
-    }
-
-    if (body.length === 0) {
-      body.push("*(当前分支暂无对话内容)*", "");
-    }
-    return [...header, ...body].join("\n");
+    return formatBranchMarkdown({
+      sessionId: this.sessionId,
+      title: this.title,
+      headId: this.headId,
+      cwd: this.cwd,
+      activeMessages: this.getActiveMessages(""),
+      userName,
+    });
   }
 
   getNodeCount(): number {
@@ -1043,62 +831,12 @@ export class SessionTree {
     return leaves;
   }
 
-  /**
-   * 可视化打印当前会话的完整树形结构（类似 git log --graph --oneline）
-   */
   renderTree(): string {
-    const roots = this.children.get(null) ?? [];
-    if (roots.length === 0) {
-      return "(当前会话暂无消息节点)";
-    }
-
-    const lines: string[] = [];
-
-    const visit = (nodeId: string, prefix: string, isLast: boolean, isRoot: boolean) => {
-      const node = this.nodes.get(nodeId);
-      if (!node) return;
-
-      const connector = isRoot ? "" : isLast ? "└─ " : "├─ ";
-      const headMark = node.id === this.headId ? " *HEAD*" : "";
-      const tagList = this.labels.get(node.id);
-      const tagText =
-        tagList && tagList.length > 0 ? ` [${tagList.join(", ")}]` : "";
-      const summary = summarizeNode(node);
-
-      lines.push(
-        `${prefix}${connector}[${node.id}]${headMark}${tagText} ${summary}`,
-      );
-
-      const kids = this.children.get(node.id) ?? [];
-      const childPrefix = isRoot ? "" : prefix + (isLast ? "   " : "│  ");
-      kids.forEach((kidId, idx) => {
-        visit(kidId, childPrefix, idx === kids.length - 1, false);
-      });
-    };
-
-    roots.forEach((rootId, idx) => {
-      visit(rootId, "", idx === roots.length - 1, true);
+    return renderSessionTreeAscii({
+      nodes: this.nodes,
+      children: this.children,
+      labels: this.labels,
+      headId: this.headId,
     });
-
-    return lines.join("\n");
   }
-}
-
-function summarizeNode(node: SessionTreeNode): string {
-  if (node.type === "compaction") {
-    const preview = node.summary.replace(/\s+/g, " ").trim().slice(0, 42);
-    return `🗜️ compaction(-${node.compactedCount} msgs, keep=${node.keptMessages.length}): ${preview}`;
-  }
-  const msg = node.message;
-  if (msg.role === "assistant" && msg.toolCalls && msg.toolCalls.length > 0) {
-    const calls = msg.toolCalls.map((c) => c.name).join(",");
-    const text = msg.content.replace(/\s+/g, " ").trim().slice(0, 30);
-    return `assistant(calls:${calls})${text ? `: ${text}` : ""}`;
-  }
-  if (msg.role === "tool") {
-    const preview = msg.content.replace(/\s+/g, " ").trim().slice(0, 42);
-    return `tool(${msg.name}): ${preview}`;
-  }
-  const preview = msg.content.replace(/\s+/g, " ").trim().slice(0, 50);
-  return `${msg.role}: ${preview}`;
 }
