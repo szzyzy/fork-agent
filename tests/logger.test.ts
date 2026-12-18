@@ -1,14 +1,17 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "../src/cli/args.ts";
 import {
   configureLogger,
   createLogger,
+  formatLocalDate,
+  getDailyLogDir,
   getLoggerDir,
   getLoggerLevel,
   parseLogLevel,
+  pruneExpiredLogDirs,
   redactLogText,
   resetLoggerConfig,
   type LogRecord,
@@ -133,7 +136,9 @@ describe("统一零依赖日志内核 (src/logger.ts)", () => {
 
     expect(getLoggerDir()).toBe(targetDir);
     expect(process.env.FORKAGENT_LOG_DIR).toBe(targetDir);
-    expect(existsSync(targetDir)).toBe(true);
+    const dayDir = getDailyLogDir(targetDir)!;
+    expect(dayDir).toBe(join(targetDir, formatLocalDate()));
+    expect(existsSync(dayDir)).toBe(true);
 
     const agentLog = createLogger("agent:loop");
     const coderLog = createLogger("subagent:coder:run_1");
@@ -147,23 +152,23 @@ describe("统一零依赖日志内核 (src/logger.ts)", () => {
     // stderr 仅收到 warn，未刷出 info
     expect(stderrRecords.map((r) => r.msg)).toEqual(["subagent_done"]);
 
-    const agentLines = readFileSync(join(targetDir, "agent.jsonl"), "utf-8")
+    const agentLines = readFileSync(join(dayDir, "agent.jsonl"), "utf-8")
       .trim()
       .split("\n")
       .map((l) => JSON.parse(l) as LogRecord);
-    const subLines = readFileSync(join(targetDir, "subagent.jsonl"), "utf-8")
+    const subLines = readFileSync(join(dayDir, "subagent.jsonl"), "utf-8")
       .trim()
       .split("\n")
       .map((l) => JSON.parse(l) as LogRecord);
-    const coderLines = readFileSync(join(targetDir, "sub_coder-run_1.jsonl"), "utf-8")
+    const coderLines = readFileSync(join(dayDir, "sub_coder-run_1.jsonl"), "utf-8")
       .trim()
       .split("\n")
       .map((l) => JSON.parse(l) as LogRecord);
-    const reviewerLines = readFileSync(join(targetDir, "sub_reviewer-run_2.jsonl"), "utf-8")
+    const reviewerLines = readFileSync(join(dayDir, "sub_reviewer-run_2.jsonl"), "utf-8")
       .trim()
       .split("\n")
       .map((l) => JSON.parse(l) as LogRecord);
-    const allLines = readFileSync(join(targetDir, "forkagent.jsonl"), "utf-8")
+    const allLines = readFileSync(join(dayDir, "forkagent.jsonl"), "utf-8")
       .trim()
       .split("\n")
       .map((l) => JSON.parse(l) as LogRecord);
@@ -173,5 +178,22 @@ describe("统一零依赖日志内核 (src/logger.ts)", () => {
     expect(coderLines.map((r) => r.msg)).toEqual(["subagent_start", "step_tools"]);
     expect(reviewerLines.map((r) => r.msg)).toEqual(["subagent_done"]);
     expect(allLines.map((r) => r.msg)).toEqual(["turn_start", "subagent_start", "step_tools", "subagent_done"]);
+  });
+
+  test("按天保留 7 天并自动清理过期日期目录，不误删非日期目录", () => {
+    const dir = mkdtempSync(join(tmpdir(), "forkagent-logprune-"));
+    tempDirs.push(dir);
+    const now = new Date(2026, 11, 18, 9, 30, 0); // 2026-12-18
+    for (const name of ["2026-12-09", "2026-12-11", "2026-12-12", "2026-12-18", "keep-custom"]) {
+      mkdirSync(join(dir, name), { recursive: true });
+    }
+
+    const removed = pruneExpiredLogDirs(dir, 7, now);
+    expect(removed.sort()).toEqual(["2026-12-09", "2026-12-11"]);
+    expect(existsSync(join(dir, "2026-12-09"))).toBe(false);
+    expect(existsSync(join(dir, "2026-12-11"))).toBe(false);
+    expect(existsSync(join(dir, "2026-12-12"))).toBe(true);
+    expect(existsSync(join(dir, "2026-12-18"))).toBe(true);
+    expect(existsSync(join(dir, "keep-custom"))).toBe(true);
   });
 });

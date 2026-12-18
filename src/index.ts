@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import {
   classifyErrorByRules,
   formatErrorDiagnosisLines,
@@ -9,7 +9,7 @@ import { bootstrapRuntime, dispatchRunMode } from "./cli/bootstrap.ts";
 import { dispatchEarlyCommand } from "./cli/entry-commands.ts";
 import { loadTheme, NO_THEME_NAME, setActiveTheme } from "./cli/theme.ts";
 import { loadConfig } from "./config.ts";
-import { configureLogger, createLogger, getLoggerDir } from "./logger.ts";
+import { configureLogger, createLogger, getDailyLogDir, getLoggerDir } from "./logger.ts";
 
 const log = createLogger("cli");
 
@@ -35,12 +35,17 @@ async function main(): Promise<void> {
     configPath: args.configPath,
   });
 
+  // 默认按天落盘至 <cwd>/.forkagent/logs/YYYY-MM-DD/ 并自动清理 7 天前过期日志
+  if (!getLoggerDir()) {
+    configureLogger({ logDir: join(config.cwd, ".forkagent", "logs") });
+  }
+
   if (getLoggerDir()) {
     log.info("cli_start", {
       pid: process.pid,
       cwd: config.cwd,
       model: config.model,
-      logDir: getLoggerDir(),
+      logDir: getDailyLogDir(),
       mode: args.rpcMode ? "rpc" : args.serveMode ? "serve" : args.printPrompt !== null ? "print" : args.goalPrompt !== null ? "goal" : "repl",
     });
   }

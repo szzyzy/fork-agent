@@ -9,7 +9,15 @@
  * 5. 零向上依赖：位于 src/ 根层，供 llm/、tools/、session/、snapshot/、agent/、plugin/、cli/、rpc/ 无环复用。
  */
 
-import { appendFileSync, existsSync, mkdirSync, renameSync, statSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { redactText, redactValueRecursive } from "./security/redactor.ts";
 
@@ -29,8 +37,10 @@ export interface LoggerConfig {
   level?: LogLevel;
   /** 可选 JSONL 文件落盘路径（也支持环境变量 FORKAGENT_LOG_FILE） */
   filePath?: string | null;
-  /** 可选日志目录（CLI --log=<dir> 或 FORKAGENT_LOG_DIR）：自动分流写入 agent.jsonl / subagent.jsonl 与统一时间线 forkagent.jsonl */
+  /** 可选日志目录（CLI --log=<dir> 或 FORKAGENT_LOG_DIR，默认 .forkagent/logs）：按天建 YYYY-MM-DD 子目录并分流写入 */
   logDir?: string | null;
+  /** 按天日志保留天数（默认 7 天，过期自动清理；也支持环境变量 FORKAGENT_LOG_RETENTION_DAYS） */
+  retentionDays?: number;
   /** 可选文件落盘最低级别（启用 logDir 且未显式指定时默认 info，避免污染 stderr 的同时完整记录运行轨迹） */
   fileLevel?: LogLevel | null;
   /** 单日志文件最大字节数，超过后自动轮转为 .1（默认 5MB） */
@@ -65,6 +75,48 @@ const LEVEL_COLOR: Record<Exclude<LogLevel, "silent">, string> = {
 
 const ANSI_RESET = "\x1b[0m";
 const DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024;
+export const DEFAULT_LOG_RETENTION_DAYS = 7;
+const DATE_DIR_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export function formatLocalDate(now: Date = new Date()): string {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function parseRetentionDays(raw: string | undefined): number {
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 && n <= 365 ? n : DEFAULT_LOG_RETENTION_DAYS;
+}
+
+/**
+ * 清理 logDir 下超过保留天数的 YYYY-MM-DD 日期日志目录（保留含今天在内的最近 retentionDays 天），
+ * 绝不误删非日期命名的文件或目录。返回已删除的目录名列表。
+ */
+export function pruneExpiredLogDirs(
+  logDir: string,
+  retentionDays: number = DEFAULT_LOG_RETENTION_DAYS,
+  now: Date = new Date(),
+): string[] {
+  if (!logDir || !existsSync(logDir)) return [];
+  const keepDays = Math.max(1, Math.floor(retentionDays));
+  const cutoffDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (keepDays - 1));
+  const cutoffStr = formatLocalDate(cutoffDate);
+  const removed: string[] = [];
+  try {
+    for (const entry of readdirSync(logDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !DATE_DIR_RE.test(entry.name)) continue;
+      if (entry.name < cutoffStr) {
+        rmSync(join(logDir, entry.name), { recursive: true, force: true });
+        removed.push(entry.name);
+      }
+    }
+  } catch {
+    // 清理异常不影响主流程
+  }
+  return removed;
+}
 
 export function parseLogLevel(raw: string | undefined, fallback: LogLevel = "warn"): LogLevel {
   const norm = raw?.trim().toLowerCase();
@@ -95,6 +147,8 @@ interface InternalLoggerState {
   level: LogLevel;
   filePath: string | null;
   logDir: string | null;
+  retentionDays: number;
+  lastPrunedKey: string | null;
   fileLevel: LogLevel | null;
   maxFileBytes: number;
   sink: LogSink | null;
@@ -139,23 +193,39 @@ const state: InternalLoggerState = {
   level: parseLogLevel(process.env.FORKAGENT_LOG_LEVEL, "warn"),
   filePath: process.env.FORKAGENT_LOG_FILE?.trim() || null,
   logDir: resolveOptionalDir(process.env.FORKAGENT_LOG_DIR),
+  retentionDays: parseRetentionDays(process.env.FORKAGENT_LOG_RETENTION_DAYS),
+  lastPrunedKey: null,
   fileLevel: null,
   maxFileBytes: DEFAULT_MAX_FILE_BYTES,
   sink: null,
   color: undefined,
 };
 
+function ensurePrunedForToday(dir: string, today: string): void {
+  const key = `${dir}|${today}|${state.retentionDays}`;
+  if (state.lastPrunedKey === key) return;
+  state.lastPrunedKey = key;
+  pruneExpiredLogDirs(dir, state.retentionDays);
+}
+
 export function configureLogger(cfg: LoggerConfig): void {
   if (cfg.level !== undefined) state.level = cfg.level;
   if (cfg.filePath !== undefined) state.filePath = cfg.filePath?.trim() || null;
+  if (cfg.retentionDays !== undefined && Number.isInteger(cfg.retentionDays) && cfg.retentionDays >= 1) {
+    state.retentionDays = cfg.retentionDays;
+    state.lastPrunedKey = null;
+  }
   if (cfg.logDir !== undefined) {
     state.logDir = resolveOptionalDir(cfg.logDir);
+    state.lastPrunedKey = null;
     if (state.logDir) {
+      const today = formatLocalDate();
       try {
-        mkdirSync(state.logDir, { recursive: true });
+        mkdirSync(join(state.logDir, today), { recursive: true });
       } catch {
         // 忽略目录预创建失败，后续落盘时仍会安全兜底
       }
+      ensurePrunedForToday(state.logDir, today);
       process.env.FORKAGENT_LOG_DIR = state.logDir;
     } else {
       delete process.env.FORKAGENT_LOG_DIR;
@@ -177,6 +247,10 @@ export function getLoggerDir(): string | null {
   return state.logDir;
 }
 
+export function getDailyLogDir(baseDir: string | null = state.logDir, now: Date = new Date()): string | null {
+  return baseDir ? join(baseDir, formatLocalDate(now)) : null;
+}
+
 export function getLoggerFilePath(): string | null {
   return state.filePath;
 }
@@ -185,6 +259,8 @@ export function resetLoggerConfig(): void {
   state.level = parseLogLevel(process.env.FORKAGENT_LOG_LEVEL, "warn");
   state.filePath = process.env.FORKAGENT_LOG_FILE?.trim() || null;
   state.logDir = resolveOptionalDir(process.env.FORKAGENT_LOG_DIR);
+  state.retentionDays = parseRetentionDays(process.env.FORKAGENT_LOG_RETENTION_DAYS);
+  state.lastPrunedKey = null;
   state.fileLevel = null;
   state.maxFileBytes = DEFAULT_MAX_FILE_BYTES;
   state.sink = null;
@@ -213,13 +289,16 @@ function writeToFileSink(record: LogRecord): void {
     appendJsonlFile(state.filePath, line);
   }
   if (state.logDir) {
+    const today = formatLocalDate();
+    ensurePrunedForToday(state.logDir, today);
+    const dayDir = join(state.logDir, today);
     const channel = isSubagentScope(record.scope) ? "subagent.jsonl" : "agent.jsonl";
-    appendJsonlFile(join(state.logDir, channel), line);
+    appendJsonlFile(join(dayDir, channel), line);
     const subSlug = extractSubagentLogSlug(record.scope);
     if (subSlug) {
-      appendJsonlFile(join(state.logDir, `sub_${subSlug}.jsonl`), line);
+      appendJsonlFile(join(dayDir, `sub_${subSlug}.jsonl`), line);
     }
-    appendJsonlFile(join(state.logDir, "forkagent.jsonl"), line);
+    appendJsonlFile(join(dayDir, "forkagent.jsonl"), line);
   }
 }
 

@@ -380,7 +380,7 @@ export function printUsage(): void {
   bun run src/index.ts --upgrade [cmd]   检查或升级 ForkAgent（check / apply / rollback，脏工作区可加 --stash）
   bun run src/index.ts -v / --version    查看当前版本号、Git 提交与 Bun 运行时信息
   bun run src/index.ts -c <path>         指定自定义 YAML 配置文件路径
-  bun run src/index.ts --log=<dir>       将 CLI（主 Agent + Subagent）全部结构化 JSONL 日志写入指定目录（兼容 --log <dir>）
+  bun run src/index.ts --log=<dir>       指定按天日志根目录（默认 .forkagent/logs，保留 7 天自动清理，兼容 --log <dir>）
   bun run src/index.ts --log-level <lv>  指定日志级别（debug / info / warn / error / silent，兼容 --log-level=<lv>）
   bun run src/index.ts -m <model>        临时覆盖大脑模型（如 auto/glm-5.4）
   bun run src/index.ts --fast-model <m>  临时覆盖小脑模型（如 auto/deepseek-v4.1-flash）
