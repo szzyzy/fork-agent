@@ -116,3 +116,81 @@ export interface ParsedSlashInput {
   rest: string[];
   arg: string;
 }
+
+export type SlashCommandAction = (
+  parsed: ParsedSlashInput,
+  ctx: SlashCommandContext,
+) => Promise<boolean> | boolean;
+
+export type SlashMiddleware = (
+  parsed: ParsedSlashInput,
+  ctx: SlashCommandContext,
+  next: () => Promise<boolean>,
+) => Promise<boolean>;
+
+/**
+ * 可插拔斜杠命令注册表（Command Registry + Middleware）
+ * 新增命令或别名只需 register(cmds, action)，无需修改巨型 switch/if 分发器。
+ */
+export class SlashHandlerRegistry {
+  private readonly handlers = new Map<string, SlashCommandAction>();
+  private readonly middlewares: SlashMiddleware[] = [];
+
+  register(
+    commands: string | readonly string[],
+    action: SlashCommandAction,
+  ): () => void {
+    const keys = (Array.isArray(commands) ? commands : [commands])
+      .map((c) => c.trim().toLowerCase())
+      .filter(Boolean);
+    for (const k of keys) {
+      this.handlers.set(k, action);
+    }
+    return () => {
+      for (const k of keys) {
+        if (this.handlers.get(k) === action) {
+          this.handlers.delete(k);
+        }
+      }
+    };
+  }
+
+  use(middleware: SlashMiddleware): () => void {
+    this.middlewares.push(middleware);
+    return () => {
+      const idx = this.middlewares.indexOf(middleware);
+      if (idx !== -1) this.middlewares.splice(idx, 1);
+    };
+  }
+
+  has(cmd: string): boolean {
+    return this.handlers.has(cmd.trim().toLowerCase());
+  }
+
+  list(): string[] {
+    return [...this.handlers.keys()].sort();
+  }
+
+  async dispatch(
+    parsed: ParsedSlashInput,
+    ctx: SlashCommandContext,
+  ): Promise<boolean | null> {
+    const key = parsed.cmd?.trim().toLowerCase();
+    if (!key) return null;
+    const action = this.handlers.get(key);
+    if (!action) return null;
+
+    const chain = [...this.middlewares];
+    let index = -1;
+    const invoke = async (i: number): Promise<boolean> => {
+      if (i <= index) {
+        throw new Error("Slash middleware called next() multiple times");
+      }
+      index = i;
+      const mw = chain[i];
+      if (!mw) return await action(parsed, ctx);
+      return await mw(parsed, ctx, () => invoke(i + 1));
+    };
+    return invoke(0);
+  }
+}

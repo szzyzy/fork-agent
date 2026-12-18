@@ -50,26 +50,22 @@ import {
   rollbackUpgrade,
 } from "../updater.ts";
 import { handleConfigSecuritySlashCommand } from "./config-security.ts";
-import type { ParsedSlashInput, SlashCommandContext } from "./types.ts";
+import {
+  SlashHandlerRegistry,
+  type ParsedSlashInput,
+  type SlashCommandContext,
+} from "./types.ts";
 
-/**
- * 模型、提供商、主题、角色、权限模式、意图门禁、调试与自升级相关斜杠命令；未命中返回 null。
- */
-export async function handleConfigSlashCommand(
-  parsed: ParsedSlashInput,
-  ctx: SlashCommandContext,
-): Promise<boolean | null> {
-  const securityHandled = handleConfigSecuritySlashCommand(parsed, ctx);
-  if (securityHandled !== null) return securityHandled;
+export { SlashHandlerRegistry };
 
-  const { cmd, rest, arg } = parsed;
-  const session = ctx.getSession();
-  void session;
+function createDefaultConfigSlashRegistry(): SlashHandlerRegistry {
+  const registry = new SlashHandlerRegistry();
 
-  switch (cmd) {
-    case "/models":
-    case "/model":
-    case "/fast-model": {
+  registry.register(["/dlp", "/guard", "/permissions"], (parsed, ctx) => {
+    return handleConfigSecuritySlashCommand(parsed, ctx) ?? false;
+  });
+
+  registry.register(["/models", "/model", "/fast-model"], async ({ cmd, arg }, ctx) => {
       const isFast = cmd === "/fast-model";
       const roleLabel = isFast ? "小脑模型" : "大脑模型";
       const currentVal = isFast ? ctx.getFastModel() : ctx.getModel();
@@ -226,10 +222,9 @@ export async function handleConfigSlashCommand(
         },
       });
       return false;
-    }
+  });
 
-    case "/prompts":
-    case "/prompt": {
+  registry.register(["/prompts", "/prompt"], async ({ cmd, arg }, ctx) => {
       const cfg = ctx.getConfig();
       const profiles = listPromptProfiles(cfg.cwd);
       await runCommandSelector({
@@ -256,10 +251,9 @@ export async function handleConfigSlashCommand(
         },
       });
       return false;
-    }
+  });
 
-    case "/themes":
-    case "/theme": {
+  registry.register(["/themes", "/theme"], async ({ cmd, arg }, ctx) => {
       const cfg = ctx.getConfig();
       const themes = listThemes(cfg.cwd);
       const isPlain = cfg.themeName === "none";
@@ -287,11 +281,9 @@ export async function handleConfigSlashCommand(
         },
       });
       return false;
-    }
+  });
 
-    case "/name":
-    case "/user":
-    case "/whoami": {
+  registry.register(["/name", "/user", "/whoami"], ({ arg }, ctx) => {
       const cfg = ctx.getConfig();
       if (!arg) {
         console.log(
@@ -304,9 +296,9 @@ export async function handleConfigSlashCommand(
         `${ANSI.green}✓ 已切换并全局记住你的称呼为 [${nextName}]${ANSI.reset} ${ANSI.dim}(已写入 ${getDefaultPreferencesPath()}，所有项目与历史/新建会话自动生效)${ANSI.reset}\n`,
       );
       return false;
-    }
+  });
 
-    case "/init": {
+  registry.register("/init", async (_parsed, ctx) => {
       const res = await runInitWizard({ cwd: ctx.getConfig().cwd });
       if (res.saved) {
         ctx.refreshConfigNow();
@@ -315,10 +307,9 @@ export async function handleConfigSlashCommand(
         );
       }
       return false;
-    }
+  });
 
-    case "/provider":
-    case "/providers": {
+  registry.register(["/provider", "/providers"], async ({ arg }, ctx) => {
       const cfg = ctx.getConfig();
       const providerFile = getGlobalProviderConfigPath();
       const parts = arg.trim().split(/\s+/).filter(Boolean);
@@ -468,9 +459,9 @@ export async function handleConfigSlashCommand(
         `${ANSI.dim}  管理命令: /provider add | /provider use <名> | /provider rm <名> | /provider protocols${ANSI.reset}\n`,
       );
       return false;
-    }
+  });
 
-    case "/doctor": {
+  registry.register("/doctor", async (_parsed, ctx) => {
       const fastHealth = getFastModelHealthTracker(ctx.getClient())?.getSnapshot();
       const cerebellumSnap = ctx.plugins
         .getService<CerebellumHub>("cerebellum")
@@ -483,10 +474,11 @@ export async function handleConfigSlashCommand(
       });
       console.log(formatDoctorReport(report));
       return false;
-    }
+  });
 
-    case "/config": {
+  registry.register("/config", (_parsed, ctx) => {
       const cfg = ctx.getConfig();
+      const session = ctx.getSession();
       const fastHealth: FastModelHealthSnapshot | undefined =
         getFastModelHealthTracker(ctx.getClient())?.getSnapshot();
       const files =
@@ -585,10 +577,9 @@ export async function handleConfigSlashCommand(
         ].join("\n"),
       );
       return false;
-    }
+  });
 
-    case "/upgrade":
-    case "/update": {
+  registry.register(["/upgrade", "/update"], async ({ rest }, ctx) => {
       const sub = (rest[0] ?? "check").toLowerCase();
       const autoStash = rest.includes("--stash");
       const githubRepo = ctx.getConfig().updateGithubRepo;
@@ -642,10 +633,11 @@ export async function handleConfigSlashCommand(
         );
       }
       return false;
-    }
+  });
 
-    case "/gate": {
+  registry.register("/gate", ({ arg }, ctx) => {
       const cfg = ctx.getConfig();
+      const session = ctx.getSession();
       const sub = arg.trim().toLowerCase();
       const modeDesc: Record<"auto" | "off" | "strict", string> = {
         auto: "智能分档（明确直放 / 模糊 1 题澄清 / 高模糊或高风险建议 /grill-me）",
@@ -689,10 +681,9 @@ export async function handleConfigSlashCommand(
         `${ANSI.yellow}未知参数 "${arg}"，可选：status | on | off | strict${ANSI.reset}\n`,
       );
       return false;
-    }
+  });
 
-    case "/think":
-    case "/reasoning": {
+  registry.register(["/think", "/reasoning"], async ({ rest }, ctx) => {
       const curModel = ctx.getModel();
       const cur = ctx.getReasoningEffort();
       const supportedLevels = ctx.getModelReasoningLevels(curModel);
@@ -756,9 +747,9 @@ export async function handleConfigSlashCommand(
         },
       });
       return false;
-    }
+  });
 
-    case "/mode": {
+  registry.register("/mode", async ({ arg }, ctx) => {
       const cur = ctx.getPermissionMode();
       await runCommandSelector({
         title: `选择权限模式（当前: ${cur}）`,
@@ -789,9 +780,9 @@ export async function handleConfigSlashCommand(
         },
       });
       return false;
-    }
+  });
 
-    case "/debug": {
+  registry.register("/debug", ({ arg }, ctx) => {
       const next =
         arg === "on"
           ? true
@@ -805,9 +796,19 @@ export async function handleConfigSlashCommand(
           : `${ANSI.green}已关闭单步调试模式，恢复自动连续执行。${ANSI.reset}\n`,
       );
       return false;
-    }
+  });
 
-    default:
-      return null;
-  }
+  return registry;
+}
+
+export const defaultConfigSlashRegistry = createDefaultConfigSlashRegistry();
+
+/**
+ * 模型、提供商、主题、角色、权限模式、意图门禁、调试与自升级相关斜杠命令；未命中返回 null。
+ */
+export function handleConfigSlashCommand(
+  parsed: ParsedSlashInput,
+  ctx: SlashCommandContext,
+): Promise<boolean | null> {
+  return defaultConfigSlashRegistry.dispatch(parsed, ctx);
 }

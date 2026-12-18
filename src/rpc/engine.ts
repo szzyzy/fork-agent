@@ -50,9 +50,25 @@ import { SnapshotManager } from "../snapshot/manager.ts";
 import type { SubagentManager } from "../subagent/runner.ts";
 import type { ToolRegistry } from "../tools/types.ts";
 import {
+  createRpcAuditMiddleware,
   createRpcMethodHandlers,
+  RpcMethodNotFoundError,
+  RpcMethodRegistry,
+  type RpcAuditRecord,
+  type RpcDispatchContext,
   type RpcMethodHandler,
+  type RpcMiddleware,
 } from "./engine-methods.ts";
+
+export {
+  createRpcAuditMiddleware,
+  RpcMethodNotFoundError,
+  RpcMethodRegistry,
+  type RpcAuditRecord,
+  type RpcDispatchContext,
+  type RpcMethodHandler,
+  type RpcMiddleware,
+};
 
 export interface JsonRpcRequest {
   jsonrpc?: string;
@@ -136,7 +152,7 @@ export class RpcEngine {
   private readonly runtime: AgentRuntime;
   private readonly patterns: PatternRegistry;
   private readonly snapshots: SnapshotManager;
-  private readonly methodHandlers: Record<string, RpcMethodHandler>;
+  private readonly registry = new RpcMethodRegistry();
 
   constructor(private readonly opts: RpcEngineOptions) {
     this.session =
@@ -203,7 +219,31 @@ export class RpcEngine {
       this.refreshUserProfileInSystemPrompt();
     });
     this.applySessionOverrides();
-    this.methodHandlers = this.buildMethodHandlers();
+    this.registry.registerMany(this.buildMethodHandlers());
+  }
+
+  /** 动态注册 RPC 方法（支持插件或宿主按需扩展，返回反注册 disposer） */
+  registerMethod(
+    method: string,
+    handler: RpcMethodHandler,
+    opts?: { override?: boolean },
+  ): () => void {
+    return this.registry.register(method, handler, opts);
+  }
+
+  /** 反注册指定 RPC 方法 */
+  unregisterMethod(method: string): boolean {
+    return this.registry.unregister(method);
+  }
+
+  /** 列出当前所有已注册 RPC 方法名 */
+  listMethods(): string[] {
+    return this.registry.list();
+  }
+
+  /** 挂载洋葱模型 RPC 中间件（统一鉴权、参数校验、审计埋点、限流等） */
+  use(middleware: RpcMiddleware): () => void {
+    return this.registry.use(middleware);
   }
 
   private refreshUserProfileInSystemPrompt(): void {
@@ -572,22 +612,27 @@ export class RpcEngine {
   ): Promise<JsonRpcResponse> {
     const id = req.id ?? null;
     const params = req.params ?? {};
-    const handler = this.methodHandlers[req.method];
-    if (!handler) {
-      return {
-        jsonrpc: "2.0",
-        id,
-        error: {
-          code: -32601,
-          message: `Method not found: ${req.method}`,
-        },
-      };
-    }
 
     try {
-      const result = await handler(params, { id, onEvent });
+      const result = await this.registry.execute({
+        id,
+        method: req.method,
+        params,
+        onEvent,
+        meta: {},
+      });
       return { jsonrpc: "2.0", id, result };
     } catch (err) {
+      if (err instanceof RpcMethodNotFoundError) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: {
+            code: -32601,
+            message: err.message,
+          },
+        };
+      }
       const { diagnosis } = classifyErrorByRules(err);
       return {
         jsonrpc: "2.0",

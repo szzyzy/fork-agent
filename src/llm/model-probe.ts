@@ -2,6 +2,7 @@ import {
   DEFAULT_PROBE_TIMEOUT_MS,
   getProbePngBase64,
   normalizeModelProfileKey,
+  ProbePipelineRegistry,
   runSingleProbeCall,
   safeParseJsonObject,
   type ModelProfile,
@@ -12,6 +13,9 @@ import {
   type ProbeDepth,
   type ProbeProgressEvent,
   type ProbeRunMode,
+  type ProbeStep,
+  type ProbeStepContext,
+  type ProbeStepOutcome,
   type RunModelProbeOptions,
   type RunModelProbeResult,
   type ToolCallingCapability,
@@ -32,6 +36,7 @@ import type {
 export {
   getProbePngBase64,
   normalizeModelProfileKey,
+  ProbePipelineRegistry,
   type ModelProfile,
   type ModelProfileL0,
   type ModelProfileL1,
@@ -40,6 +45,9 @@ export {
   type ProbeDepth,
   type ProbeProgressEvent,
   type ProbeRunMode,
+  type ProbeStep,
+  type ProbeStepContext,
+  type ProbeStepOutcome,
   type RunModelProbeOptions,
   type RunModelProbeResult,
   type ToolCallingCapability,
@@ -489,6 +497,110 @@ async function probeVision(
 }
 
 /**
+ * 构建内置 L1/L2 声明式探测管道（新增探测项只需 registry.register(step)）
+ */
+export function createDefaultProbePipelineRegistry(): ProbePipelineRegistry {
+  const registry = new ProbePipelineRegistry();
+
+  registry.register({
+    id: "toolCalling",
+    label: "工具调用能力",
+    layer: "L1",
+    async run(ctx) {
+      const res = await probeToolCalling(ctx.client, ctx.model, ctx.timeoutMs, ctx.signal);
+      ctx.l1.toolCalling = res.capability;
+      ctx.l1.returnsUsage = res.returnsUsage;
+      ctx.l1.supportsPromptCache = res.supportsPromptCache;
+      ctx.setTtftMs(res.ttftMs);
+      return { ok: res.ok, tokens: res.tokens, note: res.note, errorMessage: res.errorMessage };
+    },
+  });
+
+  registry.register({
+    id: "parallelTools",
+    label: "并发工具调用",
+    layer: "L1",
+    async run(ctx) {
+      const res = await probeParallelTools(ctx.client, ctx.model, ctx.timeoutMs, ctx.signal);
+      ctx.l1.parallelTools = res.parallel;
+      return { ok: res.ok, tokens: res.tokens, note: res.note, errorMessage: res.errorMessage };
+    },
+  });
+
+  registry.register({
+    id: "reasoning",
+    label: "深度思考与关思考开关",
+    layer: "L1",
+    async run(ctx) {
+      const res = await probeReasoning(ctx.client, ctx.model, ctx.l0, ctx.timeoutMs, ctx.signal);
+      ctx.l1.supportsReasoning = res.supportsReasoning;
+      ctx.l1.canDisableReasoning = res.canDisableReasoning;
+      ctx.l1.reasoningParamRejected = res.reasoningParamRejected;
+      return { ok: res.ok, tokens: res.tokens, note: res.note, errorMessage: res.errorMessage };
+    },
+  });
+
+  registry.register({
+    id: "strictJson",
+    label: "严格 JSON 结构化输出",
+    layer: "L1",
+    async run(ctx) {
+      const res = await probeStrictJson(ctx.client, ctx.model, ctx.timeoutMs, ctx.signal);
+      ctx.l1.strictJson = res.strictJson;
+      return { ok: res.ok, tokens: res.tokens, note: res.note, errorMessage: res.errorMessage };
+    },
+  });
+
+  registry.register({
+    id: "vision",
+    label: "多模态视觉输入",
+    layer: "L1",
+    async run(ctx) {
+      const res = await probeVision(ctx.client, ctx.model, ctx.timeoutMs, ctx.signal);
+      ctx.l1.supportsVision = res.supportsVision;
+      return { ok: res.ok, tokens: res.tokens, note: res.note, errorMessage: res.errorMessage };
+    },
+  });
+
+  registry.register({
+    id: "chatNoToolDiscipline",
+    label: "纯问答不乱调工具纪律",
+    layer: "L2",
+    async run(ctx) {
+      const res = await probeL2ToolDiscipline(ctx.client, ctx.model, ctx.timeoutMs, ctx.signal);
+      ctx.l2.chatNoToolDiscipline = res.pass;
+      return { ok: true, tokens: res.tokens, note: res.note };
+    },
+  });
+
+  registry.register({
+    id: "errorRecovery",
+    label: "工具报错恢复能力",
+    layer: "L2",
+    async run(ctx) {
+      const res = await probeL2ErrorRecovery(ctx.client, ctx.model, ctx.timeoutMs, ctx.signal);
+      ctx.l2.errorRecovery = res.pass;
+      return { ok: true, tokens: res.tokens, note: res.note };
+    },
+  });
+
+  registry.register({
+    id: "editPrecision",
+    label: "精确代码编辑定位",
+    layer: "L2",
+    async run(ctx) {
+      const res = await probeL2EditPrecision(ctx.client, ctx.model, ctx.timeoutMs, ctx.signal);
+      ctx.l2.editPrecision = res.pass;
+      return { ok: true, tokens: res.tokens, note: res.note };
+    },
+  });
+
+  return registry;
+}
+
+export const defaultProbePipelineRegistry = createDefaultProbePipelineRegistry();
+
+/**
  * 统一模型能力探测入口（零 UI 依赖，供 REPL / CLI / RPC 共用）：
  * - mode="fast": 执行 L0 元数据 + L1 硬能力并发探测；
  * - mode="deep": 执行 L0 + L1 + L2 Agent 实战行为探测；
@@ -501,6 +613,7 @@ export async function runModelProbe(
   const mode: ProbeRunMode = options.mode ?? "fast";
   const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
   const emit = options.onProgress;
+  const registry = options.registry ?? defaultProbePipelineRegistry;
   const probeNotes: Record<string, string> = {};
   let totalTokens = 0;
 
@@ -514,7 +627,7 @@ export async function runModelProbe(
     detail: l0.contextWindow ? `ctx=${Math.round(l0.contextWindow / 1000)}k` : "无额外声明",
   });
 
-  let l1: ModelProfileL1 = {
+  const l1: ModelProfileL1 = {
     toolCalling: "none",
     parallelTools: false,
     supportsReasoning: false,
@@ -525,58 +638,51 @@ export async function runModelProbe(
     returnsUsage: false,
     supportsPromptCache: false,
   };
+  const l2Draft: ModelProfileL2 = {
+    chatNoToolDiscipline: false,
+    errorRecovery: false,
+    editPrecision: false,
+  };
   let ttftMs: number | undefined;
+
+  const stepCtx: ProbeStepContext = {
+    client: options.client,
+    model: options.model,
+    l0,
+    l1,
+    l2: l2Draft,
+    timeoutMs,
+    signal: options.signal,
+    probeNotes,
+    setTtftMs: (ms) => {
+      ttftMs = ms;
+    },
+  };
+  const layerOpts = {
+    onlyIds: options.onlyProbes,
+    skipIds: options.skipProbes,
+    maxConcurrency: options.maxConcurrency,
+  };
 
   if (mode !== "deep-only") {
     emit?.({ probeId: "l1", label: "并发探测 L1 协议硬能力", layer: "L1", status: "start" });
-    const [toolRes, parallelRes, reasoningRes, jsonRes, visionRes] = await Promise.all([
-      probeToolCalling(options.client, options.model, timeoutMs, options.signal),
-      probeParallelTools(options.client, options.model, timeoutMs, options.signal),
-      probeReasoning(options.client, options.model, l0, timeoutMs, options.signal),
-      probeStrictJson(options.client, options.model, timeoutMs, options.signal),
-      probeVision(options.client, options.model, timeoutMs, options.signal),
-    ]);
-
-    const l1Results = [toolRes, parallelRes, reasoningRes, jsonRes, visionRes];
-    if (l1Results.every((r) => !r.ok)) {
+    const l1Runs = await registry.runLayer("L1", stepCtx, layerOpts);
+    if (l1Runs.length > 0 && l1Runs.every((r) => !r.outcome.ok)) {
       const sampleErr =
-        l1Results.find((r) => r.errorMessage)?.errorMessage ?? "全部探针请求失败";
+        l1Runs.find((r) => r.outcome.errorMessage)?.outcome.errorMessage ??
+        "全部探针请求失败";
       throw new Error(
         `模型探测失败（所有 L1 探针均未连通，已放弃写入档案以防误判）：${sampleErr}`,
       );
     }
-
-    totalTokens +=
-      toolRes.tokens +
-      parallelRes.tokens +
-      reasoningRes.tokens +
-      jsonRes.tokens +
-      visionRes.tokens;
-    ttftMs = toolRes.ttftMs;
-
-    l1 = {
-      toolCalling: toolRes.capability,
-      parallelTools: toolRes.capability !== "none" && parallelRes.parallel,
-      supportsReasoning: reasoningRes.supportsReasoning,
-      canDisableReasoning: reasoningRes.canDisableReasoning,
-      reasoningParamRejected: reasoningRes.reasoningParamRejected,
-      strictJson: jsonRes.strictJson,
-      supportsVision: visionRes.supportsVision,
-      returnsUsage: toolRes.returnsUsage,
-      supportsPromptCache: toolRes.supportsPromptCache,
-    };
-
-    probeNotes.toolCalling = toolRes.note;
-    probeNotes.parallelTools = parallelRes.note;
-    probeNotes.reasoning = reasoningRes.note;
-    probeNotes.strictJson = jsonRes.note;
-    probeNotes.vision = visionRes.note;
+    for (const r of l1Runs) totalTokens += r.outcome.tokens;
+    if (l1.toolCalling === "none") l1.parallelTools = false;
 
     emit?.({
       probeId: "l1",
       label: "L1 协议硬能力完成",
       layer: "L1",
-      status: toolRes.capability === "native" ? "pass" : "warn",
+      status: l1.toolCalling === "native" ? "pass" : "warn",
       detail: `tools=${l1.toolCalling}, json=${l1.strictJson ? "ok" : "weak"}, vision=${l1.supportsVision ? "ok" : "no"}`,
     });
   }
@@ -584,27 +690,19 @@ export async function runModelProbe(
   let l2: ModelProfileL2 | undefined;
   if (mode === "deep" || mode === "deep-only") {
     emit?.({ probeId: "l2", label: "并发探测 L2 Agent 实战行为", layer: "L2", status: "start" });
-    const [discRes, errRes, editRes] = await Promise.all([
-      probeL2ToolDiscipline(options.client, options.model, timeoutMs, options.signal),
-      probeL2ErrorRecovery(options.client, options.model, timeoutMs, options.signal),
-      probeL2EditPrecision(options.client, options.model, timeoutMs, options.signal),
-    ]);
-    totalTokens += discRes.tokens + errRes.tokens + editRes.tokens;
-    l2 = {
-      chatNoToolDiscipline: discRes.pass,
-      errorRecovery: errRes.pass,
-      editPrecision: editRes.pass,
-    };
-    probeNotes.chatNoToolDiscipline = discRes.note;
-    probeNotes.errorRecovery = errRes.note;
-    probeNotes.editPrecision = editRes.note;
+    const l2Runs = await registry.runLayer("L2", stepCtx, layerOpts);
+    for (const r of l2Runs) totalTokens += r.outcome.tokens;
+    l2 = l2Draft;
 
     emit?.({
       probeId: "l2",
       label: "L2 Agent 实战行为完成",
       layer: "L2",
-      status: discRes.pass && errRes.pass && editRes.pass ? "pass" : "warn",
-      detail: `discipline=${discRes.pass ? "ok" : "overuse"}, recovery=${errRes.pass ? "ok" : "weak"}, edit=${editRes.pass ? "ok" : "weak"}`,
+      status:
+        l2.chatNoToolDiscipline && l2.errorRecovery && l2.editPrecision
+          ? "pass"
+          : "warn",
+      detail: `discipline=${l2.chatNoToolDiscipline ? "ok" : "overuse"}, recovery=${l2.errorRecovery ? "ok" : "weak"}, edit=${l2.editPrecision ? "ok" : "weak"}`,
     });
   }
 

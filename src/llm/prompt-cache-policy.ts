@@ -59,22 +59,146 @@ export const TTL_MS: Record<PromptCacheWireTier, number> = {
   "1h": 60 * 60 * 1000,
 };
 
-const AUTO_PREFIX_INITIAL_TTL_RULES: ReadonlyArray<{ match: RegExp; ttlMs: number }> = [
-  { match: /gemini/i, ttlMs: TTL_MS["5m"] },
-  { match: /\b(gpt-|o[134]-|o[134]\b|chatgpt)/i, ttlMs: TTL_MS["10m"] },
-  { match: /(deepseek|qwen|kimi|moonshot|glm|minimax|doubao)/i, ttlMs: TTL_MS["15m"] },
-];
+export interface PromptCachePolicyResolver {
+  readonly id: string;
+  /** 优先级越高越先匹配（内置规则 0~100，自定义覆盖可用 >100） */
+  readonly priority: number;
+  match(
+    route: PromptCacheRouteDescriptor,
+    profile?: PromptCacheRouteProfile,
+  ): boolean;
+  resolvePolicy(
+    route: PromptCacheRouteDescriptor,
+    profile?: PromptCacheRouteProfile,
+  ): PromptCachePolicy;
+  resolveInitialTtlMs?(route: PromptCacheRouteDescriptor): number;
+}
+
+/**
+ * 可插拔 Prompt Cache 协议策略注册表（Strategy Registry）
+ * 新增协议/厂商缓存规则只需 register()，无需修改 PromptCacheManager 状态机。
+ */
+export class PromptCacheStrategyRegistry {
+  private readonly resolvers: PromptCachePolicyResolver[] = [];
+
+  register(resolver: PromptCachePolicyResolver): () => void {
+    const idx = this.resolvers.findIndex((r) => r.id === resolver.id);
+    if (idx !== -1) this.resolvers.splice(idx, 1);
+    this.resolvers.push(resolver);
+    this.resolvers.sort((a, b) => b.priority - a.priority);
+    return () => {
+      const i = this.resolvers.indexOf(resolver);
+      if (i !== -1) this.resolvers.splice(i, 1);
+    };
+  }
+
+  list(): readonly PromptCachePolicyResolver[] {
+    return this.resolvers;
+  }
+
+  resolve(
+    route: PromptCacheRouteDescriptor,
+    profile?: PromptCacheRouteProfile,
+  ): { policy: PromptCachePolicy; initialTtlMs: number; resolverId: string } {
+    for (const r of this.resolvers) {
+      if (r.match(route, profile)) {
+        const policy = r.resolvePolicy(route, profile);
+        const initialTtlMs =
+          r.resolveInitialTtlMs?.(route) ??
+          (policy.defaultTier ? TTL_MS[policy.defaultTier] : TTL_MS["15m"]);
+        return { policy, initialTtlMs, resolverId: r.id };
+      }
+    }
+    return {
+      policy: PROMPT_CACHE_POLICIES.auto_prefix,
+      initialTtlMs: TTL_MS["15m"],
+      resolverId: "fallback",
+    };
+  }
+}
 
 export function isClaudeModelId(model: string): boolean {
   return /(^|\/)claude[-_a-z0-9.]*/i.test(model.trim());
 }
 
-export function resolveInitialAutoPrefixTtlMs(route: PromptCacheRouteDescriptor): number {
-  const hint = `${route.provider}/${route.model}`;
-  for (const rule of AUTO_PREFIX_INITIAL_TTL_RULES) {
-    if (rule.match.test(hint)) return rule.ttlMs;
-  }
-  return TTL_MS["15m"];
+export function createDefaultPromptCacheStrategyRegistry(): PromptCacheStrategyRegistry {
+  const registry = new PromptCacheStrategyRegistry();
+  const hint = (route: PromptCacheRouteDescriptor) =>
+    `${route.provider}/${route.model}`;
+
+  registry.register({
+    id: "local_vram",
+    priority: 100,
+    match: (route) => isLocalBaseUrl(route.baseUrl),
+    resolvePolicy: () => PROMPT_CACHE_POLICIES.local_vram,
+    resolveInitialTtlMs: () => 0,
+  });
+
+  registry.register({
+    id: "anthropic_api",
+    priority: 80,
+    match: (route) => route.api.trim().toLowerCase() === "anthropic",
+    resolvePolicy: (_route, profile) =>
+      profile?.supportsAnthropicCacheControl === false
+        ? PROMPT_CACHE_POLICIES.auto_prefix
+        : PROMPT_CACHE_POLICIES.anthropic_explicit,
+    resolveInitialTtlMs: () => TTL_MS["5m"],
+  });
+
+  registry.register({
+    id: "claude_over_openai",
+    priority: 70,
+    match: (route, profile) =>
+      isClaudeModelId(route.model) &&
+      profile?.supportsOpenAICacheControl !== false,
+    resolvePolicy: () => PROMPT_CACHE_POLICIES.anthropic_explicit,
+    resolveInitialTtlMs: () => TTL_MS["5m"],
+  });
+
+  registry.register({
+    id: "gemini_auto_prefix",
+    priority: 50,
+    match: (route) => /gemini/i.test(hint(route)),
+    resolvePolicy: () => PROMPT_CACHE_POLICIES.auto_prefix,
+    resolveInitialTtlMs: () => TTL_MS["5m"],
+  });
+
+  registry.register({
+    id: "openai_auto_prefix",
+    priority: 40,
+    match: (route) => /\b(gpt-|o[134]-|o[134]\b|chatgpt)/i.test(hint(route)),
+    resolvePolicy: () => PROMPT_CACHE_POLICIES.auto_prefix,
+    resolveInitialTtlMs: () => TTL_MS["10m"],
+  });
+
+  registry.register({
+    id: "cn_auto_prefix",
+    priority: 30,
+    match: (route) =>
+      /(deepseek|qwen|kimi|moonshot|glm|minimax|doubao)/i.test(hint(route)),
+    resolvePolicy: () => PROMPT_CACHE_POLICIES.auto_prefix,
+    resolveInitialTtlMs: () => TTL_MS["15m"],
+  });
+
+  registry.register({
+    id: "default_auto_prefix",
+    priority: 0,
+    match: () => true,
+    resolvePolicy: () => PROMPT_CACHE_POLICIES.auto_prefix,
+    resolveInitialTtlMs: () => TTL_MS["15m"],
+  });
+
+  return registry;
+}
+
+export const defaultPromptCacheStrategyRegistry =
+  createDefaultPromptCacheStrategyRegistry();
+
+export function resolveInitialAutoPrefixTtlMs(
+  route: PromptCacheRouteDescriptor,
+  registry: PromptCacheStrategyRegistry = defaultPromptCacheStrategyRegistry,
+): number {
+  return registry.resolve(route).initialTtlMs;
 }
 
 export const PROMPT_CACHE_POLICIES: Record<PromptCachePolicyKind, PromptCachePolicy> = {
@@ -170,20 +294,9 @@ export function isLocalBaseUrl(baseUrl: string | undefined): boolean {
 export function resolveCachePolicy(
   route: PromptCacheRouteDescriptor,
   profile?: PromptCacheRouteProfile,
+  registry: PromptCacheStrategyRegistry = defaultPromptCacheStrategyRegistry,
 ): PromptCachePolicy {
-  if (isLocalBaseUrl(route.baseUrl)) {
-    return PROMPT_CACHE_POLICIES.local_vram;
-  }
-  const api = route.api.trim().toLowerCase();
-  if (api === "anthropic") {
-    return profile?.supportsAnthropicCacheControl === false
-      ? PROMPT_CACHE_POLICIES.auto_prefix
-      : PROMPT_CACHE_POLICIES.anthropic_explicit;
-  }
-  if (isClaudeModelId(route.model) && profile?.supportsOpenAICacheControl !== false) {
-    return PROMPT_CACHE_POLICIES.anthropic_explicit;
-  }
-  return PROMPT_CACHE_POLICIES.auto_prefix;
+  return registry.resolve(route, profile).policy;
 }
 
 function canonicalizeJsonValue(val: unknown): unknown {
@@ -278,6 +391,7 @@ export interface PromptCacheManagerOptions {
   config?: Partial<PromptCacheConfig>;
   humanPaced?: boolean;
   resolveRoute?: (model: string) => PromptCacheRouteDescriptor;
+  strategyRegistry?: PromptCacheStrategyRegistry;
   profileStore?: PromptCacheProfileStore;
   nowFn?: () => number;
   missConfirmThreshold?: number;

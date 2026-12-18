@@ -50,6 +50,147 @@ export type RpcMethodHandler = (
   },
 ) => Promise<unknown> | unknown;
 
+export interface RpcDispatchContext {
+  readonly id: string | number | null;
+  readonly method: string;
+  readonly params: Record<string, unknown>;
+  readonly onEvent?: (event: PatternEvent) => void;
+  readonly meta: Record<string, unknown>;
+}
+
+export type RpcMiddleware = (
+  ctx: RpcDispatchContext,
+  next: () => Promise<unknown>,
+) => Promise<unknown>;
+
+export class RpcMethodNotFoundError extends Error {
+  constructor(public readonly method: string) {
+    super(`Method not found: ${method}`);
+    this.name = "RpcMethodNotFoundError";
+  }
+}
+
+export interface RpcAuditRecord {
+  method: string;
+  id: string | number | null;
+  durationMs: number;
+  ok: boolean;
+  error?: string;
+}
+
+/**
+ * 统一 RPC 审计/计时中间件工厂
+ */
+export function createRpcAuditMiddleware(
+  onRecord: (record: RpcAuditRecord) => void,
+): RpcMiddleware {
+  return async (ctx, next) => {
+    const started = Date.now();
+    try {
+      const result = await next();
+      onRecord({
+        method: ctx.method,
+        id: ctx.id,
+        durationMs: Date.now() - started,
+        ok: true,
+      });
+      return result;
+    } catch (err) {
+      onRecord({
+        method: ctx.method,
+        id: ctx.id,
+        durationMs: Date.now() - started,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
+  };
+}
+
+/**
+ * 可插拔 JSON-RPC 方法注册表 + 洋葱模型 Middleware 管道
+ */
+export class RpcMethodRegistry {
+  private readonly handlers = new Map<string, RpcMethodHandler>();
+  private readonly middlewares: RpcMiddleware[] = [];
+
+  register(
+    method: string,
+    handler: RpcMethodHandler,
+    opts?: { override?: boolean },
+  ): () => void {
+    const key = method.trim();
+    if (!key) throw new Error("RPC method name must be non-empty");
+    if (this.handlers.has(key) && !opts?.override) {
+      throw new Error(`RPC method already registered: ${key}`);
+    }
+    this.handlers.set(key, handler);
+    return () => {
+      if (this.handlers.get(key) === handler) {
+        this.handlers.delete(key);
+      }
+    };
+  }
+
+  registerMany(
+    map: Record<string, RpcMethodHandler>,
+    opts?: { override?: boolean },
+  ): () => void {
+    const disposers = Object.entries(map).map(([k, fn]) =>
+      this.register(k, fn, opts),
+    );
+    return () => {
+      for (const dispose of disposers) dispose();
+    };
+  }
+
+  unregister(method: string): boolean {
+    return this.handlers.delete(method.trim());
+  }
+
+  has(method: string): boolean {
+    return this.handlers.has(method);
+  }
+
+  get(method: string): RpcMethodHandler | undefined {
+    return this.handlers.get(method);
+  }
+
+  list(): string[] {
+    return [...this.handlers.keys()].sort();
+  }
+
+  use(middleware: RpcMiddleware): () => void {
+    this.middlewares.push(middleware);
+    return () => {
+      const idx = this.middlewares.indexOf(middleware);
+      if (idx !== -1) this.middlewares.splice(idx, 1);
+    };
+  }
+
+  async execute(ctx: RpcDispatchContext): Promise<unknown> {
+    const handler = this.handlers.get(ctx.method);
+    if (!handler) {
+      throw new RpcMethodNotFoundError(ctx.method);
+    }
+    const chain = [...this.middlewares];
+    let index = -1;
+    const invoke = async (i: number): Promise<unknown> => {
+      if (i <= index) {
+        throw new Error("RPC middleware called next() multiple times");
+      }
+      index = i;
+      const mw = chain[i];
+      if (!mw) {
+        return await handler(ctx.params, { id: ctx.id, onEvent: ctx.onEvent });
+      }
+      return await mw(ctx, () => invoke(i + 1));
+    };
+    return invoke(0);
+  }
+}
+
 export interface RpcMethodHost {
   readonly opts: RpcEngineOptions;
   readonly runtime: AgentRuntime;

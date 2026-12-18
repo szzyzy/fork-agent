@@ -3,6 +3,12 @@
 ## [Unreleased]
 
 ### 优化
+- **5 处核心模块架构设计模式升级（可扩展、可控、100% 向后兼容）**（`tests/design-patterns.test.ts`）：
+  - **RPC 可插拔 Registry + 洋葱 Middleware 管道**（`src/rpc/{engine,engine-methods}.ts`）：新增 `RpcMethodRegistry`、`createRpcAuditMiddleware` 与 `RpcEngine.registerMethod()`/`use()`/`listMethods()`，支持插件动态扩展方法及统一鉴权/校验/审计埋点；
+  - **Prompt Cache 策略注册表（Strategy Registry）**（`src/llm/{prompt-cache-policy,prompt-cache}.ts`）：新增按优先级排序的 `PromptCacheStrategyRegistry` 并全链路接入 `PromptCacheManager`，新协议/厂商缓存规则可热插拔注册且不触碰状态机；
+  - **Model Probe 声明式管道（Pipeline Pattern）**（`src/llm/{model-probe-core,model-probe}.ts`）：新增 `ProbePipelineRegistry` 与 `ProbeStep`，支持注册自定义探针、`onlyProbes`/`skipProbes` 按需可控探测、`maxConcurrency` 并发限流与单探针异常隔离；
+  - **SessionTree 仓储模式（Repository Pattern）**（`src/session/{tree-storage,tree}.ts`）：抽离 `SessionStorage` 接口（内置 `JsonlSessionStorage` 与零磁盘 I/O 的 `InMemorySessionStorage`），`SessionTree` 彻底解耦 `node:fs` 成为纯 DAG 状态机；
+  - **Config 斜杠命令表驱动注册表**（`src/cli/slash-handlers/{types,config}.ts`）：新增可复用 `SlashHandlerRegistry`（支持多别名注册与中间件管道），消除 `config.ts` 巨型 `switch` 分发器。
 - **拆分 6 个超千行遗留核心文件并收紧文件体量棘轮门禁**（`tests/code-quality.test.ts`）：
   - `src/llm/prompt-cache.ts`（1371 → 951 行）：拆出 `src/llm/prompt-cache-policy.ts`（策略/协议/路径解析）与 `src/llm/prompt-cache-client.ts`（客户端包装器），棘轮上限由 1375 降至 960；
   - `src/llm/model-probe.ts`（1056 → 628 行）：拆出 `src/llm/model-probe-core.ts` 与 `src/llm/model-probe-l2.ts`；

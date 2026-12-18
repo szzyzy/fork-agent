@@ -20,26 +20,19 @@ import {
   computeKeepaliveDelayMs,
   computeToolSetSignature,
   DEFAULT_PROMPT_CACHE_CONFIG,
+  defaultPromptCacheStrategyRegistry,
   defaultResolveRoute,
-  formatPromptCacheStatusLine,
-  isClaudeModelId,
-  isLocalBaseUrl,
   isOneShotRequest,
-  parsePromptCacheTtlSetting,
   PROMPT_CACHE_POLICIES,
-  resolveCachePolicy,
-  resolveInitialAutoPrefixTtlMs,
+  PromptCacheStrategyRegistry,
   TTL_MS,
   type PromptCacheConfig,
   type PromptCacheManagerOptions,
-  type PromptCachePolicy,
-  type PromptCachePolicyKind,
   type PromptCacheProfileStore,
   type PromptCacheRouteDescriptor,
   type PromptCacheRouteProfile,
   type PromptCacheSnapshot,
   type PromptCacheState,
-  type PromptCacheTtlSetting,
   type PromptCacheWireTier,
   type RouteCacheState,
 } from "./prompt-cache-policy.ts";
@@ -55,13 +48,16 @@ import type {
 export {
   computeKeepaliveDelayMs,
   computeToolSetSignature,
+  createDefaultPromptCacheStrategyRegistry,
   DEFAULT_PROMPT_CACHE_CONFIG,
+  defaultPromptCacheStrategyRegistry,
   formatPromptCacheStatusLine,
   isClaudeModelId,
   isLocalBaseUrl,
   isOneShotRequest,
   parsePromptCacheTtlSetting,
   PROMPT_CACHE_POLICIES,
+  PromptCacheStrategyRegistry,
   resolveCachePolicy,
   resolveInitialAutoPrefixTtlMs,
   TTL_MS,
@@ -69,6 +65,7 @@ export {
   type PromptCacheManagerOptions,
   type PromptCachePolicy,
   type PromptCachePolicyKind,
+  type PromptCachePolicyResolver,
   type PromptCacheProfileStore,
   type PromptCacheRouteDescriptor,
   type PromptCacheRouteProfile,
@@ -76,7 +73,7 @@ export {
   type PromptCacheState,
   type PromptCacheTtlSetting,
   type PromptCacheWireTier,
-};
+} from "./prompt-cache-policy.ts";
 
 const log = createLogger("prompt-cache");
 
@@ -98,6 +95,7 @@ export class PromptCacheManager {
   private config: PromptCacheConfig;
   private humanPaced: boolean;
   private readonly resolveRoute: (model: string) => PromptCacheRouteDescriptor;
+  private readonly strategyRegistry: PromptCacheStrategyRegistry;
   private readonly profileStore?: PromptCacheProfileStore;
   private readonly persistedProfiles: Record<string, PromptCacheRouteProfile>;
   private readonly nowFn: () => number;
@@ -117,6 +115,8 @@ export class PromptCacheManager {
     this.config = { ...DEFAULT_PROMPT_CACHE_CONFIG, ...(opts?.config ?? {}) };
     this.humanPaced = opts?.humanPaced ?? true;
     this.resolveRoute = opts?.resolveRoute ?? defaultResolveRoute;
+    this.strategyRegistry =
+      opts?.strategyRegistry ?? defaultPromptCacheStrategyRegistry;
     this.profileStore = opts?.profileStore;
     this.persistedProfiles = opts?.profileStore ? opts.profileStore.loadAll() : {};
     this.nowFn = opts?.nowFn ?? (() => Date.now());
@@ -209,11 +209,10 @@ export class PromptCacheManager {
       slot.pendingShortMissMinGapMs = null;
       slot.anomalyWarning = null;
       slot.disabledReason = null;
-      slot.policy = resolveCachePolicy(slot.route);
+      const resolved = this.strategyRegistry.resolve(slot.route);
+      slot.policy = resolved.policy;
       slot.effectiveTtlMs =
-        slot.policy.kind === "auto_prefix"
-          ? resolveInitialAutoPrefixTtlMs(slot.route)
-          : null;
+        slot.policy.kind === "auto_prefix" ? resolved.initialTtlMs : null;
     }
     return removed;
   }
@@ -255,14 +254,15 @@ export class PromptCacheManager {
       return existing;
     }
     const saved = this.persistedProfiles[desc.routeKey];
-    const policy = resolveCachePolicy(desc, saved);
+    const resolved = this.strategyRegistry.resolve(desc, saved);
+    const policy = resolved.policy;
     const created: RouteCacheState = {
       route: desc,
       policy,
       tier: null,
       effectiveTtlMs:
         saved?.observedTtlMs ??
-        (policy.kind === "auto_prefix" ? resolveInitialAutoPrefixTtlMs(desc) : null),
+        (policy.kind === "auto_prefix" ? resolved.initialTtlMs : null),
       observedTtlMs: saved?.observedTtlMs ?? null,
       calibrated: Boolean(saved?.calibrated),
       supportsExplicit1h: saved?.supportsExplicit1h !== false,
@@ -321,15 +321,15 @@ export class PromptCacheManager {
     if (feature === "anthropic_cache_control") {
       if (!slot.supportsAnthropicCacheControl) return;
       slot.supportsAnthropicCacheControl = false;
-      slot.policy = resolveCachePolicy(slot.route, {
+      const resolved = this.strategyRegistry.resolve(slot.route, {
         ...slot.route,
         supportsAnthropicCacheControl: false,
         hitCount: slot.hitCount,
         missCount: slot.missCount,
         updatedAt: this.nowFn(),
       });
-      slot.effectiveTtlMs =
-        slot.observedTtlMs ?? resolveInitialAutoPrefixTtlMs(slot.route);
+      slot.policy = resolved.policy;
+      slot.effectiveTtlMs = slot.observedTtlMs ?? resolved.initialTtlMs;
       log.warn("Anthropic 兼容代理不支持 cache_control，已自动降级为无断点模式并写入画像", {
         provider: slot.route.provider,
         model: slot.route.model,
@@ -340,15 +340,15 @@ export class PromptCacheManager {
     if (feature === "openai_cache_control") {
       if (!slot.supportsOpenAICacheControl) return;
       slot.supportsOpenAICacheControl = false;
-      slot.policy = resolveCachePolicy(slot.route, {
+      const resolved = this.strategyRegistry.resolve(slot.route, {
         ...slot.route,
         supportsOpenAICacheControl: false,
         hitCount: slot.hitCount,
         missCount: slot.missCount,
         updatedAt: this.nowFn(),
       });
-      slot.effectiveTtlMs =
-        slot.observedTtlMs ?? resolveInitialAutoPrefixTtlMs(slot.route);
+      slot.policy = resolved.policy;
+      slot.effectiveTtlMs = slot.observedTtlMs ?? resolved.initialTtlMs;
       log.warn("OpenAI 兼容网关拒绝 cache_control 块，已自动切回隐式自动前缀策略并写入画像", {
         provider: slot.route.provider,
         model: slot.route.model,
@@ -564,7 +564,9 @@ export class PromptCacheManager {
     ) {
       const gapMs = now - prevTouchedAt;
       if (gapMs >= MIN_CALIBRATION_GAP_MS && gapMs <= MAX_CALIBRATION_GAP_MS) {
-        const currentEst = slot.observedTtlMs ?? resolveInitialAutoPrefixTtlMs(slot.route);
+        const currentEst =
+          slot.observedTtlMs ??
+          this.strategyRegistry.resolve(slot.route).initialTtlMs;
         if (cachedInputTokens > 0) {
           slot.hitCount++;
           slot.pendingShortMissCount = 0;
@@ -640,7 +642,9 @@ export class PromptCacheManager {
         );
       }
     } else if (touchedCache && slot.policy.defaultTier) {
-      const effMs = slot.observedTtlMs ?? resolveInitialAutoPrefixTtlMs(slot.route);
+      const effMs =
+        slot.observedTtlMs ??
+        this.strategyRegistry.resolve(slot.route).initialTtlMs;
       slot.effectiveTtlMs = effMs;
       slot.tier =
         effMs <= TTL_MS["5m"]

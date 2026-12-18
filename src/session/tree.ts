@@ -1,17 +1,14 @@
-import {
-  appendFileSync,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  statSync,
-  unlinkSync,
-} from "node:fs";
-import { join } from "node:path";
 import { formatCompactionBoundaryMessage } from "./compaction-format.ts";
 import {
+  InMemorySessionStorage,
+  JsonlSessionStorage,
+  listSessionsInDir,
+  pruneExpiredSessionsInDir,
+  searchSessionsInDir,
+  type SessionStorage,
+} from "./tree-storage.ts";
+import {
   formatBranchMarkdown,
-  getOrLoadSessionSummary,
   makeSessionId,
   renderSessionTreeAscii,
   shortId,
@@ -29,6 +26,12 @@ import {
 import { repairDanglingToolCalls } from "../llm/protocol-repair.ts";
 import type { Message } from "../llm/types.ts";
 import { getDlpService } from "../security/service.ts";
+
+export {
+  InMemorySessionStorage,
+  JsonlSessionStorage,
+  type SessionStorage,
+};
 
 export type {
   SessionBranchLabelRecord,
@@ -57,13 +60,15 @@ export class SessionTree {
   /** 当前指针（类似 Git 的 HEAD）：新消息会挂在这个节点下面 */
   public headId: string | null = null;
 
+  private readonly storage: SessionStorage;
   private readonly nodes = new Map<string, SessionTreeNode>();
   private readonly children = new Map<string | null, string[]>();
   private readonly labels = new Map<string, string[]>();
 
-  private constructor(meta: SessionMetaRecord, filePath: string) {
+  private constructor(meta: SessionMetaRecord, storage: SessionStorage) {
     this.sessionId = meta.sessionId;
-    this.filePath = filePath;
+    this.storage = storage;
+    this.filePath = storage.locator;
     this.createdAt = meta.createdAt;
     this.cwd = meta.cwd;
     this.title = meta.title ?? "";
@@ -109,12 +114,14 @@ export class SessionTree {
   }
 
   /**
-   * 创建新会话并立即落盘第一行 session_meta
+   * 基于任意 SessionStorage 仓储创建新会话（支持内存/JSONL/自定义后端）
    */
-  static create(sessionsDir: string, cwd: string, title = ""): SessionTree {
-    mkdirSync(sessionsDir, { recursive: true });
-    const sessionId = makeSessionId();
-    const filePath = join(sessionsDir, `${sessionId}.jsonl`);
+  static createWithStorage(
+    storage: SessionStorage,
+    cwd: string,
+    title = "",
+    sessionId = makeSessionId(),
+  ): SessionTree {
     const meta: SessionMetaRecord = {
       type: "session_meta",
       sessionId,
@@ -122,43 +129,37 @@ export class SessionTree {
       cwd,
       ...(title ? { title } : {}),
     };
-    const tree = new SessionTree(meta, filePath);
+    const tree = new SessionTree(meta, storage);
     tree.writeRecord(meta);
     return tree;
   }
 
   /**
-   * 从磁盘 JSONL 重放整棵对话树
+   * 创建新会话并立即落盘第一行 session_meta
    */
-  static load(filePath: string): SessionTree {
-    if (!existsSync(filePath)) {
-      throw new Error(`会话文件不存在: ${filePath}`);
-    }
-    const raw = readFileSync(filePath, "utf-8");
-    const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  static create(sessionsDir: string, cwd: string, title = ""): SessionTree {
+    const sessionId = makeSessionId();
+    return SessionTree.createWithStorage(
+      JsonlSessionStorage.createInDir(sessionsDir, sessionId),
+      cwd,
+      title,
+      sessionId,
+    );
+  }
 
-    let firstMeta: SessionMetaRecord | null = null;
-    const records: SessionRecord[] = [];
-    for (const line of lines) {
-      let rec: SessionRecord;
-      try {
-        rec = JSON.parse(line) as SessionRecord;
-      } catch {
-        // 崩溃容错：跳过异常中断导致的残缺 JSONL 行，确保其余对话历史可完整恢复
-        continue;
-      }
-      if (!rec || typeof rec !== "object") continue;
-      records.push(rec);
-      if (rec.type === "session_meta" && !firstMeta) {
-        firstMeta = rec;
-      }
-    }
-
+  /**
+   * 从任意 SessionStorage 仓储重放整棵对话树
+   */
+  static loadFromStorage(storage: SessionStorage): SessionTree {
+    const records = storage.readAll();
+    const firstMeta = records.find(
+      (r): r is SessionMetaRecord => r.type === "session_meta",
+    );
     if (!firstMeta) {
-      throw new Error(`会话文件缺少 session_meta 头: ${filePath}`);
+      throw new Error(`会话文件缺少 session_meta 头: ${storage.locator}`);
     }
 
-    const tree = new SessionTree(firstMeta, filePath);
+    const tree = new SessionTree(firstMeta, storage);
     const replayHandlers: Record<SessionRecord["type"], (rec: SessionRecord) => void> = {
       session_meta: (rec) => tree.applyMetaRecord(rec as SessionMetaRecord),
       message: (rec) => {
@@ -190,24 +191,17 @@ export class SessionTree {
   }
 
   /**
+   * 从磁盘 JSONL 重放整棵对话树
+   */
+  static load(filePath: string): SessionTree {
+    return SessionTree.loadFromStorage(new JsonlSessionStorage(filePath));
+  }
+
+  /**
    * 列出目录下全部历史会话（按最后活跃时间倒序，跳过 0 节点空会话；基于 mtime+size 轻量缓存免重复全量建树）
    */
   static listSessions(sessionsDir: string): SessionSummary[] {
-    if (!existsSync(sessionsDir)) return [];
-    const files = readdirSync(sessionsDir).filter((f) => f.endsWith(".jsonl"));
-
-    const summaries: SessionSummary[] = [];
-    for (const file of files) {
-      const filePath = join(sessionsDir, file);
-      try {
-        const st = statSync(filePath);
-        const summary = getOrLoadSessionSummary(filePath, st);
-        if (summary) summaries.push(summary);
-      } catch {
-        // 忽略损坏文件
-      }
-    }
-    return summaries.sort((a, b) => b.updatedAt - a.updatedAt);
+    return listSessionsInDir(sessionsDir);
   }
 
   /**
@@ -218,25 +212,7 @@ export class SessionTree {
     retentionDays = 3,
     excludeSessionId?: string,
   ): number {
-    if (!existsSync(sessionsDir) || retentionDays <= 0) return 0;
-    const cutoffMs = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
-    let removed = 0;
-
-    for (const file of readdirSync(sessionsDir)) {
-      if (!file.endsWith(".jsonl")) continue;
-      if (excludeSessionId && file === `${excludeSessionId}.jsonl`) continue;
-      const filePath = join(sessionsDir, file);
-      try {
-        const st = statSync(filePath);
-        if (st.mtimeMs < cutoffMs) {
-          unlinkSync(filePath);
-          removed++;
-        }
-      } catch {
-        // 忽略并发删除或权限异常
-      }
-    }
-    return removed;
+    return pruneExpiredSessionsInDir(sessionsDir, retentionDays, excludeSessionId);
   }
 
   /**
@@ -244,15 +220,7 @@ export class SessionTree {
    */
   deleteIfEmpty(): boolean {
     if (this.nodes.size > 0) return false;
-    try {
-      if (existsSync(this.filePath)) {
-        unlinkSync(this.filePath);
-        return true;
-      }
-    } catch {
-      // 忽略
-    }
-    return false;
+    return this.storage.remove?.() ?? false;
   }
 
   /**
@@ -263,70 +231,7 @@ export class SessionTree {
     query: string,
     limit = 15,
   ): SessionSearchHit[] {
-    const q = query.trim().toLowerCase();
-    if (!q || !existsSync(sessionsDir)) return [];
-    const files = readdirSync(sessionsDir).filter((f) => f.endsWith(".jsonl"));
-    const hits: SessionSearchHit[] = [];
-
-    for (const file of files) {
-      const filePath = join(sessionsDir, file);
-      let st: ReturnType<typeof statSync>;
-      let raw: string;
-      try {
-        st = statSync(filePath);
-        raw = readFileSync(filePath, "utf-8");
-      } catch {
-        continue;
-      }
-
-      // 整文件快速预筛：若原文不含目标词且不含 \u 转义，直接跳过解析
-      const rawLower = raw.toLowerCase();
-      if (!rawLower.includes(q) && !raw.includes("\\u")) continue;
-
-      const lines = raw.split(/\r?\n/);
-      const summary = getOrLoadSessionSummary(filePath, st);
-      if (!summary) continue;
-
-      let matchCount = 0;
-      let snippet = "";
-      if (summary.title && summary.title.toLowerCase().includes(q)) {
-        matchCount++;
-        snippet = `[标题] ${summary.title}`;
-      }
-
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        if (!line.includes('"message"')) continue;
-        if (!line.toLowerCase().includes(q) && !line.includes("\\u")) continue;
-        let rec: Record<string, unknown>;
-        try {
-          rec = JSON.parse(line) as Record<string, unknown>;
-        } catch {
-          continue;
-        }
-        if (rec.type !== "message") continue;
-        const msg = rec.message as { role?: string; content?: string } | undefined;
-        if (!msg || (msg.role !== "user" && msg.role !== "assistant")) continue;
-        const text = typeof msg.content === "string" ? msg.content : "";
-        const idx = text.toLowerCase().indexOf(q);
-        if (idx === -1) continue;
-        matchCount++;
-        if (!snippet) {
-          const start = Math.max(0, idx - 24);
-          const end = Math.min(text.length, idx + q.length + 56);
-          const rawSlice = text.slice(start, end).replace(/\s+/g, " ").trim();
-          snippet = `${start > 0 ? "..." : ""}${rawSlice}${end < text.length ? "..." : ""}`;
-        }
-      }
-
-      if (matchCount > 0) {
-        hits.push({ summary, matchCount, snippet });
-      }
-    }
-
-    return hits
-      .sort((a, b) => b.matchCount - a.matchCount || b.summary.updatedAt - a.summary.updatedAt)
-      .slice(0, Math.max(1, limit));
+    return searchSessionsInDir(sessionsDir, query, limit);
   }
 
   /**
@@ -348,7 +253,7 @@ export class SessionTree {
   }
 
   private writeRecord(record: SessionRecord): void {
-    appendFileSync(this.filePath, `${JSON.stringify(record)}\n`, "utf-8");
+    this.storage.append(record);
   }
 
   private indexNode(node: SessionTreeNode): void {
@@ -754,12 +659,7 @@ export class SessionTree {
   ): SessionSummary | null {
     const hit = SessionTree.findSession(sessionsDir, idPrefix);
     if (!hit) return null;
-    try {
-      unlinkSync(hit.filePath);
-      return hit;
-    } catch {
-      return null;
-    }
+    return new JsonlSessionStorage(hit.filePath).remove() ? hit : null;
   }
 
   /**

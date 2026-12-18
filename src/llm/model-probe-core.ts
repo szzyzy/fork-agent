@@ -60,6 +60,109 @@ export interface ProbeProgressEvent {
   detail?: string;
 }
 
+export interface ProbeStepContext {
+  readonly client: LLMClient;
+  readonly model: string;
+  readonly l0: ModelProfileL0;
+  readonly l1: ModelProfileL1;
+  readonly l2: ModelProfileL2;
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+  readonly probeNotes: Record<string, string>;
+  setTtftMs(ms: number | undefined): void;
+}
+
+export interface ProbeStepOutcome {
+  readonly ok: boolean;
+  readonly tokens: number;
+  readonly note?: string;
+  readonly errorMessage?: string;
+}
+
+export interface ProbeStep {
+  readonly id: string;
+  readonly label: string;
+  readonly layer: "L1" | "L2";
+  /** 可选单项超时覆盖（不填则使用 runModelProbe 全局 timeoutMs） */
+  readonly timeoutMs?: number;
+  run(ctx: ProbeStepContext): Promise<ProbeStepOutcome>;
+}
+
+/**
+ * 声明式模型探测管道注册表（Pipeline Pattern）
+ * 新增能力探针只需 register(step)，支持按 ID 过滤/跳过、单项超时与有界并发。
+ */
+export class ProbePipelineRegistry {
+  private readonly steps: ProbeStep[] = [];
+
+  register(step: ProbeStep): () => void {
+    const idx = this.steps.findIndex((s) => s.id === step.id);
+    if (idx !== -1) this.steps.splice(idx, 1);
+    this.steps.push(step);
+    return () => {
+      const i = this.steps.indexOf(step);
+      if (i !== -1) this.steps.splice(i, 1);
+    };
+  }
+
+  list(layer?: "L1" | "L2"): readonly ProbeStep[] {
+    return layer ? this.steps.filter((s) => s.layer === layer) : [...this.steps];
+  }
+
+  async runLayer(
+    layer: "L1" | "L2",
+    ctx: ProbeStepContext,
+    opts?: {
+      onlyIds?: string[];
+      skipIds?: string[];
+      maxConcurrency?: number;
+    },
+  ): Promise<Array<{ step: ProbeStep; outcome: ProbeStepOutcome }>> {
+    const onlySet = opts?.onlyIds?.length ? new Set(opts.onlyIds) : null;
+    const skipSet = opts?.skipIds?.length ? new Set(opts.skipIds) : null;
+    const selected = this.steps.filter(
+      (s) =>
+        s.layer === layer &&
+        (!onlySet || onlySet.has(s.id)) &&
+        (!skipSet || !skipSet.has(s.id)),
+    );
+    if (selected.length === 0) return [];
+
+    const limit = Math.max(
+      1,
+      Math.min(opts?.maxConcurrency ?? selected.length, selected.length),
+    );
+    const results: Array<{ step: ProbeStep; outcome: ProbeStepOutcome }> = new Array(
+      selected.length,
+    );
+    let cursor = 0;
+
+    const worker = async (): Promise<void> => {
+      while (cursor < selected.length) {
+        const idx = cursor++;
+        const step = selected[idx]!;
+        const stepCtx: ProbeStepContext =
+          step.timeoutMs !== undefined ? { ...ctx, timeoutMs: step.timeoutMs } : ctx;
+        try {
+          const outcome = await step.run(stepCtx);
+          if (outcome.note) ctx.probeNotes[step.id] = outcome.note;
+          results[idx] = { step, outcome };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          ctx.probeNotes[step.id] = `探针异常: ${msg.slice(0, 80)}`;
+          results[idx] = {
+            step,
+            outcome: { ok: false, tokens: 0, errorMessage: msg },
+          };
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: limit }, () => worker()));
+    return results;
+  }
+}
+
 export interface RunModelProbeOptions {
   client: LLMClient;
   model: string;
@@ -68,6 +171,14 @@ export interface RunModelProbeOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   onProgress?: (event: ProbeProgressEvent) => void;
+  /** 可选自定义探测管道（默认使用 defaultProbePipelineRegistry） */
+  registry?: ProbePipelineRegistry;
+  /** 仅运行指定 ID 的探针（可控按需探测） */
+  onlyProbes?: string[];
+  /** 跳过指定 ID 的探针 */
+  skipProbes?: string[];
+  /** 同层最大并发数（默认同层全并发） */
+  maxConcurrency?: number;
 }
 
 export interface RunModelProbeResult {
