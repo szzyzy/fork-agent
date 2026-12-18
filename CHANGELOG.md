@@ -47,6 +47,8 @@
   - 在 `tests/code-quality.test.ts` 新增「文件体量棘轮门禁」，强制新增源码文件 `≤850` 行、存量大文件只减不增。
 
 ### 修复
+- **修复 DLP 高熵密钥检测误伤源码表达式导致模型反复编辑触发熔断**（`src/security/redactor.ts`、`tests/dlp-redaction.test.ts`）：
+  - `redactHighEntropyAssignments` 新增 `isLikelyCodeExpression` 与函数调用前瞻检查，放行未加引号的成员访问链（如 `process.env.FLOWBOARD_SECRET`、`req.headers.authorization`、`import.meta.env.VITE_API_KEY`）、函数调用（`createSecretKey_v2(...)`）与不含数字的短开发占位符，避免 `read`/`write` 回显被误替换成 `[REDACTED:HIGH_ENTROPY]` 干扰模型编辑，同时保持对真实高熵密钥与 `.env` 凭据的完整脱敏。
 - **实战狗食暴露的 2 处运行时体验 Bug 修复**（`src/agent/loop.ts`、`src/tools/bg-jobs.ts`、`tests/{agent-loop,bg-jobs}.test.ts`）：
   - **修复 `doom_loop` 误杀正常“改码 → 重跑校验”循环**：本步发生成功的 `write`/`edit` 修改后自动清理历史非写入调用签名，防止反复改代码并重跑同一 `vue-tsc`/`bun test` 命令第 3 次时被误判为死循环；
   - **`bash_job` 新增 `action: "wait"` 事件唤醒**：后台长任务结束瞬间 0ms 唤醒返回退出码与日志尾部，消除模型手写 `sleep 30/40` 空耗步数。

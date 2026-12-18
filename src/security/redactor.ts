@@ -446,6 +446,21 @@ export function computeShannonEntropy(input: string): number {
 const HIGH_ENTROPY_KV_RE =
   /(["']?[a-zA-Z0-9_.-]*(?:secret|token|password|passwd|api[_-]?key|private[_-]?key|access[_-]?key|credential|auth)[a-zA-Z0-9_.-]*["']?\s*[:=]\s*)(['"]?)([A-Za-z0-9_+/\-=.]{16,128})\2/gi;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** JS/TS/Python 成员访问表达式（如 process.env.FLOWBOARD_SECRET、config.auth.jwtSecret） */
+const CODE_MEMBER_EXPR_RE =
+  /^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+$/;
+
+function isLikelyCodeExpression(val: string, quote: string): boolean {
+  // 未加引号的成员访问链（排除 eyJ 开头的 JWT，JWT 另有专属规则）
+  if (!quote && CODE_MEMBER_EXPR_RE.test(val) && !val.startsWith("eyJ")) {
+    return true;
+  }
+  // 不含数字的纯标识符/连接词（如 FlowBoard-Dev-Secret、My_Secret_Constant），除非极长高熵随机串
+  if (!/\d/.test(val) && val.length < 32) {
+    return true;
+  }
+  return false;
+}
 
 function hasMixedCharClasses(val: string): boolean {
   let classes = 0;
@@ -465,16 +480,22 @@ function redactHighEntropyAssignments(
   let count = 0;
   const out = text.replace(
     HIGH_ENTROPY_KV_RE,
-    (full, prefix: string, quote: string, val: string) => {
+    (full, prefix: string, quote: string, val: string, offset: number, source: string) => {
+      // 未加引号且紧跟 '(' 说明是函数调用表达式（如 secret = getSecretKey(...)）
+      const nextChar = source[offset + full.length];
+      if (!quote && nextChar === "(") {
+        return full;
+      }
       if (
         !val ||
         val.includes("[REDACTED") ||
         val.includes("[VAULT:") ||
         PLACEHOLDER_VALUE_RE.test(val) ||
         UUID_RE.test(val) ||
+        isLikelyCodeExpression(val, quote) ||
         val.startsWith("http://") ||
         val.startsWith("https://") ||
-        val.includes("/") && val.split("/").length > 3
+        (val.includes("/") && val.split("/").length > 3)
       ) {
         return full;
       }
