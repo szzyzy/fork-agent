@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 import { BudgetGuard } from "../agent/budget-guard.ts";
 import { runContextPipeline } from "../agent/context-pipeline.ts";
 import { collectToolProjectionRules } from "../agent/result-projector.ts";
@@ -375,7 +375,7 @@ export async function runHeadlessPrintMode(
   }
 
   try {
-    const tracesDir = join(rt.config.cwd, ".forkagent", "traces");
+    const tracesDir = getProjectDataDir(rt.config.cwd, "traces");
     const budgetGuard = new BudgetGuard(
       tracesDir,
       rt.config.budget,

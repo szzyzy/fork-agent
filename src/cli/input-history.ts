@@ -5,7 +5,8 @@ import {
   readFileSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 
 const DEFAULT_MAX_HISTORY = 200;
 
@@ -18,7 +19,7 @@ interface HistoryRecord {
  * 获取当前项目/目录专属的输入历史文件路径（JSONL 格式，每条记录支持包含多行 \n）
  */
 export function getInputHistoryPath(cwd: string): string {
-  return join(cwd, ".forkagent", "input-history.jsonl");
+  return getProjectDataDir(cwd, "input-history.jsonl");
 }
 
 /**

@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 import { BudgetGuard } from "../agent/budget-guard.ts";
 import type { CerebellumHub } from "../agent/cerebellum/index.ts";
 import {
@@ -309,7 +310,7 @@ export class RpcEngine {
     images?: ImageAttachment[],
   ): ImageAttachment[] | undefined {
     if (!images || images.length === 0) return undefined;
-    const attachDir = join(this.opts.config.cwd, ".forkagent", "attachments");
+    const attachDir = getProjectDataDir(this.opts.config.cwd, "attachments");
     mkdirSync(attachDir, { recursive: true });
     const persisted: ImageAttachment[] = [];
 
@@ -783,7 +784,7 @@ export class RpcEngine {
       "agent.abort": () => this.abort(),
 
       "usage.summary": () => {
-        const tracesDir = join(this.opts.config.cwd, ".forkagent", "traces");
+        const tracesDir = getProjectDataDir(this.opts.config.cwd, "traces");
         const session = summarizeTrace(
           join(tracesDir, `${this.session.sessionId}.jsonl`),
           this.opts.config.pricing,

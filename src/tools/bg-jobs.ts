@@ -8,6 +8,7 @@ import {
   readFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 import { pushAsyncCompletion } from "./async-inbox.ts";
 import type { Tool } from "./types.ts";
 
@@ -68,7 +69,7 @@ export function startBackgroundJob(options: {
   cwd: string;
   env?: NodeJS.ProcessEnv;
 }): BackgroundJobRecord {
-  const jobsDir = join(options.cwd, ".forkagent", "bg-jobs");
+  const jobsDir = getProjectDataDir(options.cwd, "bg-jobs");
   if (!existsSync(jobsDir)) {
     mkdirSync(jobsDir, { recursive: true });
   }

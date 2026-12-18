@@ -69,7 +69,7 @@ describe("T3 工具出参投影（ToolResultProjector）", () => {
       expect(res.projected).toBe(true);
       expect(res.output).toContain("数组共 50 条，已保留前 5 条");
       expect(res.output).not.toContain("secret_blob");
-      expect(res.output).toContain(".forkagent/tool-results");
+      expect(res.output).toContain("tool-results");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

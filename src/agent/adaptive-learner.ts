@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { getGlobalDataPath, getProjectDataDir } from "../paths.ts";
 import {
   computeHalfLifeDecay,
   extractTextTerms,
@@ -280,10 +280,10 @@ export class AdaptiveLearner {
     const opts: AdaptiveLearnerOptions =
       typeof options === "string" ? { globalFilePath: options } : (options ?? {});
     this.filePath =
-      opts.globalFilePath ?? join(homedir(), ".forkagent", "adaptive-routing.json");
+      opts.globalFilePath ?? getGlobalDataPath("adaptive-routing.json");
     this.projectFilePath =
       opts.projectFilePath ??
-      (opts.cwd ? join(resolve(opts.cwd), ".forkagent", "adaptive-routing.json") : undefined);
+      (opts.cwd ? getProjectDataDir(opts.cwd, "adaptive-routing.json") : undefined);
     this.envTags = detectCliEnvironment(opts.cwd);
     this.globalData = emptyStore(this.envTags);
   }

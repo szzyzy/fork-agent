@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 import {
   formatGoalDeliveryBriefText,
   isGoalEngineActive,
@@ -368,8 +369,8 @@ export function createLoopToolsPlugin(
             hasExplicitMaxRounds:
               rawRounds !== undefined || specContract?.maxRounds !== undefined,
             cwd: toolCtx.cwd,
-            goalsDir: join(toolCtx.cwd, ".forkagent", "goals"),
-            tracesDir: join(toolCtx.cwd, ".forkagent", "traces"),
+            goalsDir: getProjectDataDir(toolCtx.cwd, "goals"),
+            tracesDir: getProjectDataDir(toolCtx.cwd, "traces"),
             skills: currentConfig.skills as SkillMeta[],
             client: currentClient,
             model: currentModel,
@@ -573,7 +574,7 @@ export function createLoopToolsPlugin(
           );
 
           if (args.save === true) {
-            const reportsDir = join(toolCtx.cwd, ".forkagent", "eval-reports");
+            const reportsDir = getProjectDataDir(toolCtx.cwd, "eval-reports");
             mkdirSync(reportsDir, { recursive: true });
             const stamp = new Date().toISOString().replace(/[:.]/g, "-");
             const reportPath = join(

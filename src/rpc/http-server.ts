@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 import type { PatternEvent } from "../agent/patterns/types.ts";
 import type { ImageAttachment } from "../llm/types.ts";
 import type { JsonRpcRequest, RpcEngine } from "./engine.ts";
@@ -112,7 +113,7 @@ export function startHttpRpcServer(
           return jsonResponse({ error: "Attachment not found" }, 404);
         }
         const cwd = options.engine.getInfo().cwd;
-        const filePath = join(cwd, ".forkagent", "attachments", safeName);
+        const filePath = getProjectDataDir(cwd, "attachments", safeName);
         if (!existsSync(filePath) || !statSync(filePath).isFile()) {
           return jsonResponse({ error: "Attachment not found" }, 404);
         }

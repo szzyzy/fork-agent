@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 import process, { stdin as input, stdout as output } from "node:process";
 import { discoverWorkflows } from "../agent/patterns/workflow.ts";
 import { listPlans } from "../agent/plan-store.ts";
@@ -189,7 +189,7 @@ export async function startRepl(opts: StartReplOptions): Promise<void> {
             getWorkflows: () => discoverWorkflows(state.config.cwd),
             getPlans: () =>
               listPlans(
-                join(state.config.cwd, ".forkagent", "plans"),
+                getProjectDataDir(state.config.cwd, "plans"),
                 state.config.planRetentionDays,
               ),
             getCheckoutTargets: () => state.session.listCheckoutCandidates(),

@@ -1,4 +1,4 @@
-import { basename, join } from "node:path";
+import { basename } from "node:path"; import { getProjectDataDir } from "../paths.ts";
 import process, { stdin as input, stdout as output } from "node:process";
 import { compactHistoryWithFastModel } from "../agent/compactor.ts";
 import { runContextPipeline } from "../agent/context-pipeline.ts";
@@ -818,7 +818,7 @@ export async function executeReplUserTurn(
         .find((m) => m.role === "assistant" && m.content.trim().length > 0);
       if (lastAssistant) {
         try {
-          const plansDir = join(state.config.cwd, ".forkagent", "plans");
+          const plansDir = getProjectDataDir(state.config.cwd, "plans");
           const saved = savePlan(plansDir, {
             sessionId: state.session.sessionId,
             nodeId: state.session.headId,

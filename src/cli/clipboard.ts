@@ -8,6 +8,7 @@ import {
 import { homedir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
 import type { ImageAttachment } from "../llm/types.ts";
+import { getProjectDataDir } from "../paths.ts";
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
 
@@ -142,7 +143,7 @@ async function runSimpleCmd(
 export async function readSystemClipboard(
   cwd: string,
 ): Promise<ClipboardReadResult> {
-  const attachDir = join(cwd, ".forkagent", "attachments");
+  const attachDir = getProjectDataDir(cwd, "attachments");
 
   // 1. 尝试读取剪贴板图片（macOS）
   if (process.platform === "darwin") {

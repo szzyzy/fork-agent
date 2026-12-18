@@ -1,5 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 import { runExecProcess } from "../tools/shell-exec.ts";
 
 export interface WorktreeHandle {
@@ -80,7 +81,7 @@ export async function createSubagentWorktree(
   const safeName = agentName.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 24) || "agent";
   const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const branch = `subagent/${safeName}-${suffix}`;
-  const worktreesBase = join(repoRoot, ".forkagent", "worktrees");
+  const worktreesBase = getProjectDataDir(repoRoot, "worktrees");
   mkdirSync(worktreesBase, { recursive: true });
   const worktreePath = join(worktreesBase, `${safeName}-${suffix}`);
 

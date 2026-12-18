@@ -7,6 +7,7 @@ import {
   statSync,
 } from "node:fs";
 import { join } from "node:path";
+import { getProjectDataDir } from "../../paths.ts";
 import type { SnapshotManager } from "../../snapshot/manager.ts";
 import type { GraphCheckpointHook } from "./engine.ts";
 import type { GraphCheckpointRecord, GraphRunStatus } from "./types.ts";
@@ -140,5 +141,5 @@ export class GraphCheckpointStore {
 }
 
 export function getDefaultGraphsDir(cwd: string): string {
-  return join(cwd, ".forkagent", "graphs");
+  return getProjectDataDir(cwd, "graphs");
 }

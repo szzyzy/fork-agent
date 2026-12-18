@@ -1,5 +1,5 @@
 import { statSync } from "node:fs";
-import { join } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 import { spillLargeToolOutput } from "./output-spill.ts";
 import { resolveToolPath, type Tool } from "./types.ts";
 
@@ -95,7 +95,7 @@ export function createBatchReadTool(): Tool {
       const { output } = spillLargeToolOutput(
         `${sections.join("\n\n")}${truncatedNote}`,
         {
-          spillDir: join(ctx.cwd, ".forkagent", "tool-outputs"),
+          spillDir: getProjectDataDir(ctx.cwd, "tool-outputs"),
           toolName: "batch_read",
         },
       );

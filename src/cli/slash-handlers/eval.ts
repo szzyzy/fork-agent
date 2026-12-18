@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { getProjectDataDir } from "../../paths.ts";
 import {
   captureBadCaseFromSession,
   listCapturedBadCases,
@@ -23,7 +23,7 @@ export async function handleEvalSlashCommand(
 
   const config = ctx.getConfig();
   const session = ctx.getSession();
-  const captureDir = join(config.cwd, ".forkagent", "eval-captured");
+  const captureDir = getProjectDataDir(config.cwd, "eval-captured");
   const trimmed = arg.trim();
 
   if (!trimmed || trimmed === "list") {
@@ -68,7 +68,7 @@ export async function handleEvalSlashCommand(
   }
 
   if (trimmed === "harvest") {
-    const tracesDir = join(config.cwd, ".forkagent", "traces");
+    const tracesDir = getProjectDataDir(config.cwd, "traces");
     const items = harvestBadCasesFromTraces(tracesDir, { limit: 15 });
     if (items.length === 0) {
       console.log(

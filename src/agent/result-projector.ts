@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 import type { Message } from "../llm/types.ts";
 import type { ToolProjectionRule, ToolRegistry } from "../tools/types.ts";
 
@@ -67,7 +68,7 @@ function spillFullResult(
   ext: "json" | "log",
 ): string | undefined {
   if (!cwd) return undefined;
-  const dir = join(cwd, ".forkagent", "tool-results");
+  const dir = getProjectDataDir(cwd, "tool-results");
   if (!existsSync(dir)) {
     mkdirSync(dir, { recursive: true });
   }

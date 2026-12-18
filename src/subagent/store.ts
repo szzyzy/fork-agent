@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
+import { getGlobalDataPath, getProjectDataDir } from "../paths.ts";
 import { parseYaml, type YamlValue } from "../config/yaml.ts";
 import type { SubagentConfigEntry } from "./types.ts";
 
@@ -99,9 +99,9 @@ export function getSubagentStorePath(
   scope: SubagentStoreScope,
 ): string {
   if (scope === "global") {
-    return join(homedir(), ".forkagent", "subagents.yml");
+    return getGlobalDataPath("subagents.yml");
   }
-  return join(cwd, ".forkagent", "subagents.yml");
+  return getProjectDataDir(cwd, "subagents.yml");
 }
 
 function asObj(val: YamlValue | undefined): Record<string, YamlValue> {

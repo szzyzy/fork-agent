@@ -7,6 +7,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, join } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 import { captureWorkspaceEvidence } from "../agent/goal-verifier.ts";
 import type { Message } from "../llm/types.ts";
 import { redactText } from "../security/redactor.ts";
@@ -166,7 +167,7 @@ export function captureBadCaseFromSession(params: {
   }
 
   const evidence = captureWorkspaceEvidence(params.cwd);
-  const captureDir = join(params.cwd, ".forkagent", "eval-captured");
+  const captureDir = getProjectDataDir(params.cwd, "eval-captured");
   mkdirSync(captureDir, { recursive: true });
 
   if (params.parsed.type === "routing") {

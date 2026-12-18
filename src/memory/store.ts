@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname } from "node:path";
+import { getGlobalDataPath, getProjectDataDir } from "../paths.ts";
 import { getDlpService } from "../security/service.ts";
 import {
   computeHalfLifeDecay,
@@ -325,9 +325,9 @@ export class MemoryStore {
     globalDbPath?: string;
   }) {
     this.projectDbPath =
-      options.projectDbPath ?? join(resolve(options.cwd), ".forkagent", "memory.db");
+      options.projectDbPath ?? getProjectDataDir(options.cwd, "memory.db");
     this.globalDbPath =
-      options.globalDbPath ?? join(homedir(), ".forkagent", "memory.db");
+      options.globalDbPath ?? getGlobalDataPath("memory.db");
 
     this.projectDb = openMemoryDb(this.projectDbPath);
     this.globalDb = openMemoryDb(this.globalDbPath);

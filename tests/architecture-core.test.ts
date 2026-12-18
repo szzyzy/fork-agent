@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { getProjectDataDir } from "../src/paths.ts";
 import { runContextPipeline } from "../src/agent/context-pipeline.ts";
 import { HookManager } from "../src/agent/hooks.ts";
 import { createHeadlessInteractionPort } from "../src/agent/interaction.ts";
@@ -165,7 +166,7 @@ describe("架构核心：InteractionPort / ContextPipeline / TraceRecorder / Age
       expect(reloaded.getHeadWindowTokens()).toBe(12_345);
 
       // Trace JSONL 已自动落盘
-      const tracePath = join(dir, ".forkagent", "traces", `${res.sessionId}.jsonl`);
+      const tracePath = getProjectDataDir(dir, "traces", `${res.sessionId}.jsonl`);
       expect(existsSync(tracePath)).toBe(true);
       expect(summarizeTrace(tracePath).maxWindowTokens).toBe(12_345);
 

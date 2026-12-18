@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 import type { CerebellumHub } from "./cerebellum/index.ts";
 import {
   loadModelCapabilitiesCache,
@@ -199,7 +199,7 @@ export class AgentRuntime {
         : "react";
     this.interaction = opts.interaction ?? createHeadlessInteractionPort();
     this.lastReportedWindowTokens = this.session.getHeadWindowTokens();
-    this.tracesDir = opts.tracesDir ?? join(opts.cwd, ".forkagent", "traces");
+    this.tracesDir = opts.tracesDir ?? getProjectDataDir(opts.cwd, "traces");
     this.foldDuplicateReads = opts.foldDuplicateReads ?? true;
     this.routing = opts.routing ?? { ...DEFAULT_ROUTING_CONFIG, mode: "off" };
     this.budget = opts.budget ?? DEFAULT_BUDGET_CONFIG;

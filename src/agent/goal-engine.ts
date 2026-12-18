@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 import type { ModelPricing } from "../llm/pricing.ts";
 import { estimateTokenCostUsd, formatUsd } from "../llm/pricing.ts";
 import type { LLMClient, Message, TokenUsage } from "../llm/types.ts";
@@ -504,7 +505,7 @@ async function executeGoalRoundsWithGuard(ctx: {
     });
     const goalMessages = pipeRes.messages;
 
-    const tracesDir = opts.tracesDir ?? join(opts.cwd, ".forkagent", "traces");
+    const tracesDir = opts.tracesDir ?? getProjectDataDir(opts.cwd, "traces");
     const tracer = new TraceRecorder(
       opts.session.sessionId,
       tracesDir,

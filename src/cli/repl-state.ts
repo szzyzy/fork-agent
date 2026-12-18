@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 import { stdin as input, stdout as output } from "node:process";
 import { AdaptiveLearner } from "../agent/adaptive-learner.ts";
 import { BudgetGuard } from "../agent/budget-guard.ts";
@@ -216,7 +217,7 @@ export class ReplSessionState {
     getPromptCacheManager(this.client)?.setSessionCacheKey(this.session.sessionId);
     this.syncSubagentRuntime();
     this.modelReasoning = { ...this.config.modelReasoning };
-    this.tracesDir = join(this.config.cwd, ".forkagent", "traces");
+    this.tracesDir = getProjectDataDir(this.config.cwd, "traces");
     this.budgetGuard = new BudgetGuard(
       this.tracesDir,
       this.config.budget,

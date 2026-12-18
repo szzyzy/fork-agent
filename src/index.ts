@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
+import { getGlobalDataPath } from "./paths.ts";
 import {
   classifyErrorByRules,
   formatErrorDiagnosisLines,
@@ -38,7 +38,7 @@ async function main(): Promise<void> {
 
   // 默认按天落盘至 ~/.forkagent/logs/YYYY-MM-DD/ 并自动清理 7 天前过期日志
   if (!getLoggerDir()) {
-    configureLogger({ logDir: join(homedir(), ".forkagent", "logs") });
+    configureLogger({ logDir: getGlobalDataPath("logs") });
   }
 
   if (getLoggerDir()) {

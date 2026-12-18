@@ -10,6 +10,7 @@
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 import { classifyByRules, type RouteClassification } from "../agent/model-router.ts";
 import type { TraceRecord } from "../agent/trace.ts";
 import { completeText } from "../llm/complete.ts";
@@ -320,7 +321,7 @@ function loadRoutingJsonArray(filePath: string): GoldenRoutingCase[] {
 export function loadGoldenRoutingCases(cwd: string): GoldenRoutingCase[] {
   const repoCases = loadRoutingJsonArray(join(cwd, "eval", "routing-cases.json"));
   const capturedCases = loadRoutingJsonArray(
-    join(cwd, ".forkagent", "eval-captured", "routing-captured.json"),
+    getProjectDataDir(cwd, "eval-captured", "routing-captured.json"),
   );
   const seen = new Set<string>();
   const merged: GoldenRoutingCase[] = [];

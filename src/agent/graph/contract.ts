@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { getProjectDataDir } from "../../paths.ts";
 import type { Tool } from "../../tools/registry.ts";
 import type { JsonSchemaLite } from "./schema.ts";
 
@@ -91,7 +92,7 @@ function sanitizePathSegment(seg: string): string {
 }
 
 export function getRefsDir(cwd: string, runId: string): string {
-  return join(cwd, ".forkagent", "runs", sanitizePathSegment(runId), "refs");
+  return getProjectDataDir(cwd, "runs", sanitizePathSegment(runId), "refs");
 }
 
 /**

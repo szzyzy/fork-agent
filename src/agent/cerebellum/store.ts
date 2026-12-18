@@ -8,6 +8,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { getProjectDataDir } from "../../paths.ts";
 import { createLogger } from "../../logger.ts";
 import type {
   CerebellumEventRecord,
@@ -79,7 +80,7 @@ function sanitizeMetrics(raw: unknown): CerebellumTaskMetrics {
 }
 
 export function getDefaultCerebellumDir(cwd: string): string {
-  return join(cwd, ".forkagent", "cerebellum");
+  return getProjectDataDir(cwd, "cerebellum");
 }
 
 /**

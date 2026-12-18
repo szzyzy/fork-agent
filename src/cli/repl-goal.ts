@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 import type { BudgetGuard } from "../agent/budget-guard.ts";
 import { formatErrorDiagnosisLines } from "../agent/error-analyzer.ts";
 import {
@@ -196,7 +196,7 @@ export async function handleReplGoalCommand(
 ): Promise<void> {
   const { config, client, session } = ctx;
   const parsedGoal = parseGoalArgs(rawGoalArg);
-  const goalsDir = join(config.cwd, ".forkagent", "goals");
+  const goalsDir = getProjectDataDir(config.cwd, "goals");
 
   if (parsedGoal.subcommand === "list") {
     const recs = listGoalRecords(goalsDir);

@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 import { pruneExpiredGoals } from "../agent/goal-runner.ts";
 import { createDefaultPatternRegistry } from "../agent/patterns/registry.ts";
 import { discoverWorkflows } from "../agent/patterns/workflow.ts";
@@ -265,10 +265,10 @@ const EARLY_COMMANDS: EarlyCommandEntry[] = [
 ];
 
 export function pruneWorkspaceArtifacts(config: AppConfig): string {
-  const sessionsDir = join(config.cwd, ".forkagent", "sessions");
-  const plansDir = join(config.cwd, ".forkagent", "plans");
-  const goalsDir = join(config.cwd, ".forkagent", "goals");
-  const toolOutputsDir = join(config.cwd, ".forkagent", "tool-outputs");
+  const sessionsDir = getProjectDataDir(config.cwd, "sessions");
+  const plansDir = getProjectDataDir(config.cwd, "plans");
+  const goalsDir = getProjectDataDir(config.cwd, "goals");
+  const toolOutputsDir = getProjectDataDir(config.cwd, "tool-outputs");
   SessionTree.pruneExpired(sessionsDir, config.sessionRetentionDays);
   pruneExpiredPlans(plansDir, config.planRetentionDays);
   pruneExpiredGoals(goalsDir);
@@ -288,7 +288,7 @@ export async function dispatchEarlyCommand(
   if (!entry) return false;
   const sessionsDir = entry.needsSessionPrune
     ? pruneWorkspaceArtifacts(config)
-    : join(config.cwd, ".forkagent", "sessions");
+    : getProjectDataDir(config.cwd, "sessions");
   await entry.run(args, config, sessionsDir);
   return true;
 }

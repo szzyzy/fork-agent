@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 import {
   CerebellumHub,
   FileCerebellumStore,
@@ -209,7 +209,7 @@ export async function bootstrapRuntime(
       tools,
       hooks,
       customProfiles: config.subagents,
-      tracesDir: join(config.cwd, ".forkagent", "traces"),
+      tracesDir: getProjectDataDir(config.cwd, "traces"),
       pricing: config.pricing,
     }),
     createLoopToolsPlugin({

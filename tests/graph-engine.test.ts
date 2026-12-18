@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { getProjectDataDir } from "../src/paths.ts";
 import {
   applyGraphUpdates,
   applyWorktreePatchesToMain,
@@ -235,7 +236,7 @@ describe("Graph Engineering 状态机内核（Stage 1–3）", () => {
       expect(doneEv?.type === "done" && doneEv.finishReason).toBe("stop");
       expect(messages[messages.length - 1]?.content).toContain("SYNTH_OK");
 
-      const store = new GraphCheckpointStore(join(dir, ".forkagent", "graphs"));
+      const store = new GraphCheckpointStore(getProjectDataDir(dir, "graphs"));
       const runs = store.listRuns();
       expect(runs).toHaveLength(1);
       expect(runs[0]?.status).toBe("completed");
@@ -295,7 +296,7 @@ describe("Graph Engineering 状态机内核（Stage 1–3）", () => {
       const done1 = ev1.find((e) => e.type === "done");
       expect(done1?.type === "done" && done1.finishReason).toBe("paused_for_human");
 
-      const store = new GraphCheckpointStore(join(dir, ".forkagent", "graphs"));
+      const store = new GraphCheckpointStore(getProjectDataDir(dir, "graphs"));
       const runs = store.listRuns();
       expect(runs).toHaveLength(1);
       const runId = runs[0]!.runId;
@@ -459,7 +460,7 @@ describe("Graph Engineering 状态机内核（Stage 1–3）", () => {
           (e) => e.type === "pattern_phase" && e.phase.includes("环回边拦截"),
         ),
       ).toBe(true);
-      const store = new GraphCheckpointStore(join(dir, ".forkagent", "graphs"));
+      const store = new GraphCheckpointStore(getProjectDataDir(dir, "graphs"));
       const latest = store.getLatestCheckpoint(store.listRuns()[0]!.runId);
       expect((latest?.state.budget.usedUsd ?? 0) > 0.001).toBe(true);
       expect(latest?.state.budget.nodeVisits.draft).toBe(1);
@@ -603,7 +604,7 @@ describe("Graph Engineering 状态机内核（Stage 1–3）", () => {
       expect(Boolean(prepared.turnTools.get("run_workflow"))).toBe(true);
 
       // 3. 挂起检查点自动唤醒：仅当存在 paused_for_human 时挂尾 <pending_workflow_checkpoint>，不改 system
-      const store = new GraphCheckpointStore(join(dir, ".forkagent", "graphs"));
+      const store = new GraphCheckpointStore(getProjectDataDir(dir, "graphs"));
       const state = createInitialGraphState({ input: "release", cwd: dir });
       state.human = {
         pendingNodeId: "approve",
@@ -661,7 +662,7 @@ nodes:
       const graph = compileWorkflowYaml(yaml, join(dir, "order-pay-flow.yml"));
       expect(graph.nodes[0]!.idempotencyKey).toBe("${state.order_id}");
 
-      const store = new GraphCheckpointStore(join(dir, ".forkagent", "graphs"));
+      const store = new GraphCheckpointStore(getProjectDataDir(dir, "graphs"));
       let chargeCalls = 0;
       let notifyCalls = 0;
 

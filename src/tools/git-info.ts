@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 import { spillLargeToolOutput } from "./output-spill.ts";
 import { runExecProcess } from "./shell-exec.ts";
 import type { Tool } from "./types.ts";
@@ -158,7 +158,7 @@ export function createGitInfoTool(): Tool {
       }
       const body = combined || `(git ${actionRaw} 无输出)`;
       const { output } = spillLargeToolOutput(body, {
-        spillDir: join(ctx.cwd, ".forkagent", "tool-outputs"),
+        spillDir: getProjectDataDir(ctx.cwd, "tool-outputs"),
         toolName: `git_${actionRaw}`,
       });
       return { output };

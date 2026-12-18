@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { getProjectDataDir } from "../src/paths.ts";
 import { computeSlashCompletions } from "../src/cli/commands.ts";
 import {
   captureBadCaseFromSession,
@@ -87,7 +88,7 @@ describe("P2 Bad-Case 一键脱敏沉淀 Eval (/eval capture)", () => {
     expect(routeList).toHaveLength(1);
     expect(routeList[0].category).toBe("simple_readonly");
 
-    const listed = listCapturedBadCases(join(workDir, ".forkagent", "eval-captured"));
+    const listed = listCapturedBadCases(getProjectDataDir(workDir, "eval-captured"));
     expect(listed).toHaveLength(2);
   });
 

@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 import type { PermissionMode } from "../agent/permission.ts";
 import { loadPlan, updatePlanStatus } from "../agent/plan-store.ts";
 import { ANSI } from "./turn-runner.ts";
@@ -106,7 +107,7 @@ export function resolvePlanSlashDirective(params: {
     const firstNoteTok = rawNote.split(/\s+/)[0] ?? "";
     if (firstNoteTok.endsWith(".md")) {
       const safeFileName = basename(firstNoteTok);
-      const candidate = join(cwd, ".forkagent", "plans", safeFileName);
+      const candidate = getProjectDataDir(cwd, "plans", safeFileName);
       if (safeFileName === firstNoteTok && existsSync(candidate)) {
         planFileToRun = candidate;
         rawNote = rawNote.slice(firstNoteTok.length).trim();

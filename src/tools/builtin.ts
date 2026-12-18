@@ -1,5 +1,6 @@
 import { mkdir, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 import { spillLargeToolOutput } from "./output-spill.ts";
 import {
   getActiveExecBackend,
@@ -104,7 +105,7 @@ export const readTool: Tool = {
     const endLine = Math.min(lines.length, startIdx + slice.length);
     const header = `[${absPath}] 显示第 ${offset}-${endLine} 行（共 ${lines.length} 行）`;
     const { output } = spillLargeToolOutput(`${header}\n${numbered}`, {
-      spillDir: join(ctx.cwd, ".forkagent", "tool-outputs"),
+      spillDir: getProjectDataDir(ctx.cwd, "tool-outputs"),
       toolName: "read",
     });
     return { output };
@@ -427,7 +428,7 @@ export const bashTool: Tool = {
     const { output: resultText } = spillLargeToolOutput(
       `exit_code=${execRes.exitCode}\n${body}`,
       {
-        spillDir: join(ctx.cwd, ".forkagent", "tool-outputs"),
+        spillDir: getProjectDataDir(ctx.cwd, "tool-outputs"),
         toolName: "bash",
       },
     );
@@ -689,7 +690,7 @@ export const grepTool: Tool = {
     const suffix =
       matchCount >= maxResults ? `\n...（已达上限 ${maxResults} 条）` : "";
     const { output } = spillLargeToolOutput(`${hits.join("\n")}${suffix}`, {
-      spillDir: join(ctx.cwd, ".forkagent", "tool-outputs"),
+      spillDir: getProjectDataDir(ctx.cwd, "tool-outputs"),
       toolName: "grep",
     });
     return { output };

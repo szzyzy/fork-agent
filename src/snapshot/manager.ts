@@ -7,6 +7,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 import { FsSnapshotStore } from "./fs-store.ts";
 import { GitSnapshotStore } from "./git-store.ts";
 import {
@@ -87,7 +88,7 @@ export class SnapshotManager {
 
   constructor(private readonly opts: SnapshotManagerOptions) {
     this.cwd = resolve(opts.cwd);
-    this.dir = opts.dir ?? join(this.cwd, ".forkagent", "snapshots");
+    this.dir = opts.dir ?? getProjectDataDir(this.cwd, "snapshots");
     this.enabledFlag = opts.enabled !== false;
     this.sessionId = opts.sessionId ?? "";
     this.nodeId = opts.nodeId ?? (() => null);

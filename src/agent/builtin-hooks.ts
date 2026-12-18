@@ -1,4 +1,5 @@
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 import type { Message } from "../llm/types.ts";
 import { getDlpService } from "../security/service.ts";
 import { getActiveSnapshotManager } from "../snapshot/manager.ts";
@@ -210,7 +211,7 @@ export const toolOutputSpillerHook: ContextHook = defineHook({
     const { output, spilledPath, savedChars } = spillLargeToolOutput(
       result.output,
       {
-        spillDir: join(cwd, ".forkagent", "tool-outputs"),
+        spillDir: getProjectDataDir(cwd, "tool-outputs"),
         toolName: call.name,
       },
     );

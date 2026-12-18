@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { getProjectDataDir } from "../src/paths.ts";
 import { HookManager } from "../src/agent/hooks.ts";
 import { loadConfig } from "../src/config.ts";
 import type { ChatStreamParams, LLMClient, StreamEvent } from "../src/llm/types.ts";
@@ -263,7 +264,7 @@ describe("Stage 7: Headless RPC（stdio JSON-RPC 2.0 + HTTP/SSE + Web UI）", ()
 
       // 校验附件安全响应头（nosniff + sandbox 防存储型 XSS）与常量时间鉴权
       const { mkdirSync, writeFileSync } = await import("node:fs");
-      const attDir = join(workDir, ".forkagent", "attachments");
+      const attDir = getProjectDataDir(workDir, "attachments");
       mkdirSync(attDir, { recursive: true });
       writeFileSync(join(attDir, "sample.svg"), "<svg></svg>", "utf-8");
       const attRes = await fetch(`${handle.url}/api/attachments/sample.svg?token=secret-123`);

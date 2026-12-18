@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { getProjectDataDir } from "../paths.ts";
 import { BudgetGuard } from "../agent/budget-guard.ts";
 import {
   formatGoalDeliveryBriefText,
@@ -158,8 +158,8 @@ export async function runHeadlessGoalMode(
         })()
       : SessionTree.create(rt.sessionsDir, rt.config.cwd);
 
-  const tracesDir = join(rt.config.cwd, ".forkagent", "traces");
-  const goalsDir = join(rt.config.cwd, ".forkagent", "goals");
+  const tracesDir = getProjectDataDir(rt.config.cwd, "traces");
+  const goalsDir = getProjectDataDir(rt.config.cwd, "goals");
   const budgetConfig = {
     ...rt.config.budget,
     ...(typeof args.maxCostUsd === "number"

@@ -1,4 +1,5 @@
-import { basename, join } from "node:path";
+import { basename } from "node:path";
+import { getProjectDataDir } from "../../paths.ts";
 import { stdout as output } from "node:process";
 import type { PermissionMode } from "../../agent/permission.ts";
 import {
@@ -638,7 +639,7 @@ export async function handleExtensionsSlashCommand(
     case "/plan": {
       const target = arg.trim().toLowerCase();
       const cfg = ctx.getConfig();
-      const plansDir = join(cfg.cwd, ".forkagent", "plans");
+      const plansDir = getProjectDataDir(cfg.cwd, "plans");
 
       if (target === "list") {
         const records = listPlans(plansDir, cfg.planRetentionDays);

@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### 新增
+- **全量项目运行态 `.forkagent/` 统一收口至 `~/.forkagent/projects/<项目名-hash>/`**（`src/paths.ts` 及全仓 36 处运行态路径、`tests/paths.test.ts`）：
+  - 新增零依赖根层模块 `src/paths.ts`（`getForkAgentHome` / `getProjectKey` / `getProjectDataDir` / `getGlobalDataPath`，支持 `FORKAGENT_HOME` 覆盖）；
+  - 将原散落在各用户项目目录下的 `sessions`、`snapshots`、`memory.db`、`traces`、`goals`、`plans`、`graphs`、`runs`、`bg-jobs`、`tool-outputs`、`tool-results`、`attachments`、`cerebellum`、`eval-captured`、`eval-reports`、`exports`、`worktrees`、`input-history.jsonl`、`adaptive-routing.json`、`subagents.yml` 全部迁移至 `~/.forkagent/projects/<项目名-8位sha256>/`，不再污染任何用户项目目录（项目内只读扩展发现如 `.forkagent/workflows` / `.forkagent/specs` 保持兼容）。
 - **CLI `--log=<dir>` 统一日志目录分流落盘（主 Agent + Subagent 全链路追踪）**（`src/logger.ts`、`src/cli/args.ts`、`src/index.ts`、`src/agent/loop.ts`、`src/subagent/runner.ts`、`tests/logger.test.ts`）：
   - `parseArgs` 通用支持 `--flag=value` 写法并新增 `--log=<dir>`（兼容 `--log <dir>` / `--log-dir`）与 `--log-level=<level>`；
   - `src/logger.ts` 新增 `logDir`、`retentionDays`（默认 7 天）与 `fileLevel`：平时默认自动按天落盘至 `~/.forkagent/logs/YYYY-MM-DD/`（可通过 `--log=<dir>` 或 `FORKAGENT_LOG_DIR` 覆盖并透传子进程），自动分流写入 `agent.jsonl`、`subagent.jsonl`、`sub_<agent>-<runId>.jsonl` 与全量时间线 `forkagent.jsonl`，并在启动与跨天时自动清理超过 7 天的旧日期目录（不误删非日期目录）；

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { SnapshotManager } from "../src/snapshot/manager.ts";
 
 const GIT_ENV = {
@@ -231,7 +231,7 @@ describe("SnapshotManager / 非 git 目录回退", () => {
     const mgr = new SnapshotManager({ cwd });
     const entry = await mgr.captureIfChanged({ tool: "write", step: 1 });
     const manifest = JSON.parse(
-      readFileSync(join(cwd, entry!.dirPath!, "manifest.json"), "utf-8"),
+      readFileSync(join(resolve(cwd, entry!.dirPath!), "manifest.json"), "utf-8"),
     ) as { files: Record<string, unknown> };
     expect(Object.keys(manifest.files)).toContain("keep.txt");
     expect(Object.keys(manifest.files)).not.toContain(".env");

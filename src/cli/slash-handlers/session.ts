@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { getProjectDataDir } from "../../paths.ts";
 import {
   formatCompactCount,
   renderCleanInfoRows,
@@ -111,9 +112,8 @@ export async function handleSessionSlashCommand(
 
     case "/export": {
       const cfg = ctx.getConfig();
-      const defaultPath = join(
+      const defaultPath = getProjectDataDir(
         cfg.cwd,
-        ".forkagent",
         "exports",
         `session-${session.sessionId}.md`,
       );
@@ -407,7 +407,7 @@ export async function handleSessionSlashCommand(
       const winPrefix = win.source === "api" ? "" : "~";
       const winTag = win.source === "api" ? "API 实测" : "本地估算";
       const cfg = ctx.getConfig();
-      const tracesDir = join(cfg.cwd, ".forkagent", "traces");
+      const tracesDir = getProjectDataDir(cfg.cwd, "traces");
       const traceSummary = summarizeTrace(
         join(tracesDir, `${session.sessionId}.jsonl`),
         cfg.pricing,
@@ -710,7 +710,7 @@ export async function handleSessionSlashCommand(
       if (cacheMgr) {
         const cfgCtx = ctx.getConfig();
         const traceCtx = summarizeTrace(
-          join(cfgCtx.cwd, ".forkagent", "traces", `${session.sessionId}.jsonl`),
+          getProjectDataDir(cfgCtx.cwd, "traces", `${session.sessionId}.jsonl`),
           cfgCtx.pricing,
         );
         const savedSuffix =
