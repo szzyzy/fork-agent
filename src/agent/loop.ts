@@ -291,6 +291,8 @@ export interface AgentLoopOptions {
   pinnedTools?: string[];
   /** 可插拔上下文 Hook 管道（安全护栏、脱敏、落盘截断、/debug 单步调试统一走这里） */
   hooks?: HookManager;
+  /** 可选自定义日志作用域（如 subagent:coder:run_1:loop，用于按子代理分流日志） */
+  logScope?: string;
 }
 
 /**
@@ -310,7 +312,8 @@ export async function* runAgentLoop(
   options: AgentLoopOptions,
 ): AsyncGenerator<AgentEvent> {
   const loopLog = createLogger(
-    options.purpose === "subagent" ? "subagent:loop" : "agent:loop",
+    options.logScope?.trim() ||
+      (options.purpose === "subagent" ? "subagent:loop" : "agent:loop"),
   );
   const maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
   loopLog.info("turn_start", {

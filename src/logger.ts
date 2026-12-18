@@ -110,6 +110,31 @@ function isSubagentScope(scope: string): boolean {
   return scope === "subagent" || scope.startsWith("subagent:");
 }
 
+const GENERIC_SUBAGENT_SUFFIXES = new Set(["loop", "runner", "plugin"]);
+
+/**
+ * 从 subagent 作用域提取独立日志文件名标识（如 "subagent:coder:sub_1:loop" -> "coder-sub_1"），
+ * 仅对携带具体子代理名/运行 ID 的作用域生成独立文件 <logDir>/subagents/<slug>.jsonl。
+ */
+export function extractSubagentLogSlug(scope: string): string | null {
+  if (!scope.startsWith("subagent:")) return null;
+  const parts = scope
+    .slice("subagent:".length)
+    .split(":")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  while (parts.length > 0 && GENERIC_SUBAGENT_SUFFIXES.has(parts[parts.length - 1]!.toLowerCase())) {
+    parts.pop();
+  }
+  if (parts.length === 0) return null;
+  const slug = parts
+    .join("-")
+    .replace(/[^a-zA-Z0-9._-]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 80);
+  return slug || null;
+}
+
 const state: InternalLoggerState = {
   level: parseLogLevel(process.env.FORKAGENT_LOG_LEVEL, "warn"),
   filePath: process.env.FORKAGENT_LOG_FILE?.trim() || null,
@@ -190,6 +215,10 @@ function writeToFileSink(record: LogRecord): void {
   if (state.logDir) {
     const channel = isSubagentScope(record.scope) ? "subagent.jsonl" : "agent.jsonl";
     appendJsonlFile(join(state.logDir, channel), line);
+    const subSlug = extractSubagentLogSlug(record.scope);
+    if (subSlug) {
+      appendJsonlFile(join(state.logDir, "subagents", `${subSlug}.jsonl`), line);
+    }
     appendJsonlFile(join(state.logDir, "forkagent.jsonl"), line);
   }
 }

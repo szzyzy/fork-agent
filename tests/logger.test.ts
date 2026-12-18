@@ -136,10 +136,13 @@ describe("统一零依赖日志内核 (src/logger.ts)", () => {
     expect(existsSync(targetDir)).toBe(true);
 
     const agentLog = createLogger("agent:loop");
-    const subLog = createLogger("subagent:runner");
+    const coderLog = createLogger("subagent:coder:run_1");
+    const coderLoopLog = createLogger("subagent:coder:run_1:loop");
+    const reviewerLog = createLogger("subagent:reviewer:run_2");
     agentLog.info("turn_start", { model: "auto/glm-5.4", maxSteps: 50 });
-    subLog.info("subagent_start", { runId: "sub_1", agent: "coder" });
-    subLog.warn("subagent_done", { runId: "sub_1", ok: false });
+    coderLog.info("subagent_start", { runId: "run_1", agent: "coder" });
+    coderLoopLog.info("step_tools", { step: 1, tools: ["write"] });
+    reviewerLog.warn("subagent_done", { runId: "run_2", ok: false });
 
     // stderr 仅收到 warn，未刷出 info
     expect(stderrRecords.map((r) => r.msg)).toEqual(["subagent_done"]);
@@ -152,13 +155,23 @@ describe("统一零依赖日志内核 (src/logger.ts)", () => {
       .trim()
       .split("\n")
       .map((l) => JSON.parse(l) as LogRecord);
+    const coderLines = readFileSync(join(targetDir, "subagents", "coder-run_1.jsonl"), "utf-8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as LogRecord);
+    const reviewerLines = readFileSync(join(targetDir, "subagents", "reviewer-run_2.jsonl"), "utf-8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as LogRecord);
     const allLines = readFileSync(join(targetDir, "forkagent.jsonl"), "utf-8")
       .trim()
       .split("\n")
       .map((l) => JSON.parse(l) as LogRecord);
 
     expect(agentLines.map((r) => r.msg)).toEqual(["turn_start"]);
-    expect(subLines.map((r) => r.msg)).toEqual(["subagent_start", "subagent_done"]);
-    expect(allLines.map((r) => r.msg)).toEqual(["turn_start", "subagent_start", "subagent_done"]);
+    expect(subLines.map((r) => r.msg)).toEqual(["subagent_start", "step_tools", "subagent_done"]);
+    expect(coderLines.map((r) => r.msg)).toEqual(["subagent_start", "step_tools"]);
+    expect(reviewerLines.map((r) => r.msg)).toEqual(["subagent_done"]);
+    expect(allLines.map((r) => r.msg)).toEqual(["turn_start", "subagent_start", "step_tools", "subagent_done"]);
   });
 });

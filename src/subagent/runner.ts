@@ -158,8 +158,6 @@ export const BUILTIN_SUBAGENT_PROFILES: SubagentProfile[] = [
   },
 ];
 
-const subLog = createLogger("subagent:runner");
-
 export interface SubagentManagerOptions {
   cwd: string;
   client: LLMClient;
@@ -554,7 +552,7 @@ export class SubagentManager {
 
     const effectiveCwd = worktreeHandle?.path ?? baseCwd;
     const timeoutMs = req.timeoutMs ?? profile.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    subLog.info("subagent_start", { runId: record.runId, agent: profile.name, backend: profile.backend, cwd: effectiveCwd, worktree: useWorktree, task: req.task.slice(0, 120) });
+    createLogger(`subagent:${profile.name}:${record.runId}`).info("subagent_start", { runId: record.runId, agent: profile.name, backend: profile.backend, cwd: effectiveCwd, worktree: useWorktree, task: req.task.slice(0, 120) });
     const fullPrompt = req.context?.trim()
       ? `## 补充上下文\n${req.context.trim()}\n\n## 任务指令\n${req.task.trim()}`
       : req.task.trim();
@@ -578,15 +576,7 @@ export class SubagentManager {
           durationMs: Date.now() - start,
         };
       } else {
-        result = await this.runNative(
-          profile,
-          fullPrompt,
-          effectiveCwd,
-          timeoutMs,
-          start,
-          req.signal,
-          req.model,
-        );
+        result = await this.runNative(profile, fullPrompt, effectiveCwd, timeoutMs, start, req.signal, req.model, record.runId);
       }
     } catch (err) {
       result = {
@@ -630,7 +620,7 @@ export class SubagentManager {
     record.endedAt = Date.now();
     record.result = result;
     if (record.status !== "aborted") record.status = result.ok ? "done" : "failed";
-    subLog[result.ok ? "info" : "warn"]("subagent_done", { runId: record.runId, agent: result.agent, backend: result.backend, ok: result.ok, durationMs: result.durationMs, steps: result.steps, error: result.error });
+    createLogger(`subagent:${record.agent}:${record.runId}`)[result.ok ? "info" : "warn"]("subagent_done", { runId: record.runId, agent: result.agent, backend: result.backend, ok: result.ok, durationMs: result.durationMs, steps: result.steps, error: result.error });
   }
 
   /**
@@ -723,6 +713,7 @@ export class SubagentManager {
     start: number,
     outerSignal?: AbortSignal,
     modelOverride?: string,
+    runId?: string,
   ): Promise<SubagentRunResult> {
     const systemPrompt =
       profile.systemPrompt ||
@@ -807,6 +798,7 @@ export class SubagentManager {
         cwd,
         maxSteps,
         purpose: "subagent",
+        logScope: runId ? `subagent:${profile.name}:${runId}:loop` : `subagent:${profile.name}:loop`,
         promptCacheKey: subCacheKey,
         signal: controller.signal,
       })) {
