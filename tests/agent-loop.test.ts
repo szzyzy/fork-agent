@@ -515,4 +515,56 @@ describe("runAgentLoop", () => {
     expect(lastAssistant?.content).toContain("同参同错熔断");
     expect(lastAssistant?.content).toContain("/goal");
   });
+
+  test("doom_loop 防误杀：中间发生成功的 write/edit 修改后，重复运行同一校验命令（如 vue-tsc/bun test）3 次不触发 doom_loop", async () => {
+    let step = 0;
+    const fixAndVerifyClient: LLMClient = {
+      async *streamChat(): AsyncGenerator<StreamEvent> {
+        step++;
+        if (step === 1 || step === 3 || step === 5) {
+          yield {
+            type: "tool_call_delta",
+            index: 0,
+            id: `call_verify_${step}`,
+            name: "bash",
+            argumentsDelta: JSON.stringify({ command: "echo verify_ok" }),
+          };
+          yield { type: "done", finishReason: "tool_calls" };
+          return;
+        }
+        if (step === 2 || step === 4) {
+          yield {
+            type: "tool_call_delta",
+            index: 0,
+            id: `call_fix_${step}`,
+            name: "write",
+            argumentsDelta: JSON.stringify({ path: `fix_${step}.ts`, content: `export const v = ${step};` }),
+          };
+          yield { type: "done", finishReason: "tool_calls" };
+          return;
+        }
+        yield { type: "text_delta", text: "全部修复并校验通过" };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const events: AgentEvent[] = [];
+    for await (const ev of runAgentLoop({
+      client: fixAndVerifyClient,
+      model: "mock-model",
+      messages: [{ role: "user", content: "修复并验证" }],
+      tools: createBuiltinRegistry(),
+      cwd: workDir,
+      maxSteps: 10,
+    })) {
+      events.push(ev);
+    }
+
+    const doneEvent = events.at(-1);
+    expect(doneEvent?.type).toBe("done");
+    if (doneEvent?.type === "done") {
+      expect(doneEvent.stopReason).toBe("completed");
+      expect(doneEvent.steps).toBe(6);
+    }
+  });
 });

@@ -47,6 +47,9 @@
   - 在 `tests/code-quality.test.ts` 新增「文件体量棘轮门禁」，强制新增源码文件 `≤850` 行、存量大文件只减不增。
 
 ### 修复
+- **实战狗食暴露的 2 处运行时体验 Bug 修复**（`src/agent/loop.ts`、`src/tools/bg-jobs.ts`、`tests/{agent-loop,bg-jobs}.test.ts`）：
+  - **修复 `doom_loop` 误杀正常“改码 → 重跑校验”循环**：本步发生成功的 `write`/`edit` 修改后自动清理历史非写入调用签名，防止反复改代码并重跑同一 `vue-tsc`/`bun test` 命令第 3 次时被误判为死循环；
+  - **`bash_job` 新增 `action: "wait"` 事件唤醒**：后台长任务结束瞬间 0ms 唤醒返回退出码与日志尾部，消除模型手写 `sleep 30/40` 空耗步数。
 - **发布流水线与 Windows 跨平台兼容性修复**（`.github/workflows/release.yml`、`src/snapshot/fs-store.ts`、`src/agent/skills.ts`、`src/tools/builtin.ts`、`src/cli/clipboard.ts`、`tests/{snapshot,graph-engine,updater,task-eval-harness}.test.ts`）：
   - 将 `.github/workflows/release.yml` 中已停用的 `macos-14` runner 升级为 `macos-15`（Apple Silicon），解决 `darwin-arm64` 构建 0 秒被取消的问题；
   - 修复 `FsSnapshotStore` 在 Windows 下以 `/` 拼接前缀导致 `relDirPath` 误返回绝对路径进而拼接非法路径的缺陷，改用 `node:path.relative` + `isAbsolute` 统一处理；

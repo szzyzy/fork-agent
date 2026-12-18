@@ -67,4 +67,28 @@ describe("后台长任务与 bashTool 超时上限扩展（bg-jobs + bash_job）
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("bash_job({ action: 'wait' }) 在后台任务结束时立刻唤醒返回，无需手写 sleep 轮询", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "forkagent-bg-wait-"));
+    try {
+      const startRes = await bashTool.execute(
+        { command: 'sleep 0.15; echo "WAIT_WOKE_UP"', background: true },
+        { cwd: dir },
+      );
+      const jobId = startRes.output.match(/jobId=(bg_[a-z0-9_]+)/)![1]!;
+      const jobTool = createBashJobTool();
+      const t0 = performance.now();
+      const waitRes = await jobTool.execute(
+        { action: "wait", jobId, timeoutMs: 10_000 },
+        { cwd: dir },
+      );
+      const elapsed = performance.now() - t0;
+      expect(waitRes.isError).toBe(false);
+      expect(waitRes.output).toContain("status: done");
+      expect(waitRes.output).toContain("WAIT_WOKE_UP");
+      expect(elapsed).toBeLessThan(3000);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

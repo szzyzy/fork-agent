@@ -26,6 +26,14 @@ export interface BackgroundJobRecord {
 }
 
 const jobs = new Map<string, BackgroundJobRecord>();
+const jobWaiters = new Map<string, Array<() => void>>();
+
+function notifyJobWaiters(id: string): void {
+  const list = jobWaiters.get(id);
+  if (!list || list.length === 0) return;
+  jobWaiters.delete(id);
+  for (const fn of list) fn();
+}
 
 function isPidAlive(pid: number): boolean {
   if (!pid || pid <= 0) return false;
@@ -101,6 +109,7 @@ export function startBackgroundJob(options: {
       summary: `exitCode=${record.exitCode} · log=${record.logFile}\n${readLogTail(record.logFile, 12)}`,
       completedAt: record.finishedAt,
     });
+    notifyJobWaiters(record.id);
   });
 
   child.on("error", () => {
@@ -116,6 +125,7 @@ export function startBackgroundJob(options: {
       summary: `进程启动异常 · log=${record.logFile}`,
       completedAt: record.finishedAt,
     });
+    notifyJobWaiters(record.id);
   });
 
   child.unref();
@@ -154,6 +164,7 @@ export function stopBackgroundJob(id: string): {
   }
   rec.status = "stopped";
   rec.finishedAt = new Date().toISOString();
+  notifyJobWaiters(rec.id);
   if (rec.pid > 0) {
     try {
       if (process.platform !== "win32") {
@@ -172,11 +183,52 @@ export function stopBackgroundJob(id: string): {
   return { ok: true, message: `已终止后台任务 ${id} (pid=${rec.pid})` };
 }
 
-type BashJobAction = "status" | "list" | "stop";
+export async function waitForBackgroundJob(
+  id: string,
+  timeoutMs = 60_000,
+  signal?: AbortSignal,
+): Promise<{ record?: BackgroundJobRecord; timedOut: boolean }> {
+  const rec = getBackgroundJob(id);
+  if (!rec) return { record: undefined, timedOut: false };
+  if (rec.status !== "running") return { record: rec, timedOut: false };
+
+  const clampedMs = Math.max(100, Math.min(300_000, timeoutMs));
+  let timedOut = false;
+
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    };
+    const onAbort = () => done();
+    const timer = setTimeout(() => {
+      timedOut = true;
+      done();
+    }, clampedMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const list = jobWaiters.get(id) ?? [];
+    list.push(done);
+    jobWaiters.set(id, list);
+  });
+
+  return { record: getBackgroundJob(id), timedOut };
+}
+
+type BashJobAction = "status" | "list" | "stop" | "wait";
 
 const BASH_JOB_HANDLERS: Record<
   BashJobAction,
-  (args: Record<string, unknown>) => { output: string; isError?: boolean }
+  (
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+  ) =>
+    | { output: string; isError?: boolean }
+    | Promise<{ output: string; isError?: boolean }>
 > = {
   list() {
     const all = listBackgroundJobs();
@@ -210,6 +262,29 @@ const BASH_JOB_HANDLERS: Record<
       ].join("\n"),
     };
   },
+  async wait(args, signal) {
+    const jobId = String(args.jobId ?? args.id ?? "").trim();
+    if (!jobId) {
+      return { output: "Error: wait 操作必须提供 jobId 参数", isError: true };
+    }
+    const timeoutMs = Number(args.timeoutMs) || 60_000;
+    const tailLines = Number(args.tailLines) || 40;
+    const { record, timedOut } = await waitForBackgroundJob(jobId, timeoutMs, signal);
+    if (!record) {
+      return { output: `Error: 未找到后台任务 "${jobId}"`, isError: true };
+    }
+    const tail = readLogTail(record.logFile, tailLines);
+    return {
+      output: [
+        `jobId: ${record.id}`,
+        `status: ${record.status}${timedOut ? " (等待超时仍在运行)" : ""} (pid=${record.pid}, exitCode=${record.exitCode ?? "running"})`,
+        `logFile: ${record.logFile}`,
+        `--- 最近 ${tailLines} 行日志 ---`,
+        tail,
+      ].join("\n"),
+      isError: record.status === "failed",
+    };
+  },
   stop(args) {
     const jobId = String(args.jobId ?? args.id ?? "").trim();
     if (!jobId) {
@@ -228,37 +303,41 @@ export function createBashJobTool(): Tool {
     definition: {
       name: "bash_job",
       description:
-        "管理通过 bash({ background: true }) 启动的后台长任务（Gradle/Android/Docker/编译/服务）：支持 status 查状态与日志尾部、list 列出全部任务、stop 终止任务。",
+        "管理通过 bash({ background: true }) 启动的后台长任务（Gradle/Android/Docker/编译/服务）：支持 wait 等待任务完成立刻唤醒（无需手写 sleep）、status 查状态与日志尾部、list 列出全部任务、stop 终止任务。",
       parameters: {
         type: "object",
         properties: {
           action: {
             type: "string",
-            enum: ["status", "list", "stop"],
-            description: "操作类型：status | list | stop",
+            enum: ["wait", "status", "list", "stop"],
+            description: "操作类型：wait | status | list | stop",
           },
           jobId: {
             type: "string",
-            description: "目标后台任务 ID（status / stop 必填）",
+            description: "目标后台任务 ID（wait / status / stop 必填）",
+          },
+          timeoutMs: {
+            type: "integer",
+            description: "wait 最长等待毫秒数（默认 60000，最大 300000；任务提前结束会立刻返回）",
           },
           tailLines: {
             type: "integer",
-            description: "status 时读取的日志尾部行数（默认 40，最大 200）",
+            description: "wait / status 时读取的日志尾部行数（默认 40，最大 200）",
           },
         },
         required: ["action"],
       },
     },
-    async execute(args) {
+    async execute(args, ctx) {
       const action = String(args.action ?? "list").trim().toLowerCase() as BashJobAction;
       const handler = BASH_JOB_HANDLERS[action];
       if (!handler) {
         return {
-          output: `Error: 不支持的 action "${action}"，仅支持 status | list | stop`,
+          output: `Error: 不支持的 action "${action}"，仅支持 wait | status | list | stop`,
           isError: true,
         };
       }
-      return handler(args);
+      return await handler(args, ctx.signal);
     },
   };
 }
