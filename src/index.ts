@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   classifyErrorByRules,
@@ -35,9 +36,9 @@ async function main(): Promise<void> {
     configPath: args.configPath,
   });
 
-  // 默认按天落盘至 <cwd>/.forkagent/logs/YYYY-MM-DD/ 并自动清理 7 天前过期日志
+  // 默认按天落盘至 ~/.forkagent/logs/YYYY-MM-DD/ 并自动清理 7 天前过期日志
   if (!getLoggerDir()) {
-    configureLogger({ logDir: join(config.cwd, ".forkagent", "logs") });
+    configureLogger({ logDir: join(homedir(), ".forkagent", "logs") });
   }
 
   if (getLoggerDir()) {

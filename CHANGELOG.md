@@ -5,7 +5,7 @@
 ### 新增
 - **CLI `--log=<dir>` 统一日志目录分流落盘（主 Agent + Subagent 全链路追踪）**（`src/logger.ts`、`src/cli/args.ts`、`src/index.ts`、`src/agent/loop.ts`、`src/subagent/runner.ts`、`tests/logger.test.ts`）：
   - `parseArgs` 通用支持 `--flag=value` 写法并新增 `--log=<dir>`（兼容 `--log <dir>` / `--log-dir`）与 `--log-level=<level>`；
-  - `src/logger.ts` 新增 `logDir`、`retentionDays`（默认 7 天）与 `fileLevel`：平时默认自动按天落盘至 `<cwd>/.forkagent/logs/YYYY-MM-DD/`（可通过 `--log=<dir>` 或 `FORKAGENT_LOG_DIR` 覆盖并透传子进程），自动分流写入 `agent.jsonl`、`subagent.jsonl`、`sub_<agent>-<runId>.jsonl` 与全量时间线 `forkagent.jsonl`，并在启动与跨天时自动清理超过 7 天的旧日期目录（不误删非日期目录）；
+  - `src/logger.ts` 新增 `logDir`、`retentionDays`（默认 7 天）与 `fileLevel`：平时默认自动按天落盘至 `~/.forkagent/logs/YYYY-MM-DD/`（可通过 `--log=<dir>` 或 `FORKAGENT_LOG_DIR` 覆盖并透传子进程），自动分流写入 `agent.jsonl`、`subagent.jsonl`、`sub_<agent>-<runId>.jsonl` 与全量时间线 `forkagent.jsonl`，并在启动与跨天时自动清理超过 7 天的旧日期目录（不误删非日期目录）；
   - `runAgentLoop` 与 `SubagentManager` 接入结构化 `turn_start`/`step_tools`/`turn_done`/`turn_stopped` 与 `subagent_start`/`subagent_done` 埋点。
 - **Agent 五层工程化架构补齐（T1–T8 全量落地）**：
   - **T1 Graph 写操作幂等键**（`src/agent/graph/{idempotency,types,engine,executors,yaml-compiler,index}.ts`、`src/agent/patterns/workflow.ts`、`tests/graph-engine.test.ts`）：在 `GraphCheckpointRecord` 持久化已成功节点的 `idempotencyLog`（支持默认键 `runId:nodeId:w<wave>` 与 YAML 显式 `idempotency_key: "${state.order_id}"` / `{{...}}` 插值）；引擎 `resume`/`fork` 与 `executors.ts` 副作用工具执行前命中已完成键自动跳过重执行并复用上次结果（`[skipped: idempotent replay]`）；
