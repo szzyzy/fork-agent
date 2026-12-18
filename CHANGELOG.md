@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-18
+
 ### 优化
 - **多代理并行、流式体感与沙箱入口最后一公里打磨**（`src/subagent/{worktree,types,runner}.ts`、`src/plugin/subagent-plugin.ts`、`src/agent/loop.ts`、`src/cli/{turn-runner,args,doctor}.ts`、`src/index.ts`、`tests/last-mile-polish.test.ts`）：
   - **多代理 Worktree 与实时进度**：`createSubagentWorktree` 新增 `hasGitHead` 预检，空仓库（unborn HEAD）提前给出清晰指引；`parallel_subagents` 通过 `onProgress` 将各路子代理实时步数、当前工具与耗时透传至终端进度行，并在结果中直接给出 `git merge <branch>` 合并命令；

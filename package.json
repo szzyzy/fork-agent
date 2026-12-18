@@ -1,6 +1,6 @@
 {
   "name": "fork-agent",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "license": "MIT",
   "type": "module",
   "description": "From-scratch zero-dependency CLI coding & multi-agent harness built with Bun + TypeScript",
