@@ -19,6 +19,7 @@ import multiAgentOrchestrationRoadmapMd from "../docs/MULTI_AGENT_ORCHESTRATION_
 import multiSurfaceRpcSvg from "../docs/assets/multi-surface-rpc.svg" with { type: "text" };
 import pluginDevMd from "../docs/PLUGIN_DEV.md" with { type: "text" };
 import pluginMicrokernelSvg from "../docs/assets/plugin-microkernel.svg" with { type: "text" };
+import releaseMd from "../docs/RELEASE.md" with { type: "text" };
 import rpcGuideMd from "../docs/RPC_GUIDE.md" with { type: "text" };
 import safetyEditEngineSvg from "../docs/assets/safety-edit-engine.svg" with { type: "text" };
 import subagentGuideMd from "../docs/SUBAGENT_GUIDE.md" with { type: "text" };
@@ -75,6 +76,7 @@ export const EMBEDDED_FILES: Record<string, string> = {
   "CHANGELOG.md": changelogMd,
   "AGENTS.md": agentsMd,
   "docs/USER_GUIDE.md": userGuideMd,
+  "docs/RELEASE.md": releaseMd,
   "docs/ARCHITECTURE_AND_DESIGN.md": architectureAndDesignMd,
   "docs/DLP_SECURITY_GUIDE.md": dlpSecurityGuideMd,
   "docs/assets/how-it-works.svg": howItWorksSvg,

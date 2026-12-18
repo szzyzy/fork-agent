@@ -45,6 +45,7 @@
 - **异步重叠流水线并行与后台完成自动回推**（`src/tools/{async-inbox,bg-jobs}.ts`、`src/plugin/subagent-plugin.ts`、`src/agent/{loop,tool-router}.ts`、`src/cli/turn-runner.ts`、`prompts/coding.md`、`tests/tool-watchdog-parallel.test.ts`）：
   - 新增 `async-inbox.ts` 完成通知队列：`bash({ background: true })` 与 `delegate_subagent({ background: true })` 结束后自动上报，主 `runAgentLoop` 在下一轮推理前自动发射 `bg_task_done` 并以 Append-Only `<background_tasks_completed>` 注入上下文（0 破坏 Prompt Cache，子代理不抢占主队列）；
   - `tool-router.ts` 与 `prompts/coding.md` 同步支持「边下载/初始化边开发、边开发模块 B 边后台子代理测试/审查模块 A」的流水线重叠策略。
+- **常驻 `AGENTS.md` 瘦身（-65%）**：移除自述、扩展点长篇教程与低频 GitHub Releases 发版流程（迁移至 `docs/RELEASE.md` 并接入 `src/embedded-assets.ts`），压缩重复举例，仅保留每轮开发必用的架构、门禁、磁盘兼容与提交铁律。
 - **System Prompt 精简降噪（`prompts/coding.md`）**：去除与 Tool Schema 重复的参数细节和早期补丁示例，合并冗余并行段落，文件体量从 5.0 KB 压缩至 ~2.1 KB（降幅 ~58%）同时保留全部核心硬契约。
 - **最后 4 项遗留短板全量闭环（Graph Saga 补偿 / Web UI 实时事件 / editTool 占位符提示 / 超大任务分阶段引导）**（`src/agent/graph/{saga,types,yaml-compiler,engine,index}.ts`、`src/agent/patterns/workflow.ts`、`src/rpc/web-ui/client-app.ts`、`src/tools/builtin.ts`、`src/agent/routed-turn.ts`、`tests/{graph-engine,tool-watchdog-parallel}.test.ts`）：
   - **Graph Saga 逆序补偿**：节点支持声明 `compensate: <nodeId>`（静态校验存在性且自动排除出入口节点），多步写失败/中止时严格按 LIFO 逆序执行补偿节点并结合幂等键防重放；
